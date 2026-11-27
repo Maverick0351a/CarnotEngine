@@ -134,6 +134,12 @@ pub(crate) enum C {
     GroupsEndWrites,
     GroupsBeginWrites,
     GroupsOther,
+    /// Windows given their side on the card late (`shadow.rs`
+    /// `card_late_windows`, `VICTORY_CARD_WINDOWS_LATE`), and their bytes;
+    /// and the times one due found no room.
+    CardLateMoved,
+    CardLateMovedBytes,
+    CardLateRefused,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
