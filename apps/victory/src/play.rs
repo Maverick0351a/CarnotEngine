@@ -144,6 +144,10 @@ const KEPT: &[&str] = &[
     "VICTORY_LOG",
 ];
 
+fn stale_switch(name: &str) -> bool {
+    name.starts_with("VICTORY_") && !KEPT.iter().any(|kept| name.eq_ignore_ascii_case(kept))
+}
+
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
 /// The default mouse and keyboard bindings, written beside the settings on first use.
 const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
@@ -968,7 +972,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
 
     let leftover: Vec<String> = std::env::vars_os()
         .filter_map(|(k, _)| k.into_string().ok())
-        .filter(|k| k.starts_with("VICTORY_") && !KEPT.contains(&k.as_str()))
+        .filter(|k| stale_switch(k))
         .collect();
     // SAFETY: the first thing this process does: no other thread of ours runs yet.
     unsafe {
@@ -1102,6 +1106,15 @@ mod tests {
             plain(r"D:\dump\game_scarlett_master.exe"),
             Path::new(r"D:\dump\game_scarlett_master.exe")
         );
+    }
+
+    #[test]
+    fn play_keeps_the_storage_paths_when_resetting_switches() {
+        for name in ["VICTORY_HOME", "VICTORY_Home", "VICTORY_CACHE_DIR", "VICTORY_DATA_DIR"] {
+            assert!(!stale_switch(name), "{name}");
+        }
+        assert!(stale_switch("VICTORY_PRELOAD"));
+        assert!(stale_switch("VICTORY_LOG_FILE"));
     }
 
     #[test]
