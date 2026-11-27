@@ -1881,14 +1881,24 @@ fn wide(jobs: Vec<Job>) {
         }
         return;
     }
-    let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
+    drop(Beside(Some(queued(jobs, 1))));
+}
+
+/// Jobs left of those [`queued`] put on the kept threads' queue: under the
+/// lock, the count waited on, and the same count read without it.
+type Left = (Arc<(Mutex<usize>, std::sync::Condvar)>, Arc<std::sync::atomic::AtomicUsize>);
+
+/// Puts `jobs` on the kept threads' queue and wakes them, `here` of them
+/// left for this thread to take first.
+fn queued(jobs: Vec<Job>, here: usize) -> Left {
+    let workers = workers();
     // Helpers woken: one for each job beyond the one this thread takes
     // first, at most all of them. All were woken for every call (4 for 2
     // jobs), and those that found nothing went back to sleep; a helper busy
     // meanwhile looks at the queue before it sleeps again, and this thread
     // takes what nobody took.
-    let wake = (jobs.len() - 1).min(wide_threads());
+    let wake = jobs.len().saturating_sub(here).min(wide_threads());
     let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
     // Jobs not done yet, for [`wait_spin`]: read without the lock the helpers
     // take when they are done (the count under the lock is the one waited on).
@@ -1915,22 +1925,51 @@ fn wide(jobs: Vec<Job>) {
     } else {
         (0..wake).for_each(|_| workers.more.notify_one());
     }
-    loop {
-        let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-        match job {
-            Some(job) => {
-                workers.there.fetch_sub(1, Ordering::AcqRel);
-                job()
+    (left, undone)
+}
+
+/// Copies going on on the kept threads while this one does other work.
+/// Dropping it waits for them, this thread taking jobs off the queue
+/// meanwhile.
+pub(crate) struct Beside(Option<Left>);
+
+impl Beside {
+    /// Waits for the copies.
+    pub(crate) fn join(self) {}
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        let Some((left, undone)) = self.0.take() else {
+            return;
+        };
+        let workers = workers();
+        loop {
+            let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+            match job {
+                Some(job) => {
+                    workers.there.fetch_sub(1, Ordering::AcqRel);
+                    job()
+                }
+                None => break,
             }
-            None => break,
+        }
+        spin_for(wait_spin(), || undone.load(Ordering::Acquire) == 0);
+        spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
+        let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *n > 0 {
+            n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
         }
     }
-    spin_for(wait_spin(), || undone.load(Ordering::Acquire) == 0);
-    spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+}
+
+/// `copies` (from, to, bytes: apart) begun on the kept threads; the copies
+/// are done when the result is dropped.
+pub(crate) fn copy_beside(copies: Vec<(usize, usize, usize)>) -> Beside {
+    if copies.is_empty() {
+        return Beside(None);
     }
+    Beside(Some(queued(copy_jobs(copies), 0)))
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
@@ -2050,6 +2089,13 @@ pub(crate) fn take_snapshots() {
         return;
     }
     wide(copy_jobs(snaps));
+}
+
+/// [`take_snapshots`] begun on the kept threads: the snapshots noted so far
+/// are taken by the time the result is dropped. Snapshots noted after this
+/// call are the next call's.
+pub(crate) fn snapshots_beside() -> Beside {
+    copy_beside(std::mem::take(&mut *SNAPS.lock().unwrap_or_else(|e| e.into_inner())))
 }
 
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
