@@ -827,8 +827,62 @@ fn log_memory() {
         mb(card[3]),
     );
     {
+        let out = crate::resource::STREAMED_OUT.each_ref().map(|n| n.load(Relaxed));
+        let gone = crate::descriptor::host::GONE_NEUTRAL.each_ref().map(|n| n.load(Relaxed));
+        tracing::info!(
+            "memory of streamed-out textures: host copies of placed textures the title fills whose memory is not mapped \
+             now {:.0} MB, of them {:.0} MB still shown by a slot (estimates from every 16th); since the start the sweep \
+             let go {} such copies first ({:.0} MB; VICTORY_SWEEP_UNMAPPED=0: not); slots given up as streamed out {} \
+             shown the neutral texture, {} of them put first in the queue when their memory came back \
+             (VICTORY_GONE_NEUTRAL=0: null, as before)",
+            mb(census[8]),
+            mb(census[9]),
+            out[0],
+            mb(out[1]),
+            gone[0],
+            gone[1],
+        );
+        let h = crate::resource::unmapped_holders();
+        tracing::info!(
+            "what holds host copies of placed textures whose memory is not mapped now (every 4th): all {} {:.0} MB; \
+             a list not reset {} {:.0} MB; another reference (slot, transition, twin) {} {:.0} MB; never asked for {} \
+             {:.0} MB; asked for within 5 s {} {:.0} MB; within 5-30 s {} {:.0} MB; written by the host {} {:.0} MB; \
+             held by nothing, idle 30 s+ {} {:.0} MB",
+            h[0],
+            mb(h[1]),
+            h[2],
+            mb(h[3]),
+            h[4],
+            mb(h[5]),
+            h[6],
+            mb(h[7]),
+            h[8],
+            mb(h[9]),
+            h[10],
+            mb(h[11]),
+            h[12],
+            mb(h[13]),
+            h[14],
+            mb(h[15]),
+        );
+        let s = crate::resource::SWEEP_LIMITED.each_ref().map(|n| n.load(Relaxed));
+        tracing::info!(
+            "sweeps with a limit since the start (card over its line): {}, asked to let go {:.0} MB, let go {:.0} MB, \
+             {} old enough copies looked at",
+            s[0],
+            mb(s[1]),
+            mb(s[2]),
+            s[3],
+        );
+    }
+    {
         let [textures, staging] = crate::pool::memory();
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
+        let [q0, q1, q2, q3] = crate::pool::texture_fullness();
+        tracing::info!(
+            "texture blocks by how full they are (VICTORY_POOL_FULLEST=0: pieces from the first block with room): \
+             under 25 % {q0}, 25-50 % {q1}, 50-75 % {q2}, 75 % and more {q3}"
+        );
     {
         let [copies, bytes] = crate::resource::host_pressure_reclaimed();
         let [blocks, block_bytes] = crate::pool::let_go();

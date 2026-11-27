@@ -164,6 +164,10 @@ pub(crate) struct HostHeap {
     /// they were made from and when that was
     /// ([`HostHeap::texture_slot_gone`]).
     away: Mutex<std::collections::HashMap<u32, (u64, u64)>>,
+    /// The slots [`HostHeap::texture_slot_gone`] gave up as streamed out
+    /// (shown the neutral texture), until their memory is noted as mapped
+    /// again: then they go first in the queue ([`HostHeap::texture_slots_remapped`]).
+    gone_slots: Mutex<std::collections::HashSet<u32>>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -941,6 +945,24 @@ static SPANNED: [std::sync::atomic::AtomicU64; 2] = [
 pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Since the start: slots given up as streamed out that were shown the
+/// neutral texture instead of a null view ([`HostHeap::texture_slot_gone`]),
+/// and of them those put first in the queue when their memory was noted as
+/// mapped again ([`HostHeap::texture_slots_remapped`]).
+pub(crate) static GONE_NEUTRAL: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether a slot given up as streamed out shows the neutral texture and goes
+/// first in the queue when its memory comes back (`VICTORY_GONE_NEUTRAL=0`: a
+/// null view, and its place among the others, as before). A null view reads
+/// black: shirts, walls and faces the title streamed out for a moment stayed
+/// black until the pass got to their slots again (runs f-a3 and f-b1, 539 and
+/// 952 such slots).
+fn gone_neutral_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GONE_NEUTRAL").is_none_or(|v| v != "0"))
+}
+
 /// When a view the title writes makes older views of other memory stale
 /// ([`Rule`]): where it starts in the block of their smallest levels, by
 /// default; `VICTORY_STALE_TEXTURES=0`: never, as before;
@@ -1089,6 +1111,10 @@ const FLAG_CHECKED: u8 = 1 << 0;
 /// Entry flag: the slot was uploaded in part and has a mapped-bytes count
 /// (`>= 1`) in [`TextureQueue::mapped`].
 const FLAG_MAPPED: u8 = 1 << 1;
+/// Entry flag: a slot given up as streamed out whose memory came back
+/// ([`TextureQueue::changed_soon`]): taken with the slots looked at before,
+/// the first of a pass.
+const FLAG_SOON: u8 = 1 << 2;
 /// Sentinel index in [`Due::again`] meaning the slot has no [`Checked`] entry.
 const NO_CHECKED: u32 = u32::MAX;
 
@@ -1109,7 +1135,7 @@ struct Entry {
     /// Looks in a row that found nothing to upload (its memory not mapped,
     /// or no more of it than at the last upload).
     looks: u8,
-    /// Bitmask of [`FLAG_CHECKED`] and [`FLAG_MAPPED`].
+    /// Bitmask of [`FLAG_CHECKED`], [`FLAG_MAPPED`] and [`FLAG_SOON`].
     flags: u8,
 }
 
@@ -1394,9 +1420,10 @@ impl TextureQueue {
                 if !again {
                     c[4] = c[4].max(frame.saturating_sub(e.written));
                 }
-                if e.looks > 0 || mapped {
+                if e.looks > 0 || mapped || e.flags & FLAG_SOON != 0 {
                     // (Only these can wait for a look again: `recheck`
-                    // leaves a look, `partly` some bytes mapped.)
+                    // leaves a look, `partly` some bytes mapped; and slots
+                    // given up as streamed out go first when they come back.)
                     let checked_pos = if again {
                         if let Some(&checked) = self.checked.get(&e.index) {
                             let pos = due.checked.len() as u32;
@@ -1685,6 +1712,15 @@ impl TextureQueue {
         self.marks.note_write(write);
         let due = self.entry(index).map_or(due, |e| e.due.min(due));
         self.put(index, Entry { due, written: frame, write, index, looks: 0, flags: 0 });
+    }
+
+    /// [`TextureQueue::changed`] of a slot given up as streamed out whose
+    /// memory came back: taken first by the next pass that has it due.
+    fn changed_soon(&mut self, index: u32, frame: u64, due: u64) {
+        self.changed(index, frame, due);
+        if let Some(&pos) = self.by_slot.get(&index) {
+            self.entries[pos as usize].flags |= FLAG_SOON;
+        }
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -2488,6 +2524,7 @@ impl HostHeap {
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
+            gone_slots: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
@@ -2917,10 +2954,17 @@ impl HostHeap {
         if slots.is_empty() {
             return 0;
         }
+        let mut gone = self.gone_slots.lock().unwrap_or_else(|e| e.into_inner());
         let mut textures = self.queue(super::queue_site::MADE_DUE);
         for &slot in &slots {
-            textures.changed(slot, frame, frame + 1);
+            if !gone.is_empty() && gone.remove(&slot) {
+                textures.changed_soon(slot, frame, frame + 1);
+                GONE_NEUTRAL[1].fetch_add(1, Relaxed);
+            } else {
+                textures.changed(slot, frame, frame + 1);
+            }
         }
+        drop(gone);
         STALE[3].fetch_add(slots.len() as u64, Relaxed);
         slots.len()
     }
@@ -3218,7 +3262,13 @@ impl HostHeap {
                 }
             }
         }
-        self.unmake(index);
+        if gone_neutral_on() {
+            self.unmake_neutral(index);
+            self.gone_slots.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+            GONE_NEUTRAL[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.unmake(index);
+        }
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
@@ -3630,6 +3680,31 @@ impl HostHeap {
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held. Under its lock ([`Made`]).
     fn unmake(&self, index: u32) {
+        self.quick_is(index, 0);
+        let Some(key) = self.made.get(index) else {
+            return;
+        };
+        self.made.set(index, 0);
+        if key == 0 {
+            return;
+        }
+        let kept = match view_at(key as u32, (key >> 32) as u32) {
+            Some(view) => neutral_for(&view, self.at(index)),
+            None => {
+                null_view(self.at(index));
+                None
+            }
+        };
+        self.put(index);
+        self.clear_twin(index);
+        self.write_stride(index, 0);
+        self.keep(index, kept);
+    }
+
+    /// [`HostHeap::unmake`], but the slot shows the neutral texture (a 2D
+    /// texture's or an array's; else a null view of its kind): what the pass
+    /// shows while a texture's first upload runs, not black. Under its lock.
+    fn unmake_neutral(&self, index: u32) {
         self.quick_is(index, 0);
         let Some(key) = self.made.get(index) else {
             return;
@@ -6950,6 +7025,29 @@ mod tests {
     /// slot whose memory is not there is looked at again after
     /// 1, 2, 4 frames up to the limit; and what the pass reports about a
     /// slot written again meanwhile is dropped.
+    /// A slot given up as streamed out whose memory comes back is taken
+    /// first, ahead of slots written later and never looked at; one noted
+    /// as changed the usual way keeps its place among them.
+    #[test]
+    fn a_streamed_out_slot_whose_memory_came_back_goes_first() {
+        let mut q = TextureQueue::default();
+        for i in 0..8u32 {
+            q.written(10 + i, u64::from(i) + 1, 0, false);
+        }
+        q.changed_soon(3, 9, 9);
+        q.changed(4, 9, 9);
+        let order: Vec<u32> = q.due(9, 100).into_iter().map(|d| d.0).collect();
+        assert_eq!(order[0], 3);
+        assert_eq!(order.len(), 10);
+        // Taken with a pass of one slot alone.
+        assert_eq!(q.due(9, 1)[0].0, 3);
+        // Written again the usual way, it loses its place in front: a slot
+        // written after it goes first, as the newest write.
+        q.changed(3, 10, 10);
+        q.written(20, 11, 0, false);
+        assert_eq!(q.due(11, 100)[0].0, 20);
+    }
+
     #[test]
     fn the_texture_queue_serves_the_newest_writes_first() {
         let mut q = TextureQueue::default();
