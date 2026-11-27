@@ -5457,6 +5457,9 @@ impl Host {
                                     continue;
                                 }
                             }
+                            if land::leave::on() && land::leave::leaves(key.1, key.2) {
+                                continue;
+                            }
                             if upcheck::on() {
                                 upcheck::fetched(r.shadow.id(), lo);
                             }
