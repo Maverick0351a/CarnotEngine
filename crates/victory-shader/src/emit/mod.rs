@@ -644,6 +644,32 @@ fn emit_once(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    let strict = emit_strict(c, native, p, st, io, res);
+    // A wave64 program left at 64 lanes on a 32-lane host is dropped: try it once more with
+    // the LDS write-only shortcut, the rule before #43 ([`lds::with_last_resort`]).
+    match &strict {
+        Err(ShaderError::Unsupported { what, .. })
+            if *what == "no wave32 lowering for this wave64 program"
+                && lower::host_max_wave() == 32
+                && lds::last_resort_on() =>
+        {
+            match lds::with_last_resort(|| emit_strict(c, native, p, st, io, res)) {
+                Ok(shader) => Ok(shader),
+                Err(_) => strict,
+            }
+        }
+        _ => strict,
+    }
+}
+
+fn emit_strict(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
