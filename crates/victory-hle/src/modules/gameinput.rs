@@ -19,6 +19,8 @@ use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
+use victory_core::pad::{PadControl, fallback_key};
+
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
@@ -89,20 +91,20 @@ const POLL: Duration = Duration::from_millis(8);
 /// where a US keyboard has them ([`pad_key`]): the same keys under the
 /// fingers on every layout (Z/Q/S/D on AZERTY).
 const FALLBACK_BUTTONS: [(u8, u32); 14] = [
-    (0x1B, MENU), // Esc
-    (0x09, VIEW), // Tab
-    (0x0D, A),    // Enter
-    (0x08, B),    // Backspace
-    (b'X', X),
-    (b'Y', Y),
-    (0x26, UP), // arrows
-    (0x28, DOWN),
-    (0x25, LEFT),
-    (0x27, RIGHT),
-    (b'Q', LEFT_SHOULDER),
-    (b'E', RIGHT_SHOULDER),
-    (b'F', LEFT_STICK),
-    (b'H', RIGHT_STICK),
+    (fallback_key(PadControl::Menu), MENU),
+    (fallback_key(PadControl::View), VIEW),
+    (fallback_key(PadControl::A), A),
+    (fallback_key(PadControl::B), B),
+    (fallback_key(PadControl::X), X),
+    (fallback_key(PadControl::Y), Y),
+    (fallback_key(PadControl::Up), UP),
+    (fallback_key(PadControl::Down), DOWN),
+    (fallback_key(PadControl::Left), LEFT),
+    (fallback_key(PadControl::Right), RIGHT),
+    (fallback_key(PadControl::LeftShoulder), LEFT_SHOULDER),
+    (fallback_key(PadControl::RightShoulder), RIGHT_SHOULDER),
+    (fallback_key(PadControl::LeftStick), LEFT_STICK),
+    (fallback_key(PadControl::RightStick), RIGHT_STICK),
 ];
 
 /// Where the stand-in pad's letters are on the keyboard: scan code (set 1)
@@ -217,24 +219,25 @@ fn fallback(keys: &[KeyState]) -> PadState {
     if let Some(state) = mnk::sample() {
         return state;
     }
-    let on = |vk: u8| {
+    let on_key = |vk: u8| {
         if keys.iter().any(|k| pad_key(k) == vk) {
             1.0
         } else {
             0.0
         }
     };
+    let on = |control| on_key(fallback_key(control));
     PadState {
         buttons: FALLBACK_BUTTONS
             .iter()
-            .filter(|(vk, _)| on(*vk) != 0.0)
+            .filter(|(vk, _)| on_key(*vk) != 0.0)
             .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
-        left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
+        left_trigger: on(PadControl::LeftTrigger),
+        right_trigger: on(PadControl::RightTrigger),
+        left_x: on(PadControl::LeftStickRight) - on(PadControl::LeftStickLeft),
+        left_y: on(PadControl::LeftStickUp) - on(PadControl::LeftStickDown),
+        right_x: on(PadControl::RightStickRight) - on(PadControl::RightStickLeft),
+        right_y: on(PadControl::RightStickUp) - on(PadControl::RightStickDown),
     }
 }
 
