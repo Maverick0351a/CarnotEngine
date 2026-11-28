@@ -621,15 +621,18 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 /// A description (`D3D12XBOX_DESERIALIZE_*_PIPELINE_STATE`) is a root
 /// signature, the console driver's pipeline packet and metadata, then per
 /// stage (graphics: PS, VS, GS, ES, HS, LS, FS; compute: CS) its native code
-/// and metadata, each a pointer and a size. Those are the driver's own
-/// formats; they look like the entries of the `FSPX` parts
-/// `victory_shader::native` reads (registers, code, program metadata), but
-/// that is not checked. The calls fail as they always did, with `out` null,
-/// and the first ones log the description's parts, so that the formats can
-/// be compared.
-/// shortcut: not implemented. Answering `S_OK` here without making the
-/// pipeline would hand the title whatever its stack held as an object.
-extern "system" fn unknown_pipeline<const SLOT: usize>(
+/// and metadata, each a pointer and a size. A compute description's parts
+/// are the entries of an `FSPX` blob (`victory_shader::native`), and
+/// `pipeline::deserialize_compute` loads it; this answers the graphics
+/// ones, and compute ones with `VICTORY_DESERIALIZE_COMPUTE=0`. A graphics
+/// description has a 388-byte packet of the driver's registers (blend,
+/// rasterizer, depth and target state, in a form not decoded) and stage
+/// metadata of another layout than compute's, and its parts are in the
+/// title's packed data, not in an image to compare with. The calls fail,
+/// with `out` null, and the first ones log the description's parts.
+/// shortcut: graphics not implemented. Answering `S_OK` here without making
+/// the pipeline would hand the title whatever its stack held as an object.
+pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
     _iid: *const Iid,
@@ -749,7 +752,7 @@ static FUNCTIONS: Table<160> = {
     f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8 DeserializeGraphicsPipelineStateX
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218 DeserializeComputePipelineStateX
+    f[67] = pipeline::deserialize_compute as *const (); // 0x218 DeserializeComputePipelineStateX
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
@@ -839,16 +842,16 @@ mod tests {
             assert_eq!(at(offset), method, "{name} at {offset:#x}");
         }
         type Deserialize = extern "system" fn(This, *const u8, *const Iid, *mut This) -> HRESULT;
-        for (offset, name) in [
-            (0x1c8, "DeserializeGraphicsPipelineStateX"),
-            (0x218, "DeserializeComputePipelineStateX"),
+        for (offset, name, refused) in [
+            (0x1c8, "DeserializeGraphicsPipelineStateX", E_NOTIMPL),
+            (0x218, "DeserializeComputePipelineStateX", E_INVALIDARG),
         ] {
-            // SAFETY: the slot holds `unknown_pipeline`, of this signature.
+            // SAFETY: both slots take (device, description, iid, out).
             let f: Deserialize = unsafe { std::mem::transmute(at(offset)) };
             let mut out = std::ptr::dangling::<Object>();
             assert_eq!(
                 f(std::ptr::null(), std::ptr::null(), &IID, &mut out),
-                E_NOTIMPL,
+                refused,
                 "{name}"
             );
             assert!(out.is_null(), "{name} leaves no pipeline");
