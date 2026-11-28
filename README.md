@@ -363,6 +363,8 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
   and the light estimate.
 - [docs/asset-policy.md](docs/asset-policy.md): what may and may not be in this
   repository.
+- [docs/crash-addresses.md](docs/crash-addresses.md): the stops seen most often,
+  by their address in `crashes.log`, with what is known of each.
 
 ## Credits
 
