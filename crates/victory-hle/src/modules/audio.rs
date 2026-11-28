@@ -42,6 +42,8 @@ struct Block {
     size: usize,
     apu: u32,
     layout: Layout,
+    /// From the non-cached heap (`APU_ALLOC_NONCACHED`).
+    non_cached: bool,
 }
 
 struct Heap {
@@ -53,6 +55,9 @@ struct Heap {
     free: BTreeMap<u32, u32>,
     /// Set by `ApuCreateHeap` or the first allocation: the heap exists.
     created: bool,
+    /// The cached and non-cached sizes `ApuCreateHeap` was given (0 for a
+    /// heap made by the first allocation).
+    sizes: [u32; 2],
 }
 
 static HEAP: Mutex<Heap> = Mutex::new(Heap {
@@ -60,6 +65,7 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap {
     by_apu: BTreeMap::new(),
     free: BTreeMap::new(),
     created: false,
+    sizes: [0; 2],
 });
 
 /// Device addresses start above 0, which means "none" to titles.
@@ -101,7 +107,7 @@ impl Heap {
 }
 
 /// Zeroed host memory and its device address.
-fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
+fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Option<(*mut u8, u32)> {
     let layout = Layout::from_size_align(size.max(1), align.max(16)).ok()?;
     let mut heap = lock(&HEAP);
     let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
@@ -112,7 +118,7 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
         return None;
     }
     heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout });
+        .insert(ptr as usize, Block { size, apu, layout, non_cached });
     heap.by_apu.insert(apu, ptr as usize);
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
@@ -139,7 +145,7 @@ fn heap_free(ptr: *mut u8) {
 /// decide whether the call is valid.
 // shortcut: the cached and non-cached sizes are not enforced as limits;
 // enforce them if a title relies on running out.
-pub extern "system" fn ApuCreateHeap(cached: u32, _non_cached: u32) -> HRESULT {
+pub extern "system" fn ApuCreateHeap(cached: u32, non_cached: u32) -> HRESULT {
     const ALREADY_ALLOCATED: HRESULT = 0x8ACA_0001_u32 as i32;
     if cached == 0 {
         return E_INVALIDARG;
@@ -149,6 +155,7 @@ pub extern "system" fn ApuCreateHeap(cached: u32, _non_cached: u32) -> HRESULT {
         return ALREADY_ALLOCATED;
     }
     heap.created = true;
+    heap.sizes = [cached, non_cached];
     heap.free.insert(APU_BASE, u32::MAX);
     S_OK
 }
@@ -195,12 +202,13 @@ pub extern "system" fn ApuAlloc(
     apu: *mut u32,
     size: u32,
     align: u32,
-    _flags: u32,
+    flags: u32,
 ) -> HRESULT {
     if out.is_null() || size == 0 || align < 4 || !align.is_power_of_two() {
         return E_INVALIDARG;
     }
-    let Some((ptr, address)) = heap_alloc(size as usize, align as usize) else {
+    const NON_CACHED: u32 = 2;
+    let Some((ptr, address)) = heap_alloc(size as usize, align as usize, flags & NON_CACHED != 0) else {
         return E_OUTOFMEMORY;
     };
     // SAFETY: checked non-null; optional out parameter checked below.
@@ -210,6 +218,52 @@ pub extern "system" fn ApuAlloc(
             apu.write(address);
         }
     }
+    S_OK
+}
+
+/// `ApuHeapState`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ApuHeapState {
+    pub bytes_free: u32,
+    pub bytes_allocated: u32,
+    pub bytes_lost: u32,
+    pub largest_free_block: u32,
+    pub allocations: u32,
+}
+
+/// `ApuHeapGetState(state out, APU_ALLOC_CACHED or _NONCACHED)`: what the
+/// title allocated from that heap; free is what is left of the size it
+/// created the heap with (nothing for a heap made by the first
+/// allocation), lost what blocks were rounded up by.
+// shortcut: blocks are separate host allocations, so the free space is one
+// block, as large as all of it.
+pub extern "system" fn ApuHeapGetState(state: *mut ApuHeapState, flags: u32) -> HRESULT {
+    const NOT_ALLOCATED: HRESULT = 0x8ACA_0002_u32 as i32;
+    let non_cached = match flags {
+        1 => false,
+        2 => true,
+        _ => return E_INVALIDARG,
+    };
+    if state.is_null() {
+        return E_INVALIDARG;
+    }
+    let heap = lock(&HEAP);
+    if !heap.created {
+        return NOT_ALLOCATED;
+    }
+    let mut s = ApuHeapState::default();
+    let mut used = 0u64;
+    for block in heap.blocks.values().filter(|b| b.non_cached == non_cached) {
+        s.allocations += 1;
+        s.bytes_allocated = s.bytes_allocated.saturating_add(block.size as u32);
+        s.bytes_lost = s.bytes_lost.saturating_add((block.layout.size() - block.size) as u32);
+        used += block.layout.size() as u64;
+    }
+    s.bytes_free = u64::from(heap.sizes[usize::from(non_cached)]).saturating_sub(used) as u32;
+    s.largest_free_block = s.bytes_free;
+    // SAFETY: checked non-null.
+    unsafe { state.write(s) };
     S_OK
 }
 
@@ -259,7 +313,7 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
         if counts[i] == 0 {
             continue;
         }
-        let Some((ptr, apu)) = heap_alloc(counts[i] as usize * CONTEXT_BYTES[i], 256) else {
+        let Some((ptr, apu)) = heap_alloc(counts[i] as usize * CONTEXT_BYTES[i], 256, false) else {
             arrays.iter().for_each(|&p| heap_free(p.cast()));
             return E_OUTOFMEMORY;
         };
@@ -942,6 +996,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(ApuAlloc),
             hle_export!(ApuCreateHeap),
             hle_export!(ApuFree),
+            hle_export!(ApuHeapGetState),
             hle_export!(ApuIsVirtualAddressValid),
             hle_export!(ApuMapApuAddress),
             hle_export!(ApuMapVirtualAddress),
@@ -1006,6 +1061,21 @@ mod tests {
         );
         ApuFree(b);
         ApuFree(c);
+    }
+
+    /// The state of each heap counts what was allocated from it. (Other
+    /// tests share the heap, so the counts are lower bounds.)
+    #[test]
+    fn heap_state_counts_each_heap() {
+        let mut ptr = std::ptr::null_mut();
+        assert_eq!(ApuAlloc(&mut ptr, std::ptr::null_mut(), 100, 64, 2), S_OK);
+        let mut state = ApuHeapState::default();
+        assert_eq!(ApuHeapGetState(&mut state, 2), S_OK);
+        assert!(state.allocations >= 1 && state.bytes_allocated >= 100, "{state:?}");
+        assert_eq!(ApuHeapGetState(&mut state, 3), E_INVALIDARG);
+        assert_eq!(ApuHeapGetState(std::ptr::null_mut(), 1), E_INVALIDARG);
+        assert_eq!(size_of::<ApuHeapState>(), 20);
+        ApuFree(ptr);
     }
 
     /// Two packets of three silent mono frames each: a fixed one-subframe
