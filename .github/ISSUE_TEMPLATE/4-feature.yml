@@ -1,0 +1,25 @@
+name: Feature request
+description: A new feature, setting or improvement.
+title: "[enhancement] "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For a new feature or an improvement.
+        Search the [open issues](../issues) first; if yours is there, add your logs to it instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What you would like
+      description: What it should do, and why it would help.
+    validations:
+      required: true
+  - type: dropdown
+    id: claim
+    attributes:
+      label: Are you working on a fix?
+      options:
+        - "No"
+        - "Yes, I'm on it"
+        - "I'd like to, with some pointers"
