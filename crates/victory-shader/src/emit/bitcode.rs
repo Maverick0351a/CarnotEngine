@@ -233,6 +233,42 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    /// Remap mesh signature IDs after linking and erase stores to unconsumed outputs.
+    pub(super) fn link_signature_ops(
+        &mut self,
+        vertices: &[Option<(u32, u8)>],
+        prims: &[Option<(u32, u8)>],
+        inputs: &[Option<(u32, u8)>],
+    ) {
+        let mut removed = vec![false; self.insts.len()];
+        for (id, drop_op) in removed.iter_mut().enumerate() {
+            let Op::Call(f, args) = &self.insts[id].op else { continue };
+            let name = &self.funcs[*f as usize].name;
+            let map = if name.starts_with("dx.op.storeVertexOutput.") {
+                vertices
+            } else if name.starts_with("dx.op.storePrimitiveOutput.") {
+                prims
+            } else if name.starts_with("dx.op.loadInput.") || name.starts_with("dx.op.attributeAtVertex.") {
+                inputs
+            } else {
+                continue;
+            };
+            let old = self.int_value(args[1]).expect("constant signature id") as usize;
+            let column = self.int_value(args[3]).expect("constant signature column") as u8;
+            if let Some((new, width)) = map[old] && column < width {
+                let new = self.i32(new);
+                if let Op::Call(_, args) = &mut self.insts[id].op {
+                    args[1] = new;
+                }
+            } else {
+                *drop_op = true;
+            }
+        }
+        for block in &mut self.blocks {
+            block.body.retain(|&id| !removed[id as usize]);
+        }
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);

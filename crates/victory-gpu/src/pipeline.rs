@@ -127,6 +127,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 #[cfg(windows)]
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
+    /// Oversized mesh templates are linked to a pixel signature at PSO creation.
+    mesh_requires_link: bool,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
@@ -224,7 +226,11 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         .map(|p| p.used)
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    let mesh_requires_link = host.stage == HwStage::Ms
+        && victory_shader::emit::mesh_link_enabled()
+        && victory_shader::emit::mesh_requires_link(&host.dxil).map_err(|e| e.to_string())?;
     Ok(Translated {
+        mesh_requires_link,
         host,
         threads,
         used,
