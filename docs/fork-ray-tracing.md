@@ -100,6 +100,7 @@ after it was given them as an unordered access view.
 | `VICTORY_RT_FAULT_MB` | the budget for pages taken by faults (1024 MiB) |
 | `VICTORY_RT_FAULT_KEEP=0` | keep the old, once-only count of 2048 faulted pages |
 | `VICTORY_MEMORY_CARD_MB` | the most of it on the card (4096) |
+| `VICTORY_MEMORY_OWNED=0` | the kernel is asked what was written in the arenas and the directory, as before (on: `memory.rs` tells its own writes) |
 | `VICTORY_MEMORY_DUMP=<folder>` | a file `go` there writes the arenas out (diagnostics) |
 | `VICTORY_UPLOAD_LOW=0`, `VICTORY_LENT_HEAP=0` | lists' upload memory above 2^40, no view heap for lists without one, as before |
 
