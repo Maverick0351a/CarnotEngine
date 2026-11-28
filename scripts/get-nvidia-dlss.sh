@@ -22,9 +22,12 @@ dest=$prefix/drive_c/users/$user/AppData/Local/victory/nvidia-sdk/Streamline
 bin=$dest/bin/x64
 dlls=(sl.interposer.dll sl.common.dll sl.dlss.dll sl.dlss_g.dll sl.reflex.dll sl.pcl.dll nvngx_dlss.dll nvngx_dlssg.dll)
 
+# The tag the files came from is kept beside them. This is no integrity check: it only says
+# whether a fetch is needed (another tag asked for, or a file missing). Delete the folder to fetch again.
+stamp=$bin/streamline-tag.txt
 missing=0
 for d in "${dlls[@]}"; do [[ -f $bin/$d ]] || missing=1; done
-if (( !missing )); then echo "all there already: $bin"; exit 0; fi
+if (( !missing )) && [[ $(cat "$stamp" 2>/dev/null) == "$tag" ]]; then echo "Streamline $tag is there already: $bin"; exit 0; fi
 
 url="https://github.com/NVIDIA-RTX/Streamline/releases/download/$tag/streamline-sdk-$tag.zip"
 work=$(mktemp -d)
@@ -61,5 +64,6 @@ lost = sorted(want - got)
 if lost:
     sys.exit("not in the archive: " + ", ".join(lost))
 PY
+printf '%s\n' "$tag" > "$stamp"
 echo "Done: $bin"
 echo "Licences: $dest/license.txt (Streamline) and the *license*.txt files beside the DLLs (DLSS, Reflex)."

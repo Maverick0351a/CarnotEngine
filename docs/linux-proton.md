@@ -131,8 +131,28 @@ Run under `umu-run`, the check's own lines did not reach the terminal;
 writes them to a file. `VICTORY_STREAMLINE_DIR` takes the Windows path, for
 example `C:\users\steamuser\AppData\Local\victory\nvidia-sdk\Streamline\bin\x64`.
 
+### MFG Unlocker on an RTX 30 card
+
+`scripts/get-mfg-unlocker.sh` fetches [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker)
+v1.7.2 into the prefix's `%LOCALAPPDATA%\victory\mfg-unlocker`, checked against
+the same SHA-256 values as `get-mfg-unlocker.ps1`. `upscaler-check` does not
+load the mod as `play` does, so for the check it was put beside `victory.exe`
+as `winmm.dll` with `WINEDLLOVERRIDES='winmm=n,b'` (same setup as above,
+2026-11-28):
+
+- Streamline then reported frame generation as supported, loaded it, switched
+  it on and turned Reflex low latency on.
+- No frame was generated: `upscaler-check --device --present` reported
+  `180 presents, 180 with it on, 180 frames shown by it`, and Streamline logged
+  `[sl.dlss_g] NGX create feature failed 0xbad00002` at every present. The
+  mod's own state stayed `route=pending`. The same with `Rtx30FlipMetering=0`.
+
+So on this setup MFG Unlocker does not give frame generation; FSR 3 frame
+generation is the way on RTX 20 and 30 cards. Why NGX refuses the feature
+under Proton was not found.
+
 ## Not tested
 
 DLSS in the title, frame generation (DLSS or FSR 3), HDR, other cards and
-drivers, and long play sessions. Whether DLSS needs `PROTON_ENABLE_NVAPI=1`
-was not tried.
+drivers, MFG Unlocker on RTX 20 cards or in the title, and long play sessions. Whether DLSS
+needs `PROTON_ENABLE_NVAPI=1` was not tried.
