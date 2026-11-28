@@ -82,6 +82,7 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_BOUNDS",
             "VICTORY_BVH_MISS",
             "VICTORY_NAN_SCRUB",
+            "VICTORY_MEMORY_NEAR",
             "VICTORY_THREAD_TICKET",
             "VICTORY_LDS_LOOP_ATOMICS",
             "VICTORY_LDS_BOUNDS",
