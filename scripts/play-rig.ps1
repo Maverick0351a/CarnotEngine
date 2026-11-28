@@ -620,7 +620,7 @@ if ($Preload -eq 'auto') {
     if ($done) { Write-Host '  - shaders already preloaded for this victory.exe and driver' }
     else { Write-Host "  - shader preload: not done yet for this victory.exe and driver $($rig.Gpu.Driver) (the last run sat at 2-3 fps while the world's pipelines were made)" }
 }
-if (-not $NoFullscreen) { Write-Host '  - borderless full screen at the monitor''s size once the window is up (the layer fits a window inside the screen, scaling the picture)' }
+if (-not $NoFullscreen) { Write-Host '  - borderless full screen at the monitor''s size once frames are being shown (15 s after the first; the layer fits a window inside the screen, scaling the picture)' }
 
 $playArgs = Get-PlayArgs $game $settings $doPreload
 Write-Host ''
@@ -643,7 +643,7 @@ Save-State $state
 $sync = [hashtable]::Synchronized(@{ Stop = $false; Notes = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList)) })
 $pin = if ($Cores -eq 'pcores' -and $rig.Hybrid) { $rig.FastIds } else { $null }
 $watch = {
-    param($RunnerPath, $PinIds, $MakeBorderless, $Sync)
+    param($RunnerPath, $PinIds, $MakeBorderless, $Sync, $LogsDir, $SettleSeconds)
     $seen = @{}
     while (-not $Sync.Stop) {
         foreach ($p in @(Get-Process victory -ErrorAction SilentlyContinue)) {
@@ -653,7 +653,7 @@ $watch = {
             $st = $seen[$p.Id]
             if (-not $st) {
                 $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId=$($p.Id)" -ErrorAction SilentlyContinue).CommandLine
-                $st = @{ Preload = [string]$cmd -match '\spreload\s'; Pinned = $false; Window = [IntPtr]::Zero; WindowAt = $null; Done = $false }
+                $st = @{ Preload = [string]$cmd -match '\spreload\s'; Pinned = $false; Window = [IntPtr]::Zero; WindowAt = $null; FramesAt = $null; Done = $false }
                 $seen[$p.Id] = $st
             }
             if ($st.Preload) { continue }   # the shader preload: every core is welcome
@@ -662,11 +662,18 @@ $watch = {
                 $st.Pinned = $true
                 [void]$Sync.Notes.Add("pid $($p.Id): the title's threads prefer the fast cores: $r")
             }
+            # Not while the title starts: a style and size change 3 s after the window appeared froze a start in
+            # its DirectStorage set-up (2026-11-28; the log stopped there, Windows closed it as hung). Only once
+            # this process's log shows frames being presented, and some seconds after that.
             if ($MakeBorderless -and -not $st.Done) {
+                if (-not $st.FramesAt) {
+                    $own = Get-ChildItem $LogsDir -Filter "victory-nvidia-play-*-$($p.Id).log" -ErrorAction SilentlyContinue | Select-Object -First 1
+                    if ($own -and (Select-String -LiteralPath $own.FullName -Pattern 'frame times:' -SimpleMatch -List -ErrorAction SilentlyContinue)) { $st.FramesAt = Get-Date }
+                }
                 $h = $p.MainWindowHandle
-                if ($h -ne [IntPtr]::Zero) {
+                if ($st.FramesAt -and $h -ne [IntPtr]::Zero) {
                     if ($st.Window -ne $h) { $st.Window = $h; $st.WindowAt = Get-Date }
-                    elseif (((Get-Date) - $st.WindowAt).TotalSeconds -ge 3) {
+                    elseif (((Get-Date) - $st.WindowAt).TotalSeconds -ge 3 -and ((Get-Date) - $st.FramesAt).TotalSeconds -ge $SettleSeconds) {
                         $size = [RigNative]::Borderless($h)
                         $st.Done = $true
                         [void]$Sync.Notes.Add("pid $($p.Id): window made borderless full screen ($size)")
@@ -678,7 +685,7 @@ $watch = {
     }
 }
 $ps = [powershell]::Create()
-[void]$ps.AddScript($watch).AddArgument($runner).AddArgument($pin).AddArgument(-not $NoFullscreen).AddArgument($sync)
+[void]$ps.AddScript($watch).AddArgument($runner).AddArgument($pin).AddArgument(-not $NoFullscreen).AddArgument($sync).AddArgument((Join-Path $vhome 'logs')).AddArgument(15)
 $handle = $ps.BeginInvoke()
 
 # ---------------------------------------------------------------------------------------------------------------
