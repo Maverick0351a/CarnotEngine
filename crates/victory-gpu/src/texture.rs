@@ -1508,7 +1508,7 @@ fn fill_plane(
     bytes: usize,
     pitch: usize,
 ) {
-    let _pin = crate::watch::title_memory_reading();
+    let _pin = crate::watch::title_memory_reading_of(at, len);
     // SAFETY: the list owns this full upload allocation until its GPU work completes.
     let out = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, bytes) };
     let mip = &layout.mips[0];
@@ -1963,12 +1963,12 @@ impl Staging {
             // Not waited for: while the runtime remaps title memory the
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
-            let Some(mapped) = crate::watch::title_memory_reading_now() else {
+            let Some(mapped) = crate::watch::title_memory_reading_of_now(self.memory as usize, size) else {
                 return self.refresh_unlocked(last, size);
             };
             mapped
         } else if exact && exact_unlocked() {
-            match crate::watch::title_memory_reading_now() {
+            match crate::watch::title_memory_reading_of_now(self.memory as usize, size) {
                 Some(mapped) => mapped,
                 None => match self.refresh_exact_unlocked(last, size) {
                     Some(read) => {
@@ -1977,11 +1977,11 @@ impl Staging {
                         }
                         return size;
                     }
-                    None => waited(2, crate::watch::title_memory_reading),
+                    None => waited(2, || crate::watch::title_memory_reading_of(self.memory as usize, size)),
                 },
             }
         } else {
-            waited(2, crate::watch::title_memory_reading)
+            waited(2, || crate::watch::title_memory_reading_of(self.memory as usize, size))
         };
         if !committed(self.memory, size) {
             // Partly mapped: a streamed texture with only some mips' pages

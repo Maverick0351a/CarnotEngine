@@ -382,7 +382,11 @@ impl HostList {
 
     /// A buffer on the card for this recording alone.
     fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
-        let buffer = host.uav_buffer(len.next_multiple_of(1 << 16))?;
+        // Written whole by its first copy before anything reads it: one
+        // taken again may be (`VICTORY_BUFFER_POOL`).
+        let (buffer, _) = recycled(recycle::Kind::Card, len.next_multiple_of(1 << 16), |size| {
+            host.uav_buffer(size).map(|b| (b, std::ptr::null_mut()))
+        })?;
         name(&buffer, || "bytes between copies".into());
         self.keep(&buffer);
         Some(buffer)

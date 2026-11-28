@@ -528,6 +528,34 @@ struct Physical {
 }
 
 impl Physical {
+    /// What a change of `wanted` (`(at, len)` each) takes away for its moment:
+    /// each range, grown to every view that reaches into it ([`unmap`] takes
+    /// a view away whole and maps what stays of it again). For
+    /// `victory_gpu::title_memory_remapping_of` ([`remapping_and_views`]).
+    fn touched(&self, wanted: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        wanted
+            .iter()
+            .map(|&(at, len)| {
+                let end = at.saturating_add(len.max(1));
+                let first = self
+                    .views
+                    .range(..=at)
+                    .next_back()
+                    .filter(|(base, (size, _))| *base + size > at)
+                    .map(|(base, (size, _))| (*base, *base + size));
+                let (mut lo, mut hi) = (at, end);
+                if let Some((b, e)) = first {
+                    lo = lo.min(b);
+                    hi = hi.max(e);
+                }
+                if let Some((b, (size, _))) = self.views.range(at.saturating_add(1)..end).next_back() {
+                    hi = hi.max(b + size);
+                }
+                (lo, hi - lo)
+            })
+            .collect()
+    }
+
     /// What the page at `at` shows.
     fn slice_at(&self, at: usize) -> Option<Slice> {
         self.views
@@ -668,6 +696,36 @@ fn physical() -> Held {
     let guard = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
     HOLDING.set(true);
     Held(guard)
+}
+
+/// The change of mapping (`victory_gpu::title_memory_remapping`) for a
+/// change of `wanted` (`(at, len)` each), then [`PHYSICAL`]: in that order,
+/// as everywhere (a reader that holds the first may fault into a lazy view
+/// and need the second, [`materialize`]).
+///
+/// With `VICTORY_RANGE_LOCK=1` the change holds only the pages it takes
+/// away for its moment ([`Physical::touched`]), which only the views can
+/// tell: they are looked at first, the change taken for what they say, the
+/// views taken and looked at again; if the change has to reach further now
+/// (the views changed in between), both go and it is taken again for all.
+/// Without the switch: the whole of title memory, as before.
+fn remapping_and_views(wanted: &[(usize, usize)]) -> (victory_gpu::Remapping, Held) {
+    if !victory_gpu::title_memory_by_range() {
+        let changing = victory_gpu::title_memory_remapping();
+        return (changing, physical());
+    }
+    let mut ranges = physical().touched(wanted);
+    loop {
+        let changing = victory_gpu::title_memory_remapping_of(&ranges);
+        let held = physical();
+        let now = held.touched(wanted);
+        if now.iter().all(|&(at, len)| ranges.iter().any(|&(a, l)| a <= at && at + len <= a + l)) {
+            return (changing, held);
+        }
+        drop(held);
+        drop(changing);
+        ranges.extend(now);
+    }
 }
 
 thread_local! {
@@ -1325,8 +1383,7 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     // into that gap (`victory_gpu::title_memory_remapping`). Taken before
     // the views, as everywhere: a reader that holds it may fault into a
     // lazy view and need the views to make it real ([`materialize`]).
-    let _changing = victory_gpu::title_memory_remapping();
-    let mut physical = physical();
+    let (_changing, mut physical) = remapping_and_views(&[(base, n * PAGE)]);
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
@@ -1426,8 +1483,7 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
     let _busy = Busy::begin();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap (taken
     // before the views, as there).
-    let _changing = victory_gpu::title_memory_remapping();
-    let mut physical = physical();
+    let (_changing, mut physical) = remapping_and_views(&[(to, len)]);
     unmap(&mut physical, to, len);
     if from == 0 {
         return true;
@@ -1597,8 +1653,9 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let mut at = 0;
     while at < pages.len() {
         let _busy = Busy::begin();
-        let _changing = victory_gpu::title_memory_remapping();
-        let mut physical = physical();
+        // (The group's pages are among the next `GROUP`.)
+        let next: Vec<(usize, usize)> = pages[at..].iter().take(GROUP).map(|p| (p.0, PAGE)).collect();
+        let (_changing, mut physical) = remapping_and_views(&next);
         let mut ops: Vec<Op> = Vec::new();
         let mut touched = std::collections::HashSet::new();
         for &(to, from) in &pages[at..] {
@@ -1627,8 +1684,9 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         let _busy = Busy::begin();
         let mut costed = Costed::begin(None);
         let mut ops: Vec<Op> = Vec::new();
-        let _changing = victory_gpu::title_memory_remapping();
-        let mut physical = physical();
+        // (The group's pages are among the next `GROUP`.)
+        let next: Vec<(usize, usize)> = wanted[at..].iter().take(GROUP).map(|w| (w.0, PAGE)).collect();
+        let (_changing, mut physical) = remapping_and_views(&next);
         if let Some(costed) = &mut costed {
             costed.waited = costed.started.elapsed().as_nanos() as u64;
         }
@@ -3441,6 +3499,69 @@ mod tests {
         assert!(reader.join().expect("the reader never faulted") > 0);
         assert_eq!(XMemMapPhysicalPages(a, 3, std::ptr::null()), a);
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    /// `VICTORY_RANGE_LOCK`: a read in place of one view never waits for
+    /// the remapping of another, and a read of the view being remapped
+    /// never meets its gap.
+    #[test]
+    fn a_read_by_range_waits_only_for_a_remapping_that_meets_it() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        victory_gpu::set_range_lock(true);
+        let mut pages = [0usize; 6];
+        let mut n = 6;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 6 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!a.is_null());
+        let (x, y) = (a as usize, a as usize + 3 * PAGE);
+        // Two views: one call each.
+        assert_eq!(XMemMapPhysicalPages(x as *mut c_void, 3, pages.as_ptr()) as usize, x);
+        assert_eq!(XMemMapPhysicalPages(y as *mut c_void, 3, pages[3..].as_ptr()) as usize, y);
+        // SAFETY: both mapped read-write.
+        unsafe {
+            (x as *mut u8).write(1);
+            ((y + PAGE + 5) as *mut u8).write(2);
+        }
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let refused = std::sync::Arc::new(AtomicU64::new(0));
+        let apart = {
+            let (stop, refused) = (stop.clone(), refused.clone());
+            std::thread::spawn(move || {
+                let mut reads = 0u64;
+                while reads == 0 || !stop.load(Ordering::Relaxed) {
+                    let Some(_reading) = victory_gpu::title_memory_reading_of_now(x, 3 * PAGE) else {
+                        refused.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
+                    // SAFETY: the view is never changed.
+                    assert_eq!(unsafe { (x as *const u8).read_volatile() }, 1);
+                    reads += 1;
+                }
+                reads
+            })
+        };
+        let meeting = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut reads = 0u64;
+                while reads == 0 || !stop.load(Ordering::Relaxed) {
+                    let _reading = victory_gpu::title_memory_reading_of(y + PAGE + 5, 1);
+                    // SAFETY: mapped whenever no change of it is under way.
+                    assert_eq!(unsafe { ((y + PAGE + 5) as *const u8).read_volatile() }, 2);
+                    reads += 1;
+                }
+                reads
+            })
+        };
+        for _ in 0..2000 {
+            assert_eq!(XMemMapPhysicalPages(y as *mut c_void, 3, pages[3..].as_ptr()) as usize, y);
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(apart.join().expect("the reader apart never faulted") > 0);
+        assert!(meeting.join().expect("the reader of the remapped view never faulted") > 0);
+        assert_eq!(refused.load(Ordering::Relaxed), 0, "a read apart from the remapping had to wait");
+        assert_eq!(XMemMapPhysicalPages(a, 6, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(6, pages.as_ptr()), 1);
     }
 
     /// A title thread that reads and writes a page of a view while other

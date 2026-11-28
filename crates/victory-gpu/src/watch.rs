@@ -2842,9 +2842,59 @@ pub fn title_memory_splitting(at: usize, len: usize) {
 /// does.
 static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
+// (A module of this file's: `rangelock.rs` beside it.)
+#[path = "rangelock.rs"]
+pub(crate) mod rangelock;
+
+/// The same, by range (`VICTORY_RANGE_LOCK=1`): a read waits only for a
+/// change of mapping whose pages meet its own, and a change only for reads
+/// that meet it. While a place streams in the runtime remaps title memory
+/// most of the time, and with [`MAPPING`] every texture refresh waited
+/// behind every remap and every remap behind the longest refresh (measured
+/// in ScarlettPort, `docs/perf-transitions.md` there: up to 550 ms a frame
+/// summed over threads at scene changes). Changes still come one at a time.
+///
+/// A change takes both [`MAPPING`] and this, so a read of either kind is
+/// kept out whatever the switch says; a read takes the one the switch says.
+static RANGES: rangelock::RangeLock = rangelock::RangeLock::new();
+
+/// `VICTORY_RANGE_LOCK=1`: reads of title memory in place hold only their
+/// range ([`RANGES`]); off by default, every read holds [`MAPPING`].
+pub(crate) fn range_lock() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    // 0 not asked yet, 1 off, 2 on.
+    match RANGE_LOCK.load(Relaxed) {
+        0 => {
+            let on = std::env::var_os("VICTORY_RANGE_LOCK").is_some_and(|v| v == "1");
+            RANGE_LOCK.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+        v => v == 2,
+    }
+}
+
+static RANGE_LOCK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// [`range_lock`], for the runtime: whether a change of mapping may name
+/// the ranges it changes ([`title_memory_remapping_of`]) to some use.
+pub fn title_memory_by_range() -> bool {
+    range_lock()
+}
+
+/// Turns [`range_lock`] on or off from here on (tests of other crates). Safe
+/// at any time: a change keeps reads of both kinds out.
+#[doc(hidden)]
+pub fn set_range_lock(on: bool) {
+    RANGE_LOCK.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// What the runtime holds while it changes what title memory shows
-/// ([`title_memory_remapping`]).
-pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+/// ([`title_memory_remapping`]). (Fields drop after `drop`, in order: the
+/// count of changes is even again before any read begins.)
+pub struct Remapping(
+    #[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>,
+    #[allow(dead_code)] rangelock::RangeWrite<'static>,
+);
 
 impl Drop for Remapping {
     fn drop(&mut self) {
@@ -2991,6 +3041,14 @@ pub(crate) fn lost(what: &'static str, at: usize, len: usize) {
 /// place is under way and none begins ([`title_memory_reading`]). Taken
 /// around the whole change, the unmapping and the mapping again.
 pub fn title_memory_remapping() -> Remapping {
+    title_memory_remapping_of(&[rangelock::ALL])
+}
+
+/// [`title_memory_remapping`] of the runtime's change of `ranges` (`(at,
+/// len)`) alone: every page the change takes away for its moment, views it
+/// unmaps and maps again in part included. With `VICTORY_RANGE_LOCK=1` only
+/// reads that meet them wait.
+pub fn title_memory_remapping_of(ranges: &[(usize, usize)]) -> Remapping {
     // For the title's own threads ([`came_back`]).
     install();
     let met = MET.load(std::sync::atomic::Ordering::Relaxed);
@@ -3002,31 +3060,63 @@ pub fn title_memory_remapping() -> Remapping {
         }
     }
     let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+    let ranges: Vec<rangelock::Range> = ranges.iter().map(|&(at, len)| rangelock::range(at, len)).collect();
+    let alone = RANGES.write(&ranges);
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
-    Remapping(changing)
+    Remapping(changing, alone)
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
+pub struct Reading(#[allow(dead_code)] Held);
+
+enum Held {
+    All(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>),
+    Range(#[allow(dead_code)] rangelock::RangeRead<'static>),
+}
 
 /// For reading title memory in place: until what it returns is dropped,
 /// the runtime changes no mapping, so memory found mapped stays mapped.
 /// Not to be taken twice by one thread, nor held across anything that
 /// maps title memory.
 pub fn title_memory_reading() -> Reading {
-    Reading(MAPPING.read().unwrap_or_else(|e| e.into_inner()))
+    if range_lock() {
+        return Reading(Held::Range(RANGES.read(rangelock::ALL)));
+    }
+    Reading(Held::All(MAPPING.read().unwrap_or_else(|e| e.into_inner())))
+}
+
+/// [`title_memory_reading`] for a read of `[at, at + len)` alone: with
+/// `VICTORY_RANGE_LOCK=1` the runtime may change mappings elsewhere
+/// meanwhile, so nothing outside the range may be read in place under it.
+pub fn title_memory_reading_of(at: usize, len: usize) -> Reading {
+    if range_lock() {
+        return Reading(Held::Range(RANGES.read(rangelock::range(at, len))));
+    }
+    title_memory_reading()
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the
 /// runtime changes a mapping (or waits to), for a caller that has another
 /// way to read and would rather not wait.
 pub fn title_memory_reading_now() -> Option<Reading> {
+    if range_lock() {
+        return RANGES.try_read(rangelock::ALL).map(|r| Reading(Held::Range(r)));
+    }
     match MAPPING.try_read() {
-        Ok(guard) => Some(Reading(guard)),
-        Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(e.into_inner())),
+        Ok(guard) => Some(Reading(Held::All(guard))),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(Held::All(e.into_inner()))),
         Err(std::sync::TryLockError::WouldBlock) => None,
     }
+}
+
+/// [`title_memory_reading_now`] of `[at, at + len)` alone, as
+/// [`title_memory_reading_of`].
+pub fn title_memory_reading_of_now(at: usize, len: usize) -> Option<Reading> {
+    if range_lock() {
+        return RANGES.try_read(rangelock::range(at, len)).map(|r| Reading(Held::Range(r)));
+    }
+    title_memory_reading_now()
 }
 
 /// The runtime mapped title memory `[at, at + len)`: what it shows is new,
