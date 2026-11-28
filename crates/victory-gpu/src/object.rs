@@ -305,17 +305,17 @@ extern "system" fn missing<const KIND: usize, const SLOT: usize>() -> HRESULT {
         tracing::warn!(
             object = KINDS[KIND],
             slot = format_args!("{:#x}", SLOT * 8),
-            caller = caller(),
+            caller = caller(1),
             "method not implemented"
         );
     }
     E_NOTIMPL
 }
 
-/// The return address of whoever called our caller, as `+offset` into its
-/// module.
+/// A return address `up` frames above our caller (1: whoever called our
+/// caller), as `+offset` into its module.
 #[inline(never)]
-fn caller() -> String {
+pub(crate) fn caller(up: u32) -> String {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
@@ -324,8 +324,8 @@ fn caller() -> String {
             GetModuleHandleExW,
         };
         let mut frame = std::ptr::null_mut();
-        // SAFETY: room for one frame; skips this function and its caller.
-        if unsafe { RtlCaptureStackBackTrace(2, 1, &mut frame, std::ptr::null_mut()) } == 1 {
+        // SAFETY: room for one frame; skips this function and `up` callers.
+        if unsafe { RtlCaptureStackBackTrace(1 + up, 1, &mut frame, std::ptr::null_mut()) } == 1 {
             let mut module = std::ptr::null_mut();
             // SAFETY: looks up the module holding the address, no reference.
             let found = unsafe {
