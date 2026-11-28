@@ -678,6 +678,42 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
             context.Rip = unsafe { (rsp as *const u64).read() };
             context.Rsp += 8;
         } else {
+            // A function that keeps a frame register is unwound through it:
+            // RtlVirtualUnwind reads the stack at that register. Sampling a
+            // live thread (the profiler's `frames_of`), after a step taken by
+            // `rsp` above, the register can hold anything, and the read
+            // faulted inside ntdll (read 0x10067, run perfil-barco 28/11).
+            // Stop where it does not point into this thread's stack.
+            // SAFETY: `entry` is the table entry the lookup gave for `image`;
+            // its unwind information lies in that image, the frame register
+            // in the low four bits of its fourth byte.
+            let frame_register = unsafe {
+                let info = image as usize + (*entry).Anonymous.UnwindInfoAddress as usize;
+                (info as *const u8).add(3).read() & 0x0F
+            };
+            if frame_register != 0 {
+                let value = match frame_register {
+                    1 => context.Rcx,
+                    2 => context.Rdx,
+                    3 => context.Rbx,
+                    4 => context.Rsp,
+                    5 => context.Rbp,
+                    6 => context.Rsi,
+                    7 => context.Rdi,
+                    8 => context.R8,
+                    9 => context.R9,
+                    10 => context.R10,
+                    11 => context.R11,
+                    12 => context.R12,
+                    13 => context.R13,
+                    14 => context.R14,
+                    15 => context.R15,
+                    _ => context.Rax,
+                } as usize;
+                if value < low || value >= high {
+                    break;
+                }
+            }
             let (mut data, mut frame) = (null_mut(), 0);
             // SAFETY: `entry` belongs to `image`; the context is our copy.
             unsafe {
@@ -692,6 +728,98 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
                     null_mut(),
                 )
             };
+        }
+        if context.Rip == 0 {
+            break;
+        }
+        frames.push(context.Rip);
+    }
+}
+
+/// (Local addition, port-3090.) [`unwind_into`] over a copy of a thread's
+/// stack: `copy` holds the bytes from `context.Rsp` up (`len` of them,
+/// then zeros), taken while the thread was suspended. Every address the
+/// unwind data makes it read is then in the copy, never in a live stack the
+/// thread may have grown or left (sampling live threads read reserved stack
+/// pages and faulted, run perfil-barco 28/11). Registers that point into the
+/// copied range are moved into the copy; a frame register that points
+/// elsewhere ends the walk.
+pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mut Vec<u64>) {
+    let mut aligned = Aligned16(context);
+    let context = &mut aligned.0;
+    frames.push(context.Rip);
+    let (real_lo, buf_lo) = (context.Rsp as usize, copy.as_ptr() as usize);
+    let (real_hi, buf_hi) = (real_lo + len, buf_lo + len);
+    let moved = |x: u64| -> u64 {
+        let x = x as usize;
+        (if x >= real_lo && x < real_hi { x - real_lo + buf_lo } else { x }) as u64
+    };
+    let move_all = |c: &mut CONTEXT| {
+        for r in [&mut c.Rbx, &mut c.Rbp, &mut c.Rsi, &mut c.Rdi, &mut c.R12, &mut c.R13, &mut c.R14, &mut c.R15] {
+            *r = moved(*r);
+        }
+    };
+    context.Rsp = buf_lo as u64;
+    move_all(context);
+    while frames.len() < MAX_FRAMES {
+        let rsp = context.Rsp as usize;
+        if rsp < buf_lo || rsp + 8 > buf_hi {
+            break;
+        }
+        let mut image = 0;
+        // SAFETY: looks up the function table entry covering `Rip`, if any.
+        let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
+        if entry.is_null() {
+            // SAFETY: `rsp` is inside the copy.
+            context.Rip = unsafe { (rsp as *const u64).read_unaligned() };
+            context.Rsp += 8;
+        } else {
+            // SAFETY: as in `unwind_into`.
+            let frame_register = unsafe {
+                let info = image as usize + (*entry).Anonymous.UnwindInfoAddress as usize;
+                (info as *const u8).add(3).read() & 0x0F
+            };
+            if frame_register != 0 {
+                let register = match frame_register {
+                    1 => &mut context.Rcx,
+                    2 => &mut context.Rdx,
+                    3 => &mut context.Rbx,
+                    5 => &mut context.Rbp,
+                    6 => &mut context.Rsi,
+                    7 => &mut context.Rdi,
+                    8 => &mut context.R8,
+                    9 => &mut context.R9,
+                    10 => &mut context.R10,
+                    11 => &mut context.R11,
+                    12 => &mut context.R12,
+                    13 => &mut context.R13,
+                    14 => &mut context.R14,
+                    15 => &mut context.R15,
+                    _ => break,
+                };
+                *register = moved(*register);
+                let at = *register as usize;
+                if at < buf_lo || at >= buf_hi {
+                    break;
+                }
+            }
+            let (mut data, mut frame) = (null_mut(), 0);
+            // SAFETY: `entry` belongs to `image`; the context is our copy and
+            // its stack registers point into `copy`, whose zeros after `len`
+            // take reads past the frames copied.
+            unsafe {
+                RtlVirtualUnwind(
+                    UNW_FLAG_NHANDLER,
+                    image,
+                    context.Rip,
+                    entry,
+                    context,
+                    &mut data,
+                    &mut frame,
+                    null_mut(),
+                )
+            };
+            move_all(context);
         }
         if context.Rip == 0 {
             break;
