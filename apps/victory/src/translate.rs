@@ -179,6 +179,13 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
     let paths = crate::default_paths(paths)?;
     let threads = jobs.unwrap_or(4).max(1);
     let began = std::time::Instant::now();
+    // Resolve and validate the optional dump directory once. Doing this inside
+    // every worker iteration performs an environment lookup and repository
+    // policy check for every shader.
+    let shader_save = std::env::var_os("VICTORY_SHADER_SAVE").and_then(|dir| {
+        let path = PathBuf::from(dir);
+        victory_core::ensure_outside_repo(&path).ok().map(|_| path)
+    });
     let done = Mutex::new(HashSet::new());
     let counts = [const { AtomicUsize::new(0) }; 5];
     for root in &paths {
@@ -213,10 +220,8 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
                             }
                             // `VICTORY_SHADER_SAVE=<dir>` (outside the repository): each container asked for,
                             // as `<hash>.cdxil`, for `shader-info --disasm` and `translate --list`.
-                            if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE")
-                                && victory_core::ensure_outside_repo(Path::new(&dir)).is_ok()
-                            {
-                                let _ = std::fs::write(Path::new(&dir).join(format!("{hash}.cdxil")), &bytes);
+                            if let Some(dir) = shader_save.as_deref() {
+                                let _ = std::fs::write(dir.join(format!("{hash}.cdxil")), &bytes);
                             }
                             let n = counts[4].fetch_add(1, Ordering::Relaxed) + 1;
                             if n.is_multiple_of(1000) {
