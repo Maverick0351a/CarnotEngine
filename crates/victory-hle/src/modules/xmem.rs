@@ -65,6 +65,8 @@ const HOST_PROTECTION: u32 = 0x1ff;
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
 const ADDRESS_32BIT: u64 = 4;
+/// `XMEM_2MB_ALIGN`: a 2 MiB-aligned address, whatever the page size.
+const ALIGN_2M: u64 = 0x40;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
@@ -99,7 +101,7 @@ pub extern "system" fn XMemVirtualAlloc(
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
-        Alignment: if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
+        Alignment: if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M || flags & ALIGN_2M != 0 {
             2 * MIB
         } else {
             0
@@ -2933,6 +2935,20 @@ mod tests {
         assert!((p as usize) + (16 << 30) <= 1 << 40, "{p:p}");
         // SAFETY: our own reservation.
         assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
+        // `XMEM_2MB_ALIGN` with 4 KiB pages: aligned all the same, each time.
+        for _ in 0..8 {
+            let p = XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                64 << 10,
+                MEM_RESERVE | MEM_COMMIT,
+                GRAPHICS | ALIGN_2M,
+                PAGE_READWRITE,
+            );
+            assert!(!p.is_null());
+            assert_eq!(p as usize % (2 * MIB), 0, "{p:p}");
+            // SAFETY: our own reservation.
+            assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
+        }
     }
 
     #[test]
