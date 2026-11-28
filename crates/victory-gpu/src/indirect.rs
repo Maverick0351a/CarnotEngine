@@ -534,7 +534,7 @@ fn record_clamp_as(
     let skip = usize::from(!waits);
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
-        crate::barstat::rb(&l, &first[skip..]);
+        crate::barstat::rb(l, &first[skip..]);
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
@@ -545,7 +545,7 @@ fn record_clamp_as(
             l.SetComputeRootUnorderedAccessView(4, budget);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
-        crate::barstat::rb(&l, &second[skip..]);
+        crate::barstat::rb(l, &second[skip..]);
     }
     true
 }
@@ -3980,12 +3980,12 @@ void work() {
                             Between::Nothing => {}
                             Between::Pipeline => l.SetPipelineState(&self.pipelines[odd]),
                             Between::BarrierPair => {
-                                crate::barstat::rb(&l, &[transition(&self.other, target, read)]);
-                                crate::barstat::rb(&l, &[transition(&self.other, read, target)]);
+                                crate::barstat::rb(l, &[transition(&self.other, target, read)]);
+                                crate::barstat::rb(l, &[transition(&self.other, read, target)]);
                             }
                             Between::DepthMove => {
                                 let (from, to) = if odd == 0 { (written, tested) } else { (tested, written) };
-                                crate::barstat::rb(&l, &[transition(&self.depth, from, to)]);
+                                crate::barstat::rb(l, &[transition(&self.depth, from, to)]);
                             }
                             Between::Heaps => {
                                 l.SetDescriptorHeaps(&self.heap_pairs[odd]);
@@ -3997,14 +3997,14 @@ void work() {
                             Between::Compute | Between::ComputeWithWaits => {
                                 let waits = between == Between::ComputeWithWaits;
                                 if waits {
-                                    crate::barstat::rb(&l, &[super::uav_barrier()]);
+                                    crate::barstat::rb(l, &[super::uav_barrier()]);
                                 }
                                 l.SetComputeRootSignature(&self.work_root);
                                 l.SetPipelineState(&self.work);
                                 l.SetComputeRootUnorderedAccessView(0, self.words.GetGPUVirtualAddress());
                                 l.Dispatch(1, 1, 1);
                                 if waits {
-                                    crate::barstat::rb(&l, &[super::uav_barrier()]);
+                                    crate::barstat::rb(l, &[super::uav_barrier()]);
                                 }
                                 l.SetPipelineState(&self.pipelines[0]);
                             }

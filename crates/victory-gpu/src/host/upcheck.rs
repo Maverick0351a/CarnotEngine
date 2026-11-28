@@ -201,7 +201,7 @@ pub(super) fn record(
             .filter(|(s, _)| seen.insert(std::sync::Arc::as_ptr(s) as usize))
             .map(|(s, _)| transition(&s.buffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST))
             .collect();
-        crate::barstat::rb(&list, &done);
+        crate::barstat::rb(list, &done);
     }
     Some(Looks {
         found: (found, answers as usize),

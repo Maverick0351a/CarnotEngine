@@ -829,7 +829,7 @@ fn record(
     unsafe {
         if first {
             // What earlier lists' shaders wrote, first.
-            crate::barstat::rb(&list, &[D3D12_RESOURCE_BARRIER {
+            crate::barstat::rb(list, &[D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                 Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                 Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -839,17 +839,17 @@ fn record(
                 },
             }]);
         } else {
-            crate::barstat::rb(&list, &[transition(between, constants, dest)]);
+            crate::barstat::rb(list, &[transition(between, constants, dest)]);
         }
         for &(buffer, offset, at, len) in reads {
             list.CopyBufferRegion(between, at, buffer, offset, len);
         }
-        crate::barstat::rb(&list, &barriers);
+        crate::barstat::rb(list, &barriers);
         for &(buffer, offset, at, len) in writes {
             list.CopyBufferRegion(buffer, offset, between, at, len);
         }
         if !done.is_empty() {
-            crate::barstat::rb(&list, &done);
+            crate::barstat::rb(list, &done);
         }
     }
 }

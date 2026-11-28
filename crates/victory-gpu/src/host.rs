@@ -1980,17 +1980,17 @@ fn record_twin_copy(
     // SAFETY: an open list and live resources; the buffer was made as big
     // as these footprints, and rests in the common state between copies.
     unsafe {
-        crate::barstat::rb(&list, &[transition(through, common, dest)]);
+        crate::barstat::rb(list, &[transition(through, common, dest)]);
         for (i, row) in rows.iter().enumerate() {
             let index = first_from + i as u32;
             list.CopyTextureRegion(&placed(row), 0, 0, 0, &subresource(from, index), None);
         }
-        crate::barstat::rb(&list, &[transition(through, dest, source)]);
+        crate::barstat::rb(list, &[transition(through, dest, source)]);
         for (i, row) in rows.iter().enumerate() {
             let index = first_to + i as u32;
             list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None);
         }
-        crate::barstat::rb(&list, &[transition(through, source, common)]);
+        crate::barstat::rb(list, &[transition(through, source, common)]);
     }
 }
 
@@ -5106,7 +5106,7 @@ impl Host {
                         }
                     }
                     if !sent.is_empty() {
-                        crate::barstat::rb(&list, &sent);
+                        crate::barstat::rb(list, &sent);
                     }
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
@@ -5230,7 +5230,7 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     // What the submission's shaders wrote, first.
-                    crate::barstat::rb(&list, &[D3D12_RESOURCE_BARRIER {
+                    crate::barstat::rb(list, &[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                         Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -7765,10 +7765,10 @@ impl HostList {
             (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
                 if !aliasing.is_empty() {
-                    crate::barstat::rb(&list, &aliasing);
+                    crate::barstat::rb(list, &aliasing);
                 }
                 if !to_copy.is_empty() {
-                    crate::barstat::rb(&list, &to_copy);
+                    crate::barstat::rb(list, &to_copy);
                 }
                 for (depth, twin, colour) in &syncs {
                     record_twin_copy(list, &depth.texture, twin, *colour);
@@ -7781,7 +7781,7 @@ impl HostList {
                     upload.record(list);
                 }
                 if !barriers.is_empty() {
-                    crate::barstat::rb(&list, &barriers);
+                    crate::barstat::rb(list, &barriers);
                 }
                 // Buffers only: the textures' states above are not touched.
                 for staging in &detiles {
@@ -10889,7 +10889,7 @@ impl Host {
                         pre.push(transition(over, over_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
                     }
                     pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
-                    crate::barstat::rb(&list, &pre);
+                    crate::barstat::rb(list, &pre);
                     let compose_slot = slot.map_or(0, |i| i + 1);
                     if let Err(err) = composer.record(
                         self,
@@ -10928,7 +10928,7 @@ impl Host {
                         D3D12_RESOURCE_STATE_RENDER_TARGET,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     ));
-                    crate::barstat::rb(&list, &post);
+                    crate::barstat::rb(list, &post);
                     true
                 } else {
                     false
@@ -10946,7 +10946,7 @@ impl Host {
                     D3D12_RESOURCE_STATE_PRESENT,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 ));
-                crate::barstat::rb(&list, &pre);
+                crate::barstat::rb(list, &pre);
                 list.CopyResource(&back, texture);
             }
             #[cfg(feature = "diagnostics")]
@@ -10988,7 +10988,7 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
-                crate::barstat::rb(&list, &[transition(
+                crate::barstat::rb(list, &[transition(
                     &back,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_PRESENT,
@@ -11003,7 +11003,7 @@ impl Host {
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_PRESENT,
                 ));
-                crate::barstat::rb(&list, &post);
+                crate::barstat::rb(list, &post);
             }
             // FSR 3 frame generation: this frame's prepare dispatch, last in
             // the list before the Present (its own descriptor heaps). `video`
@@ -11832,7 +11832,7 @@ pub(crate) fn bind_defrag_counter(list: &ID3D12GraphicsCommandList) -> Option<u6
         // SAFETY: the list is open and records this before the dispatch that adds.
         unsafe {
             list.CopyBufferRegion(&counter.gpu, 0, &counter.upload, 0, 16);
-            crate::barstat::rb(&list, &[transition(
+            crate::barstat::rb(list, &[transition(
                 &counter.gpu,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
