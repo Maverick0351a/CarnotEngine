@@ -2767,7 +2767,8 @@ fn materialize_for(at: usize, len: usize, touch: Touch) -> bool {
 }
 
 /// The oldest layout we know; newer titles pass other flag values (Minecraft
-/// 0x20000001) and read the same leading fields.
+/// 0x20000001) and read the same leading fields. Newer titles' has more
+/// after it ([`WorkingSetTail`]).
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct WorkingSet {
@@ -2875,9 +2876,58 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             "the title asks how much memory it uses"
         );
     }
+    static PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let peak = PEAK
+        .fetch_max(title_used, Ordering::Relaxed)
+        .max(title_used);
     // SAFETY: checked non-null; the title passes room for the structure.
     unsafe { out.write(stats) };
+    if has_working_set_tail(super::xgameruntime::runtime_build()) {
+        // SAFETY: a title of such a build passes the longer structure.
+        unsafe {
+            out.add(1)
+                .cast::<WorkingSetTail>()
+                .write_unaligned(WorkingSetTail::with_peak(peak))
+        };
+    }
     1
+}
+
+/// The fields newer statistics have after `KernelPoolLimit`
+/// (0x78 bytes in all): DirectStorage and preserved frame-buffer memory,
+/// the peak of what the title used, page-table sizes, two reserved words.
+/// The structure has no size field, so these are written only for a title
+/// whose runtime stub is at least [`WORKING_SET_TAIL_BUILD`]; one built
+/// with an older stub may pass only the first 0x50 bytes.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WorkingSetTail {
+    pub direct_storage_used: u32,
+    pub frame_preserve_bytes: u32,
+    pub title_used_peak: usize,
+    pub gpu_page_table_bytes: u32,
+    pub cpu_page_table_bytes: u32,
+    pub reserved: [usize; 2],
+}
+
+impl WorkingSetTail {
+    /// What a retail console with no tools memory reports beyond use: the
+    /// peak, and nothing in the other figures.
+    fn with_peak(peak: usize) -> WorkingSetTail {
+        WorkingSetTail {
+            title_used_peak: peak,
+            ..Default::default()
+        }
+    }
+}
+
+/// A runtime stub build (26100.9661) whose titles read the
+/// longer statistics. Between the title's build (26100.7901) and this one
+/// the length is not known.
+pub const WORKING_SET_TAIL_BUILD: u64 = (26100 << 32) | 9661;
+
+fn has_working_set_tail(build: u64) -> bool {
+    build >= WORKING_SET_TAIL_BUILD
 }
 
 /// Hands title memory (standard, in 2 MiB pages) to the system. The other
@@ -4082,14 +4132,32 @@ mod abi {
     #[test]
     fn layouts_match_the_console() {
         assert_layout!(BasicInformation, 64, { host: 0, flags: 48, tag_code: 56, tag: 60 });
-        // The fields up to `KernelPoolLimit` only: 0x50 bytes, where
+        // The fields up to `KernelPoolLimit`: 0x50 bytes, where
         // `DirectStorageUsed` begins in the newer layout (0x78 bytes in all).
-        // Older titles pass a shorter structure, so no more is written.
         assert_layout!(WorkingSet, 80, {
             title_limit: 0, title_used: 8, tools_limit: 16, tools_used: 24, stack_used: 32,
             physical_pages: 36, gpu_optimal_limit: 40, gpu_optimal_used: 48,
             tools_gpu_optimal_limit: 56, tools_gpu_optimal_used: 64, kernel_pool_used: 72,
             kernel_pool_limit: 76,
         });
+        // The rest of the newer layout, from 0x50: 80 + 40 = 0x78.
+        assert_layout!(WorkingSetTail, 40, {
+            direct_storage_used: 0, frame_preserve_bytes: 4, title_used_peak: 8,
+            gpu_page_table_bytes: 16, cpu_page_table_bytes: 20, reserved: 24,
+        });
+    }
+
+    /// Only titles linked with runtime stub 26100.9661 or a newer one
+    /// get the longer statistics; older or unknown builds the first 0x50
+    /// bytes.
+    #[test]
+    fn the_longer_working_set_follows_the_runtime_build() {
+        assert!(has_working_set_tail(WORKING_SET_TAIL_BUILD));
+        assert!(has_working_set_tail((26100 << 32) | 10000));
+        assert!(!has_working_set_tail((26100 << 32) | 7901));
+        assert!(!has_working_set_tail(0));
+        let tail = WorkingSetTail::with_peak(5 << 30);
+        assert_eq!(tail.title_used_peak, 5 << 30);
+        assert_eq!(tail.direct_storage_used, 0);
     }
 }
