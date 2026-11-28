@@ -89,7 +89,7 @@ if (-not $NoBackup) {
         $dst = Join-Path $root ('7952987A-{0:yyyyMMdd-HHmmss}-before-nvidia' -f (Get-Date))
         New-Item -ItemType Directory -Force $root | Out-Null
         Copy-Item -LiteralPath $src -Destination $dst -Recurse -Force
-        $files = @(Get-ChildItem -LiteralPath $src -Recurse -File)
+        $files = @(Get-ChildItem -LiteralPath $src -Recurse -File -Force)
         $bad = 0
         foreach ($f in $files) {
             $t = Join-Path $dst $f.FullName.Substring($src.Length)
