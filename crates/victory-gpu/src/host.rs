@@ -1771,6 +1771,48 @@ pub(crate) fn compile(
     crate::hlsl::compile_for("a shader of ours", source, &entry, &target)
 }
 
+/// `VICTORY_COMPOSER_ASIDE=1` (off without it): the composer for two planes
+/// in `format` is made on a thread of ours, so the present thread never
+/// waits in the driver for it: `None` while it is being made (the first
+/// plane is shown alone meanwhile), then what was made, once.
+fn composer_aside(format: DXGI_FORMAT) -> Option<Result<crate::compose::Composer, String>> {
+    type Slot = Option<(i32, Option<Result<crate::compose::Composer, String>>)>;
+    static SLOT: Mutex<Slot> = Mutex::new(None);
+    let make = move || {
+        let made = host()
+            .ok_or_else(|| "no host".to_string())
+            .and_then(|host| crate::compose::Composer::new(host, format).map_err(|e| e.to_string()));
+        let mut slot = SLOT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((f, kept)) = slot.as_mut()
+            && *f == format.0
+            && kept.is_none()
+        {
+            *kept = Some(made);
+        }
+    };
+    let mut slot = SLOT.lock().unwrap_or_else(|e| e.into_inner());
+    match slot.as_mut() {
+        Some((f, kept)) if *f == format.0 => {
+            let made = kept.take();
+            if made.is_some() {
+                *slot = None;
+            }
+            made
+        }
+        _ => {
+            *slot = Some((format.0, None));
+            drop(slot);
+            let _ = std::thread::Builder::new().name("victory-composer".into()).spawn(make);
+            None
+        }
+    }
+}
+
+fn composer_aside_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPOSER_ASIDE").is_some_and(|v| v == "1"))
+}
+
 impl PlanePass {
     /// The root signature and pipeline for a twin of 16-bit steps (`steps`)
     /// or of floats and the depth format `format`.
@@ -10939,7 +10981,16 @@ impl Host {
         let state_u32 = state;
         let p = presenter.as_mut()?;
         if planes.is_some() && p.composer.is_none() {
-            match crate::compose::Composer::new(self, format) {
+            let made = if composer_aside_on() {
+                let Some(made) = composer_aside(format) else {
+                    drop(presentation);
+                    return self.present_planes(texture, state_u32, None, frame, video);
+                };
+                made
+            } else {
+                crate::compose::Composer::new(self, format).map_err(|e| e.to_string())
+            };
+            match made {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
