@@ -26,6 +26,29 @@ fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()>
     );
 }
 
+/// Pre-flight check of a known build's startup archive (`KnownBuild::startup_archive`):
+/// there, readable, and an RPF9 archive ("9FPR"), else an error that names the file.
+/// Ported from Marvisak/VIctory a3acc87 (Peter Bonanni).
+#[cfg(windows)]
+fn check_startup_archive(path: &Path) -> Result<()> {
+    use std::io::Read;
+    let mut magic = [0; 4];
+    std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut magic)).with_context(|| {
+        format!(
+            "cannot read the startup archive {}: the title stops at its start without it. \
+             Check that this file from your package is there and readable",
+            path.display()
+        )
+    })?;
+    anyhow::ensure!(
+        magic == *b"9FPR",
+        "{} is not an RPF9 archive (it starts with {magic:02X?}): the title stops at its start with it. \
+         Restore it from your package",
+        path.display()
+    );
+    Ok(())
+}
+
 /// Pre-flight check before executing title code: Xbox Series binaries are
 /// compiled for Zen 2 and require AVX2.
 #[cfg(windows)]
@@ -158,7 +181,15 @@ pub fn run(
     let hash = prepared.original_hash.to_hex();
     let build = victory_game::identify(&hash);
     match build {
-        Some(build) => println!("build          {} ({hash})", build.label),
+        Some(build) => {
+            println!("build          {} ({hash})", build.label);
+            // The archive the title opens first: without it, or with another file in its
+            // place, the title stops in its package mounts at a breakpoint (+0x2237178)
+            // before any window, which names nothing (Marvisak/VIctory#8 and #12).
+            if execute {
+                check_startup_archive(&exe.parent().unwrap_or(Path::new(".")).join(build.startup_archive))?;
+            }
+        }
         None => println!("build          unknown ({hash})"),
     }
     // (Not with the title's FidelityFX path asked for: DLSS, frame
@@ -731,6 +762,35 @@ mod tests {
         #[cfg(not(target_arch = "x86_64"))]
         let expected_ok = true;
         assert_eq!(super::check_cpu_features().is_ok(), expected_ok);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod startup_archive_tests {
+    /// Series 1.0.2.1 is known with its startup archive, which is checked before the title
+    /// runs: an RPF9 one passes; another file, one too short and none at all are named.
+    #[test]
+    fn the_startup_archive_is_checked_before_the_title_runs() {
+        let build = victory_game::identify("B99F876B74D4A77F03AF5F878223B27BD647B5C35A79D5DECD9F716504239E93").unwrap();
+        assert_eq!((build.label, build.startup_archive), ("Xbox Series master", "appdata0.rpf"));
+        let dir = std::env::temp_dir().join(format!("victory-startup-archive-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        assert!(super::check_startup_archive(&file("rpf9.rpf", b"9FPR\0\0\0\0")).is_ok());
+        let cases = [
+            (file("rpf7.rpf", b"RPF7\0\0\0\0"), "is not an RPF9 archive"),
+            (file("short.rpf", b"9F"), "cannot read the startup archive"),
+            (dir.join("missing.rpf"), "cannot read the startup archive"),
+        ];
+        for (path, says) in cases {
+            let error = format!("{:#}", super::check_startup_archive(&path).unwrap_err());
+            assert!(error.contains(says) && error.contains(&path.display().to_string()), "{error}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
