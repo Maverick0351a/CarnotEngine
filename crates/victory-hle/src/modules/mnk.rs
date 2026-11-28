@@ -102,7 +102,7 @@ fn wheel() -> std::sync::MutexGuard<'static, Wheel> {
 
 /// A `WM_MOUSEWHEEL` delta from the window procedure. Only counted while mouse and keyboard
 /// are on, the game window has the focus and F1 is closed.
-pub(super) fn wheel_scroll(hwnd: HWND, delta: i32) {
+pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
     if enabled()
         && !victory_gpu::SETTINGS_MENU_OPEN.load(Relaxed)
         && unsafe { wm::GetForegroundWindow() } == hwnd
@@ -401,8 +401,11 @@ mod tests {
 
     #[test]
     fn wheel_names_parse_and_bind() {
-        let b = parse("DpadUp = Up, WheelUp
-DpadDown = wheeldown").unwrap();
+        let b = parse(
+            "DpadUp = Up, WheelUp
+DpadDown = wheeldown",
+        )
+        .unwrap();
         assert!(b.buttons.contains(&(WHEEL_UP, UP)));
         assert!(b.buttons.contains(&(WHEEL_DOWN, DOWN)));
         assert!(b.buttons.contains(&(38, UP)));
