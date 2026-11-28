@@ -216,6 +216,18 @@ fn run_cases_on(
     devices: &[(&str, bool)],
     mut check: impl FnMut(&str, usize, [u32; 4], u32),
 ) {
+    run_buffer_cases_on(shader, cases, devices, 1, |label, i, inputs, out| {
+        check(label, i, inputs, out[0]);
+    });
+}
+
+fn run_buffer_cases_on(
+    shader: &HostShader,
+    cases: &[[u32; 4]],
+    devices: &[(&str, bool)],
+    dwords: u32,
+    mut check: impl FnMut(&str, usize, [u32; 4], &[u32]),
+) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
     for &(label, warp) in devices {
@@ -244,13 +256,13 @@ fn run_cases_on(
                     &pso,
                     &Dispatch {
                         roots: vec![(0, Root::Constants(ud))],
-                        views: &[View::RawUav(1)],
+                        views: &[View::RawUav(dwords)],
                         samplers: &[],
                         groups: [1, 1, 1],
                     },
                 )
                 .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
-            check(label, i, inputs, out[0][0]);
+            check(label, i, inputs, &out[0]);
         }
         ran += 1;
     }
@@ -260,6 +272,76 @@ fn run_cases_on(
         return;
     }
     assert!(ran > 0, "no SM 6.6 device available ({devices:?})");
+}
+
+#[test]
+fn signed_scalar_arithmetic_preserves_scc() {
+    // Assembled with LLVM MC for gfx1030. First exercise the unchanged
+    // unsigned carry path, which also runs when signed lowering fails.
+    let devices = [("hardware", false)];
+    let unsigned = build_valu_cs(&[
+        0x8006_0100, // s_add_u32 s6, s0, s1
+        0x8507_8081, // s_cselect_b32 s7, 1, 0
+        0x7E0A_0206, // v_mov_b32 v5, s6
+        0xE070_0004, 0x8002_0500, // buffer_store_dword v5, off, s[8:11], 0 offset:4
+        0x7E00_0207, // v_mov_b32 v0, s7
+    ]);
+    run_buffer_cases_on(&unsigned, &[[u32::MAX, 1, 0, 0]], &devices, 2, |backend, _, _, got| {
+        eprintln!("{backend}: unsigned carry control readback={got:08x?}");
+        assert_eq!(got, [1, 0], "{backend}: unsigned carry and sum");
+    });
+
+    // Capture SCC after each arithmetic operation. Word 0 contains the
+    // four packed flags. Words 1 through 4 contain the arithmetic results.
+    let shader = build_valu_cs(&[
+        0x8106_0100, // s_add_i32 s6, s0, s1
+        0x8507_8081, // s_cselect_b32 s7, 1, 0
+        0x7E0A_0206, // v_mov_b32 v5, s6
+        0xE070_0004, 0x8002_0500, // buffer_store_dword v5, off, s[8:11], 0 offset:4
+        0x8186_0100, // s_sub_i32 s6, s0, s1
+        0x850C_8082, // s_cselect_b32 s12, 2, 0
+        0x7E0A_0206, // v_mov_b32 v5, s6
+        0xE070_0008, 0x8002_0500, // buffer_store_dword v5, off, s[8:11], 0 offset:8
+        0x8807_0C07, // s_or_b32 s7, s7, s12
+        0xBE86_0300, // s_mov_b32 s6, s0
+        0xB786_0001, // s_addk_i32 s6, 1
+        0x850C_8084, // s_cselect_b32 s12, 4, 0
+        0x7E0A_0206, // v_mov_b32 v5, s6
+        0xE070_000C, 0x8002_0500, // buffer_store_dword v5, off, s[8:11], 0 offset:12
+        0x8807_0C07, // s_or_b32 s7, s7, s12
+        0xBE86_0300, // s_mov_b32 s6, s0
+        0xB786_FFFF, // s_addk_i32 s6, -1
+        0x850C_8088, // s_cselect_b32 s12, 8, 0
+        0x7E0A_0206, // v_mov_b32 v5, s6
+        0xE070_0010, 0x8002_0500, // buffer_store_dword v5, off, s[8:11], 0 offset:16
+        0x8807_0C07, // s_or_b32 s7, s7, s12
+        0x7E00_0207, // v_mov_b32 v0, s7
+    ]);
+    let cases = [
+        (i32::MAX, 1),
+        (i32::MAX, -1),
+        (i32::MIN, 1),
+        (i32::MIN, -1),
+        (i32::MAX, i32::MAX),
+        (i32::MIN, i32::MIN),
+        (0, i32::MIN),
+        (-1, 1),
+        (0, 1),
+        (1, -1),
+        (0, 0),
+    ];
+    let inputs = cases.map(|(a, b)| [a as u32, b as u32, 0, 0]);
+    run_buffer_cases_on(&shader, &inputs, &devices, 5, |backend, i, _, got| {
+        let (a, b) = cases[i];
+        let (sum, add) = a.overflowing_add(b);
+        let (difference, sub) = a.overflowing_sub(b);
+        let (incremented, inc) = a.overflowing_add(1);
+        let (decremented, dec) = a.overflowing_add(-1);
+        let scc = u32::from(add) | u32::from(sub) << 1 | u32::from(inc) << 2 | u32::from(dec) << 3;
+        let expected = [scc, sum as u32, difference as u32, incremented as u32, decremented as u32];
+        eprintln!("{backend}: a={a} b={b} SCC readback={got:08x?} expected={expected:08x?}");
+        assert_eq!(got, expected, "{backend}: a={a} b={b}");
+    });
 }
 
 #[test]
