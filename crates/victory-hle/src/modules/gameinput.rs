@@ -1055,6 +1055,44 @@ extern "system" fn device_status(this: *const Device) -> u32 {
 // drives them without a redistributable is Windows.Gaming.Input (WinRT
 // `Gamepad.Vibration`), which needs WinRT bindings this crate lacks outside
 // diagnostics builds; the title sends trigger levels in slot 0x50.
+/// `GameInputBatteryState`: four rates and capacities, then the status.
+#[repr(C)]
+struct BatteryState {
+    charge_rate: f32,
+    max_charge_rate: f32,
+    remaining_capacity: f32,
+    full_charge_capacity: f32,
+    status: i32,
+}
+
+/// `GetBatteryState`: XInput does not say, so the status is
+/// `GameInputBatteryUnknown` with no figures.
+extern "system" fn battery_state(_: *const Device, out: *mut BatteryState) {
+    const UNKNOWN: i32 = -1;
+    if !out.is_null() {
+        // SAFETY: the title passes room for the structure.
+        unsafe {
+            out.write(BatteryState {
+                charge_rate: 0.0,
+                max_charge_rate: 0.0,
+                remaining_capacity: 0.0,
+                full_charge_capacity: 0.0,
+                status: UNKNOWN,
+            });
+        }
+    }
+}
+
+/// `IsForceFeedbackMotorPoweredOn`: no force-feedback motors are reported.
+extern "system" fn motor_powered_on(_: *const Device, _motor: u32) -> bool {
+    false
+}
+
+/// `AcquireExclusiveRawDeviceAccess`: raw device access is not offered.
+extern "system" fn exclusive_raw_access(_: *const Device, _timeout_us: u64) -> bool {
+    false
+}
+
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -1095,9 +1133,9 @@ static DEVICE: Table<21> = Table([
     add_ref as *const (),             // 0x10 Release
     device_info as *const (),         // 0x18
     device_status as *const (),       // 0x20
-    unsupported::<0x28> as *const (), // battery
+    battery_state as *const (),       // 0x28 battery
     unsupported::<0x30> as *const (), // force feedback
-    unsupported::<0x38> as *const (), //
+    motor_powered_on as *const (),    // 0x38 force feedback motor powered on
     unsupported::<0x40> as *const (), //
     unsupported::<0x48> as *const (), // haptics
     set_rumble as *const (),          // 0x50
@@ -1110,7 +1148,7 @@ static DEVICE: Table<21> = Table([
     unsupported::<0x88> as *const (), //
     unsupported::<0x90> as *const (), //
     unsupported::<0x98> as *const (), //
-    unsupported::<0xa0> as *const (), //
+    exclusive_raw_access as *const (), // 0xa0 exclusive raw device access
 ]);
 
 fn reading<'a>(this: *const Reading) -> &'a Reading {

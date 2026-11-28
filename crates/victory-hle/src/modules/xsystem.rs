@@ -3,8 +3,10 @@
 //! chose ([`victory_gpu::console`]).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::ffi::c_void;
+
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, Object, add_ref, missing, put_string,
+    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put_string,
 };
 
 pub const PROVIDER: Guid = Guid::new(
@@ -114,6 +116,22 @@ extern "system" fn analytics_info(_: This, out: *mut AnalyticsInfo) -> *mut Anal
     out
 }
 
+/// `XSystemHandleTrack`: a debug aid that reports runtime handles as they
+/// are made and closed. None are reported here.
+extern "system" fn handle_track(_: This, _callback: *const (), _context: *mut c_void) -> HRESULT {
+    tracing::debug!("XSystemHandleTrack: runtime handles are not reported");
+    S_OK
+}
+
+/// `XSystemIsHandleValid`: runtime handles are not tracked, so every one is
+/// taken as valid.
+extern "system" fn is_handle_valid(_: This, _handle: *const c_void) -> bool {
+    true
+}
+
+/// `XSystemAllowFullDownloadBandwidth`: downloads are the host's.
+extern "system" fn allow_full_download_bandwidth(_: This, _enable: bool) {}
+
 static VTABLE: Methods<9> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
@@ -121,9 +139,9 @@ static VTABLE: Methods<9> = Methods([
     console_id as *const (), // 0x18, by the older table; titles seen do not call it
     sandbox_id as *const (), // 0x20
     device_id as *const (),  // 0x28
-    missing::<6> as *const (), // 0x30 XSystemHandleTrack
-    missing::<7> as *const (), // 0x38 XSystemIsHandleValid
-    missing::<8> as *const (), // 0x40 XSystemAllowFullDownloadBandwidth
+    handle_track as *const (), // 0x30 XSystemHandleTrack
+    is_handle_valid as *const (), // 0x38 XSystemIsHandleValid
+    allow_full_download_bandwidth as *const (), // 0x40 XSystemAllowFullDownloadBandwidth
 ]);
 
 static ANALYTICS_VTABLE: Methods<4> = Methods([

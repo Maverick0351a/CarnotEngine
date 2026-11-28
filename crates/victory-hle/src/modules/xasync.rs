@@ -1084,6 +1084,23 @@ extern "system" fn m_set_process_queue(_: This, q: *const Queue) {
 /// which every runtime call in a title makes first.
 extern "system" fn m_check_thread(_: This) {}
 
+thread_local! {
+    /// `XThreadSetTimeSensitive` of this thread.
+    static TIME_SENSITIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `XThreadSetTimeSensitive`: only remembered; nothing is refused on such
+/// a thread (the console's checks are debug asserts).
+extern "system" fn m_set_time_sensitive(_: This, sensitive: bool) -> HRESULT {
+    TIME_SENSITIVE.with(|s| s.set(sensitive));
+    S_OK
+}
+
+/// `XThreadIsTimeSensitive`.
+extern "system" fn m_is_time_sensitive(_: This) -> bool {
+    TIME_SENSITIVE.with(std::cell::Cell::get)
+}
+
 static VTABLE: Methods<31> = Methods([
     missing::<0> as *const (),         // 0x00 QueryInterface
     add_ref as *const (),              // 0x08 AddRef
@@ -1112,10 +1129,10 @@ static VTABLE: Methods<31> = Methods([
     m_unregister_monitor as *const (), // 0xc0
     m_get_process_queue as *const (),  // 0xc8
     m_set_process_queue as *const (),  // 0xd0
-    missing::<27> as *const (),        // 0xd8 thread time-sensitivity
+    m_set_time_sensitive as *const (), // 0xd8 XThreadSetTimeSensitive
     missing::<28> as *const (),        // 0xe0
     m_check_thread as *const (),       // 0xe8
-    missing::<30> as *const (),        // 0xf0
+    m_is_time_sensitive as *const (),  // 0xf0 XThreadIsTimeSensitive
 ]);
 
 #[cfg(test)]
@@ -1125,6 +1142,19 @@ mod tests {
 
     fn slot<F: Copy>(offset: usize) -> F {
         crate::modules::xgameruntime::method(&OBJECT, offset)
+    }
+
+    #[test]
+    fn time_sensitivity_is_per_thread() {
+        type Set = extern "system" fn(This, bool) -> HRESULT;
+        type Is = extern "system" fn(This) -> bool;
+        let (set, is) = (slot::<Set>(0xd8), slot::<Is>(0xf0));
+        assert!(!is(&OBJECT), "off until set");
+        assert_eq!(set(&OBJECT, true), S_OK);
+        assert!(is(&OBJECT));
+        assert!(!std::thread::spawn(move || is(&OBJECT)).join().unwrap(), "another thread");
+        set(&OBJECT, false);
+        assert!(!is(&OBJECT));
     }
 
     static RAN: AtomicU32 = AtomicU32::new(0);

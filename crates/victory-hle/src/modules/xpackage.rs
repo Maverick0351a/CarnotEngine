@@ -146,6 +146,29 @@ extern "system" fn unregister_progress(
     true
 }
 
+/// `XPackageUpdateInstallationMonitor`: whether progress changed since the
+/// last update. The installation is complete, so it never does.
+extern "system" fn update_monitor(_: This, _monitor: *const c_void) -> bool {
+    false
+}
+
+/// `XPackageRegisterPackageInstalled`: no package is ever installed while
+/// the title runs, so the callback never fires.
+extern "system" fn register_installed(
+    _: This,
+    _queue: *const c_void,
+    _context: *mut c_void,
+    _callback: *const c_void,
+    out: *mut u64,
+) -> HRESULT {
+    put(out, token())
+}
+
+/// `XPackageUnregisterPackageInstalled`: nothing pending to wait for.
+extern "system" fn unregister_installed(_: This, _token: u64, _wait: bool) -> bool {
+    true
+}
+
 /// 0: ready.
 // shortcut: every selector counts as installed, including ones the
 // package's layout does not have (the console answers those with an
@@ -287,7 +310,7 @@ static VTABLE: Methods<42> = Methods([
     create_monitor as *const (),        // 0x28
     close_monitor as *const (),         // 0x30
     progress as *const (),              // 0x38
-    missing::<8> as *const (),          // 0x40 update a monitor
+    update_monitor as *const (),        // 0x40 XPackageUpdateInstallationMonitor
     register_progress as *const (),     // 0x48
     unregister_progress as *const (),   // 0x50
     missing::<11> as *const (),         // 0x58 user locale
@@ -301,7 +324,7 @@ static VTABLE: Methods<42> = Methods([
     uninstall_chunks as *const (),      // 0x98
     missing::<20> as *const (),         // 0xa0
     missing::<21> as *const (),         // 0xa8
-    missing::<22> as *const (),         // 0xb0
+    unregister_installed as *const (),  // 0xb0 XPackageUnregisterPackageInstalled
     missing::<23> as *const (),         // 0xb8 mount (deprecated)
     missing::<24> as *const (),         // 0xc0 mount path size
     mount_path as *const (),            // 0xc8
@@ -319,7 +342,7 @@ static VTABLE: Methods<42> = Methods([
     mount_async as *const (),           // 0x128
     mount_result as *const (),          // 0x130
     enumerate as *const (),             // 0x138
-    missing::<40> as *const (), // 0x140 XPackageRegisterPackageInstalled
+    register_installed as *const (), // 0x140 XPackageRegisterPackageInstalled (never)
     missing::<41> as *const (), // 0x148 XPackageGetPackageKind
 ]);
 

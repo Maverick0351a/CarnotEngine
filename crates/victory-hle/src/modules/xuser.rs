@@ -326,8 +326,8 @@ static DEVICE_VTABLE: Methods<11> = Methods([
     register as *const (),        // 0x20 device association changed
     unregister as *const (),      // 0x28
     missing::<6> as *const (), // 0x30 XUserGetDefaultAudioEndpointUtf16
-    missing::<7> as *const (), // 0x38 XUserRegisterForDefaultAudioEndpointUtf16Changed
-    missing::<8> as *const (), // 0x40 XUserUnregisterForDefaultAudioEndpointUtf16Changed
+    register as *const (), // 0x38 XUserRegisterForDefaultAudioEndpointUtf16Changed (never)
+    unregister as *const (), // 0x40 XUserUnregisterForDefaultAudioEndpointUtf16Changed
     missing::<9> as *const (), // 0x48 XUserFindControllerForUserWithUiAsync
     missing::<10> as *const (), // 0x50 XUserFindControllerForUserWithUiResult
 ]);
