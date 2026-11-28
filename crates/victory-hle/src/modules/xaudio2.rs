@@ -16,6 +16,14 @@
 //!
 //! shortcut: a buffer is decoded whole when it is submitted, on the title's
 //! thread; its PCM is kept while the voice may still read it.
+//!
+//! The voice callbacks are the host voice's, so for an XMA2 source voice
+//! `IXAudio2VoiceCallback::OnVoiceProcessingPassStart`'s `BytesRequired`
+//! counts bytes of the 16-bit PCM it plays, not of XMA2 data (what the
+//! console counts there is not known). A title that streams XMA2
+//! by that figure would submit more than it needs, XMA2 being compressed;
+//! none is known to (no play log so far shows XAudio2 in use), so it is
+//! left as it is.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
