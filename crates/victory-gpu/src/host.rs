@@ -4201,6 +4201,7 @@ pub(crate) mod indirects;
 mod font;
 mod menu;
 mod panel;
+mod pacing;
 mod place;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
@@ -9716,9 +9717,17 @@ struct Meter {
     /// The last present counted, and the intervals between presents since
     /// the last frame-rate line, in ms: what the average hides (stutter).
     last: std::time::Instant,
+    seen_present: bool,
+    window: u64,
+    budget: pacing::Window,
+    samples: Option<Vec<u128>>,
     intervals: Vec<f32>,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
+}
+
+impl Drop for Meter {
+    fn drop(&mut self) { self.report_budget(); }
 }
 
 impl Meter {
@@ -9732,8 +9741,26 @@ impl Meter {
             drawn: crate::draw::drawn(),
             logged: now,
             last: now,
+            seen_present: false,
+            window: 0,
+            budget: pacing::Window::default(),
+            samples: std::env::var_os("VICTORY_FRAME_SAMPLES").filter(|v| v == "1").map(|_| Vec::new()),
             intervals: Vec::with_capacity(512),
             caption: None,
+        }
+    }
+
+    fn report_budget(&mut self) {
+        let w = std::mem::take(&mut self.budget);
+        if w.attempts == 0 { return; }
+        self.window += 1;
+        let window = self.window;
+        tracing::info!("present budget: window={window} intervals={} elapsed_ns={} over_60hz={} over_30hz={} attempts={} refused_attempts={} retried={} accepted={} status={} failed={}",
+            w.intervals, w.elapsed_ns, w.over_60hz, w.over_30hz, w.attempts, w.refused_attempts,
+            w.retried, w.accepted, w.status, w.failed);
+        if let Some(samples) = &mut self.samples {
+            tracing::info!("present intervals ns: window={window} {samples:?}");
+            samples.clear();
         }
     }
 
@@ -9743,7 +9770,7 @@ impl Meter {
     }
 
     /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND) {
+    fn frame(&mut self, hwnd: HWND, first: i32, retry: Option<i32>) {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -9754,13 +9781,21 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         let now = std::time::Instant::now();
-        self.intervals.push((now - self.last).as_secs_f32() * 1000.0);
+        let elapsed_frame = now - self.last;
+        let interval = self.seen_present.then_some(elapsed_frame);
+        self.seen_present = true;
+        self.budget.observe(interval, first, retry);
+        if let (Some(dt), Some(samples)) = (interval, &mut self.samples) {
+            samples.push(dt.as_nanos());
+        }
+        self.intervals.push(elapsed_frame.as_secs_f32() * 1000.0);
         self.last = now;
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
         frame_times_line(&mut self.intervals);
+        self.report_budget();
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
@@ -10514,12 +10549,13 @@ impl Host {
             );
             let called = crate::streamline::present_called(&presenting);
             let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
+            let mut retry = None;
             if shown.is_err() && p.presents_tearing {
                 // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
                 // were not shown. The rest of the run presents at the next refresh.
                 tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
                 p.presents_tearing = false;
-                let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                retry = Some(p.swap_chain.Present(0, DXGI_PRESENT(0)).0);
             } else if shown.is_err() && !p.present_refused {
                 p.present_refused = true;
                 tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
@@ -10529,7 +10565,7 @@ impl Host {
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
             p.menu.frame();
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, shown.0, retry);
             showing.end();
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
