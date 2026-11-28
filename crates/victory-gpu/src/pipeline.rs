@@ -421,6 +421,9 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// Process-local creation ID for correlating a trace across pointer reuse.
+    #[cfg(windows)]
+    trace_creation: u64,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -446,6 +449,8 @@ pub(crate) fn bound(this: This) {
     for shader in &p.shaders {
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
     }
+    #[cfg(windows)]
+    loose_trace::first_bind(this, p.trace_creation, &p.shaders);
 }
 
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
@@ -577,6 +582,7 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
     #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
+    #[cfg(windows)] trace: Option<loose_trace::Created>,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
@@ -605,8 +611,17 @@ fn hand_out(
         builder,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(windows)]
+        trace_creation: trace.as_ref().map_or(0, loose_trace::Created::seq),
     });
-    object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
+    #[cfg(windows)]
+    let pointer = std::ptr::from_ref(&*pipeline) as usize;
+    let result = object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out);
+    #[cfg(windows)]
+    if let Some(trace) = trace {
+        trace.record(if result == crate::object::S_OK { pointer } else { 0 }, result);
+    }
+    result
 }
 
 /// Device method.
@@ -621,11 +636,16 @@ pub(crate) extern "system" fn create_graphics(
         return E_INVALIDARG;
     };
     let stages = GRAPHICS_STAGES.iter().zip(&desc.stages);
-    let shaders = stages.filter_map(|(s, c)| copy(s, c)).collect();
+    let shaders: Vec<_> = stages.filter_map(|(s, c)| copy(s, c)).collect();
+    #[cfg(windows)]
+    let trace = loose_trace::begin(loose_trace::Operation::Graphics)
+        .map(|event| loose_trace::Created::new(event, desc.root as usize, &shaders));
     hand_out(
         shaders,
         #[cfg(windows)]
         None,
+        #[cfg(windows)]
+        trace,
         iid,
         out,
     )
@@ -638,14 +658,28 @@ pub(crate) extern "system" fn create_compute(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    compute(desc, iid, out, false)
+}
+
+fn compute(desc: *const ComputeHead, iid: *const Iid, out: *mut This, _extended: bool) -> HRESULT {
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
+    let shaders: Vec<_> = copy("compute", &desc.stage).into_iter().collect();
+    #[cfg(windows)]
+    let trace = if _extended {
+        loose_trace::begin(loose_trace::Operation::ComputeX)
+            .map(|event| loose_trace::Created::new(event, desc.root as usize, &shaders))
+    } else {
+        None
+    };
     hand_out(
-        copy("compute", &desc.stage).into_iter().collect(),
+        shaders,
         #[cfg(windows)]
         None,
+        #[cfg(windows)]
+        trace,
         iid,
         out,
     )
@@ -656,14 +690,14 @@ pub(crate) extern "system" fn create_compute(
 /// shortcut: the extensions (console shader settings) are ignored, as is
 /// the rest of the description.
 pub(crate) extern "system" fn create_compute_x(
-    this: This,
+    _: This,
     desc: *const ComputeHead,
     _extensions: u32,
     _extended: *const u8,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    create_compute(this, desc, iid, out)
+    compute(desc, iid, out, true)
 }
 
 /// A pipeline described as a stream: its size and the subobjects, each a
@@ -720,6 +754,10 @@ pub(crate) extern "system" fn create_stream(
     let mut shaders = Vec::new();
     #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
+    #[cfg(windows)]
+    let event = loose_trace::begin(loose_trace::Operation::Stream);
+    #[cfg(windows)]
+    let mut root = 0;
     let mut at = 0;
     while at + 8 <= desc.size {
         // SAFETY: inside the stream the title passes.
@@ -738,16 +776,24 @@ pub(crate) extern "system" fn create_stream(
             shaders.extend(copy(stage, code));
         }
         #[cfg(windows)]
+        if kind == 0 && event.is_some() && size <= desc.size - at {
+            root = loose_trace::stream_root(desc.stream, at + 8);
+        }
+        #[cfg(windows)]
         // SAFETY: a whole subobject of this kind lies at `at`.
         unsafe {
             graphics.read(kind, desc.stream.add(at))
         };
         at += size;
     }
+    #[cfg(windows)]
+    let trace = event.map(|event| loose_trace::Created::new(event, root, &shaders));
     hand_out(
         shaders,
         #[cfg(windows)]
         Some(Box::new(graphics)),
+        #[cfg(windows)]
+        trace,
         iid,
         out,
     )
@@ -776,6 +822,8 @@ pub(crate) mod host;
 pub mod known;
 #[cfg(windows)]
 mod library;
+#[cfg(windows)]
+pub(crate) mod loose_trace;
 #[cfg(windows)]
 mod make;
 #[cfg(windows)]
