@@ -143,9 +143,17 @@ VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains
 stopped them here. Marvisak/VIctory#542 found that with this extension NVIDIA
 and vkd3d-proton wrap a 32-bit buffer offset and read 4 GiB past a buffer
 (9 of 9 runs there). Since setting it: two runs of 16 minutes, six of
-9 to 10 minutes and some hours of play, without one Xid 13 or 109. (`Xid 31`
-at the end of every run is the process being torn down.) The cost in frame
-rate was not measurable here; the title's CPU side limits it.
+9 to 10 minutes and some hours of play, without one Xid 13 or 109. The cost
+in frame rate was not measurable here; the title's CPU side limits it.
+
+Still open: in the chase cutscene after the prologue (`int_chase`), nearly
+every run from one save hit `Xid 31` (`MMU Fault: ENGINE GRAPHICS ...
+GPCCLIENT_GCC faulted @ 0x5_8d249000`, almost always that address) about
+25 to 30 seconds in; the frames stop and 30 s later the title's watchdog
+ends it at `+0x23cf683`. It came with frame generation on and off, with
+and without a VRAM budget, and with `VK_NV_raw_access_chains` on or off.
+(An earlier version of this note took `Xid 31` at the end of runs for the
+process being torn down; those were this fault.)
 
 Before that was known, `VICTORY_VRAM_BUDGET_MB=12000` made runs last
 longer. NVIDIA's Linux driver does not move memory out to system RAM the
