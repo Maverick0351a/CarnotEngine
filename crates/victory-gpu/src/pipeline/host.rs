@@ -664,13 +664,39 @@ impl HostPipeline {
             // load from the library without one (see `mesh_pipeline`); a
             // new name keeps such entries, stored before, from being
             // looked up again.
+            let mesh_shader = &stages[0].0;
+            let linked_ms;
+            let linked_ps;
+            let mut ms = code(0);
+            let mut ps = code(1);
+            if mesh_shader.translated()?.mesh_requires_link {
+                use crate::shader_cache::{linked_shader, MeshLink};
+                linked_ps = stages
+                    .get(1)
+                    .map(|(pixel, _)| linked_shader(&pixel.container, MeshLink::Pixel))
+                    .transpose()
+                    .inspect_err(|error| tracing::warn!(%error, ?shaders, "pixel signature link failed"))
+                    .ok()?;
+                let pixel_dxil = linked_ps.as_ref().map(|pixel| pixel.dxil.as_slice());
+                linked_ms = linked_shader(&mesh_shader.container, MeshLink::Mesh(pixel_dxil))
+                    .inspect_err(|error| tracing::warn!(%error, ?shaders, "mesh signature link failed"))
+                    .ok()?;
+                let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bytes.as_ptr().cast(),
+                    BytecodeLength: bytes.len(),
+                };
+                ms = bytecode(&linked_ms.dxil);
+                if let Some(shader) = &linked_ps {
+                    ps = bytecode(&shader.dxil);
+                }
+            }
             let name = super::library::name(
                 "mesh triangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[&code_bytes(&ms), &code_bytes(&ps)],
                 &state,
             );
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, ms, ps, g, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");

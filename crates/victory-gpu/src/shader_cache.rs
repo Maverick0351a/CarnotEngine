@@ -147,14 +147,49 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    shader_variant(container, None)
+}
+
+pub(crate) enum MeshLink<'a> {
+    Pixel,
+    Mesh(Option<&'a [u8]>),
+}
+
+pub(crate) fn linked_shader(container: &[u8], link: MeshLink<'_>) -> Result<HostShader, String> {
+    shader_variant(container, Some(link))
+}
+
+fn shader_variant(container: &[u8], link: Option<MeshLink<'_>>) -> Result<HostShader, String> {
+    use victory_shader::emit;
     // (The container's name as run logs give it, for the settings that name programs.)
     let translate = |c: &[u8]| {
         let hash = blake3::hash(c).to_hex();
-        victory_shader::emit::with_program(&hash[..16], || victory_shader::emit::translate(c))
-            .map_err(|e| e.to_string())
+        emit::with_program(&hash[..16], || match &link {
+            None => emit::translate(c),
+            Some(MeshLink::Pixel) => emit::link_pixel(c),
+            Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, pixel),
+        })
+        .map_err(|e| e.to_string())
     };
+    let mut key = build();
+    if let Some(link) = &link {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&key);
+        match link {
+            MeshLink::Pixel => {
+                hasher.update(b"linked pixel");
+            }
+            MeshLink::Mesh(pixel) => {
+                hasher.update(b"linked mesh");
+                if let Some(pixel) = pixel {
+                    hasher.update(pixel);
+                }
+            }
+        }
+        key = *hasher.finalize().as_bytes();
+    }
     let shader = match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
+        Some(cache) => cached(cache, &key, container, translate),
         None => translate(container),
     }?;
     // Its static samplers into the list every process makes them from.
