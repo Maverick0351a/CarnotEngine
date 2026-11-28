@@ -102,6 +102,46 @@ fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
     }
 }
 
+/// The scene scale to patch the title's FidelityFX path in at
+/// (`native_1440p::prepare_upscaler`), if at all, and what to say of a
+/// change to what was asked.
+///
+/// `wanted`: something needs that path (DLSS, either frame generation, or
+/// `VICTORY_FSR_PATH=1`). With DLSS taking the upscalings
+/// (`dlss_available`) any scale goes. Without it the title's own FidelityFX
+/// upscales, and its shipping FSR4 carries the Series S tables only (1280x720
+/// or 1920x1080 in, 1920x1080 out): at another size its context is not made
+/// and the title, which does not look, divides by zero at its first upscaling
+/// (0xc0000094). So without DLSS the path is left out on Series X (a 1440p or
+/// 4K output), and on Series S (a 1920x1080 output) the scene is at 1280x720
+/// unless it is the output's own size.
+#[cfg(windows)]
+fn upscaler_mode(
+    wanted: bool,
+    dlss_available: bool,
+    series_s: bool,
+    asked: victory_hle::streamline::Mode,
+) -> (Option<victory_hle::streamline::Mode>, Option<&'static str>) {
+    use victory_hle::streamline::Mode;
+    match (wanted, dlss_available, series_s) {
+        (false, _, _) => (None, None),
+        (true, true, _) => (Some(asked), None),
+        (true, false, false) => (
+            None,
+            Some(
+                "the title's FidelityFX path is left out: without DLSS the title's own FidelityFX upscales, which takes the Series S sizes only (1920x1080 out), and at this output the title stops at its first upscaling; frame generation and VICTORY_FSR_PATH need DLSS on Series X",
+            ),
+        ),
+        (true, false, true) if matches!(asked, Mode::Dlaa | Mode::Quality) => (Some(asked), None),
+        (true, false, true) => (
+            Some(Mode::Quality),
+            Some(
+                "scene at 1280x720 (quality): without DLSS the title's own FidelityFX upscales, which takes 1280x720 or 1920x1080 in only",
+            ),
+        ),
+    }
+}
+
 #[cfg(windows)]
 pub fn run(
     exe: &Path,
@@ -129,17 +169,25 @@ pub fn run(
     let available = victory_hle::streamline::init(&asked);
     // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
-    // comparison, and on Series X what that path alone looks like.
+    // comparison (Series S only: see `upscaler_mode`).
     let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
     // (FSR 3 frame generation reads the upscaling's inputs as DLSS Frame
     // Generation does: the title renders through its FidelityFX path too.)
-    let upscaler = (available.dlss || available.framegen || available.fsr_framegen || fsr_path).then_some(asked.mode);
+    let (upscaler, changed) = upscaler_mode(
+        available.dlss || available.framegen || available.fsr_framegen || fsr_path,
+        available.dlss,
+        asked.series_s,
+        asked.mode,
+    );
+    if let Some(why) = changed {
+        println!("upscaling      {why}");
+    }
     // What this card does for frame generation (also on the picture for the first seconds).
     for (i, line) in victory_hle::streamline::notice_at_start().iter().enumerate() {
         println!("{}{line}", if i == 0 { "frame gen      " } else { "               " });
     }
-    if fsr_path && !asked.any() {
-        println!("upscaling      the title's own FidelityFX at the {} scale (VICTORY_FSR_PATH=1)", asked.mode.name());
+    if let Some(mode) = upscaler.filter(|_| fsr_path && !asked.any()) {
+        println!("upscaling      the title's own FidelityFX at the {} scale (VICTORY_FSR_PATH=1)", mode.name());
     }
     if asked.any() {
         println!(
@@ -744,6 +792,34 @@ mod tests {
         });
         other.join().unwrap();
         assert_eq!(*order.lock().unwrap(), [1, 2]);
+    }
+
+    /// Without DLSS the title's own FidelityFX upscales: never at a Series X
+    /// output, and on Series S only from 1280x720 or 1920x1080.
+    #[test]
+    fn the_titles_own_upscaler_gets_only_sizes_it_takes() {
+        use super::upscaler_mode;
+        use victory_hle::streamline::Mode;
+        let all = [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance];
+        for mode in all {
+            // Nothing needs the path: it is not patched in.
+            for (dlss, series_s) in [(false, false), (true, false), (false, true), (true, true)] {
+                assert_eq!(upscaler_mode(false, dlss, series_s, mode), (None, None));
+            }
+            // DLSS takes the upscalings: the scale asked, on both consoles.
+            assert_eq!(upscaler_mode(true, true, false, mode), (Some(mode), None));
+            assert_eq!(upscaler_mode(true, true, true, mode), (Some(mode), None));
+            // Series X without DLSS: left out, and said why.
+            let (x, why) = upscaler_mode(true, false, false, mode);
+            assert_eq!(x, None);
+            assert!(why.is_some_and(|w| w.contains("Series X")), "{why:?}");
+            // Series S without DLSS: a scene its tables take.
+            let (s, why) = upscaler_mode(true, false, true, mode);
+            let s = s.expect("patched in on Series S");
+            assert!(matches!(s, Mode::Dlaa | Mode::Quality), "{mode:?} -> {s:?}");
+            assert!([[1920, 1080], [1280, 720]].contains(&s.render_size([1920, 1080])), "{s:?}");
+            assert_eq!(why.is_some(), s != mode, "{mode:?}");
+        }
     }
 
     #[test]
