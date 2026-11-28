@@ -2564,6 +2564,19 @@ fn trim_spare_chunks() {
     drop(freed);
 }
 
+struct CardShared {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    differs: (ID3D12Resource, usize, u64),
+}
+
+// SAFETY: D3D12 objects (free-threaded) and persistent readback mapping,
+// published once via `OnceLock` and read-only afterward.
+unsafe impl Send for CardShared {}
+unsafe impl Sync for CardShared {}
+
+static CARD_SHARED: OnceLock<CardShared> = OnceLock::new();
+
 /// What the host keeps for copies in the card's own memory
 /// ([`crate::shadow::cards`]): three lists of ours and the compare.
 struct CardWork {
@@ -2577,11 +2590,6 @@ struct CardWork {
     check: Vec<Prelude>,
     /// After it ran: the pieces that differ come down.
     fetch: Prelude,
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
-    /// One dword per piece compared, odd where the piece differs: PC
-    /// memory, mapped (buffer, mapping, bytes).
-    differs: (ID3D12Resource, usize, u64),
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
     /// The dwords of `differs` taken by plans whose results were not read
@@ -2591,8 +2599,8 @@ struct CardWork {
     out: u32,
 }
 
-// SAFETY: D3D12 objects (free-threaded) and persistent mappings, used only
-// under the submission lock.
+// SAFETY: D3D12 objects (free-threaded) and persistent mappings, guarded by
+// `CARD_WORK`.
 unsafe impl Send for CardWork {}
 
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
@@ -3152,11 +3160,75 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
 /// 64 KiB piece; the compare hashes the whole piece for each and stores
 /// the hash, so the second of them may find it stored already and not
 /// flag it.
+#[cfg(test)]
 fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
     let mut pieces: Vec<(usize, u32)> = flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect();
     pieces.sort_unstable();
     pieces.dedup();
     pieces
+}
+
+struct FlaggedSpan {
+    copy: usize,
+    id: u64,
+    first: u32,
+    pieces: u32,
+    at: u32,
+    compared: bool,
+}
+
+fn collect_flagged_range(
+    out: &mut Vec<(usize, u32)>,
+    span: FlaggedSpan,
+    differs: &[u32],
+    suspects: Option<&torn::Suspects>,
+) {
+    if !span.compared {
+        out.extend((0..span.pieces).map(|p| (span.copy, span.first + p)));
+        return;
+    }
+    let start = span.at as usize;
+    let count = span.pieces as usize;
+    if start + count <= differs.len() {
+        let slice = &differs[start..start + count];
+        match suspects.filter(|s| !s.is_empty()) {
+            None => {
+                for (p, &d) in slice.iter().enumerate() {
+                    if torn::flagged(d) {
+                        out.push((span.copy, span.first + p as u32));
+                    }
+                }
+            }
+            Some(s) => {
+                for (p, &d) in slice.iter().enumerate() {
+                    if s.wanted((span.id, span.first + p as u32), torn::flagged(d)) {
+                        out.push((span.copy, span.first + p as u32));
+                    }
+                }
+            }
+        }
+        return;
+    }
+    for p in 0..span.pieces {
+        let flagged = differs.get((span.at + p) as usize).is_none_or(|&d| torn::flagged(d));
+        let wanted = suspects.map_or(flagged, |s| s.wanted((span.id, span.first + p), flagged));
+        if wanted {
+            out.push((span.copy, span.first + p));
+        }
+    }
+}
+
+fn flagged_in_range(fetched: &[(usize, u32)], copy: usize, first: u32, pieces: u32) -> &[(usize, u32)] {
+    if fetched.is_empty() || pieces == 0 {
+        return &[];
+    }
+    let end = first.saturating_add(pieces);
+    let lo = fetched.partition_point(|&(c, p)| c < copy || (c == copy && p < first));
+    let mut hi = lo;
+    while hi < fetched.len() && fetched[hi].0 == copy && fetched[hi].1 < end {
+        hi += 1;
+    }
+    &fetched[lo..hi]
 }
 
 #[cfg(test)]
@@ -3197,6 +3269,37 @@ mod relay_tests {
         assert!(!fetch.contains(&(b, 3)));
         assert!(fetch.contains(&(b, 9)));
         assert_eq!(fetch.len(), 2);
+    }
+
+    #[test]
+    fn collect_flagged_range_and_slice_lookup_match_flagged_pieces() {
+        let (a, b) = (0x1000usize, 0x2000usize);
+        let differs = [0u32, 1, 0, 3, 2, 1, 0];
+        let mut collected = Vec::new();
+        super::collect_flagged_range(
+            &mut collected,
+            super::FlaggedSpan { copy: a, id: 1, first: 10, pieces: 4, at: 0, compared: true },
+            &differs,
+            None,
+        );
+        super::collect_flagged_range(
+            &mut collected,
+            super::FlaggedSpan { copy: a, id: 1, first: 11, pieces: 3, at: 4, compared: true },
+            &differs,
+            None,
+        );
+        super::collect_flagged_range(
+            &mut collected,
+            super::FlaggedSpan { copy: b, id: 2, first: 0, pieces: 2, at: 99, compared: false },
+            &differs,
+            None,
+        );
+        collected.sort_unstable();
+        collected.dedup();
+        assert_eq!(collected, vec![(a, 11), (a, 12), (a, 13), (b, 0), (b, 1)]);
+        assert_eq!(super::flagged_in_range(&collected, a, 10, 3), &[(a, 11), (a, 12)]);
+        assert_eq!(super::flagged_in_range(&collected, a, 14, 5), &[]);
+        assert_eq!(super::flagged_in_range(&collected, b, 0, 2), &[(b, 0), (b, 1)]);
     }
 }
 
@@ -4911,7 +5014,8 @@ impl Host {
     pub(crate) fn card_ready(&self) -> bool {
         static READY: OnceLock<bool> = OnceLock::new();
         *READY.get_or_init(|| match self.make_card_work() {
-            Ok(work) => {
+            Ok((shared, work)) => {
+                let _ = CARD_SHARED.set(shared);
                 *CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()) = Some(work);
                 true
             }
@@ -4922,7 +5026,7 @@ impl Host {
         })
     }
 
-    fn make_card_work(&self) -> windows::core::Result<CardWork> {
+    fn make_card_work(&self) -> windows::core::Result<(CardShared, CardWork)> {
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
         let mut code: Option<ID3DBlob> = None;
@@ -4965,17 +5069,21 @@ impl Host {
             })?;
             #[cfg(feature = "diagnostics")]
             name(&pso, || crate::replay::play::COMPARE.into());
-            Ok(CardWork {
-                sync: vec![list()?],
-                check: vec![list()?],
-                fetch: list()?,
-                root,
-                pso,
-                differs: (differs, data as usize, RESULTS),
-                fetched: None,
-                taken: 0,
-                out: 0,
-            })
+            Ok((
+                CardShared {
+                    root,
+                    pso,
+                    differs: (differs, data as usize, RESULTS),
+                },
+                CardWork {
+                    sync: vec![list()?],
+                    check: vec![list()?],
+                    fetch: list()?,
+                    fetched: None,
+                    taken: 0,
+                    out: 0,
+                },
+            ))
         }
     }
 
@@ -5018,8 +5126,7 @@ impl Host {
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
             return None;
         }
-        let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-        let work = work.as_mut()?;
+        let shared = CARD_SHARED.get()?;
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
@@ -5043,7 +5150,13 @@ impl Host {
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
         if !dirty.is_empty() {
-            let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
+            let sync = CARD_WORK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+                .and_then(|w| w.sync.pop())
+                .or_else(|| self.make_prelude());
+            let Some(sync) = sync else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
             let _recording = crate::timeline::span("copies in the card's memory: the list");
@@ -5107,9 +5220,9 @@ impl Host {
                     if !sent.is_empty() {
                         list.ResourceBarrier(&sent);
                     }
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    list.SetComputeRootSignature(&shared.root);
+                    list.SetPipelineState(&shared.pso);
+                    list.SetComputeRootUnorderedAccessView(3, shared.differs.0.GetGPUVirtualAddress());
                     for (shadow, ranges) in &dirty {
                         let (Some(before_gpu), size) = (shadow.card_before_gpu(), shadow.card_hash_size()) else {
                             continue;
@@ -5166,9 +5279,10 @@ impl Host {
             sends: own.map(send::Own::memory),
             upload_slot,
         };
-        // Each byte once, as the copy-back joins the declared ranges. The
-        // results go behind those of plans still in the air.
-        let mut at = work.taken;
+        // Each byte once, as the copy-back joins the declared ranges. Prepare
+        // the merged spans outside `CARD_WORK` so the lock is held only to
+        // reserve slots in `differs` and pop a pooled compare list.
+        let mut prepared_ranges: Vec<(Arc<crate::shadow::Shadow>, usize, usize, crate::shadow::CardSpan, bool, bool)> = Vec::new();
         for (shadow, ranges) in &declared {
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
@@ -5184,40 +5298,45 @@ impl Host {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
-                plan.ranges.push(CardRange {
-                    shadow: shadow.clone(),
-                    declared: (from, to),
-                    span,
-                    at,
-                    compared,
-                    picked: false,
-                });
-                if compared {
-                    at += span.pieces;
-                }
+                prepared_ranges.push((shadow.clone(), from, to, span, twin, false));
             }
         }
         for (shadow, from, len) in looked {
             let twin = shadow.card_has_before();
-            if let Some(span) = shadow.card_span(*from, from + len)
-                && twin
-                && u64::from(at + span.pieces) * 4 <= work.differs.2
-            {
-                plan.ranges.push(CardRange {
-                    shadow: shadow.clone(),
-                    declared: (*from, from + len),
-                    span,
-                    at,
-                    compared: true,
-                    picked: true,
-                });
-                at += span.pieces;
+            if twin && let Some(span) = shadow.card_span(*from, from + len) {
+                prepared_ranges.push((shadow.clone(), *from, from + len, span, true, true));
             }
         }
-        work.taken = at;
-        if plan.ranges.iter().any(|r| r.compared) {
-            let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
+        let check_prelude = {
+            let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+            let work = work.as_mut()?;
+            let mut at = work.taken;
+            let mut any_compared = false;
+            for (shadow, from, to, span, twin, picked_range) in prepared_ranges {
+                let fits = u64::from(at + span.pieces) * 4 <= shared.differs.2;
+                if picked_range && !fits {
+                    continue;
+                }
+                let compared = twin && fits;
+                plan.ranges.push(CardRange {
+                    shadow,
+                    declared: (from, to),
+                    span,
+                    at,
+                    compared,
+                    picked: picked_range,
+                });
+                if compared {
+                    at += span.pieces;
+                    any_compared = true;
+                }
+            }
+            work.taken = at;
+            work.out += 1;
+            any_compared.then(|| work.check.pop())
+        };
+        if let Some(cached_check) = check_prelude {
+            let Some(check) = cached_check.or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
             let (allocator, list) = &check;
@@ -5238,9 +5357,9 @@ impl Host {
                             }),
                         },
                     }]);
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    list.SetComputeRootSignature(&shared.root);
+                    list.SetPipelineState(&shared.pso);
+                    list.SetComputeRootUnorderedAccessView(3, shared.differs.0.GetGPUVirtualAddress());
                     let mut last_bound = (0u64, 0u64);
                     for r in plan.ranges.iter().filter(|r| r.compared) {
                         let (Some(before_gpu), size) = (r.shadow.card_before_gpu(), r.shadow.card_hash_size()) else {
@@ -5267,7 +5386,6 @@ impl Host {
             }
             plan.lists.push((true, check));
         }
-        work.out += 1;
         Some(plan)
     }
 
@@ -5275,11 +5393,14 @@ impl Host {
     /// plans in the air. It starts from the beginning only when no plan is
     /// out, so the caller lets the flights land first.
     fn card_results_low(&self) -> bool {
+        let Some(shared) = CARD_SHARED.get() else {
+            return false;
+        };
         CARD_WORK
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|work| u64::from(work.taken) * 8 > work.differs.2)
+            .is_some_and(|work| u64::from(work.taken) * 8 > shared.differs.2)
     }
 
     /// The plan's submission has run and its results were read
@@ -5368,10 +5489,7 @@ impl Host {
     fn relay_card_back(&self, plans: &[(&CardPlan, u64)], fetch: &mut Option<RelayFetch>, meanwhile: &mut dyn FnMut()) {
         use crate::land;
         let gathering = std::time::Instant::now();
-        let differs = {
-            let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-            work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
-        };
+        let differs = CARD_SHARED.get().map(|s| (s.differs.1, (s.differs.2 / 4) as usize));
         let mut pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         if let (Some(fetch), Some(first)) = (fetch.as_mut(), plans.iter().map(|p| p.1).min()) {
@@ -5385,30 +5503,34 @@ impl Host {
             // Pieces caught while a later flight was at them (`torn`).
             let suspects = fetch.as_ref().map(|f| &f.suspects);
             let mut seen = std::collections::HashSet::new();
+            let mut fetched: Vec<(usize, u32)> = Vec::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
-                let flags: Vec<(usize, u32, bool)> = plan
-                    .ranges
-                    .iter()
-                    .filter(|r| !r.picked)
-                    .flat_map(|r| {
-                        (0..r.span.pieces).map(move |p| {
-                            let flagged = !r.compared || differs.get((r.at + p) as usize).is_none_or(|&d| torn::flagged(d));
-                            let wanted = suspects.map_or(flagged, |s| s.wanted((r.shadow.id(), r.span.first + p), flagged));
-                            (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, wanted)
-                        })
-                    })
-                    .collect();
-                let fetched = flagged_pieces(&flags);
+                fetched.clear();
+                for r in plan.ranges.iter().filter(|r| !r.picked) {
+                    collect_flagged_range(
+                        &mut fetched,
+                        FlaggedSpan {
+                            copy: std::sync::Arc::as_ptr(&r.shadow) as usize,
+                            id: r.shadow.id(),
+                            first: r.span.first,
+                            pieces: r.span.pieces,
+                            at: r.at,
+                            compared: r.compared,
+                        },
+                        differs,
+                        suspects,
+                    );
+                }
+                fetched.sort_unstable();
+                fetched.dedup();
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     if upcheck::on() {
                         upcheck::declared(r.shadow.id(), r.span.from as usize, r.span.to as usize);
                     }
-                    for p in 0..r.span.pieces {
-                        if fetched.binary_search(&(copy, r.span.first + p)).is_err() {
-                            continue;
-                        }
+                    for &(_, piece) in flagged_in_range(&fetched, copy, r.span.first, r.span.pieces) {
+                        let p = piece - r.span.first;
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
                         if lo < hi && !seen.contains(&(copy, lo, hi)) {
                             let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
@@ -5769,13 +5891,16 @@ impl Host {
         if plan.ranges.is_empty() {
             return;
         }
+        let Some(shared) = CARD_SHARED.get() else {
+            return;
+        };
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = work.as_mut() else {
             return;
         };
         // SAFETY: the mapping of the results, which the compare (it has
         // run) wrote.
-        let differs = unsafe { std::slice::from_raw_parts(work.differs.1 as *const u32, (work.differs.2 / 4) as usize) };
+        let differs = unsafe { std::slice::from_raw_parts(shared.differs.1 as *const u32, (shared.differs.2 / 4) as usize) };
         // The pieces to fetch: the range, the offsets in its copy, and
         // where the bytes come down.
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
