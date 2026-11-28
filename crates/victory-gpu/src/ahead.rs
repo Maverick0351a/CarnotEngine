@@ -16,6 +16,7 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -101,6 +102,23 @@ pub(crate) fn card() -> Option<ID3D12Resource> {
     Some(made.0)
 }
 
+// A failing speculative allocation must not turn the refill worker into a
+// tight retry loop. Keep the CPU-visible and card-local lanes independent.
+const RETRY_DELAY: Duration = Duration::from_millis(50);
+
+#[derive(Default)]
+struct RetryGate(Option<Instant>);
+
+impl RetryGate {
+    fn ready(&self, needed: bool, now: Instant) -> bool {
+        needed && self.0.is_none_or(|at| now >= at)
+    }
+
+    fn completed(&mut self, now: Instant, success: bool) {
+        self.0 = if success { None } else { Some(now + RETRY_DELAY) };
+    }
+}
+
 fn fill() {
     #[cfg(windows)]
     {
@@ -123,6 +141,8 @@ fn fill() {
     let began = std::time::Instant::now();
     let mut want = first();
     let mut said = false;
+    let mut shared_retry = RetryGate::default();
+    let mut card_retry = RetryGate::default();
     loop {
         let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card = CARD.lock().unwrap_or_else(|e| e.into_inner()).len();
@@ -151,15 +171,70 @@ fn fill() {
             std::thread::sleep(std::time::Duration::from_millis(if said { 20 } else { 50 }));
             continue;
         }
-        if more_shared
-            && let Some((buffer, data)) = host.shared_buffer_now(SIZE)
-        {
-            SHARED.lock().unwrap_or_else(|e| e.into_inner()).push(Shared(buffer, data as usize));
+        let try_shared = shared_retry.ready(more_shared, Instant::now());
+        if try_shared {
+            let made = host.shared_buffer_now(SIZE);
+            shared_retry.completed(Instant::now(), made.is_some());
+            if let Some((buffer, data)) = made {
+                SHARED.lock().unwrap_or_else(|e| e.into_inner()).push(Shared(buffer, data as usize));
+            }
         }
-        if more_card
-            && let Some(buffer) = host.uav_buffer(SIZE)
-        {
-            CARD.lock().unwrap_or_else(|e| e.into_inner()).push(Card(buffer));
+        let try_card = card_retry.ready(more_card, Instant::now());
+        if try_card {
+            let made = host.uav_buffer(SIZE);
+            card_retry.completed(Instant::now(), made.is_some());
+            if let Some(buffer) = made {
+                CARD.lock().unwrap_or_else(|e| e.into_inner()).push(Card(buffer));
+            }
         }
+        if !try_shared && !try_card {
+            // Work is wanted, but every eligible lane is cooling down.
+            // Sleep instead of polling memory budgets and locks in a spin.
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_refills_are_rate_limited_and_success_clears_the_gate() {
+        let start = Instant::now();
+        let mut gate = RetryGate::default();
+        let mut calls = 0;
+        // Deterministic virtual time; no sleeps or GPU needed.
+        for ms in 0..1000 {
+            let now = start + Duration::from_millis(ms);
+            if gate.ready(true, now) {
+                calls += 1;
+                gate.completed(now, false);
+            }
+        }
+        assert_eq!(calls, 20);
+        let now = start + Duration::from_secs(1);
+        assert!(gate.ready(true, now));
+        gate.completed(now, true);
+        assert!(gate.ready(true, now));
+        assert!(!gate.ready(false, now));
+    }
+
+    #[test]
+    fn failing_one_refill_lane_does_not_throttle_the_other() {
+        let start = Instant::now();
+        let mut shared = RetryGate::default();
+        let mut card = RetryGate::default();
+        shared.completed(start, false);
+        let before = start + RETRY_DELAY - Duration::from_millis(1);
+        assert!(!shared.ready(true, before));
+        for _ in 0..400 {
+            assert!(card.ready(true, before));
+            card.completed(before, true);
+        }
+        assert!(shared.ready(true, start + RETRY_DELAY));
+        card.completed(start + RETRY_DELAY, false);
+        assert!(!card.ready(true, start + RETRY_DELAY));
+        assert!(shared.ready(true, start + RETRY_DELAY));
     }
 }
