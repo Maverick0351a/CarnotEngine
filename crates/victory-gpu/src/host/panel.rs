@@ -546,47 +546,53 @@ struct Sample {
 
 /// The explainer's lines for `s`: a headline, then each cause with what helps.
 fn advice(s: &Sample) -> Vec<String> {
-    let mut out = vec![format!("PERFORMANCE: {:.0} FPS  ({:.1} MS A FRAME)", s.fps, s.ms)];
+    let mut out = vec![format!("{:.0} FPS  ({:.1} MS PER FRAME)", s.fps, s.ms)];
     let mut add = |what: String, help: &str| {
         if out.len() + 2 <= ADVISOR.lines as usize {
             out.push(what);
-            out.push(format!("  HELPS: {help}"));
+            out.push(format!("  TRY: {help}"));
         }
     };
-    if s.making > 0 || s.dropped >= 1.0 {
-        add(
-            format!("PROCESSING SHADERS: {} BEING MADE, {:.0} DRAWS SKIPPED", s.making, s.dropped),
-            "IT PASSES ONCE MADE. THE PRELOAD AT THE START AVOIDS IT",
-        );
-    }
-    if s.budget > 0.0 && s.vram >= s.budget * 0.97 {
-        add(
-            format!("VIDEO MEMORY FULL ({:.1}/{:.1} GB): TEXTURES ARE SWAPPED", s.vram, s.budget),
-            "A LOWER DLSS MODE. CLOSE OTHER APPS THAT USE THE GPU",
-        );
-    }
     let capped = s.cap > 0.0 && s.fps >= s.cap * 0.95;
     let gpu = s.gpu_ms >= s.ms * 0.85 || s.wait_ms >= s.ms * 0.25;
     if capped {
-        add(format!("THE FRAME RATE CAP ({:.0}) IS REACHED", s.cap), "RAISE FRAME RATE CAP IN F1 FOR MORE");
+        add(format!("LIMIT: THE FRAME RATE CAP ({:.0} FPS)", s.cap), "RAISE FRAME RATE CAP IN F1");
     } else if gpu {
         let help = if s.rays {
-            "RAY TRACING OFF (F1), OR A LOWER DLSS MODE"
+            "TURN OFF RAY TRACING IN F1, OR PICK A LOWER DLSS MODE"
         } else if matches!(s.dlss, Some("quality" | "dlaa") | None) {
-            "DLSS BALANCED OR PERFORMANCE (F1)"
+            "SET DLSS TO BALANCED OR PERFORMANCE IN F1"
         } else if s.framegen < 2 {
-            "FRAME GENERATION (F1) SHOWS MORE FRAMES"
+            "TURN ON FRAME GENERATION IN F1"
         } else {
-            "A LOWER DLSS MODE OR OUTPUT RESOLUTION"
+            "PICK A LOWER DLSS MODE OR A SMALLER RESOLUTION"
         };
-        add(format!("GPU IS MAXED: BUSY {:.0} OF EVERY {:.0} MS", s.gpu_ms, s.ms), help);
+        add(format!("LIMIT: YOUR GPU IS FULLY BUSY ({:.0} OF EVERY {:.0} MS)", s.gpu_ms, s.ms), help);
     } else {
         let help = if s.framegen < 2 {
-            "FRAME GENERATION (F1). LOWER GRAPHICS WILL NOT HELP"
+            "TURN ON FRAME GENERATION IN F1. LOWER GRAPHICS WILL NOT HELP"
         } else {
             "CLOSE BACKGROUND APPS. LOWER GRAPHICS WILL NOT HELP"
         };
-        add(format!("CPU IS THE LIMIT: GPU WAITS, BUSY {:.0} OF {:.0} MS", s.gpu_ms, s.ms), help);
+        let idle = (s.ms - s.gpu_ms).max(0.0);
+        add(format!("LIMIT: YOUR CPU (THE GPU WAITS {idle:.0} OF EVERY {:.0} MS)", s.ms), help);
+    }
+    if s.budget > 0.0 && s.vram >= s.budget * 0.97 {
+        add(
+            format!("ALSO: VIDEO MEMORY IS FULL ({:.1} OF {:.1} GB)", s.vram, s.budget),
+            "A LOWER DLSS MODE, OR CLOSE APPS THAT USE THE GPU",
+        );
+    }
+    if s.making > 0 {
+        add(
+            format!("ALSO: {} SHADERS STILL COMPILING (STUTTER, MISSING OBJECTS)", s.making),
+            "WAIT, IT CLEARS BY ITSELF. RUN THE PRELOAD BEFORE PLAYING",
+        );
+    } else if s.dropped >= 1.0 {
+        add(
+            format!("NOTE: {:.0} DRAWS SKIPPED, THEIR SHADERS CANNOT BE CONVERTED YET", s.dropped),
+            "NOTHING ON YOUR SIDE. A LATER BUILD FIXES THESE",
+        );
     }
     out
 }
@@ -785,16 +791,18 @@ mod tests {
             ..Sample::default()
         };
         let lines = advice(&base);
-        assert!(lines[1].starts_with("GPU IS MAXED"), "{lines:?}");
-        assert!(lines[2].contains("RAY TRACING OFF"), "{lines:?}");
+        assert!(lines[1].starts_with("LIMIT: YOUR GPU"), "{lines:?}");
+        assert!(lines[2].contains("TURN OFF RAY TRACING"), "{lines:?}");
         let cpu = advice(&Sample { gpu_ms: 20.0, ..base });
-        assert!(cpu[1].starts_with("CPU IS THE LIMIT"), "{cpu:?}");
+        assert!(cpu[1].starts_with("LIMIT: YOUR CPU") && cpu[1].contains("WAITS 30"), "{cpu:?}");
         let busy = advice(&Sample { making: 40, dropped: 12.0, vram: 10.0, ..base });
-        assert!(busy[1].starts_with("PROCESSING SHADERS") && busy[3].starts_with("VIDEO MEMORY FULL") && busy[5].starts_with("GPU IS MAXED"), "{busy:?}");
+        assert!(busy[3].starts_with("ALSO: VIDEO MEMORY") && busy[5].starts_with("ALSO: 40 SHADERS"), "{busy:?}");
         assert_eq!(busy.len(), ADVISOR.lines as usize);
+        let skipped = advice(&Sample { dropped: 47.0, ..base });
+        assert!(skipped[3].starts_with("NOTE: 47 DRAWS SKIPPED"), "{skipped:?}");
         let capped = advice(&Sample { fps: 60.0, ms: 16.7, cap: 60.0, ..base });
         assert!(capped[1].contains("CAP"), "{capped:?}");
-        for line in lines.iter().chain(&cpu).chain(&busy).chain(&capped) {
+        for line in lines.iter().chain(&cpu).chain(&busy).chain(&skipped).chain(&capped) {
             assert!(line.len() <= ADVISOR.columns as usize, "{line}");
             assert!(line.bytes().all(|b| b == b' ' || glyph(b) != glyph(b'~')), "{line}");
         }
