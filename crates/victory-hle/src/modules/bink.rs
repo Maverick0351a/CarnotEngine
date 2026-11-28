@@ -13,9 +13,11 @@
 //! except that a skipped movie is paused (`BinkPause`, if the title
 //! imports it), which stops its sound. A structure that does not read as
 //! the known movie header (another Bink version) is not skipped.
-//! shortcut: `BinkCopyToBuffer*` are not wrapped (more arguments than four,
-//! and their signatures are RAD's, not checked here): a title copying a
-//! skipped movie's frame gets what the frame buffers hold.
+//! `BinkCopyToBuffer` and `BinkCopyToBufferRect` take more than four
+//! arguments: they are wrapped with eleven slots ([`Copy`]), and a skipped
+//! movie's frame is not copied.
+//! shortcut: GPU frame paths (`BinkGetFrameBuffersInfo`, textures) are not
+//! wrapped: a skipped movie's planes stay as the DLL left them.
 //! Each movie is looked at once, on the first of these calls for it, when
 //! its looping flag is final (`BinkSetWillLoop` may change it after opening).
 //!
@@ -89,7 +91,7 @@ const _: () = assert!(std::mem::offset_of!(Movie, open_flags) == 0x20);
 const WILL_LOOP: u32 = 0x80;
 
 /// The wrapped exports, in the order of [`WRAPPERS`].
-const NAMES: [&str; 10] = [
+const NAMES: [&str; 12] = [
     "BinkClose",
     "BinkWait",
     "BinkShouldSkip",
@@ -100,6 +102,8 @@ const NAMES: [&str; 10] = [
     "BinkNextFrame",
     "BinkGoto",
     "BinkPause",
+    "BinkCopyToBuffer",
+    "BinkCopyToBufferRect",
 ];
 const CLOSE: usize = 0;
 /// `BinkPause(movie, pause)`: a skipped movie is paused, so its sound stops.
@@ -119,9 +123,12 @@ const WRAPPERS: [Export; 10] = [
     goto,
     pause,
 ];
+/// The copies of a frame to the title's memory, wrapped with eleven
+/// argument slots ([`Copy`]).
+const COPIES: [Copy; 2] = [copy_to_buffer, copy_to_buffer_rect];
 
 /// The DLL's own address of each wrapped export (0 until bound).
-static ORIGINALS: [AtomicUsize; 10] = [const { AtomicUsize::new(0) }; 10];
+static ORIGINALS: [AtomicUsize; 12] = [const { AtomicUsize::new(0) }; 12];
 /// The [`Mode`] the wrappers were bound with.
 static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 /// Open movies seen so far, and whether each is skipped.
@@ -158,7 +165,10 @@ fn wrap_with(mode: Mode, dll: &str, name: &str, address: usize) -> usize {
         return address;
     }
     MODE.store(mode as u8, Ordering::Relaxed);
-    WRAPPERS[i] as usize
+    match WRAPPERS.get(i) {
+        Some(&w) => w as usize,
+        None => COPIES[i - WRAPPERS.len()] as usize,
+    }
 }
 
 /// Calls the DLL's own export `i`.
@@ -280,6 +290,46 @@ wrapper!(do_frame_async_multi, 5, 1);
 wrapper!(do_frame_async_wait, 6, 1);
 wrapper!(next_frame, 7, 0);
 wrapper!(goto, 8, 0);
+
+/// `BinkCopyToBuffer(movie, dest, pitch, height, x, y, flags)` and
+/// `BinkCopyToBufferRect(movie, dest, pitch, height, x, y, src x, src y,
+/// width, height, flags)`, taken with eleven argument slots: the longest,
+/// so either goes through whole. A callee reads only the arguments it has
+/// and the caller frees the stack (the x64 convention), so slots beyond a
+/// call's are never a problem.
+type Copy = extern "system" fn(*mut Movie, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
+
+/// A frame of a skipped movie is never decoded: none is copied to the
+/// title's memory (which keeps what it held, not the frame buffers' leftovers),
+/// and the copy says it went well.
+macro_rules! copy_wrapper {
+    ($name:ident, $i:literal) => {
+        #[allow(clippy::too_many_arguments)]
+        extern "system" fn $name(
+            movie: *mut Movie,
+            a: usize,
+            b: usize,
+            c: usize,
+            d: usize,
+            e: usize,
+            f: usize,
+            g: usize,
+            h: usize,
+            i: usize,
+            j: usize,
+        ) -> usize {
+            if skipped(movie) {
+                return 0;
+            }
+            let address = ORIGINALS[$i].load(Ordering::Acquire);
+            // SAFETY: bound once its original is stored; see `Copy`.
+            let original: Copy = unsafe { std::mem::transmute::<usize, Copy>(address) };
+            original(movie, a, b, c, d, e, f, g, h, i, j)
+        }
+    };
+}
+copy_wrapper!(copy_to_buffer, 10);
+copy_wrapper!(copy_to_buffer_rect, 11);
 
 /// `BinkPause(movie, pause)`: a skipped movie stays paused (the title may
 /// resume it when its first frame would show); others go to the DLL.
@@ -444,6 +494,39 @@ mod tests {
         assert_eq!(odd.frame_num, 1);
         assert_eq!(PAUSES.load(Ordering::Relaxed), 2);
         close(odd_ptr, 0, 0, 0);
+
+        // Copies: a skipped movie's frame is not copied; another movie's
+        // copy gets all eleven argument slots.
+        let address = wrap_with(Mode::NotLooping, dll, "BinkCopyToBufferRect", dll_copy as *const () as usize);
+        // SAFETY: the wrapper has `Copy`'s shape.
+        let copy = unsafe { std::mem::transmute::<usize, Copy>(address) };
+        let mut intro = movie(300, 0);
+        assert_eq!(copy(&mut *intro, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10), 0);
+        assert_eq!(COPIED.load(Ordering::Relaxed), 0);
+        let mut menu = movie(120, WILL_LOOP);
+        assert_eq!(copy(&mut *menu, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10), 55);
+        assert_eq!(COPIED.load(Ordering::Relaxed), 1);
+        close(&mut *intro, 0, 0, 0);
+        close(&mut *menu, 0, 0, 0);
+    }
+
+    static COPIED: AtomicUsize = AtomicUsize::new(0);
+    #[allow(clippy::too_many_arguments)]
+    extern "system" fn dll_copy(
+        _: *mut Movie,
+        a: usize,
+        b: usize,
+        c: usize,
+        d: usize,
+        e: usize,
+        f: usize,
+        g: usize,
+        h: usize,
+        i: usize,
+        j: usize,
+    ) -> usize {
+        COPIED.fetch_add(1, Ordering::Relaxed);
+        a + b + c + d + e + f + g + h + i + j
     }
 
     static PAUSES: AtomicUsize = AtomicUsize::new(0);
