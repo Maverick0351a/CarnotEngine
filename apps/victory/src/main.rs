@@ -15,7 +15,7 @@ mod translate;
 #[cfg(windows)]
 mod warm;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -582,16 +582,30 @@ fn show_config() -> Result<()> {
     for t in &cfg.test_titles {
         println!("test_title  : {}", status(&Some(t.clone())));
     }
-    for p in cfg
-        .game_dir
-        .iter()
-        .chain(&cfg.test_titles)
-        .chain([&cfg.cache_dir, &cfg.data_dir])
-    {
-        if let Err(e) = victory_core::ensure_outside_repo(p) {
-            println!("POLICY VIOLATION: {e}");
+    report_policy_violations(
+        cfg.game_dir
+            .iter()
+            .chain(&cfg.test_titles)
+            .chain([&cfg.cache_dir, &cfg.data_dir]),
+        |line| println!("{line}"),
+    )
+}
+
+fn report_policy_violations<P: AsRef<Path>>(
+    paths: impl IntoIterator<Item = P>,
+    mut report: impl FnMut(&str),
+) -> Result<()> {
+    let mut violations = 0;
+    for path in paths {
+        if let Err(e) = victory_core::ensure_outside_repo(path.as_ref()) {
+            report(&format!("POLICY VIOLATION: {e}"));
+            violations += 1;
         }
     }
+    anyhow::ensure!(
+        violations == 0,
+        "configuration has {violations} policy violation(s)"
+    );
     Ok(())
 }
 
@@ -611,6 +625,33 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    #[test]
+    fn config_policy_reports_all_violations() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let paths = [root.join("cache"), root.join("data")];
+        let mut lines = Vec::new();
+        let error = super::report_policy_violations(&paths, |line| {
+            lines.push(line.to_owned());
+        })
+        .unwrap_err();
+
+        assert_eq!(lines.len(), 2);
+        assert!(lines
+            .iter()
+            .all(|line| line.starts_with("POLICY VIOLATION: ")));
+        assert!(error.to_string().contains('2'));
+    }
+
+    #[test]
+    fn config_policy_accepts_outside_paths() {
+        let outside = std::env::temp_dir().join("victory-config-policy-outside");
+        let mut lines = Vec::new();
+        super::report_policy_violations([&outside], |line| lines.push(line.to_owned())).unwrap();
+        assert!(lines.is_empty());
+    }
+
     /// Real Windows is not Wine, so the Direct3D 12 check still runs here.
     #[test]
     fn windows_is_not_wine() {
