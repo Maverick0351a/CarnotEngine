@@ -1,0 +1,70 @@
+# Turns [tags] at the start of an issue or pull request title into labels, and takes the
+# tags it used out of the title. Only the title is read: no code from a pull request is
+# checked out or run, so pull_request_target (which can label pull requests from forks) is
+# safe here.
+name: title-labels
+on:
+  issues:
+    types: [opened, edited]
+  pull_request_target:
+    types: [opened, edited, reopened]
+permissions:
+  issues: write
+  pull-requests: write
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const item = context.payload.issue || context.payload.pull_request;
+            const isPr = !!context.payload.pull_request;
+            const title = item.title || '';
+            // The leading run of [tag] groups, e.g. "[pr-fix][rendering] [NVIDIA] Fix ...".
+            const m = title.match(/^\s*((?:\[[^\]]{1,40}\]\s*[,:]?\s*)+)/);
+            if (!m) return;
+            const tags = [...m[1].matchAll(/\[([^\]]+)\]/g)].flatMap(t => t[1].split(/[,\/|]/)).map(t => t.trim()).filter(Boolean);
+            const repoLabels = await github.paginate(github.rest.issues.listLabelsForRepo,
+              { owner: context.repo.owner, repo: context.repo.repo, per_page: 100 });
+            const byKey = new Map(repoLabels.map(l => [l.name.toLowerCase().replace(/[\s_]+/g, '-'), l.name]));
+            // Common spellings people use, for issues and for pull requests.
+            const issueAlias = { feature: 'enhancement', 'feature-request': 'enhancement', request: 'enhancement',
+              proposal: 'enhancement', idea: 'enhancement', perf: 'performance', 'perf-proposal': 'performance',
+              fps: 'performance', 'field-report': 'report', 'test-report': 'report', benchmark: 'report',
+              results: 'report', works: 'report', docs: 'documentation', doc: 'documentation', render: 'rendering',
+              graphics: 'rendering', flicker: 'rendering', flickering: 'rendering', shader: 'shaders',
+              fg: 'frame-generation', framegen: 'frame-generation', 'frame-gen': 'frame-generation',
+              vram: 'memory', ram: 'memory', oom: 'memory', leak: 'memory', light: 'lighting', rt: 'RAYTRACING',
+              'ray-tracing': 'RAYTRACING', raytracing: 'RAYTRACING', linux: 'linux-proton', proton: 'linux-proton',
+              'series-s': 'series-s', seriess: 'series-s', sound: 'audio', controller: 'input', keyboard: 'input',
+              mouse: 'input', launch: 'startup', boot: 'startup', cutscenes: 'cutscene', nvidia: 'NVIDIA',
+              amd: 'AMD', intel: 'INTEL', crashes: 'crash', ctd: 'crash', question: 'question' };
+            const prAlias = { fix: 'pr-fix', bugfix: 'pr-fix', bug: 'pr-fix', feature: 'pr-feature', feat: 'pr-feature',
+              perf: 'pr-performance', performance: 'pr-performance', optimization: 'pr-performance',
+              diagnostics: 'pr-diagnostics', diag: 'pr-diagnostics', logging: 'pr-diagnostics',
+              refactor: 'pr-refactor', cleanup: 'pr-refactor', docs: 'pr-docs', doc: 'pr-docs',
+              documentation: 'pr-docs', test: 'pr-tests', tests: 'pr-tests' };
+            const found = [];
+            const used = [];
+            for (const tag of tags) {
+              const key = tag.toLowerCase().replace(/[\s_]+/g, '-');
+              const alias = (isPr && prAlias[key]) || issueAlias[key] || key;
+              const name = byKey.get(alias.toLowerCase()) || byKey.get(key);
+              if (name) { found.push(name); used.push(tag); }
+            }
+            if (!found.length) return;
+            const have = new Set((item.labels || []).map(l => l.name));
+            const add = [...new Set(found)].filter(n => !have.has(n));
+            if (add.length) {
+              await github.rest.issues.addLabels({ owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: item.number, labels: add });
+            }
+            // Take out the [groups] whose every tag became a label; keep any the bot didn't know.
+            const rest = m[1].replace(/\[([^\]]+)\]\s*[,:]?\s*/g, (g, inner) =>
+              inner.split(/[,\/|]/).map(t => t.trim()).filter(Boolean).every(t => used.includes(t)) ? '' : g);
+            const newTitle = (rest + title.slice(m[0].length)).trim();
+            if (newTitle && newTitle !== title) {
+              await github.rest.issues.update({ owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: item.number, title: newTitle });
+            }
