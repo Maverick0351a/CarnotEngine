@@ -245,17 +245,18 @@ unsafe impl Send for Clamp {}
 // SAFETY: as above.
 unsafe impl Sync for Clamp {}
 
+/// Made aside ([`crate::host::made_aside`]): an indirect execution recorded
+/// before it is made is dropped, as when the host refuses it.
 fn clamp() -> Option<&'static Clamp> {
     static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
-    CLAMP
-        .get_or_init(|| match make() {
-            Ok(c) => Some(c),
-            Err(e) => {
-                tracing::warn!(error = %e, "no argument clamp: indirect execution dropped");
-                None
-            }
-        })
-        .as_ref()
+    static ASKED: std::sync::Once = std::sync::Once::new();
+    crate::host::made_aside(&CLAMP, &ASKED, "victory-clamp", || match make() {
+        Ok(c) => Some(c),
+        Err(e) => {
+            tracing::warn!(error = %e, "no argument clamp: indirect execution dropped");
+            None
+        }
+    })
 }
 
 fn make() -> windows::core::Result<Clamp> {
@@ -525,20 +526,21 @@ fn record_clamp_as(
 }
 
 /// The batched clamp's pipeline ([`batch`]).
+/// Made aside, as [`clamp`] is: records are clamped one at a time until it
+/// is made.
 fn batch_clamp() -> Option<&'static Clamp> {
     static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
-    CLAMP
-        .get_or_init(|| {
-            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, batch::SOURCE));
-            match made {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    tracing::warn!(error = %e, "no batched argument clamp: records are clamped one at a time");
-                    None
-                }
+    static ASKED: std::sync::Once = std::sync::Once::new();
+    crate::host::made_aside(&CLAMP, &ASKED, "victory-batch-clamp", || {
+        let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, batch::SOURCE));
+        match made {
+            Ok(c) => Some(c),
+            Err(e) => {
+                tracing::warn!(error = %e, "no batched argument clamp: records are clamped one at a time");
+                None
             }
-        })
-        .as_ref()
+        }
+    })
 }
 
 /// Opens a batch in `list` ([`batch`]): a pass that clamps the records of
