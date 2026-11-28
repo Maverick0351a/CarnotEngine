@@ -19,7 +19,7 @@ use victory_loader::PreparedImage;
 /// Whether `bytes` are the stock ones whose BLAKE3 hash (hex) is `hash`.
 /// The stock bytes of each place patched are kept as their hash only: no
 /// bytes of the title are in this repository.
-fn same(bytes: &[u8], hash: &str) -> bool {
+pub(super) fn same(bytes: &[u8], hash: &str) -> bool {
     blake3::hash(bytes).to_hex().as_str() == hash
 }
 
@@ -145,6 +145,23 @@ pub(super) fn prepare_upscaler(image: &mut PreparedImage, mode: Mode) -> Result<
     Ok(())
 }
 
+/// The scene at the output's size with no upscaler (`VICTORY_NATIVE_4K=1`
+/// on Series X, DLSS off): the stock path is left as it is, its own
+/// temporal pass still resolves the picture, and only that pass's scene
+/// scale goes from 2/3 (a 2560x1440 scene for the 3840x2160 output) to 1.
+/// A scene of that size needs `heap_budget`'s room. Checked against the
+/// stock value first.
+pub(super) fn prepare_native_scene(image: &mut PreparedImage) -> Result<()> {
+    ensure!(
+        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "the full-size scene is only known for the retail build {RETAIL_BUILD}"
+    );
+    let scale = field::<4>(image, TEMPORAL_SCALE)?;
+    ensure!(*scale == (2.0f32 / 3.0).to_le_bytes(), "unexpected Series X temporal scene scale");
+    *scale = 1.0f32.to_le_bytes();
+    Ok(())
+}
+
 fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8; N]> {
     let offset = image.info.rva_to_file_offset(rva).context("display profile field missing")? as usize;
     image
@@ -217,5 +234,22 @@ mod tests {
                 assert!(prepare_upscaler(&mut image, mode).is_err());
             }
         }
+    }
+
+    /// With the retail executable (as above): the full-size scene changes
+    /// the temporal scene scale alone, and is refused once it is set.
+    #[test]
+    fn patches_the_native_scene() {
+        let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let mut image = victory_loader::prepare(&bytes).unwrap();
+        let stock = image.bytes.clone();
+        prepare_native_scene(&mut image).unwrap();
+        assert_eq!(f32::from_le_bytes(*field::<4>(&mut image, TEMPORAL_SCALE).unwrap()), 1.0);
+        let changed = stock.iter().zip(&image.bytes).filter(|(a, b)| a != b).count();
+        assert!((1..=4).contains(&changed));
+        assert!(prepare_native_scene(&mut image).is_err());
     }
 }
