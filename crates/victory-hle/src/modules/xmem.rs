@@ -2746,8 +2746,9 @@ fn title_memory() -> (usize, usize) {
 /// `GlobalMemoryStatusEx`, with the physical memory the title's: its limit
 /// as the total and what [`XMemGetWorkingSetStatistics`] says it uses taken
 /// from it, so both answers agree (the host's would be the PC's RAM). The
-/// page file and virtual figures stay the host's, the page file's at least
-/// the physical ones. The host checks `dwLength` and fails as it does.
+/// page file and virtual figures stay the host's, the page file's total at
+/// least the physical one (its available part is never raised: it is the
+/// commit the PC has left). The host checks `dwLength` and fails as it does.
 /// What the console answers here is not known; this is
 /// what the console's own memory figures imply. "Used" is all our process
 /// has committed (see [`XMemGetWorkingSetStatistics`]), so in a long run
@@ -2779,8 +2780,8 @@ fn title_memory_status(status: &mut MEMORYSTATUSEX, limit: u64, used: u64) {
     status.ullAvailPhys = available;
     status.dwMemoryLoad = (limit.min(used) * 100).checked_div(limit).unwrap_or(100) as u32;
     status.ullTotalPageFile = status.ullTotalPageFile.max(limit);
-    let page_file = status.ullTotalPageFile;
-    status.ullAvailPageFile = status.ullAvailPageFile.clamp(available, page_file);
+    // The available page file stays the host's: raising it to the title's
+    // available memory would promise commit the PC does not have.
 }
 
 /// The title's budget and our process's commit as what it uses. No tools
@@ -3029,7 +3030,7 @@ mod tests {
             assert_eq!(ok, 1);
             assert!(s.ullAvailPhys <= s.ullTotalPhys && s.dwMemoryLoad <= 100);
             assert!(s.ullTotalPageFile >= s.ullTotalPhys);
-            assert!(s.ullAvailPageFile >= s.ullAvailPhys);
+            assert!(s.ullAvailPageFile <= s.ullTotalPageFile);
             before.title_limit == after.title_limit && s.ullTotalPhys == before.title_limit as u64
         });
         assert!(agreed);
@@ -3041,8 +3042,17 @@ mod tests {
         title_memory_status(&mut s, 10 << 30, 4 << 30);
         let physical = (s.ullTotalPhys, s.ullAvailPhys, s.dwMemoryLoad);
         assert_eq!(physical, (10 << 30, 6 << 30, 40));
+        // The host's page file headroom (1 GB) is below the title's available
+        // memory (6 GB): it is not raised.
         let page_file = (s.ullTotalPageFile, s.ullAvailPageFile);
-        assert_eq!(page_file, (64 << 30, 6 << 30));
+        assert_eq!(page_file, (64 << 30, 1 << 30));
+        // A small page file: the total is at least the limit, what is left
+        // of it stays the host's.
+        s.ullTotalPageFile = 8 << 30;
+        s.ullAvailPageFile = 7 << 30;
+        title_memory_status(&mut s, 10 << 30, 4 << 30);
+        let page_file = (s.ullTotalPageFile, s.ullAvailPageFile);
+        assert_eq!(page_file, (10 << 30, 7 << 30));
         // More committed than the limit: nothing available, fully loaded.
         title_memory_status(&mut s, 10 << 30, 27 << 30);
         assert_eq!((s.ullAvailPhys, s.dwMemoryLoad), (0, 100));
