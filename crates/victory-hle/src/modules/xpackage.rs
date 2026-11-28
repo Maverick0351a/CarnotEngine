@@ -432,3 +432,17 @@ mod tests {
         assert_eq!(xasync::XAsyncGetStatus(&mut block, true), NO_PACKAGE);
     }
 }
+
+/// Sizes and offsets as the GDK 2610 headers lay them out (a C++ probe
+/// compiled against them).
+#[cfg(test)]
+mod abi {
+    use super::*;
+
+    #[test]
+    fn layouts_match_the_gdk() {
+        assert_layout!(Progress, 32, {
+            total_bytes: 0, installed_bytes: 8, launch_bytes: 16, launchable: 24, completed: 25,
+        });
+    }
+}

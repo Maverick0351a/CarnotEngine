@@ -3855,3 +3855,23 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
     }
 }
+
+/// Sizes and offsets as the console lays them out.
+#[cfg(test)]
+mod abi {
+    use super::*;
+
+    #[test]
+    fn layouts_match_the_console() {
+        assert_layout!(BasicInformation, 64, { host: 0, flags: 48, tag_code: 56, tag: 60 });
+        // The fields up to `KernelPoolLimit` only: 0x50 bytes, where
+        // `DirectStorageUsed` begins in the newer layout (0x78 bytes in all).
+        // Older titles pass a shorter structure, so no more is written.
+        assert_layout!(WorkingSet, 80, {
+            title_limit: 0, title_used: 8, tools_limit: 16, tools_used: 24, stack_used: 32,
+            physical_pages: 36, gpu_optimal_limit: 40, gpu_optimal_used: 48,
+            tools_gpu_optimal_limit: 56, tools_gpu_optimal_used: 64, kernel_pool_used: 72,
+            kernel_pool_limit: 76,
+        });
+    }
+}

@@ -3069,3 +3069,20 @@ mod tests {
     }
 
 }
+
+/// Sizes and offsets as the console lays them out.
+#[cfg(test)]
+mod abi {
+    use super::*;
+
+    #[test]
+    fn layouts_match_the_console() {
+        assert_layout!(QueueDesc, 32, {
+            source_type: 0, capacity: 8, priority: 10, name: 16, options: 24,
+        });
+        assert_layout!(Request, 72, {
+            options: 0, destination: 8, page_offset: 16, destination_size: 24, source: 32,
+            offset: 40, source_size: 48, intermediate_size: 52, tag: 56, name: 64,
+        });
+    }
+}
