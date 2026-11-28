@@ -653,6 +653,20 @@ impl Drop for State {
 }
 
 impl State {
+    /// Gives back only dynamic slots once this detached list's host fence
+    /// has completed. Leave backing state to the original cleanup point.
+    pub(crate) fn release_landed_slots(&mut self) {
+        if !self.tables_gone {
+            self.release_dynamic_slots();
+        }
+    }
+
+    fn release_dynamic_slots(&mut self) {
+        for (heap, id, first, n) in self.dynamic.drain(..) {
+            crate::descriptor::release_dynamic(heap, id, first, n);
+        }
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene
@@ -668,9 +682,7 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
-        for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n);
-        }
+        self.release_dynamic_slots();
         self.fresh_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
