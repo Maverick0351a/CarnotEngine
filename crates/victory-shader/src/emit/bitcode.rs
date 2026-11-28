@@ -89,7 +89,8 @@ pub(crate) enum Bin {
 pub(crate) enum Rmw {
     Xchg = 0,
     Add = 1,
-    Sub = 2,
+    // (no Sub = 2: DXIL has no atomic subtraction, and the card's compiler
+    // refuses one on LDS; see Lower::lds_sub)
     And = 3,
     Or = 5,
     Xor = 6,
