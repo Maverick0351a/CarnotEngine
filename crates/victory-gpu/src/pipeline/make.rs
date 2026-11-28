@@ -49,6 +49,8 @@ pub(crate) struct Pending {
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// A compute program known to take seconds to make ([`long_compute`]).
+    long: bool,
     /// The last title frame a draw asked for it and found it not made
     /// ([`newest`]).
     asked_frame: AtomicU64,
@@ -58,6 +60,12 @@ fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
     shaders
         .iter()
         .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
+}
+
+/// The compute programs that take 7 to 30 s each to make on a cold cache,
+/// before the slow list knows any of them ([`compute_first`]).
+fn long_compute(shaders: &[Arc<Shader>]) -> bool {
+    named(shaders, b"CS_RaytracingResolve") || named(shaders, b"CS_GatherRaymarchedLocalLights")
 }
 
 /// Compute shader classes that only feed or walk ray-tracing structures and
@@ -307,10 +315,12 @@ impl Pending {
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
         let left_out = left_out(&shaders, dead_rt);
+        let long = long_compute(&shaders);
         Pending {
             screen,
             scene_input,
             left_out,
+            long,
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -677,6 +687,8 @@ struct Queue {
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
     requested: VecDeque<Arc<Pending>>,
+    /// Compute ones being made by the workers ([`compute_ahead_places`]).
+    compute_now: usize,
 }
 
 impl Queue {
@@ -687,6 +699,7 @@ impl Queue {
             slow: VecDeque::new(),
             slow_now: 0,
             requested: VecDeque::new(),
+            compute_now: 0,
         }
     }
 
@@ -721,7 +734,10 @@ impl Queue {
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = newest(&mut self.requested).or_else(|| unclaimed(&mut self.early));
+            if compute_first() && compute_ahead_places().is_none_or(|n| self.compute_now < n) {
+                p = compute_ahead(&mut self.requested, super::library::slow_ms);
+            }
+            p = p.or_else(|| newest(&mut self.requested)).or_else(|| unclaimed(&mut self.early));
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -732,8 +748,41 @@ impl Queue {
         }
         let p = p?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
+        if p.graphics.is_none() && compute_ahead_places().is_some() {
+            self.compute_now += 1;
+        }
         Some(p)
     }
+}
+
+/// `VICTORY_COMPUTE_FIRST=1`: compute pipelines dispatches have asked for go
+/// ahead of the graphics requests, the one the slow list says is made
+/// soonest first (in the order asked among equals). The long ray-tracing
+/// resolves ([`long_compute`]) keep their place in the order asked. With
+/// `VICTORY_PIPELINE_COMPUTE_WAIT=0` a dispatch waits only within the frame's
+/// budget, and in a cold run CS_DepthCopy (a full-screen depth copy, 1 ms to
+/// make) waited 245 s behind 7 to 25 s ray-tracing creates while the world
+/// stayed black. Off by default.
+fn compute_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPUTE_FIRST").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_COMPUTE_AHEAD=N`: [`compute_first`] takes compute ahead of the
+/// graphics requests only while fewer than N compute pipelines are being
+/// made; past that they go in the order asked. In a cold run the workers
+/// made 377 compute pipelines and 26 graphics ones once the world began, and
+/// 600 to 770 graphics requests waited. Unset: no limit.
+fn compute_ahead_places() -> Option<usize> {
+    static N: OnceLock<Option<usize>> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_COMPUTE_AHEAD").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0))
+}
+
+/// For [`compute_first`]: the requested compute pipeline `ms` says is made
+/// soonest, never a long one.
+fn compute_ahead(list: &mut VecDeque<Arc<Pending>>, ms: impl Fn(&str) -> u64) -> Option<Arc<Pending>> {
+    let at = (0..list.len()).filter(|&i| list[i].graphics.is_none() && !list[i].long).min_by_key(|&i| ms(&list[i].key))?;
+    list.remove(at)
 }
 
 /// `VICTORY_PIPELINE_NOW_FIRST=1`: of the requested pipelines, the first
@@ -848,9 +897,12 @@ fn workers() -> bool {
                     loop {
                         let p = next(screens_only);
                         p.make();
-                        if p.was_slow.load(Ordering::Relaxed) {
+                        let slow = p.was_slow.load(Ordering::Relaxed);
+                        let compute = p.graphics.is_none() && compute_ahead_places().is_some();
+                        if slow || compute {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            queue.slow_now -= 1;
+                            queue.slow_now -= usize::from(slow);
+                            queue.compute_now -= usize::from(compute);
                             AVAILABLE.notify_all();
                         }
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
@@ -1008,6 +1060,25 @@ mod tests {
         assert!(r.is_none());
         assert!(p.made.get().is_none());
         assert!(super::super::library::wanted_early(&p.key));
+    }
+
+    #[test]
+    fn compute_ahead_takes_the_quickest_and_never_a_long_one() {
+        let one = |key: &str, long: bool| {
+            let mut p = Pending::new(Vec::new(), None);
+            p.key = key.to_owned();
+            p.long = long;
+            Arc::new(p)
+        };
+        let ms = |key: &str| if key == "slow" { 3_000 } else { 0 };
+        let (slow, resolve, quick, also_quick) =
+            (one("slow", false), one("resolve", true), one("quick", false), one("also quick", false));
+        let mut list: VecDeque<_> = [slow.clone(), resolve.clone(), quick.clone(), also_quick.clone()].into();
+        assert!(Arc::ptr_eq(&compute_ahead(&mut list, ms).unwrap(), &quick));
+        assert!(Arc::ptr_eq(&compute_ahead(&mut list, ms).unwrap(), &also_quick));
+        assert!(Arc::ptr_eq(&compute_ahead(&mut list, ms).unwrap(), &slow));
+        assert!(compute_ahead(&mut list, ms).is_none(), "the long one waits its turn");
+        assert_eq!(list.len(), 1);
     }
 
     #[test]
