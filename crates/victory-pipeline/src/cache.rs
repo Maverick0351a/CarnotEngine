@@ -54,6 +54,16 @@ impl Cache {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
             return Ok(path);
         }
+        Self::publish(&path, converter, input)?;
+        Ok(path)
+    }
+
+    /// Convert and atomically publish without looking for an existing entry.
+    pub fn convert_and_store(&self, key: &CacheKey, converter: &dyn Converter, input: &[u8]) -> Result<()> {
+        Self::publish(&self.path_for(key), converter, input)
+    }
+
+    fn publish(path: &Path, converter: &dyn Converter, input: &[u8]) -> Result<()> {
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
@@ -63,12 +73,11 @@ impl Cache {
         let (tmp, mut file) = tempfile_in(dir)?;
         let written = file.write_all(&output);
         drop(file);
-        let published = written.and_then(|()| std::fs::rename(&tmp, &path));
+        let published = written.and_then(|()| std::fs::rename(&tmp, path));
         if published.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
-        published?;
-        Ok(path)
+        published.with_context(|| format!("publishing {}", path.display()))
     }
 }
 
