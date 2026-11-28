@@ -25,6 +25,14 @@ mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+
+/// mimalloc instead of the Windows heap: our threads make and free many
+/// small blocks a frame (lists, steps, tables). Diagnostics builds count
+/// every block over it (`copystat`'s `Counting`). After HotScarlett (GPL-3.0),
+/// which measured it with fat LTO; mimalloc is MIT.
+#[cfg(not(all(windows, feature = "diagnostics")))]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
