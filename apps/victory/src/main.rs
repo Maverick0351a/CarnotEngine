@@ -181,6 +181,85 @@ unsafe impl Sync for SdkPath {}
 #[allow(non_upper_case_globals)]
 pub static D3D12SDKPath: SdkPath = SdkPath(c".\\D3D12\\".as_ptr());
 
+/// delayimp.h's `DelayLoadInfo`, as far as [`delay_load_hook`] reads it (the
+/// helper hands the whole record; the rest is not read).
+#[cfg(windows)]
+#[repr(C)]
+pub struct DelayLoadInfo {
+    _size: u32,
+    _descriptor: *const std::ffi::c_void,
+    _function: *mut *const std::ffi::c_void,
+    dll: *const std::ffi::c_char,
+}
+
+/// delayimp.h's `dliNotePreLoadLibrary`: the hook may load the DLL itself.
+#[cfg(windows)]
+const DLI_NOTE_PRE_LOAD_LIBRARY: u32 = 1;
+
+/// Whether a delay-loaded DLL's name is Direct3D 12's (`d3d12.dll`, in any case).
+#[cfg(windows)]
+fn is_d3d12(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"d3d12.dll")
+}
+
+/// Called by the delay-load helper (build.rs's `/DELAYLOAD:d3d12.dll`) before
+/// it loads a DLL: `d3d12.dll` is Windows' own, from System32, whatever lies
+/// beside this program. The helper's own search looks in the program's folder
+/// first, and a game folder holding Windows 10 2004's `D3D12.dll`
+/// (10.0.19041.423) kept Direct3D 12 at shader model 6.5 on Windows 11 with
+/// an RTX 5060, deaf to `D3D12SDKVersion` and to Microsoft's newer runtime
+/// beside it, so the start was refused (#1035). Null: the helper loads as it
+/// would (another DLL, or System32's could not be loaded).
+///
+/// # Safety
+///
+/// `info` is the helper's own record, valid for the call.
+#[cfg(windows)]
+unsafe extern "system" fn delay_load_hook(notify: u32, info: *const DelayLoadInfo) -> *mut std::ffi::c_void {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExW(name: *const u16, file: *mut std::ffi::c_void, flags: u32) -> *mut std::ffi::c_void;
+    }
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
+    if notify != DLI_NOTE_PRE_LOAD_LIBRARY || info.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: the helper's record; its DLL name is a NUL-terminated string.
+    let dll = unsafe { (*info).dll };
+    if dll.is_null() || !is_d3d12(unsafe { std::ffi::CStr::from_ptr(dll) }.to_bytes()) {
+        return std::ptr::null_mut();
+    }
+    let name: Vec<u16> = "d3d12.dll".encode_utf16().chain([0]).collect();
+    // SAFETY: a NUL-terminated name, looked for in System32 only.
+    unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) }
+}
+
+/// The delay-load helper's notification hook (delayimp.h's
+/// `__pfnDliNotifyHook2`): this definition stands in for delayimp.lib's empty
+/// one, as delayimp.h allows.
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+#[used]
+#[allow(non_upper_case_globals)]
+pub static __pfnDliNotifyHook2: Option<unsafe extern "system" fn(u32, *const DelayLoadInfo) -> *mut std::ffi::c_void> =
+    Some(delay_load_hook);
+
+/// Says that a `d3d12.dll` beside this program is not the one used
+/// ([`delay_load_hook`]).
+#[cfg(windows)]
+fn note_d3d12_beside() {
+    let Some(beside) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("d3d12.dll"))) else {
+        return;
+    };
+    if beside.is_file() {
+        println!(
+            "{} is not used: Direct3D 12 is Windows' own, from System32. An older Windows' copy there \
+             kept the shader model at 6.5; it can be deleted.",
+            beside.display()
+        );
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "victory",
@@ -401,6 +480,8 @@ enum Console {
 fn main() -> Result<()> {
     #[cfg(windows)]
     match_d3d12_core();
+    #[cfg(windows)]
+    note_d3d12_beside();
     // Before anything else can take the address space it needs.
     #[cfg(windows)]
     victory_hle::reserve_upload_space();
@@ -625,5 +706,38 @@ mod tests {
         }
         assert_eq!(super::exported_sdk_version(&[0u8; 64]), None);
         assert_eq!(super::exported_sdk_version(b"MZ"), None);
+    }
+
+    /// Direct3D 12 is loaded from System32 whatever its name's case; other DLLs
+    /// and other notifications are left to the delay-load helper (#1035).
+    #[cfg(windows)]
+    #[test]
+    fn direct3d_12_is_windows_own_from_system32() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetModuleFileNameW(module: *mut std::ffi::c_void, name: *mut u16, size: u32) -> u32;
+        }
+        assert!(super::is_d3d12(b"d3d12.dll") && super::is_d3d12(b"D3D12.dll") && super::is_d3d12(b"D3D12.DLL"));
+        assert!(!super::is_d3d12(b"D3D12Core.dll") && !super::is_d3d12(b"dxgi.dll") && !super::is_d3d12(b""));
+        let ask = |notify: u32, dll: &std::ffi::CStr| {
+            let info = super::DelayLoadInfo {
+                _size: size_of::<super::DelayLoadInfo>() as u32,
+                _descriptor: std::ptr::null(),
+                _function: std::ptr::null_mut(),
+                dll: dll.as_ptr(),
+            };
+            // SAFETY: a record of the helper's shape, alive for the call.
+            unsafe { super::delay_load_hook(notify, &info) }
+        };
+        let module = ask(super::DLI_NOTE_PRE_LOAD_LIBRARY, c"D3D12.dll");
+        assert!(!module.is_null());
+        let mut buf = [0u16; 1024];
+        // SAFETY: a loaded module, its file name into a buffer of the given size.
+        let len = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        let path = String::from_utf16_lossy(&buf[..len]).to_ascii_lowercase();
+        let system = std::env::var("SystemRoot").unwrap().to_ascii_lowercase();
+        assert_eq!(path, format!(r"{system}\system32\d3d12.dll"));
+        assert!(ask(super::DLI_NOTE_PRE_LOAD_LIBRARY, c"dxgi.dll").is_null());
+        assert!(ask(0, c"d3d12.dll").is_null(), "dliStartProcessing is not a load");
     }
 }
