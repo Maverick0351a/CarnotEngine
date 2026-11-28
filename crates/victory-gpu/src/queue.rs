@@ -316,6 +316,68 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 /// one.
 #[cfg(windows)]
 pub(crate) fn release_held(all: bool) {
+    release_where(&|_| all);
+}
+
+/// How many entries each queue's line has given up so far: a queue whose
+/// count is the same at two presents stood at one entry all along.
+#[cfg(windows)]
+static PROGRESS: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> = std::sync::Mutex::new(None);
+/// [`PROGRESS`] of the queues that held something at the last present.
+#[cfg(windows)]
+static AT_PRESENT: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> = std::sync::Mutex::new(None);
+
+#[cfg(windows)]
+fn progress(q: usize) -> u64 {
+    lock(&PROGRESS).as_ref().and_then(|p| p.get(&q).copied()).unwrap_or(0)
+}
+
+/// What a present runs of what queues hold ([`forces`]), on the path
+/// without [`behind`]'s line. A present shows its own queue's work, so if
+/// that queue (`this`) still holds some, everything held runs, as before.
+/// Otherwise only the queues that have not moved since the last present:
+/// a wait may reach past one present (another queue's work of the next
+/// frame meets it), not past two, so a wait nothing meets still goes and
+/// a title waiting for that queue's fence is not held up for good.
+#[cfg(windows)]
+fn release_at_present(this: This) {
+    if !forces() {
+        return;
+    }
+    let presenting = !this.is_null() && !lock(&queue(this).held).is_empty();
+    if presenting {
+        release_held(true);
+    } else {
+        let before = lock(&AT_PRESENT).take().unwrap_or_default();
+        let stuck = stuck_since(&before, &lock(&WAITING), progress);
+        if !stuck.is_empty() {
+            static SEEN: AtomicU64 = AtomicU64::new(0);
+            if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::info!(
+                    queues = stuck.len(),
+                    "a present runs what queues held since the present before (their waits were not met)"
+                );
+            }
+            release_where(&|q| stuck.contains(&q));
+        }
+    }
+    let now = lock(&WAITING).iter().map(|&q| (q, progress(q))).collect();
+    *lock(&AT_PRESENT) = Some(now);
+}
+
+/// The queues of `waiting` that also held something at the last present
+/// (`before`) and have given up nothing since.
+fn stuck_since(
+    before: &std::collections::HashMap<usize, u64>,
+    waiting: &[usize],
+    progress: impl Fn(usize) -> u64,
+) -> Vec<usize> {
+    waiting.iter().copied().filter(|&q| before.get(&q) == Some(&progress(q))).collect()
+}
+
+/// [`release_held`], running all that queue `q` holds where `force(q)`.
+#[cfg(windows)]
+fn release_where(force: &dyn Fn(usize) -> bool) {
     if behind::on() {
         // What queues stand at is looked at by the thread that runs them.
         behind::wake();
@@ -332,6 +394,7 @@ pub(crate) fn release_held(all: bool) {
         let queues = lock(&WAITING).clone();
         let mut moved = false;
         for q in queues {
+            let all = force(q);
             // SAFETY: a live queue: one released is taken off the list.
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);
@@ -346,6 +409,7 @@ pub(crate) fn release_held(all: bool) {
                     Some(Held::Value(wait)) if !all && !value_met(wait) => break,
                     Some(_) => {}
                 }
+                *lock(&PROGRESS).get_or_insert_with(Default::default).entry(q).or_default() += 1;
                 match held.remove(0) {
                     Held::Wait(..) => {}
                     Held::Value(wait) => {
@@ -1025,11 +1089,13 @@ extern "system" fn present(
         // will write runs behind that flight, and nothing is settled here.
         release_held(false);
     }
-    // shortcut: what a queue still holds at a present runs now, whatever
-    // its fence: a wait is not kept across frames.
+    // What the present needs runs now, whatever its fence; another queue's
+    // wait is kept across one present ([`release_at_present`]).
+    // shortcut: with [`behind`]'s line a present still comes behind all
+    // that was given before it, on every queue.
     #[cfg(windows)]
     if !behind::on() {
-        release_held(forces());
+        release_at_present(this);
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {
@@ -1500,6 +1566,54 @@ mod tests {
         } else {
             0x70
         }
+    }
+
+    #[test]
+    fn a_queue_is_stuck_when_it_gave_up_nothing_between_presents() {
+        let before: std::collections::HashMap<usize, u64> = [(1, 4), (2, 9)].into();
+        let now = |q: usize| match q {
+            1 => 4,  // stood still
+            2 => 10, // moved
+            _ => 0,  // held nothing at the last present
+        };
+        assert_eq!(stuck_since(&before, &[1, 2, 3], now), [1]);
+    }
+
+    /// Another queue's wait is kept across one present and run at the next;
+    /// a present on the queue that holds runs it at once.
+    #[cfg(windows)]
+    #[test]
+    fn a_present_keeps_another_queues_wait_for_one_frame() {
+        let null = std::ptr::null();
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        let compute = QueueDesc { kind: 2, ..desc };
+        let (mut presenting, mut other) = (null, null);
+        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut presenting), S_OK);
+        assert_eq!(create(null, &compute, &QUEUE_IIDS[0], &mut other), S_OK);
+        let fence = || {
+            let mut f = null;
+            assert_eq!(crate::fence::create(null, 0, 0, &crate::fence::FENCE_IIDS[0], &mut f), S_OK);
+            f
+        };
+        let (never, done) = (fence(), fence());
+        let value = |f: This| slot::<extern "system" fn(This) -> u64>(f, 0x40)(f);
+        let wait = slot::<extern "system" fn(This, This, u64) -> HRESULT>(other, signal_slot(other) + 8);
+        let signal = slot::<extern "system" fn(This, This, u64) -> HRESULT>(other, signal_slot(other));
+
+        // The other queue waits for a value nothing writes, then signals.
+        assert_eq!(wait(other, never, 1), S_OK);
+        assert_eq!(signal(other, done, 5), S_OK);
+        assert_eq!(value(done), 0, "held behind the wait");
+        release_at_present(presenting);
+        assert_eq!(value(done), 0, "kept across one present");
+        release_at_present(presenting);
+        assert_eq!(value(done), 5, "run at the next");
+
+        // Held on the presenting queue itself: run at that present.
+        assert_eq!(wait(other, never, 1), S_OK);
+        assert_eq!(signal(other, done, 6), S_OK);
+        release_at_present(other);
+        assert_eq!(value(done), 6);
     }
 
     #[test]
