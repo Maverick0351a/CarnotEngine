@@ -49,6 +49,57 @@ fn check_startup_archive(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `VICTORY_ARCHIVE_CHECK=0`: [`check_archives`] is not done.
+#[cfg(windows)]
+const ARCHIVE_CHECK_ENV: &str = "VICTORY_ARCHIVE_CHECK";
+
+/// The package's archives that do not start as RPF9 ones ("9FPR"): every `.rpf` beside the
+/// executable and under its `pack` folder. All 22 of Series 1.0.2.1's are RPF9 (counted by
+/// superboynick in Marvisak/VIctory#12), so one that is not is damaged. In
+/// Marvisak/VIctory#3492 a resumed download had left a file of the right size with its first
+/// 16 MiB zeroed (`pack\story000_restofworld\story000_restofworld.rpf`), and the title
+/// trapped at +0x29defb1 one to four minutes into the start, which names nothing. Blocks
+/// zeroed further in are not seen here.
+#[cfg(windows)]
+fn damaged_archives(title_dir: &Path) -> Vec<std::path::PathBuf> {
+    use std::io::Read;
+    let is_rpf = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rpf"));
+    let beside = std::fs::read_dir(title_dir).into_iter().flatten().flatten().map(|e| e.path());
+    let pack = walkdir::WalkDir::new(title_dir.join("pack")).into_iter().flatten().map(|e| e.into_path());
+    let mut damaged: Vec<std::path::PathBuf> = beside
+        .chain(pack)
+        .filter(|p| is_rpf(p) && p.is_file())
+        .filter(|p| {
+            let mut magic = [0; 4];
+            !std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut magic)).is_ok_and(|()| magic == *b"9FPR")
+        })
+        .collect();
+    damaged.sort();
+    damaged
+}
+
+/// Before a known build runs: its archives start as RPF9 ones ([`damaged_archives`]), else an
+/// error that names them, unless `VICTORY_ARCHIVE_CHECK=0`.
+#[cfg(windows)]
+fn check_archives(title_dir: &Path) -> Result<()> {
+    if std::env::var(ARCHIVE_CHECK_ENV).is_ok_and(|v| v.trim() == "0") {
+        return Ok(());
+    }
+    let damaged = damaged_archives(title_dir);
+    let names: Vec<String> =
+        damaged.iter().map(|p| p.strip_prefix(title_dir).unwrap_or(p).display().to_string()).collect();
+    anyhow::ensure!(
+        names.is_empty(),
+        "{} of the game's archives do not start as RPF9 archives, so they are damaged (often blocks \
+         zeroed by an interrupted or resumed download): {}. The title stops on them later, at an \
+         address that names nothing. Restore them from your package (`--set {ARCHIVE_CHECK_ENV}=0` \
+         starts anyway)",
+        names.len(),
+        names.join(", ")
+    );
+    Ok(())
+}
+
 /// Pre-flight check before executing title code: Xbox Series binaries are
 /// compiled for Zen 2 and require AVX2.
 #[cfg(windows)]
@@ -187,7 +238,10 @@ pub fn run(
             // place, the title stops in its package mounts at a breakpoint (+0x2237178)
             // before any window, which names nothing (Marvisak/VIctory#8 and #12).
             if execute {
-                check_startup_archive(&exe.parent().unwrap_or(Path::new(".")).join(build.startup_archive))?;
+                let title_dir = exe.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                check_startup_archive(&title_dir.join(build.startup_archive))?;
+                // And every archive of the package (`damaged_archives`).
+                check_archives(title_dir)?;
             }
         }
         None => println!("build          unknown ({hash})"),
@@ -791,6 +845,46 @@ mod startup_archive_tests {
             assert!(error.contains(says) && error.contains(&path.display().to_string()), "{error}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every `.rpf` beside the executable and under `pack` must start as RPF9: a zeroed one
+    /// (as Marvisak/VIctory#3492's), a short one and a foreign one are named, in order and
+    /// relative to the folder; other files and folders are not looked at.
+    #[test]
+    fn damaged_archives_of_the_package_are_named() {
+        let dir = std::env::temp_dir().join(format!("victory-archives-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for sub in ["pack/story000_restofworld", "pack/story000/data", "backup"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let file = |name: &str, bytes: &[u8]| std::fs::write(dir.join(name), bytes).unwrap();
+        file("appdata0.rpf", b"9FPR\0\0\0\0");
+        file("levels.RPF", b"9FPR\0\0\0\0");
+        file("audio.rpf", &[0; 64]);
+        file("pack/story000/data/maps.rpf", b"9FPR\0\0\0\0");
+        file("pack/story000_restofworld/story000_restofworld.rpf", &[0; 64]);
+        file("pack/story000/data/short.rpf", b"9F");
+        file("pack/story000/data/maps.ttpf", &[0; 64]);
+        file("backup/appdata0.rpf", &[0; 64]);
+        file("notes.txt", b"not an archive");
+        let damaged: Vec<String> = super::damaged_archives(&dir)
+            .iter()
+            .map(|p| p.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert_eq!(
+            damaged,
+            ["audio.rpf", "pack/story000/data/short.rpf", "pack/story000_restofworld/story000_restofworld.rpf"]
+        );
+        let error = format!("{:#}", super::check_archives(&dir).unwrap_err());
+        assert!(error.starts_with("3 of the game's archives") && error.contains("audio.rpf"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+        // a whole package passes
+        let whole = std::env::temp_dir().join(format!("victory-archives-whole-{}", std::process::id()));
+        std::fs::create_dir_all(whole.join("pack/a")).unwrap();
+        std::fs::write(whole.join("common.rpf"), b"9FPR\0\0\0\0").unwrap();
+        std::fs::write(whole.join("pack/a/b.rpf"), b"9FPR\0\0\0\0").unwrap();
+        assert!(super::check_archives(&whole).is_ok());
+        let _ = std::fs::remove_dir_all(&whole);
     }
 }
 
