@@ -216,7 +216,10 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
         module
     };
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
-        return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
+        if let Some(ours) = host_override(module, name) {
+            return ours;
+        }
+        return title_export(module, name, host::get_proc_address(module, name));
     };
     // Values below 0x10000 are ordinals; we export by name only.
     if (name as usize) < 0x1_0000 {
@@ -236,6 +239,25 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
             std::ptr::null_mut()
         }
     }
+}
+
+/// An export of one of the title's own DLLs, looked up by name, as the
+/// loader binds an import of it: the Bink wrappers (`VICTORY_SKIP_BINK`)
+/// and the FidelityFX interposer (DLSS) see it too, not only imports.
+fn title_export(module: *mut c_void, name: *const u8, found: *mut c_void) -> *mut c_void {
+    if found.is_null() || (name as usize) < 0x1_0000 {
+        return found;
+    }
+    let Some(dll) = runtime::image_path(module as usize)
+        .and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()))
+    else {
+        return found;
+    };
+    let symbol = narrow(name);
+    let address = super::bink::wrap(&dll, &symbol, found as usize);
+    #[cfg(windows)]
+    let address = super::fidelityfx::wrap(&dll, &symbol, address);
+    address as *mut c_void
 }
 
 /// What a host module's `name` (or ordinal) is bound to at import binding

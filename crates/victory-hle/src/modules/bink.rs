@@ -22,11 +22,11 @@
 //! Imports bound by the loader are wrapped ([`SkipMovies`]): those of the
 //! executable and its DLLs at startup (beneath the FidelityFX interposer,
 //! which only looks at its own DLL), and those of DLLs the title loads
-//! later. Bink exports looked up with `GetProcAddress` are wrapped too,
-//! whether the DLL was loaded by the host or mapped as a title image. They
-//! are wrapped even when no movie is skipped, to tell frame generation that
-//! a movie is being shown. Only the first Bink DLL's export address can be
-//! wrapped; a second one is reported and left alone.
+//! later. Bink exports looked up with `GetProcAddress` are wrapped too
+//! (`modules::kernel`), whether the DLL was loaded by the host or mapped as
+//! a title image. They are wrapped even when no movie is skipped, to tell
+//! frame generation that a movie is being shown. Only the first Bink DLL's
+//! export address can be wrapped; a second one is reported and left alone.
 //!
 //! Written by C-GDev (fork PR 613, 75fe122c; the idea from XCL PR #1053,
 //! code written anew for VIctory's loader), as carried in

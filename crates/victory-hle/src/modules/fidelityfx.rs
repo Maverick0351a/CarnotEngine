@@ -8,7 +8,8 @@
 //! command list instead, from the same textures into the same output. With
 //! frame generation alone the title's own upscaling runs and its depth and
 //! motion vectors are noted for the present. Without either switch, or
-//! without Streamline, the imports are bound as before.
+//! without Streamline, the imports are bound as before. The API looked up
+//! with `GetProcAddress` is served the same way ([`wrap`]).
 //!
 //! The title's upscaler context stays the title's own (its FidelityFX makes
 //! it), so the title's upscaling runs again on any frame DLSS does not take.
@@ -151,6 +152,17 @@ impl ImportResolver for Interpose<'_> {
             _ => found,
         }
     }
+}
+
+/// What a lookup of `dll!name` that found `address` gives the title: ours
+/// when [`Interpose`] would bind an import of it to ours. For
+/// `GetProcAddress` (`modules::kernel`), so that a title that looks the
+/// API up rather than importing it is served the same.
+pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
+    if address == 0 || !dll.eq_ignore_ascii_case(LOADER_DLL) || !streamline::serving() {
+        return address;
+    }
+    interpose(name, address).unwrap_or(address)
 }
 
 /// Keeps `original` as the title's `name` and gives ours, if we have one.
@@ -505,6 +517,18 @@ mod tests {
                 Resolution::Missing
             }
         }
+    }
+
+    /// A lookup by name is left alone where an import would be: without
+    /// Streamline serving, for other DLLs and for a missing export.
+    #[test]
+    fn lookups_by_name_bind_as_imports_do() {
+        if streamline::serving() {
+            return;
+        }
+        assert_eq!(wrap(LOADER_DLL, "ffxDispatch", 0x1234), 0x1234);
+        assert_eq!(wrap("other.dll", "ffxDispatch", 0x1234), 0x1234);
+        assert_eq!(wrap(LOADER_DLL, "ffxDispatch", 0), 0);
     }
 
     /// The upscale description is found wherever it is in the chain.
