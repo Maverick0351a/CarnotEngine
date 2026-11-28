@@ -664,7 +664,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn preload_used_and_all_are_mutually_exclusive() {
-        assert!(Cli::try_parse_from(["victory", "preload", "--used", "--all"]).is_err());
+        use clap::Parser;
+
+        assert!(super::Cli::try_parse_from(["victory", "preload", "--used", "--all"]).is_err());
     }
 
 }
