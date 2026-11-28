@@ -404,6 +404,17 @@ pub extern "system" fn GetFileAttributesW(path: *const u16) -> u32 {
     host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(p.ptr())
 }
 
+/// A file for the host's crash report, by its host path when it is on a
+/// virtual drive; the host would not find the title's.
+pub extern "system" fn WerRegisterFile(path: *const u16, kind: u32, flags: u32) -> i32 {
+    let p = wide(path);
+    host!("kernel32.dll", "WerRegisterFile": extern "system" fn(*const u16, u32, u32) -> i32)(
+        p.ptr(),
+        kind,
+        flags,
+    )
+}
+
 pub extern "system" fn GetDiskFreeSpaceExW(
     path: *const u16,
     available: *mut u64,
@@ -1188,6 +1199,7 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-file-*",
             "api-ms-win-core-processenvironment-*",
             "api-ms-win-core-kernel32-legacy-*",
+            "api-ms-win-core-windowserrorreporting-*",
             "ucrtbase.dll",
             "api-ms-win-crt-stdio-*",
             "api-ms-win-crt-filesystem-*",
@@ -1209,6 +1221,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(GetFileAttributesW),
             hle_export!(GetFileAttributesExW),
             hle_export!(GetDiskFreeSpaceExW),
+            hle_export!(WerRegisterFile),
             hle_export!(GetDiskFreeSpaceW),
             hle_export!(FindFirstFileW),
             hle_export!(FindFirstFileExW),
@@ -1325,6 +1338,29 @@ mod tests {
 
     fn text(v: &[u16]) -> String {
         String::from_utf16_lossy(&v[..v.len() - 1])
+    }
+
+    /// A file registered for the crash report on a virtual drive is
+    /// registered by its host path: the host then unregisters that path.
+    #[test]
+    fn crash_report_files_are_registered_by_their_host_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let letter = mount(dir.path()).unwrap();
+        let host = dir.path().join("title.log");
+        std::fs::write(&host, b"log").unwrap();
+        type Unregister = extern "system" fn(*const u16) -> i32;
+        let unregister = crate::host::function("kernel32.dll", "WerUnregisterFile").unwrap();
+        // SAFETY: the host's `WerUnregisterFile(PCWSTR)`.
+        let unregister = unsafe { std::mem::transmute::<usize, Unregister>(unregister) };
+        let host = w(&host.to_string_lossy());
+        // WerRegFileTypeOther, no flags.
+        let virtual_path = w(&format!(r"{letter}:\title.log"));
+        assert_eq!(WerRegisterFile(virtual_path.as_ptr(), 2, 0), 0);
+        assert_eq!(unregister(host.as_ptr()), 0, "registered by the host path");
+        assert_ne!(unregister(host.as_ptr()), 0, "and only once");
+        let dll = "api-ms-win-core-windowserrorreporting-l1-1-0.dll";
+        let ours = WerRegisterFile as *const () as usize;
+        assert_eq!(crate::registry::lookup(dll, "WerRegisterFile"), Some(ours));
     }
 
     #[test]
