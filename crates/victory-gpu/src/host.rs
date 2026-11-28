@@ -1393,6 +1393,24 @@ mod tests {
             desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0,
         );
     }
+
+    /// Write-combined callers never get write-back chunks, while write-back
+    /// callers prefer write-back chunks and reuse write-combined fallback ones.
+    #[test]
+    fn spare_pool_separates_streaming_and_reuses_wb_fallbacks() {
+        let mut spare: Spare<(u32, bool)> = Spare::new();
+        assert!(spare.give((1, false), 4096, 65536).is_none());
+        assert!(spare.give((2, true), 4096, 65536).is_none());
+        // Write-combined request skips the newer write-back entry.
+        assert_eq!(take_spare_wb(&mut spare, 4096, false, |x| x.1), Some((1, false)));
+        // Write-combined request never receives the remaining write-back entry.
+        assert_eq!(take_spare_wb(&mut spare, 4096, false, |x| x.1), None);
+        // Write-back request prefers write-back when both exist.
+        assert!(spare.give((3, false), 4096, 65536).is_none());
+        assert_eq!(take_spare_wb(&mut spare, 4096, true, |x| x.1), Some((2, true)));
+        // After a fallback, write-back still reuses the kept write-combined chunk.
+        assert_eq!(take_spare_wb(&mut spare, 4096, true, |x| x.1), Some((3, false)));
+    }
 }
 
 /// The batches of clamped records in one scratch buffer
@@ -2369,7 +2387,6 @@ impl<T> Spare<T> {
     }
 
     /// A kept thing of `size` bytes, the one given last.
-    #[cfg(test)]
     fn take(&mut self, size: u64) -> Option<T> {
         self.take_if(size, |_| true)
     }
@@ -2415,24 +2432,34 @@ impl<T> Spare<T> {
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
 /// Whether pooled [`HostList`] scratch chunks (`<= SCRATCH_CHUNK`) use CPU
-/// write-back (`L0`) memory instead of write-combined upload memory
-/// (`VICTORY_SCRATCH_WB=1`; opt-in by default until discrete AMD/Intel PCIe
-/// snoop behavior is measured). Scratch chunks hold a small hot working set
-/// (~4–12 MiB of constant buffers, draw arguments, and uniforms) that fits in
-/// L3/3D V-Cache, cutting batch fill and command translation latency while
-/// staying coherent for GPU reads.
-fn scratch_wb() -> bool {
+/// write-back (`L0`) memory: on by default on discrete NVIDIA adapters, or set
+/// via `VICTORY_SCRATCH_WB=1`/`0`.
+fn scratch_wb(host: &Host) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_WB").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_SCRATCH_WB") {
+        Some(v) if v == "0" => false,
+        Some(_) => true,
+        None => host.discrete_nvidia(),
+    })
+}
+
+/// Picks a kept chunk of `size` bytes from `spare`: write-combined callers
+/// (`wb == false`) only take write-combined chunks; write-back callers prefer
+/// write-back chunks and reuse write-combined fallback chunks when none exist.
+fn take_spare_wb<T>(spare: &mut Spare<T>, size: u64, wb: bool, is_wb: impl Fn(&T) -> bool) -> Option<T> {
+    spare
+        .take_if(size, |t| is_wb(t) == wb)
+        .or_else(|| wb.then(|| spare.take(size)).flatten())
 }
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
-/// `wb` requests CPU write-back (`L0`) memory for hot pooled scratch chunks;
-/// streaming callers (`plane_upload`) pass `false` so they stay write-combined
-/// and never swap with write-back scratch chunks.
+/// `wb` requests write-back `L0` memory; streaming callers pass `false`.
 fn take_chunk(host: &Host, size: u64, wb: bool) -> Option<Chunk> {
     if scratch_pool()
-        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take_if(size, |c| c.wb == wb)
+        && let Some(chunk) = {
+            let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            take_spare_wb(&mut spare, size, wb, |c| c.wb)
+        }
     {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
         ALIVE[4].fetch_sub(size, Ordering::Relaxed);
@@ -8209,7 +8236,7 @@ impl HostList {
             } else {
                 SCRATCH_CHUNK
             };
-            let chunk = take_chunk(host, size, scratch_wb())?;
+            let chunk = take_chunk(host, size, scratch_wb(host))?;
             s.chunks.push((chunk, size));
             s.used = 0;
         }
@@ -10112,15 +10139,37 @@ impl Host {
         }
     }
 
-    /// CPU-cached (`WRITE_BACK`, `L0`) GPU buffer in `COMMON` state (implicitly
-    /// promotable to read states such as `COPY_SOURCE` / `SRV` / `CBV` and
-    /// decaying back to `COMMON` after each submission). Lets hot CPU scratch
-    /// fills hit L3 cache instead of bypassing it through write-combined
-    /// `UPLOAD` memory.
-    ///
-    /// Does not trigger [`crate::residency::allocation_error`] on failure so
-    /// callers can cleanly fall back to [`Host::upload_buffer`] without pausing
-    /// staging uploads globally.
+    /// Whether this device is a discrete NVIDIA adapter (`0x10DE`, non-UMA).
+    fn discrete_nvidia(&self) -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let Some(adapter) = self.adapter.as_ref() else {
+                return false;
+            };
+            // SAFETY: plain DXGI adapter query.
+            let nvidia = unsafe { adapter.GetDesc1() }.is_ok_and(|d| d.VendorId == 0x10DE);
+            if !nvidia {
+                return false;
+            }
+            let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+            // SAFETY: writes `arch` of the given size.
+            let ok = unsafe {
+                self.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_ARCHITECTURE,
+                        (&raw mut arch).cast(),
+                        size_of_val(&arch) as u32,
+                    )
+                    .is_ok()
+            };
+            let discrete = ok && !arch.UMA.as_bool();
+            tracing::info!(discrete, "write-back scratch default");
+            discrete
+        })
+    }
+
+    /// CPU-cached (`WRITE_BACK`, `L0`) GPU buffer in `COMMON` state; returns
+    /// the raw error so [`Host::upload_buffer_maybe_wb`] can fall back cleanly.
     pub(crate) fn writeback_upload_buffer(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
@@ -10148,7 +10197,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    buffer_not_resident(),
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
@@ -10156,8 +10205,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    buffer_resident(&self.device, b)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -10180,17 +10228,16 @@ impl Host {
         }
     }
 
-    /// Allocates a CPU write-back `L0` buffer when `wb` is requested and the
-    /// driver supports it, otherwise falls back cleanly to [`Host::upload_buffer`].
-    /// Latches write-back off after a non-OOM driver error so unsupported
-    /// adapters do not retry on every chunk. Returns `(buffer, ptr, is_wb)`.
+    /// Allocates a write-back `L0` buffer when `wb` is requested and supported,
+    /// otherwise falls back to [`Host::upload_buffer`]. Returns `(buffer, ptr, is_wb)`.
     pub(crate) fn upload_buffer_maybe_wb(&self, size: u64, wb: bool) -> Option<(ID3D12Resource, *mut u8, bool)> {
+        use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL};
         static WB_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
         if wb && WB_OK.load(Ordering::Relaxed) {
             match self.writeback_upload_buffer(size) {
                 Ok((buffer, data)) => return Some((buffer, data, true)),
-                Err(e) if e.code() != windows::Win32::Foundation::E_OUTOFMEMORY => {
-                    tracing::warn!(error = %e, "write-back upload memory refused; using upload heap from now on");
+                Err(e) if matches!(e.code(), E_INVALIDARG | E_NOTIMPL | DXGI_ERROR_UNSUPPORTED) => {
+                    tracing::warn!(error = %e, "write-back upload memory unsupported; using upload heap");
                     WB_OK.store(false, Ordering::Relaxed);
                 }
                 Err(_) => {}
