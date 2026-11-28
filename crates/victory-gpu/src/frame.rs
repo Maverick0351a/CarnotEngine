@@ -17,7 +17,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -31,9 +31,20 @@ const ORIGIN: u32 = 0;
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
 
+static TITLE_RATE_PATCH_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Leave the coupled millisecond override off when the loader could not
+/// patch all of the title's rate and simulation settings.
+pub fn decline_coupled_interval() {
+    TITLE_RATE_PATCH_FAILED.store(true, Ordering::Relaxed);
+}
+
 /// `VICTORY_FRAME_INTERVAL_MS`: the interval asked for in place of the
 /// title's (zero: no wait). Read once.
 fn asked() -> Option<Duration> {
+    if TITLE_RATE_PATCH_FAILED.load(Ordering::Relaxed) {
+        return None;
+    }
     static ASKED: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
         let spec = std::env::var("VICTORY_FRAME_INTERVAL_MS").ok()?;
