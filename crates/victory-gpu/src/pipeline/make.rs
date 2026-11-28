@@ -23,7 +23,7 @@
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,8 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
+    /// Taken by a worker from the early or the slow list ([`keep_free`]).
+    was_unasked: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
@@ -315,6 +317,7 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
+            was_unasked: AtomicBool::new(false),
             asked_frame: AtomicU64::new(0),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
@@ -667,6 +670,20 @@ fn slow_limit() -> usize {
     })
 }
 
+/// `VICTORY_PIPELINE_KEEP_FREE=n`: early and slow pipelines, which no draw
+/// has asked for, take at most all workers but `n`, so a pipeline a draw asks
+/// for finds a free worker. On a cold driver cache early ones held every
+/// worker in the minute before the world, 6 s each, and the ones the world
+/// asked for queued behind them: every frame then waited its 500 ms in vain
+/// for 25 s. Off (0) by default.
+fn keep_free() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("VICTORY_PIPELINE_KEEP_FREE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        n.min(GENERAL_WORKERS.load(Ordering::Relaxed).saturating_sub(1))
+    })
+}
+
 struct Queue {
     /// Requested passes over the screen: before all others, and the only ones
     /// [`SCREEN_WORKERS`] take.
@@ -677,6 +694,8 @@ struct Queue {
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
     requested: VecDeque<Arc<Pending>>,
+    /// Early and slow pipelines being made ([`keep_free`]).
+    unasked_now: usize,
 }
 
 impl Queue {
@@ -687,6 +706,7 @@ impl Queue {
             slow: VecDeque::new(),
             slow_now: 0,
             requested: VecDeque::new(),
+            unasked_now: 0,
         }
     }
 
@@ -720,17 +740,28 @@ impl Queue {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
         let mut p = self.screen.pop_front();
+        let mut unasked = false;
         if p.is_none() && !screens_only {
-            p = newest(&mut self.requested).or_else(|| unclaimed(&mut self.early));
-            if p.is_none() && self.slow_now < slow_limit {
+            p = newest(&mut self.requested);
+            let free = keep_free() == 0 || self.unasked_now + keep_free() < GENERAL_WORKERS.load(Ordering::Relaxed);
+            if p.is_none() && free {
+                p = unclaimed(&mut self.early);
+                unasked = p.is_some();
+            }
+            if p.is_none() && free && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
                     p.was_slow.store(true, Ordering::Relaxed);
                     self.slow_now += 1;
+                    unasked = true;
                 }
             }
         }
         let p = p?;
+        if unasked && keep_free() > 0 {
+            p.was_unasked.store(true, Ordering::Relaxed);
+            self.unasked_now += 1;
+        }
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some(p)
     }
@@ -788,6 +819,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
+/// Workers that take any pipeline (not passes over the screen alone).
+static GENERAL_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
@@ -826,6 +860,7 @@ fn workers() -> bool {
             crate::residency::limited_host_ram(),
         );
         tracing::info!(workers, "pipeline workers");
+        GENERAL_WORKERS.store(workers, Ordering::Relaxed);
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + screens {
             let screens_only = i >= workers;
@@ -848,9 +883,16 @@ fn workers() -> bool {
                     loop {
                         let p = next(screens_only);
                         p.make();
-                        if p.was_slow.load(Ordering::Relaxed) {
+                        let slow = p.was_slow.load(Ordering::Relaxed);
+                        let unasked = p.was_unasked.load(Ordering::Relaxed);
+                        if slow || unasked {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            queue.slow_now -= 1;
+                            if slow {
+                                queue.slow_now -= 1;
+                            }
+                            if unasked {
+                                queue.unasked_now -= 1;
+                            }
                             AVAILABLE.notify_all();
                         }
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
