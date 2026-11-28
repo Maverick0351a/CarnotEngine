@@ -102,6 +102,12 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_AMBIENT_AIR", "1.5"),
     ("VICTORY_AMBIENT_SPECULAR", "1"),
+    // Rays miss every node while the structure builder is off (no garbage
+    // light from unbuilt structures: purple/magenta plants)
+    ("VICTORY_BVH_MISS", "1"),
+    // NaN and infinity in written colours become 0 (no black blobs spread
+    // by blur and the temporal upscaler)
+    ("VICTORY_NAN_SCRUB", "1"),
     // Pixel programs keep the console's early depth test
     ("VICTORY_EARLY_DEPTH", "1"),
     // Left out: the decal heap's defragmentation and the heat-haze pass
@@ -138,6 +144,8 @@ const KEPT: &[&str] = &[
 ];
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
+/// The default mouse and keyboard bindings, written beside the settings on first use.
+const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
 
 const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
 const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performance"];
@@ -223,6 +231,19 @@ pub(crate) fn preload(exe: &Path) {
         Ok(s) if s.success() => println!("Shaders preloaded in {minutes:.1} min. Starting the game."),
         Ok(s) => println!("The preload stopped ({s}) after {minutes:.1} min; what it did is kept. Starting the game."),
         Err(e) => println!("The preload did not start ({e}). Starting the game."),
+    }
+}
+
+/// `path` without the verbatim prefix `fs::canonicalize` gives it on Windows:
+/// `\\?\C:\x` becomes `C:\x`, and a network share's `\\?\UNC\server\share\x`
+/// (or a mapped drive's) becomes `\\server\share\x`.
+fn without_verbatim_prefix(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    match text.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => PathBuf::from(format!(r"\\{rest}")),
+        None => PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text)),
     }
 }
 
@@ -727,7 +748,15 @@ pub(crate) fn get_d3d12() -> Result<()> {
 /// heaps indexed directly), and the title closed a second after its first
 /// frame (2026-11-27, Windows 10 21H2 LTSC with an RTX 4060, issue #290;
 /// #123 and discussion #186 found the same refusal).
+///
+/// Under Wine and Proton nothing is checked or fetched: Wine says Windows 10,
+/// but its Direct3D 12 is vkd3d-proton, which never loads Microsoft's
+/// D3D12Core.dll and takes those root signatures (and the fetcher needs a
+/// PowerShell that Proton does not have, so it asked at every start).
 fn check_shader_model() -> Result<()> {
+    if crate::on_wine() {
+        return Ok(());
+    }
     let needed = victory_hle::streamline::SHADER_MODEL_NEEDED;
     let Some(found) = shader_model() else { return Ok(()) };
     let to = d3d12_dir()?;
@@ -841,9 +870,8 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         })?,
     };
     anyhow::ensure!(exe.is_file(), "no {}", exe.display());
-    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
-    // (Windows' own long form `\\?\C:\...` back to the plain one.)
-    let exe = PathBuf::from(exe.to_string_lossy().trim_start_matches(r"\\?\").to_owned());
+    let exe =
+        std::fs::canonicalize(&exe).map_or(exe, |canonical| without_verbatim_prefix(&canonical));
 
     check_shader_model()?;
 
@@ -857,6 +885,19 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
+    // Mouse and keyboard (F1, MOUSE AND KEYBOARD; ItsMK1/VIctory-MnK-patches, GPL-3.0): the
+    // bindings in `bindings.ini` here, written with the defaults the first time; a
+    // VICTORY_MNK_BINDINGS already set (--set) names another file.
+    if s.get("VICTORY_MNK").is_some_and(|v| v == "1") && !s.contains_key("VICTORY_MNK_BINDINGS") {
+        let file = home.join("bindings.ini");
+        if !file.is_file() {
+            let _ = std::fs::write(&file, MNK_BINDINGS);
+        }
+        if file.is_file() {
+            println!("mouse/keyboard on: keys and sensitivity in {}", file.display());
+            s.insert("VICTORY_MNK_BINDINGS".to_owned(), file.to_string_lossy().into_owned());
+        }
+    }
     // FSR 3 made ready: AMD's files, asked for only where they would be used (FSR 3 chosen,
     // or a card without DLSS Frame Generation).
     if s.contains_key("VICTORY_FSR_FRAMEGEN") {
@@ -1038,6 +1079,24 @@ mod tests {
         assert_eq!(
             restart_args(&plain, exe),
             r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --res '1440' --dlss 'quality' --fg-type 'auto' --fps 1000"
+        );
+    }
+
+    #[test]
+    fn the_verbatim_prefix_goes_and_a_share_keeps_its_server() {
+        let plain = |p: &str| without_verbatim_prefix(Path::new(p));
+        assert_eq!(
+            plain(r"\\?\C:\Games\GTA6\game_scarlett_master.exe"),
+            Path::new(r"C:\Games\GTA6\game_scarlett_master.exe")
+        );
+        // What `canonicalize` gives a title on a network share or mapped drive: still a share.
+        assert_eq!(
+            plain(r"\\?\UNC\nas\games\GTA6\game_scarlett_master.exe"),
+            Path::new(r"\\nas\games\GTA6\game_scarlett_master.exe")
+        );
+        assert_eq!(
+            plain(r"D:\dump\game_scarlett_master.exe"),
+            Path::new(r"D:\dump\game_scarlett_master.exe")
         );
     }
 
