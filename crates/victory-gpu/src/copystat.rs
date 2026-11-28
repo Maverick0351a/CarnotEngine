@@ -134,6 +134,10 @@ pub(crate) enum C {
     GroupsEndWrites,
     GroupsBeginWrites,
     GroupsOther,
+    /// Entries of tables not made afresh (`draw.rs` table_entry), and those of
+    /// them left as they were (`VICTORY_TABLE_SAME=1`).
+    TableEntries,
+    TableEntriesSame,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -1411,6 +1415,11 @@ pub(crate) fn log(frames: f64) {
         c[C::GroupsEndWrites as usize],
         c[C::GroupsBeginWrites as usize],
         c[C::GroupsOther as usize]
+    );
+    tracing::info!(
+        "  table entries not made afresh, per frame: {:.0}, {:.0} of them left as they were (VICTORY_TABLE_SAME)",
+        c[C::TableEntries as usize],
+        c[C::TableEntriesSame as usize]
     );
     let barriers = GROUP_BARRIERS.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut barriers: Vec<_> = barriers.into_iter().flatten().collect();
