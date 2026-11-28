@@ -2312,6 +2312,61 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
     true
 }
 
+/// Proves the whole extent is absent, including views kept only in the
+/// runtime's books. The caller pins mappings until it detaches the host copy.
+pub(crate) fn wholly_unmapped(at: usize, len: usize, _reading: &crate::watch::Reading) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let Some(end) = at.checked_add(len) else { return false };
+    if at == 0 || len == 0 || crate::inplace::shown_bytes(at, len).is_some() {
+        return false;
+    }
+    let mut cursor = at;
+    // Skip highly fragmented candidates instead of walking without a bound
+    // on the submitting thread. Any uncertain region keeps the host copy.
+    for _ in 0..64 {
+        if cursor >= end {
+            return true;
+        }
+        // SAFETY: the query fills this structure and does not read cursor.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let n = unsafe { VirtualQuery(cursor as *const _, &mut info, size_of_val(&info)) };
+        let base = info.BaseAddress as usize;
+        let Some(next) = base.checked_add(info.RegionSize) else { return false };
+        if n != size_of_val(&info) || base > cursor || next <= cursor || !matches!(info.State, MEM_FREE | MEM_RESERVE) {
+            return false;
+        }
+        cursor = next;
+    }
+    cursor >= end
+}
+
+#[cfg(test)]
+#[test]
+fn a_committed_middle_page_is_not_wholly_unmapped() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    const PAGE: usize = 4096;
+    // SAFETY: reserve a new private range for this test.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_NOACCESS) };
+    assert!(!base.is_null());
+    let middle = (base as usize + PAGE) as *mut std::ffi::c_void;
+    // SAFETY: the middle page is part of the reservation above.
+    assert_eq!(unsafe { VirtualAlloc(middle, PAGE, MEM_COMMIT, PAGE_READWRITE) }, middle);
+    {
+        let reading = crate::watch::title_memory_reading();
+        assert!(!wholly_unmapped(base as usize, 3 * PAGE, &reading));
+    }
+    // SAFETY: the middle page is this test's committed page.
+    assert_ne!(unsafe { VirtualFree(middle, PAGE, MEM_DECOMMIT) }, 0);
+    {
+        let reading = crate::watch::title_memory_reading();
+        assert!(wholly_unmapped(base as usize, 3 * PAGE, &reading));
+    }
+    // SAFETY: release the entire private reservation.
+    assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0);
+}
+
 /// How many bytes of `[at, at + len)` are committed memory: all of a
 /// texture that is there, some of one streaming in (its smaller mips lie
 /// at the start of its memory, and their pages are mapped first), none of
