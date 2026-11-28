@@ -531,22 +531,21 @@ fn batches() -> u8 {
 }
 
 /// Whether a full wait (a title barrier on buffers, a pipeline sync or
-/// barrier group, the wait that opens a batch of clamps) is left out when
-/// nothing that writes was recorded in the list since the last one
+/// barrier group, the wait before a clamp or a batch of clamps) is left out
+/// when nothing that writes was recorded in the list since the last one
 /// (`VICTORY_QUIET_WAITS=1`; off by default).
 ///
-/// A frame of gameplay has about 865 barrier groups and 870 clamp passes,
-/// each a wait for every earlier shader write: about 1,850 a frame, where
-/// the card drains its work. The title waits after each of its compute
+/// Every barrier group and clamp pass is a wait for every earlier shader
+/// write, where the card drains its work. The title waits after each of its compute
 /// passes, often two or three times in a row with nothing between, and a
 /// batch opened after a title wait waits again. What writes: dispatches,
 /// draws whose shaders store to buffers or textures, copies, clears and
 /// resolves. Draws that only write render targets and depth are not
-/// waited for by these (their textures move state at use). Our own passes
-/// in the list (the clamps, the ambient light) bring their own waits, and
-/// the clamp budget is changed only by atomics. The first wait in each
-/// host list is always kept.
-fn quiet_waits() -> bool {
+/// waited for by these (their textures move state at use). The clamps
+/// write only their scratch buffers, which move state before the draws
+/// read them, and the budget, by atomics; the ambient light brings its own
+/// waits. The first wait in each host list is always kept.
+pub(crate) fn quiet_waits() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUIET_WAITS").is_some_and(|v| v == "1"))
 }
@@ -5847,13 +5846,15 @@ impl State {
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
+                let wait = self.wait_needed(list);
                 let bounded = if windowed && records > 1 {
-                    crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
+                    crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records), wait)
                 } else {
-                    crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
+                    crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records), wait)
                 };
                 let Some(bounded) = bounded else {
                     self.window = None;
+                    self.quiet = false;
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
                     return false;
                 };
