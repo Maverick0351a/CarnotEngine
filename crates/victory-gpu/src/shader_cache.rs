@@ -39,6 +39,45 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// The switches that pick the form of a translation, by name and value in its
+/// key. Without them there, a run with `VICTORY_WAVE_WIDE=0` was served the
+/// translations an earlier run of the same executable had cached with the
+/// switch unset. Runs with `VICTORY_LOOPS_WAVE=0`, `VICTORY_LDS_FIRST_INIT=0`
+/// (the water light's tests, #739), `VICTORY_LDS_INIT_HOIST=0`,
+/// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
+/// were. The other switches the translator reads are in the key another way or
+/// change no translation: the tests check each of them.
+const KEYED: [&str; 28] = [
+    "VICTORY_WAVE_WIDE",
+    "VICTORY_WATER_VOLUME_PORTALS",
+    "VICTORY_WAVE_DEEP_SKIPS",
+    "VICTORY_WAVE_OWN_BITS",
+    "VICTORY_WAVE_LOCAL",
+    "VICTORY_LDS_WRITE_ONLY_OK",
+    "VICTORY_F16_NEAREST",
+    "VICTORY_FILTER_3D",
+    "VICTORY_HELPER_OWN",
+    "VICTORY_FIRSTLANE_OWN",
+    "VICTORY_FIRST_HALF",
+    "VICTORY_STRICT_JOINS",
+    "VICTORY_MESH_OUTPUT_STRICT",
+    "VICTORY_BVH_FENCES",
+    "VICTORY_BVH_BOUNDS",
+    "VICTORY_BVH_MISS",
+    "VICTORY_NAN_SCRUB",
+    "VICTORY_MEMORY_NEAR",
+    "VICTORY_THREAD_TICKET",
+    "VICTORY_LDS_LOOP_ATOMICS",
+    "VICTORY_LDS_BOUNDS",
+    "VICTORY_LDS_BOUNDS_EXEMPT",
+    "VICTORY_LOOPS_WAVE",
+    "VICTORY_LDS_FIRST_INIT",
+    "VICTORY_LDS_INIT_HOIST",
+    "VICTORY_HDR_CLAMP",
+    "VICTORY_SAMPLED_MARKS",
+    "VICTORY_DEFRAG",
+];
+
 /// What identifies a translation beside its container: the translator
 /// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
 /// what it was told of the host. Not our executable: a rebuild of anything
@@ -60,36 +99,8 @@ fn build() -> [u8; 32] {
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
-        // So are the switches that pick the form of a wave64 program:
-        // without them here a run with `VICTORY_WAVE_WIDE=0` was
-        // served the translations an earlier run of the same
-        // executable had cached with the switch unset.
-        for name in [
-            "VICTORY_WAVE_WIDE",
-            "VICTORY_WATER_VOLUME_PORTALS",
-            "VICTORY_WAVE_DEEP_SKIPS",
-            "VICTORY_WAVE_OWN_BITS",
-            "VICTORY_WAVE_LOCAL",
-            "VICTORY_LDS_WRITE_ONLY_OK",
-            "VICTORY_F16_NEAREST",
-            "VICTORY_FILTER_3D",
-            "VICTORY_HELPER_OWN",
-            "VICTORY_FIRSTLANE_OWN",
-            "VICTORY_FIRST_HALF",
-            "VICTORY_STRICT_JOINS",
-            "VICTORY_MESH_OUTPUT_STRICT",
-            "VICTORY_BVH_FENCES",
-            "VICTORY_BVH_BOUNDS",
-            "VICTORY_BVH_MISS",
-            "VICTORY_NAN_SCRUB",
-            "VICTORY_MEMORY_NEAR",
-            "VICTORY_THREAD_TICKET",
-            "VICTORY_LDS_LOOP_ATOMICS",
-            "VICTORY_LDS_BOUNDS",
-            "VICTORY_LDS_BOUNDS_EXEMPT",
-            "VICTORY_LOOPS_WAVE",
-            "VICTORY_LDS_FIRST_INIT",
-        ] {
+        // So are the switches that pick the form of a translation ([`KEYED`]).
+        for name in KEYED {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
             if let Some(value) = std::env::var_os(name) {
@@ -563,5 +574,59 @@ mod tests {
         );
         assert_eq!(opt_in_on, opt_in_builder_off, "opt-in no-hit shares one key");
         assert_ne!(default_key, opt_in_on, "VICTORY_BVH_NO_HIT=1 must use a distinct key");
+    }
+
+    /// Every switch the translator reads (`victory_shader::emit::SWITCHES`,
+    /// gathered from its sources at build time) is in the key by name
+    /// ([`KEYED`]), in it another way, or changes no translation. A new one
+    /// that is none of these fails here instead of being served translations
+    /// made without it.
+    #[test]
+    fn every_switch_of_the_translator_is_in_the_key() {
+        // `loop_limit`, `group_sync`, `early_depth`, `shader_opt`, `bvh_no_hit` (which reads
+        // `VICTORY_BVH_BUILDER` too), and `host_settings` (`host_rdna`).
+        const ELSEWHERE: &[&str] = &[
+            "VICTORY_SHADER_LOOP_LIMIT",
+            "VICTORY_GROUP_SYNC",
+            "VICTORY_EARLY_DEPTH",
+            "VICTORY_SHADER_OPT",
+            "VICTORY_BVH_NO_HIT",
+            "VICTORY_BVH_BUILDER",
+            "VICTORY_RDNA_FLOAT",
+        ];
+        // What it says or writes out beside a translation, the host it is told
+        // of (`host_settings` holds what it learns of it), where its tools are,
+        // and its tests'.
+        const NOT_TRANSLATION: &[&str] = &[
+            "VICTORY_WAVE_WHY",
+            "VICTORY_DESC_WHY",
+            "VICTORY_EMIT_DUMP",
+            "VICTORY_SHADER_CENSUS",
+            "VICTORY_ADAPTER",
+            "VICTORY_WARP",
+            "VICTORY_D3D12_DEBUG",
+            "VICTORY_DXIL",
+            "VICTORY_PC_DXC",
+            "VICTORY_CONSOLE_DXC",
+            "VICTORY_DIFF_ONLY",
+            "VICTORY_PROBE",
+            "VICTORY_REF_VS",
+            "VICTORY_REF_PS",
+            "VICTORY_SHADER_SOURCE_HASH",
+            "VICTORY_SHADER_SWITCHES",
+            "VICTORY_REQUIRE_HW_GPU",
+        ];
+        let read: Vec<&str> = victory_shader::emit::SWITCHES.split(',').filter(|s| !s.is_empty()).collect();
+        assert!(read.contains(&"VICTORY_WAVE_WIDE"), "the translator's switches are listed: {read:?}");
+        let unkeyed: Vec<&str> = read
+            .iter()
+            .copied()
+            .filter(|s| !KEYED.contains(s) && !ELSEWHERE.contains(s) && !NOT_TRANSLATION.contains(s))
+            .collect();
+        assert!(unkeyed.is_empty(), "switches the translator reads that the shader cache's key leaves out: {unkeyed:?}");
+        // And no name above is one the translator no longer reads.
+        for name in KEYED.iter().chain(ELSEWHERE).chain(NOT_TRANSLATION) {
+            assert!(read.contains(name), "{name} is not read by the translator any more");
+        }
     }
 }
