@@ -262,6 +262,12 @@ pub(super) struct Trace {
     pub(super) frames: Vec<(u64, u32)>,
 }
 
+enum CardStart {
+    Unavailable,
+    AtBoundary,
+    Sent { thread: u32, at: u64 },
+}
+
 impl Trace {
     /// `stamps`: the card's times of a submission by its place, as ticks.
     pub(super) fn new(mut events: Vec<Event>, stamps: &[(u64, u64)]) -> Trace {
@@ -388,12 +394,12 @@ impl Trace {
             let name = self.events[w.event].name;
             if w.fence != 0 && w.fence != COPY_QUEUE {
                 match self.card(w.fence, w.t1, until, &mut out) {
-                    Some((sender, at)) if at < t => {
+                    CardStart::Sent { thread: sender, at } if at < t => {
                         (thread, t) = (sender, at);
                         continue;
                     }
-                    Some(_) => {}
-                    None => break,
+                    CardStart::AtBoundary => break,
+                    CardStart::Sent { .. } | CardStart::Unavailable => {}
                 }
             }
             match self.waker(thread, &w) {
@@ -428,13 +434,14 @@ impl Trace {
 
     /// The card's part of a chain: it reached `fence` by `t`. Back through
     /// the submissions that stood in its queue, to the sending of one that
-    /// found it idle: by whom, and when; `None` if that goes back before
-    /// `until`, or (nothing put in) if the card's times are not known.
-    fn card(&self, fence: u64, t: u64, until: u64, out: &mut Vec<Part>) -> Option<(u32, u64)> {
+    /// found it idle, or to `until`. Adds nothing if its times are unknown.
+    fn card(&self, fence: u64, t: u64, until: u64, out: &mut Vec<Part>) -> CardStart {
         let mut i = self.runs.partition_point(|r| r.fence < fence);
-        let first = self.runs.get(i)?;
-        if first.on == (0, 0) || first.t0 >= t {
-            return Some((0, u64::MAX));
+        let Some(first) = self.runs.get(i) else {
+            return CardStart::Unavailable;
+        };
+        if first.fence != fence || first.on == (0, 0) || first.t0 >= t {
+            return CardStart::Unavailable;
         }
         let part = |from: u64, to: u64, cause: &str| Part {
             from: from.max(until),
@@ -449,7 +456,7 @@ impl Trace {
             let begun = run.on.0.clamp(run.t0.min(end), end);
             out.push(part(begun, end, "the card running submissions"));
             if begun <= until {
-                return None;
+                return CardStart::AtBoundary;
             }
             match i.checked_sub(1).map(|before| self.runs[before]) {
                 Some(before) if before.on != (0, 0) && before.on.1 >= run.t0 => {
@@ -458,13 +465,13 @@ impl Trace {
                     end = to;
                     i -= 1;
                     if end <= until {
-                        return None;
+                        return CardStart::AtBoundary;
                     }
                 }
                 _ => {
                     let sent = run.t1.min(begun);
                     out.push(part(sent, begun, "sent, the card not started yet"));
-                    return Some((run.thread, sent));
+                    return CardStart::Sent { thread: run.thread, at: sent };
                 }
             }
         }
@@ -794,7 +801,11 @@ pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after:
     if lost > 0 {
         let _ = writeln!(text, "\n{lost} events were lost: the buffer was full");
     }
-    let beside = file.with_extension("txt");
+    let beside = if file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("txt")) {
+        file.with_extension("summary.txt")
+    } else {
+        file.with_extension("txt")
+    };
     let written = std::fs::write(&beside, text).and_then(|()| {
         let mut out = std::io::BufWriter::new(std::fs::File::create(file)?);
         chrome(&trace, &mut names, &data.stacks, after, &mut out)?;
@@ -826,6 +837,76 @@ mod tests {
 
     fn causes(parts: &[Part]) -> Vec<(u32, u64, u64, &str)> {
         parts.iter().map(|p| (p.thread, p.from, p.to, p.cause.as_str())).collect()
+    }
+
+    #[test]
+    fn a_fence_without_a_submission_keeps_the_wait_and_earlier_work() {
+        let events = vec![
+            event(Kind::Span, "recording", 1, (100, 120), 0, 0),
+            event(Kind::Wait, "fence wait", 1, (120, 180), 99, 12),
+            event(Kind::Span, "present", 1, (180, 200), 0, 0),
+        ];
+        let trace = Trace::new(events, &[]);
+        assert_eq!(
+            causes(&trace.chain(1, 200, 100)),
+            [
+                (1, 180, 200, "present"),
+                (1, 120, 180, "the card (no times of it)"),
+                (1, 100, 120, "recording"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_missing_fence_does_not_use_the_next_timed_submission() {
+        let events = vec![
+            event(Kind::Span, "recording", 1, (100, 120), 0, 0),
+            event(Kind::Wait, "fence wait", 1, (120, 180), 99, 12),
+            event(Kind::Sent, "submit", 2, (135, 140), 13, 1),
+            event(Kind::Span, "present", 1, (180, 200), 0, 0),
+        ];
+        let trace = Trace::new(events, &[(150, 170)]);
+        assert_eq!(
+            causes(&trace.chain(1, 200, 100)),
+            [
+                (1, 180, 200, "present"),
+                (1, 120, 180, "the card (no times of it)"),
+                (1, 100, 120, "recording"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_exact_timed_fence_traces_the_card_to_the_frame_cutoff() {
+        let events = vec![
+            event(Kind::Wait, "fence wait", 1, (120, 180), 99, 12),
+            event(Kind::Sent, "submit", 2, (135, 140), 12, 1),
+        ];
+        let trace = Trace::new(events, &[(150, 170)]);
+        assert_eq!(
+            causes(&trace.chain(1, 180, 155)),
+            [
+                (0, 170, 180, "the card was done, the wait not over yet"),
+                (0, 155, 170, "the card running submissions"),
+            ]
+        );
+    }
+
+    #[test]
+    fn trace_and_summary_use_distinct_paths() {
+        for (trace_name, summary_name) in [
+            ("timeline.json", "timeline.txt"),
+            ("timeline.txt", "timeline.summary.txt"),
+            ("timeline.TXT", "timeline.summary.txt"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let trace = dir.path().join(trace_name);
+            let data = Data { events: vec![], stacks: vec![], lost: 0 };
+            let threads = Threads::default();
+            write(&trace, data, &threads, &threads, vec![]);
+            assert!(std::fs::read_to_string(trace).unwrap().starts_with("{\"traceEvents\":"));
+            assert_eq!(std::fs::read_to_string(dir.path().join(summary_name)).unwrap(), "no frames\n");
+        }
     }
 
     /// The present's thread waited for the title's, which waited for the
