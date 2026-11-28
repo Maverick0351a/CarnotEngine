@@ -1180,6 +1180,11 @@ impl Host {
             });
             None
         };
+        // The fills shown a copy at its place are written here in both
+        // cases: they are not among `ops`, so no slot is written twice.
+        for s in &shown {
+            crate::descriptor::constant_slot(s.heap, s.index, &s.shadow.buffer, s.gpu, s.len);
+        }
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
