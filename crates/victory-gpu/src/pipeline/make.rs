@@ -52,6 +52,8 @@ pub(crate) struct Pending {
     /// The last title frame a draw asked for it and found it not made
     /// ([`newest`]).
     asked_frame: AtomicU64,
+    /// Draws dropped while it was not made yet ([`most_dropped`]).
+    dropped_draws: AtomicU64,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -316,6 +318,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             asked_frame: AtomicU64::new(0),
+            dropped_draws: AtomicU64::new(0),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -459,6 +462,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             compute_spent(frame, began.elapsed());
         } else {
             wait(p, crate::frame::current());
+            if p.graphics.is_some() && p.made.get().is_none() {
+                p.dropped_draws.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
     p.made.get()?.as_ref()
@@ -721,7 +727,12 @@ impl Queue {
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = newest(&mut self.requested).or_else(|| unclaimed(&mut self.early));
+            p = if most_dropped_first() {
+                most_dropped(&mut self.requested)
+            } else {
+                newest(&mut self.requested)
+            }
+            .or_else(|| unclaimed(&mut self.early));
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -757,6 +768,26 @@ fn newest(list: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
         Some(at) => list.remove(at),
         None => list.pop_front(),
     }
+}
+
+/// `VICTORY_PIPELINE_MOST_DROPPED=1`: of the requested pipelines, the one
+/// most draws were dropped for so far is made first (in the order asked
+/// among equals). In the order asked, on a cold library the world's depth
+/// prepass and G-buffer pipelines were asked with some 600 others ahead,
+/// which the workers took at about one a second: none was made a minute
+/// later and the world stayed black, while thousands of draws were dropped
+/// for each. Off: as [`newest`].
+fn most_dropped_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_PIPELINE_MOST_DROPPED").is_some_and(|v| v == "1")
+    })
+}
+
+fn most_dropped(list: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
+    let at = (0..list.len())
+        .max_by_key(|&i| (list[i].dropped_draws.load(Ordering::Relaxed), std::cmp::Reverse(i)))?;
+    list.remove(at)
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
@@ -965,6 +996,21 @@ mod tests {
     /// The heads' blend-shape map is a first-scene producer: started when the
     /// title creates its pipeline, first in the workers' queue, and its dispatch
     /// waits with the passes over the screen's budget, not the ordinary one.
+    #[test]
+    fn the_most_dropped_is_taken_first() {
+        let one = |(key, draws): (&str, u64)| {
+            let mut p = Pending::new(Vec::new(), None);
+            p.key = key.to_owned();
+            p.dropped_draws.store(draws, Ordering::Relaxed);
+            Arc::new(p)
+        };
+        let mut list: VecDeque<_> =
+            [("a", 3), ("b", 0), ("c", 4013), ("d", 3), ("e", 40)].map(one).into();
+        let taken: Vec<String> =
+            std::iter::from_fn(|| most_dropped(&mut list)).map(|p| p.key.clone()).collect();
+        assert_eq!(taken, ["c", "e", "a", "d", "b"]);
+    }
+
     #[test]
     fn the_head_blend_shape_map_is_made_at_creation() {
         let shader = |hash: &str| {
