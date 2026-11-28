@@ -16,23 +16,29 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::core::Interface;
 
-fn private_mb() -> f64 {
+fn private_bytes() -> Option<usize> {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
     c.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
     // SAFETY: our own process, a counters structure of the size given.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb) };
-    c.PrivateUsage as f64 / (1 << 20) as f64
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb) };
+    (ok != 0).then_some(c.PrivateUsage)
 }
 
-/// Write-combined private memory: committed MB, MB in memory (one page in
-/// sixteen asked), regions.
-fn write_combined() -> (f64, f64, usize) {
+#[derive(Default)]
+struct PrivateRegions {
+    committed: u64,
+    wc_committed: u64,
+    wc_present: u64,
+    wc_regions: usize,
+}
+
+fn private_regions() -> PrivateRegions {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE, VirtualQuery};
     use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let (mut committed, mut present, mut regions) = (0u64, 0u64, 0usize);
+    let mut regions = PrivateRegions::default();
     let mut at = 0usize;
     loop {
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -40,25 +46,41 @@ fn write_combined() -> (f64, f64, usize) {
         if unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
             break;
         }
-        if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE && info.Protect & PAGE_WRITECOMBINE != 0 {
-            committed += info.RegionSize as u64;
-            regions += 1;
+        at = info.BaseAddress as usize + info.RegionSize;
+        if info.State != MEM_COMMIT || info.Type != MEM_PRIVATE {
+            continue;
+        }
+        regions.committed += info.RegionSize as u64;
+        if info.Protect & PAGE_WRITECOMBINE != 0 {
+            regions.wc_committed += info.RegionSize as u64;
+            regions.wc_regions += 1;
             let base = info.BaseAddress as usize;
             let mut asked: Vec<[usize; 2]> = (0..info.RegionSize).step_by(16 << 12).map(|o| [base + o, 0]).collect();
             // SAFETY: entries of two words, as the call fills them.
             if unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), asked.as_mut_ptr().cast(), (asked.len() * 16) as u32) } != 0 {
-                present += asked.iter().filter(|a| a[1] & 1 != 0).count() as u64 * (16 << 12);
+                regions.wc_present += asked.iter().filter(|a| a[1] & 1 != 0).count() as u64 * (16 << 12);
             }
         }
-        at = info.BaseAddress as usize + info.RegionSize;
     }
-    let mb = |b: u64| b as f64 / (1 << 20) as f64;
-    (mb(committed), mb(present), regions)
+    regions
+}
+
+fn private_label(counter: Option<usize>, committed_regions: u64) -> String {
+    let mib = |bytes| bytes as f64 / (1 << 20) as f64;
+    // A running process with committed private regions cannot have zero private bytes.
+    match counter.filter(|&bytes| bytes != 0) {
+        Some(bytes) => format!("private {:8.0} MB", mib(bytes as u64)),
+        None if committed_regions > 0 => format!("private unavailable ({:.0} MB in committed MEM_PRIVATE regions)", mib(committed_regions)),
+        None => "private unavailable".into(),
+    }
 }
 
 fn say(step: &str) {
-    let (wc, wc_in, regions) = write_combined();
-    println!("{step:52} private {:8.0} MB; write-combined {wc:7.0} MB committed ({wc_in:6.0} MB in memory, {regions} regions)", private_mb());
+    let regions = private_regions();
+    let private = private_label(private_bytes(), regions.committed);
+    let wc = regions.wc_committed as f64 / (1 << 20) as f64;
+    let wc_in = regions.wc_present as f64 / (1 << 20) as f64;
+    println!("{step:52} {private}; write-combined {wc:7.0} MB committed ({wc_in:6.0} MB in memory, {} regions)", regions.wc_regions);
 }
 
 fn main() -> windows::core::Result<()> {
@@ -164,4 +186,34 @@ fn main() -> windows::core::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod private_memory_tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_private_bytes_from_the_region_sum() {
+        let region_bytes = 32 << 20;
+        assert_eq!(private_label(Some(48 << 20), region_bytes), "private       48 MB");
+        for missing in [None, Some(0)] {
+            assert_eq!(private_label(missing, region_bytes), "private unavailable (32 MB in committed MEM_PRIVATE regions)");
+            assert_eq!(private_label(missing, 0), "private unavailable");
+        }
+    }
+
+    #[test]
+    fn reports_committed_private_storage() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let bytes = 32 << 20;
+        // SAFETY: the OS chooses the address, and the allocation is released exactly once.
+        let allocation = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!allocation.is_null());
+        let regions = private_regions();
+        let label = private_label(private_bytes(), regions.committed);
+        let freed = unsafe { VirtualFree(allocation, 0, MEM_RELEASE) };
+        assert_ne!(freed, 0);
+        assert!(regions.committed >= bytes as u64);
+        println!("{label}");
+    }
 }
