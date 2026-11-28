@@ -152,6 +152,7 @@ fn map_dll(
         return Ok(());
     }
     if !is_simple_title_dll_name(&name) {
+        tracing::warn!(%name, "ignoring non-simple title DLL import");
         return Ok(());
     }
     let path = dirs.0.join(&name);
@@ -166,11 +167,15 @@ fn map_dll(
     Ok(())
 }
 
-/// Returns whether a title DLL name is exactly one normal path component.
+/// Returns whether a title DLL name is exactly one normal path component,
+/// without an NTFS alternate-stream separator or an embedded NUL.
 ///
 /// This is deliberately lexical. Containment through symlinks/reparse points
 /// would require separate canonicalization as future defense in depth.
 fn is_simple_title_dll_name(name: &str) -> bool {
+    if name.contains([':', '\0']) {
+        return false;
+    }
     let mut components = Path::new(name).components();
     matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
@@ -461,6 +466,13 @@ mod tests {
     #[test]
     fn rejects_subdirectories_in_title_dll_names() {
         for name in ["subdir/title.dll", r"subdir\title.dll"] {
+            assert!(!is_simple_title_dll_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_alternate_streams_and_embedded_nul() {
+        for name in ["title.dll:stream", "title.dll\0"] {
             assert!(!is_simple_title_dll_name(name), "{name:?}");
         }
     }
