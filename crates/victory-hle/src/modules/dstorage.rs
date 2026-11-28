@@ -38,12 +38,26 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
 use crate::{HleModule, hle_export};
 
-/// The factory interface the title asks for.
+/// `IDStorageFactoryX2`, the factory interface the title asks for.
 const FACTORY: Guid = Guid::new(
     0x6295_9d11,
     0xd45f,
     0x4884,
     [0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae],
+);
+/// `IDStorageFactoryX` and `IDStorageFactoryX1`, which older titles
+/// ask for: their slots are the first ones of ours.
+const FACTORY_X: Guid = Guid::new(
+    0xfb3b_54ac,
+    0xbf82,
+    0x463a,
+    [0xb7, 0x77, 0x73, 0x19, 0x58, 0x37, 0x86, 0x4d],
+);
+const FACTORY_X1: Guid = Guid::new(
+    0xc74c_2a5b,
+    0x1e43,
+    0x46a5,
+    [0xa2, 0x24, 0x91, 0x16, 0x35, 0x8e, 0x11, 0x18],
 );
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
@@ -59,7 +73,7 @@ static FACTORY_OBJECT: Object = Object::new("dstorage factory", &FACTORY_VTABLE)
 pub extern "system" fn DStorageGetFactory(iid: *const Guid, out: Out) -> HRESULT {
     // SAFETY: the title passes a GUID (null tolerated).
     match unsafe { iid.as_ref() } {
-        Some(&iid) if iid == FACTORY => {
+        Some(&iid) if [FACTORY, FACTORY_X, FACTORY_X1].contains(&iid) => {
             put(out, std::ptr::from_ref(&FACTORY_OBJECT).cast_mut().cast())
         }
         iid => {
@@ -555,14 +569,43 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
     })
 }
 
+type FileRef = *const Instance<File>;
+
+/// `IDStorageFileX::Close`: the file may not be used in requests after it.
+/// Reads already running hold it, so the handles close with the last
+/// reference instead.
+extern "system" fn close_file(_: FileRef) {
+    tracing::debug!("dstorage: file closed by the title (handles kept until released)");
+}
+
+/// `IDStorageFileX::GetHandle`: a new handle to the file (read access,
+/// read sharing), which the title closes with `CloseHandle`.
+extern "system" fn file_handle(this: FileRef) -> HANDLE {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: a file we created and the title still holds.
+    let first = unsafe { &*this }.state.files.first.as_raw_handle();
+    let mut out: HANDLE = std::ptr::null_mut();
+    // SAFETY: our own handle, duplicated within our process.
+    let ok = unsafe {
+        DuplicateHandle(GetCurrentProcess(), first, GetCurrentProcess(), &mut out, 0, 0, DUPLICATE_SAME_ACCESS)
+    };
+    if ok == 0 {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "dstorage: GetHandle failed");
+        return std::ptr::null_mut();
+    }
+    out
+}
+
 /// Padded past the slots known, so a later interface's method logs
 /// instead of jumping through whatever follows the table.
 static FILE_VTABLE: Methods<12> = Methods([
     query_instance::<File> as *const (),
     add_ref_instance::<File> as *const (),
     release::<File> as *const (),
-    missing::<3> as *const (),
-    missing::<4> as *const (),
+    close_file as *const (),  // 0x18 Close
+    file_handle as *const (), // 0x20 GetHandle
     missing::<5> as *const (),
     missing::<6> as *const (),
     missing::<7> as *const (),
@@ -2477,6 +2520,31 @@ mod tests {
         void(queue, 0x40);
         // SAFETY: our event.
         unsafe { CloseHandle(event) };
+    }
+
+    #[test]
+    fn older_factory_ids_and_file_handles() {
+        for iid in [FACTORY_X, FACTORY_X1] {
+            let mut f = std::ptr::null_mut();
+            assert_eq!(DStorageGetFactory(&iid, &mut f), S_OK, "{iid}");
+            assert_eq!(f, factory());
+        }
+        let (_dir, file) = file_with(&pattern(1234));
+        let get: extern "system" fn(*mut c_void) -> HANDLE = call(file, 0x20);
+        let handle = get(file);
+        assert!(!handle.is_null());
+        let mut size = 0i64;
+        // SAFETY: the handle we were given, ours to close.
+        unsafe {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::Storage::FileSystem::GetFileSizeEx;
+            assert_ne!(GetFileSizeEx(handle, &mut size), 0);
+            assert_ne!(CloseHandle(handle), 0);
+        }
+        assert_eq!(size, 1234);
+        // Close, then the last reference.
+        void(file, 0x18);
+        void(file, 0x10);
     }
 
     #[test]
