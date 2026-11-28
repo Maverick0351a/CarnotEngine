@@ -34,8 +34,28 @@ fn same(bytes: &[u8], hash: &str) -> bool {
 }
 
 pub(super) const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-pub(super) const WIDTH: u32 = 2560;
-pub(super) const HEIGHT: u32 = 1440;
+/// The output size: 2560x1440, or `VICTORY_NATIVE_SIZE=WxH` (for example
+/// 3440x1440 on a 21:9 monitor; the title then draws a picture of that
+/// shape, the scene at the temporal or DLSS scale of it).
+pub(super) fn size() -> (u32, u32) {
+    static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        std::env::var("VICTORY_NATIVE_SIZE")
+            .ok()
+            .and_then(|v| {
+                let (w, h) = v.trim().split_once(['x', 'X'])?;
+                Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
+            })
+            .filter(|&(w, h)| (1280..=7680).contains(&w) && (720..=4320).contains(&h) && w % 8 == 0 && h % 8 == 0)
+            .unwrap_or((2560, 1440))
+    })
+}
+pub(super) fn width() -> u32 {
+    size().0
+}
+pub(super) fn height() -> u32 {
+    size().1
+}
 const SDR_MODE: u32 = 0x0615_c100;
 const STOCK_SDR_MODE: &str = "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf";
 const LEGACY_UI_WIDTH: u32 = 3840;
@@ -72,7 +92,7 @@ fn settings_cave_bytes() -> Result<Vec<u8>> {
     cave.extend_from_slice(&pair(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT));
     cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x3c, 0x06, 0, 0]); // mov [rsi+0x63c], rax
     cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, output size
-    cave.extend_from_slice(&pair(WIDTH, HEIGHT));
+    cave.extend_from_slice(&pair(width(), height()));
     cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x54, 0x06, 0, 0]); // mov [rsi+0x654], rax
     cave.extend_from_slice(&[0xc5, 0xf8, 0x77]); // vzeroupper
     let back = i64::from(SETTINGS_COPY) + SETTINGS_COPY_LEN as i64 - (i64::from(SETTINGS_CAVE) + cave.len() as i64 + 5);
@@ -127,7 +147,7 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
     // the legacy surfaces (the title's allocator asserted, `int3` at
     // `0x56A2AFD`).
     let pool_size = u32::try_from(
-        (ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(WIDTH, HEIGHT)? * 2)
+        (ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(width(), height())? * 2)
             .next_multiple_of(2 << 20),
     )?;
     let pool = field::<5>(image, UI_POOL)?;
@@ -148,8 +168,8 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
 
     let scale = field::<4>(image, TEMPORAL_SCALE)?;
     ensure!(*scale == (2.0f32 / 3.0).to_le_bytes(), "unexpected Series X temporal scene scale");
-    let (render_width, render_height) = if render_1080p { (1920, 1080) } else { (WIDTH, HEIGHT) };
-    *scale = (render_width as f32 / WIDTH as f32).to_le_bytes();
+    let (render_width, render_height) = if render_1080p { (1920, 1080) } else { (width(), height()) };
+    *scale = (render_width as f32 / width() as f32).to_le_bytes();
     // The Settings preview panels' viewport (`0x58048D4`) loads the legacy
     // UI size, which is right with the legacy flag set: left stock.
     Ok((render_width, render_height))
@@ -262,7 +282,7 @@ mod tests {
             assert_eq!(prepare(&mut image, render_1080p).unwrap(), scene);
             assert!(same(&field::<16>(&mut image, SDR_MODE).unwrap()[..], STOCK_SDR_MODE));
             let scale = f32::from_le_bytes(*field::<4>(&mut image, TEMPORAL_SCALE).unwrap());
-            assert_eq!((WIDTH as f32 * scale) as u32, scene.0);
+            assert_eq!((width() as f32 * scale) as u32, scene.0);
             // The UI pool holds two legacy surfaces and two 1440p targets.
             assert_eq!(*field::<5>(&mut image, UI_POOL).unwrap(), [0xb9, 0x00, 0x00, 0xe0, 0x05]);
             // The settings copy jumps to the cave, whose jump comes back
