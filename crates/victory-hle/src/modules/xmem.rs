@@ -335,16 +335,69 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
     }
 }
 
+/// `XALLOC_ATTRIBUTES.MemoryType` (4 bits at 29): 0 is
+/// `XALLOC_MEMTYPE_HEAP_CACHEABLE`, every other type graphics or physical
+/// memory.
+const MEMORY_TYPE_SHIFT: u64 = 29;
+/// `XALLOC_ATTRIBUTES.PageSize` (2 bits at 14): `XALLOC_PAGESIZE_2MB`.
+const PAGE_SIZE_SHIFT: u64 = 14;
+const PAGE_SIZE_2MB: u64 = 2;
+
+/// Blocks [`XMemAllocDefault`] took from [`XMemVirtualAlloc`], each a whole
+/// reservation: [`XMemFreeDefault`] releases these and gives the others
+/// back to the heap.
+static VIRTUAL_BLOCKS: LazyLock<Mutex<std::collections::HashSet<usize>>> =
+    LazyLock::new(Default::default);
+
+fn virtual_blocks() -> MutexGuard<'static, std::collections::HashSet<usize>> {
+    VIRTUAL_BLOCKS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether [`XMemAllocDefault`] serves `attributes` from
+/// [`XMemVirtualAlloc`]: graphics and physical memory types, and 32-bit
+/// addresses; heap memory comes from the host heap.
+fn virtual_block(attributes: u64) -> bool {
+    attributes >> MEMORY_TYPE_SHIFT & 0xf != 0 || attributes & ALLOC_32BIT != 0
+}
+
+/// A block of graphics (or physical, or 32-bit) memory: committed through
+/// [`XMemVirtualAlloc`], so the GPU side tracks it as title memory and
+/// watches its writes, at the asked alignment (a reservation is aligned to
+/// 64 KiB, or to 2 MiB for more; none above 512 KiB is named) and in
+/// 2 MiB pages if asked.
+// shortcut: the cache attributes of the memory types (write-combined,
+// uncached, GPU read-only, non-coherent, executable) are not applied: the
+// block is cacheable read-write host memory, as `XMemVirtualAlloc`'s is.
+fn virtual_alloc(size: usize, attributes: u64) -> *mut c_void {
+    const ALLOCATION_GRANULARITY: usize = 64 << 10;
+    let align = 1usize << (attributes >> ALIGNMENT_SHIFT & 0x1f);
+    if align > 2 * MIB {
+        tracing::warn!(size, align, "XMemAllocDefault: an alignment past 2 MiB");
+        return std::ptr::null_mut();
+    }
+    let mut flags = GRAPHICS;
+    if attributes & ALLOC_32BIT != 0 {
+        flags |= ADDRESS_32BIT;
+    }
+    if align > ALLOCATION_GRANULARITY {
+        flags |= ALIGN_2M;
+    }
+    let mut kind = MEM_RESERVE | MEM_COMMIT;
+    if attributes >> PAGE_SIZE_SHIFT & 3 == PAGE_SIZE_2MB {
+        kind |= PAGES_2M;
+    }
+    let size = size.max(1);
+    let at = XMemVirtualAlloc(std::ptr::null_mut(), size, kind, flags, PAGE_READWRITE);
+    if !at.is_null() {
+        virtual_blocks().insert(at as usize);
+    }
+    at
+}
+
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
-    if attributes & ALLOC_32BIT != 0 {
-        return XMemVirtualAlloc(
-            std::ptr::null_mut(),
-            size,
-            MEM_RESERVE | MEM_COMMIT,
-            GRAPHICS | ADDRESS_32BIT,
-            PAGE_READWRITE,
-        );
+    if virtual_block(attributes) {
+        return virtual_alloc(size, attributes);
     }
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
@@ -370,18 +423,21 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     }
 }
 
-/// Frees what [`XMemAllocDefault`] returned, given the same attributes.
-pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
+/// Frees what [`XMemAllocDefault`] returned: a reservation it made is
+/// released (whatever attributes come with it), anything else goes back to
+/// the heap.
+pub extern "system" fn XMemFreeDefault(address: *mut c_void, _attributes: u64) {
     if address.is_null() {
         return;
     }
-    // SAFETY: the address came from `XMemAlloc` with these attributes: a
-    // whole reservation, or a header-prefixed block.
+    if virtual_blocks().remove(&(address as usize)) {
+        // What the GPU side noted of it goes first, as for the title's own.
+        title_virtual_free(address, 0, MEM_RELEASE);
+        return;
+    }
+    // SAFETY: the address came from `XMemAllocDefault`'s heap path: a
+    // header-prefixed block.
     unsafe {
-        if attributes & ALLOC_32BIT != 0 {
-            VirtualFree(address, 0, MEM_RELEASE);
-            return;
-        }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
         dealloc(
@@ -2943,6 +2999,61 @@ mod tests {
         let p = XMemAlloc(4096, ALLOC_32BIT);
         assert!(!p.is_null() && (p as usize) < 1 << 32);
         XMemFree(p, ALLOC_32BIT);
+    }
+
+    /// Graphics and physical memory types come from `XMemVirtualAlloc`:
+    /// aligned, writable, write-watched for the GPU side, within the range
+    /// the console keeps title memory in, and released by `XMemFreeDefault`;
+    /// `XALLOC_MEMTYPE_HEAP_CACHEABLE` still comes from the heap.
+    #[test]
+    fn graphics_memory_types_are_title_graphics_memory() {
+        let reserved = |p: *mut c_void| virtual_blocks().contains(&(p as usize));
+        let watched = |p: *mut c_void, size: usize| {
+            let (mut found, mut count, mut granularity) = ([0usize; 4], 4, 0);
+            // SAFETY: room for `count` addresses.
+            let ok = unsafe {
+                windows_sys::Win32::System::Memory::GetWriteWatch(
+                    0,
+                    p,
+                    size,
+                    found.as_mut_ptr().cast(),
+                    &mut count,
+                    &mut granularity,
+                )
+            };
+            ok == 0 && count > 0
+        };
+        // Write-combined, GPU uncached, physical uncached; 16 bytes, 512
+        // KiB and 64 KiB aligned; the last in 2 MiB pages.
+        for (memory_type, alignment, page_size) in [(0x1, 0x4, 0), (0xA, 0x13, 0), (0x9, 0x10, 2)] {
+            let attributes = memory_type << MEMORY_TYPE_SHIFT
+                | alignment << ALIGNMENT_SHIFT
+                | page_size << PAGE_SIZE_SHIFT;
+            let p = XMemAllocDefault(3000, attributes);
+            assert!(!p.is_null(), "type {memory_type:#x}");
+            assert_eq!(p as usize % (1 << alignment), 0, "type {memory_type:#x}");
+            if page_size == 2 {
+                assert_eq!(p as usize % (2 * MIB), 0, "2 MiB pages");
+            }
+            let (lowest, highest) = address_range(GRAPHICS);
+            assert!((lowest..highest).contains(&(p as usize)), "{p:p}");
+            let info = query(p);
+            assert_eq!((info.host.State, info.host.AllocationBase), (MEM_COMMIT, p));
+            assert_eq!(info.flags, GRAPHICS);
+            // SAFETY: 3000 bytes were allocated.
+            unsafe { p.cast::<u8>().write_bytes(0xab, 3000) };
+            assert!(watched(p, 3000), "write-watched");
+            assert!(reserved(p));
+            // Released whatever attributes the free names.
+            XMemFreeDefault(p, 0);
+            assert!(!reserved(p));
+        }
+        let heap = XMemAllocDefault(3000, 0x4 << ALIGNMENT_SHIFT);
+        assert!(!heap.is_null() && !reserved(heap));
+        assert_ne!(query(heap).host.AllocationBase, heap, "inside a heap block");
+        XMemFreeDefault(heap, 0x4 << ALIGNMENT_SHIFT);
+        // No alignment past 512 KiB is named; past 2 MiB is refused.
+        assert!(XMemAllocDefault(16, 1 << MEMORY_TYPE_SHIFT | 0x16 << ALIGNMENT_SHIFT).is_null());
     }
 
     #[test]
