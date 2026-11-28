@@ -1,5 +1,17 @@
 # GPU residency bug journal
 
+## 2026-11-28, local time
+
+- **The two-plane present fallbacks locked themselves out.** The three error paths of
+  `present_planes` — the composer not made (before and after a resize) and a composite
+  recording that failed — "dropped" the presenter by dropping the `&mut Option<Presenter>`
+  they had of it, which does nothing, and then recursed into `present_planes`, which locks
+  the presenter mutex again: the thread hung instead of showing the base plane
+  (`std::mem::drop` on a reference; three of Clippy's warnings). The mutex guard goes back
+  before the fallback now (`drop(presentation)`); the three warnings are gone, and with
+  them the last easy self-deadlock on the present path. Found reading the warnings of a
+  plain `cargo check` of the tree.
+
 ## 2026-11-25, Pacific time
 
 - **15:38, source verification.** The default `Play-VIctory.cmd` and its `fast` selector use the same local release. Its SHA-256 matches the build from `pareto-rtx-fast` at `fabb872`. The live window showed 81.4 ms/frame for an interval with 4,463 draws/frame. This observation has no controlled scene match.
