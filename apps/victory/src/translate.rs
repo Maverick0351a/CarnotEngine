@@ -1,7 +1,9 @@
 //! The offline batch: every shader found goes through the translator, and
 //! what it cannot handle yet is tallied (decision 0003).
 
+use std::any::Any;
 use std::collections::{BTreeMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -416,6 +418,26 @@ fn may_hold_shaders(path: &std::path::Path) -> bool {
     }
 }
 
+/// Runs one shader's precompile so a panic is recorded as that shader's
+/// failure instead of escaping a scoped worker and stopping the whole batch.
+fn contain_panic<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(result) => result,
+        Err(payload) => Err(format!("translation panicked: {}", panic_text(payload.as_ref()))),
+    }
+}
+
+/// What a caught panic said, for the failure summary.
+fn panic_text(payload: &(dyn Any + Send)) -> &str {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        text
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text
+    } else {
+        "non-string panic"
+    }
+}
+
 /// Every shader found into the cache runs translate from.
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let cfg = victory_core::Config::load()?;
@@ -449,7 +471,9 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                             if !lock(&seen).insert(hash) {
                                 continue;
                             }
-                            match victory_hle::modules::d3d12x::precompile(&bytes) {
+                            let result =
+                                contain_panic(|| victory_hle::modules::d3d12x::precompile(&bytes));
+                            match result {
                                 Ok(_) => {
                                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                                     if n.is_multiple_of(1000) {
@@ -969,6 +993,17 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    /// One shader's panic is a failed shader; the next job still runs.
+    #[test]
+    fn a_shader_panic_does_not_escape_the_precompile_job() {
+        let failed: Result<(), String> = super::contain_panic(|| panic!("bad shader"));
+        assert_eq!(failed, Err("translation panicked: bad shader".to_owned()));
+        assert_eq!(super::contain_panic(|| Ok::<_, String>(7)), Ok(7));
+        let unknown: Result<(), String> =
+            super::contain_panic(|| std::panic::panic_any(17_u32));
+        assert_eq!(unknown, Err("translation panicked: non-string panic".to_owned()));
+    }
+
     /// Shader dumps are game-derived, so a dump directory in the repo is refused.
     #[test]
     fn emit_dump_inside_repo_is_refused() {
