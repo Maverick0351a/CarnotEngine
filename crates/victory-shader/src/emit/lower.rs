@@ -471,6 +471,10 @@ struct Lower<'a> {
     group_all: Vec<bool>,
     /// The open block after the last half meet, when one split the current block.
     sync_block: usize,
+    /// Whether this lane is within the `USER_DISPATCH_THREADS_X` count when
+    /// threads past the count stay for barriers or two-wave exchanges instead
+    /// of returning at entry.
+    partial_active: Option<V>,
     #[cfg(test)]
     group_barriers: u32,
     #[cfg(test)]
@@ -501,10 +505,6 @@ struct Look {
     /// block has one.
     home: usize,
     view: Option<V>,
-    /// Whether this lane is within the `USER_DISPATCH_THREADS_X` count when
-    /// threads past the count stay for barriers or two-wave exchanges instead
-    /// of returning at entry.
-    partial_active: Option<V>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -4352,8 +4352,8 @@ impl<'a> Lower<'a> {
             let v = inst.read(Reg::V(areg + k)).ok_or("a global address")?;
             l.i32_of(v)
         };
-        let (lo, hi) = (word(self, 0)?, word(self, 1)?);
-        let (lo, hi) = self.address_plus(lo, hi, i32::from(*offset));
+        let base = (word(self, 0)?, word(self, 1)?);
+        let (lo, hi) = self.address_plus(base.0, base.1, i32::from(*offset));
         let guard = self.effect_guard(b, i)?;
         let (i32t, res, void) = (self.s.t.i32, self.s.t.res_ret, self.s.t.void);
         let iu = self.s.m.undef(i32t);
