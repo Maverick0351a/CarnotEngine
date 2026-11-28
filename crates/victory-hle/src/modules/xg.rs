@@ -611,11 +611,102 @@ extern "system" fn element_offset(
     }
 }
 
-/// Slots that return an HRESULT and are not implemented: texel coordinate,
-/// view descriptor, swizzle pattern.
-extern "system" fn unused(this: This) -> HRESULT {
-    tracing::warn!(desc = ?computer(this).desc, "unimplemented texture computer method");
-    E_NOTIMPL
+/// `GetTexelCoordinate(offset, plane, mip, x, y, z or slice, sample)`, each
+/// out parameter optional: the element whose bytes hold `offset` (from the
+/// texture's start), the inverse of [`element_offset`]. E_INVALIDARG
+/// outside the texture or in padding, E_NOTIMPL in a layout that is not
+/// addressed here (XOR modes, MSAA), as the copies answer.
+#[allow(clippy::too_many_arguments)]
+extern "system" fn texel_coordinate(
+    this: This,
+    offset: u64,
+    plane: *mut u32,
+    mip: *mut u32,
+    x: *mut u64,
+    y: *mut u32,
+    z: *mut u32,
+    sample: *mut u32,
+) -> HRESULT {
+    let planes = &computer(this).texture.planes;
+    let Some((index, p)) = planes
+        .iter()
+        .enumerate()
+        .find(|(_, p)| (p.offset..p.offset + p.layout.size).contains(&offset))
+    else {
+        return E_INVALIDARG;
+    };
+    if !p.layout.addressable() {
+        return E_NOTIMPL;
+    }
+    let Some((m, ex, ey, ez)) = p.layout.coordinate(offset - p.offset) else {
+        return E_INVALIDARG;
+    };
+    // SAFETY: each is the title's out parameter or null.
+    unsafe {
+        for (out, value) in [(plane, index as u32), (mip, m), (y, ey), (z, ez), (sample, 0)] {
+            if !out.is_null() {
+                out.write(value);
+            }
+        }
+        if !x.is_null() {
+            x.write(u64::from(ex));
+        }
+    }
+    S_OK
+}
+
+/// `GetTextureViewDescriptor(plane, descriptor out)`: refused with
+/// E_INVALIDARG, the answer for a plane that has no hardware view, and the
+/// eight dwords zeroed. A view here is made through the device
+/// (`CreateShaderResourceView`), whose heaps hold records of their own: a
+/// hardware descriptor the title wrote into one would not be read as one,
+/// so none is made up.
+extern "system" fn view_descriptor(this: This, plane: u32, out: *mut [u32; 8]) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: the title's descriptor out parameter.
+        unsafe { out.write([0; 8]) };
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(
+            desc = ?computer(this).desc,
+            plane,
+            "XG: a texture view descriptor was asked for; refused (views are made through the device here)"
+        );
+    });
+    E_INVALIDARG
+}
+
+/// `XG_SWIZZLE_PATTERN_INFO`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SwizzlePatternInfo {
+    /// The driver's own equation number: addrlib's "none" for linear,
+    /// else the swizzle mode (the driver's numbering is not known here).
+    pub equation: u32,
+    /// The swizzle block in elements.
+    pub block: [u32; 3],
+}
+
+/// `GetSwizzlePatternInfo(plane, info out)`: the plane's block in
+/// elements (linear: its pitch alignment, 1, 1; thin layouts one slice).
+extern "system" fn swizzle_pattern(this: This, plane: u32, out: *mut SwizzlePatternInfo) -> HRESULT {
+    const NO_EQUATION: u32 = u32::MAX;
+    let Some(p) = computer(this).texture.planes.get(plane as usize) else {
+        return E_INVALIDARG;
+    };
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let l = &p.layout;
+    let swizzle = l.desc.swizzle;
+    let info = SwizzlePatternInfo {
+        equation: if swizzle == Swizzle::LINEAR { NO_EQUATION } else { swizzle.0 },
+        block: [l.block[0], l.block[1], if l.thick { l.block[2] } else { 1 }],
+    };
+    // SAFETY: checked non-null; the title's out parameter.
+    unsafe { out.write(info) };
+    S_OK
 }
 
 /// `GetResourceSizeBytes`: as `GetResourceLayout`'s size.
@@ -1230,13 +1321,13 @@ static VTABLE: Vtable = Vtable([
     alignment_bytes as *const (), // 0x20
     mip_offset as *const (),      // 0x28
     element_offset as *const (),  // 0x30
-    unused as *const (),          // 0x38 texel coordinate
+    texel_coordinate as *const (), // 0x38 GetTexelCoordinate
     copy_into as *const (),       // 0x40
     copy_from as *const (),       // 0x48
     tiling as *const (),          // 0x50
-    unused as *const (),          // 0x58 view descriptor
+    view_descriptor as *const (), // 0x58 GetTextureViewDescriptor
     is_tiled as *const (),        // 0x60 IsTiledResource
-    unused as *const (),          // 0x68 swizzle pattern info
+    swizzle_pattern as *const (), // 0x68 GetSwizzlePatternInfo
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -1356,6 +1447,40 @@ mod tests {
         assert_eq!([at(0, 0), at(1, 0), at(2, 0), at(0, 1)], [0, 4, 8, 16]);
         // x bit 7 also flips a pipe bit inside the block.
         assert_eq!(at(128, 0), 65536 + 0x8100);
+        slot::<extern "system" fn(This) -> u32>(c, 1)(c);
+    }
+
+    /// A texel's offset maps back to it; past the texture is refused. The
+    /// swizzle block is the mode's; a view descriptor is refused.
+    #[test]
+    fn coordinates_pattern_info_and_view_descriptors() {
+        type Offset = extern "system" fn(This, u32, u32, u64, u32, u32, u32, *mut u32) -> u64;
+        type Coordinate =
+            extern "system" fn(This, u64, *mut u32, *mut u32, *mut u64, *mut u32, *mut u32, *mut u32) -> HRESULT;
+        // RGBA8, 64x64, the full chain, 4 KiB standard swizzle.
+        let c = create(&desc(64, 64, 0, 28, 0x105));
+        let (offset, coordinate): (Offset, Coordinate) = (slot(c, 6), slot(c, 7));
+        for (mip, x, y) in [(0, 0, 0), (0, 63, 0), (0, 17, 42), (1, 31, 31), (3, 5, 2), (6, 0, 0)] {
+            let at = offset(c, 0, mip, x, y, 0, 0, std::ptr::null_mut());
+            let (mut p, mut m, mut cx, mut cy, mut cz, mut s) = (9, 9, 9, 9, 9, 9);
+            assert_eq!(coordinate(c, at + 3, &mut p, &mut m, &mut cx, &mut cy, &mut cz, &mut s), S_OK, "{mip} {x} {y}");
+            assert_eq!((p, m, cx, cy, cz, s), (0, mip, x, y, 0, 0));
+        }
+        let size = slot::<extern "system" fn(This) -> u64>(c, 3)(c);
+        let none = std::ptr::null_mut::<u32>();
+        assert_eq!(coordinate(c, size, none, none, std::ptr::null_mut(), none, none, none), E_INVALIDARG);
+
+        let mut info = SwizzlePatternInfo::default();
+        let pattern: extern "system" fn(This, u32, *mut SwizzlePatternInfo) -> HRESULT = slot(c, 13);
+        assert_eq!(pattern(c, 0, &mut info), S_OK);
+        assert_eq!(info.equation, Swizzle::SW_4KB_S.0);
+        assert_eq!((info.block[0] * info.block[1] * 4, info.block[2]), (4096, 1), "{info:?}");
+        assert_eq!(pattern(c, 1, &mut info), E_INVALIDARG, "no second plane");
+
+        let mut words = [7u32; 8];
+        let view: extern "system" fn(This, u32, *mut [u32; 8]) -> HRESULT = slot(c, 11);
+        assert_eq!(view(c, 0, &mut words), E_INVALIDARG);
+        assert_eq!(words, [0; 8]);
         slot::<extern "system" fn(This) -> u32>(c, 1)(c);
     }
 
