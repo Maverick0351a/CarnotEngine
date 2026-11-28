@@ -516,10 +516,23 @@ pub extern "system" fn WSASendMsg(
     )
 }
 
+/// Whether IPv6 socket `s` is dual-stack: `IPV6_V6ONLY` turned off (on
+/// Windows it is on unless the title turns it off).
+fn dual_stack(s: Socket) -> bool {
+    const IPPROTO_IPV6: i32 = 41;
+    const IPV6_V6ONLY: i32 = 27;
+    let get = host!("ws2_32.dll", "getsockopt": extern "system" fn(Socket, i32, i32, *mut u8, *mut i32) -> i32);
+    let (mut only, mut size) = (1u32, 4i32);
+    get(s, IPPROTO_IPV6, IPV6_V6ONLY, (&raw mut only).cast(), &mut size) == 0 && only == 0
+}
+
 /// All interfaces become loopback, the only one an unplugged console has;
-/// any other address is not ours (`WSAEADDRNOTAVAIL`).
-// shortcut: `[::]` becomes `[::1]`, so a dual-stack listener no longer hears
-// 127.0.0.1; bind both families if a title relies on that.
+/// any other address is not ours (`WSAEADDRNOTAVAIL`). `[::]` becomes
+/// `[::1]`, except on a dual-stack socket, made to take IPv4 peers: there
+/// it becomes `::ffff:127.0.0.1`, so 127.0.0.1 reaches it.
+// shortcut: one socket holds one loopback address, so a dual-stack listener
+// no longer hears ::1 (a client of `localhost` tries both families). Binding
+// all interfaces would reach the network.
 pub extern "system" fn bind(s: Socket, name: *const u8, len: i32) -> i32 {
     let host_bind = host!("ws2_32.dll", "bind": extern "system" fn(Socket, *const u8, i32) -> i32);
     match socket_addr(name, len) {
@@ -530,6 +543,10 @@ pub extern "system" fn bind(s: Socket, name: *const u8, len: i32) -> i32 {
             let mut local = unsafe { std::slice::from_raw_parts(name, len as usize) }.to_vec();
             match a {
                 SocketAddr::V4(_) => local[4..8].copy_from_slice(&[127, 0, 0, 1]),
+                // `sockaddr_in6`: the address is bytes 8 to 24.
+                SocketAddr::V6(_) if dual_stack(s) => {
+                    local[8..24].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1]);
+                }
                 SocketAddr::V6(_) => local[23] = 1,
             }
             host_bind(s, local.as_ptr(), len)
@@ -953,6 +970,42 @@ mod tests {
                 std::ptr::null_mut(),
             )
         });
+    }
+
+    /// `[::]` becomes `[::1]`, or on a dual-stack socket the IPv4 loopback,
+    /// which 127.0.0.1 then reaches.
+    #[test]
+    fn ipv6_binds_to_all_become_the_loopback_they_can_hear() {
+        let _winsock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = host!("ws2_32.dll", "socket": extern "system" fn(i32, i32, i32) -> Socket);
+        let close = host!("ws2_32.dll", "closesocket": extern "system" fn(Socket) -> i32);
+        let set = host!("ws2_32.dll", "setsockopt": extern "system" fn(Socket, i32, i32, *const u8, i32) -> i32);
+        let name = host!("ws2_32.dll", "getsockname": extern "system" fn(Socket, *mut u8, *mut i32) -> i32);
+        let listen = host!("ws2_32.dll", "listen": extern "system" fn(Socket, i32) -> i32);
+        let any = {
+            let mut a = [0u8; 28];
+            a[0] = 23; // AF_INET6
+            a
+        };
+        let bound = |dual: bool| {
+            let s = socket(23, 1, 6);
+            assert_ne!(s, INVALID_SOCKET);
+            let only = u32::from(!dual);
+            assert_eq!(set(s, 41, 27, (&raw const only).cast(), 4), 0);
+            assert_eq!(bind(s, any.as_ptr(), 28), 0);
+            let (mut a, mut len) = ([0u8; 28], 28);
+            assert_eq!(name(s, a.as_mut_ptr(), &mut len), 0);
+            (s, a)
+        };
+        let (s, a) = bound(false);
+        assert_eq!(&a[8..24], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], "[::1]");
+        close(s);
+        let (s, a) = bound(true);
+        assert_eq!(&a[8..24], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1]);
+        assert_eq!(listen(s, 1), 0);
+        let port = u16::from_be_bytes([a[2], a[3]]);
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(), "IPv4 loopback reaches it");
+        close(s);
     }
 
     #[test]
