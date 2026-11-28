@@ -27,6 +27,7 @@ use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
     PROCESS_MEMORY_COUNTERS,
 };
+use windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::core::BOOL;
 
@@ -2728,6 +2729,60 @@ pub struct WorkingSet {
     pub kernel_pool_limit: u32,
 }
 
+/// The title's memory limit (its budget less what it handed the system)
+/// and our process's commit as what it uses.
+fn title_memory() -> (usize, usize) {
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
+    let limit = gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed);
+    (limit, counters.PagefileUsage)
+}
+
+/// `GlobalMemoryStatusEx`, with the physical memory the title's: its limit
+/// as the total and what [`XMemGetWorkingSetStatistics`] says it uses taken
+/// from it, so both answers agree (the host's would be the PC's RAM). The
+/// page file and virtual figures stay the host's, the page file's at least
+/// the physical ones. The host checks `dwLength` and fails as it does.
+/// What the console answers here is not known; this is
+/// what the console's own memory figures imply. "Used" is all our process
+/// has committed (see [`XMemGetWorkingSetStatistics`]), so in a long run
+/// nothing may read as available.
+pub extern "system" fn GlobalMemoryStatusEx(status: *mut MEMORYSTATUSEX) -> BOOL {
+    // SAFETY: the title's structure, passed on as it gave it.
+    if unsafe { windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(status) } == 0 {
+        return 0;
+    }
+    let (limit, used) = title_memory();
+    // SAFETY: the host filled it, so it is there and of its size.
+    let status = unsafe { &mut *status };
+    title_memory_status(status, limit as u64, used as u64);
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        tracing::info!(
+            total_mb = status.ullTotalPhys >> 20,
+            available_mb = status.ullAvailPhys >> 20,
+            load = status.dwMemoryLoad,
+            "the title asks the system's memory status"
+        );
+    });
+    1
+}
+
+fn title_memory_status(status: &mut MEMORYSTATUSEX, limit: u64, used: u64) {
+    let available = limit.saturating_sub(used);
+    status.ullTotalPhys = limit;
+    status.ullAvailPhys = available;
+    status.dwMemoryLoad = (limit.min(used) * 100).checked_div(limit).unwrap_or(100) as u32;
+    status.ullTotalPageFile = status.ullTotalPageFile.max(limit);
+    let page_file = status.ullTotalPageFile;
+    status.ullAvailPageFile = status.ullAvailPageFile.clamp(available, page_file);
+}
+
 /// The title's budget and our process's commit as what it uses. No tools
 /// memory: a retail console.
 // shortcut: all fields are filled whatever the flags ask for, and use is
@@ -2737,17 +2792,11 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     if out.is_null() {
         return 0;
     }
-    let mut counters = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
-    let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
+    let (title_limit, title_used) = title_memory();
     let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
-        gpu_optimal_limit: gpu_optimal,
+        title_limit,
+        title_used,
+        gpu_optimal_limit: victory_gpu::console::current().title_memory().0,
         ..Default::default()
     };
     // What the title is told, logged at the first asking and at every
@@ -2838,7 +2887,13 @@ pub(crate) fn module() -> HleModule {
     ];
     HleModule {
         name: "xmem",
-        dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
+        dlls: &[
+            "xmem.dll",
+            "kernel32.dll",
+            "kernelbase.dll",
+            "api-ms-win-core-memory-*",
+            "api-ms-win-core-sysinfo-*",
+        ],
         exports: soft.then_some(asks).into_iter().flatten().chain([
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
             hle_export!(XMemAlloc),
@@ -2854,6 +2909,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemVirtualQuery),
             hle_export!(XMemGetWorkingSetStatistics),
             hle_export!(XMemTransferMemory),
+            hle_export!(GlobalMemoryStatusEx),
         ])
         .collect(),
     }
@@ -2949,6 +3005,47 @@ mod tests {
             // SAFETY: our own reservation.
             assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
         }
+    }
+
+    /// The system's memory status reports the title's limit as the total,
+    /// as XMem does; a wrong `dwLength` fails, as on the host.
+    #[test]
+    fn memory_status_agrees_with_the_working_set() {
+        let status = |length: u32| {
+            // SAFETY: plain data; zero is a valid value.
+            let mut s: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+            s.dwLength = length;
+            (GlobalMemoryStatusEx(&mut s), s)
+        };
+        let size = size_of::<MEMORYSTATUSEX>() as u32;
+        assert_eq!(status(size - 8).0, 0, "dwLength is checked");
+        // Another test may hand memory to the system meanwhile: read until
+        // the limit holds still around the call.
+        let agreed = (0..100).any(|_| {
+            let (mut before, mut after) = (WorkingSet::default(), WorkingSet::default());
+            XMemGetWorkingSetStatistics(0, &mut before);
+            let (ok, s) = status(size);
+            XMemGetWorkingSetStatistics(0, &mut after);
+            assert_eq!(ok, 1);
+            assert!(s.ullAvailPhys <= s.ullTotalPhys && s.dwMemoryLoad <= 100);
+            assert!(s.ullTotalPageFile >= s.ullTotalPhys);
+            assert!(s.ullAvailPageFile >= s.ullAvailPhys);
+            before.title_limit == after.title_limit && s.ullTotalPhys == before.title_limit as u64
+        });
+        assert!(agreed);
+
+        // SAFETY: as above.
+        let mut s: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        s.ullTotalPageFile = 64 << 30;
+        s.ullAvailPageFile = 1 << 30;
+        title_memory_status(&mut s, 10 << 30, 4 << 30);
+        let physical = (s.ullTotalPhys, s.ullAvailPhys, s.dwMemoryLoad);
+        assert_eq!(physical, (10 << 30, 6 << 30, 40));
+        let page_file = (s.ullTotalPageFile, s.ullAvailPageFile);
+        assert_eq!(page_file, (64 << 30, 6 << 30));
+        // More committed than the limit: nothing available, fully loaded.
+        title_memory_status(&mut s, 10 << 30, 27 << 30);
+        assert_eq!((s.ullAvailPhys, s.dwMemoryLoad), (0, 100));
     }
 
     #[test]
