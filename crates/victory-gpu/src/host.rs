@@ -4240,6 +4240,25 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     blamed(why, us);
 }
 
+/// As [`relay_wait`], for [`sender`], which does not hold the submission
+/// lock: the wait alone. None of that thread's counts are touched, which are
+/// the lock holder's and may be moving on its thread at this moment: whether
+/// it works or stands ([`WORKING`], the card's clock), the settles and their
+/// waits by reason ([`LATE_STATS`], `LATE_WAITED`), the frame line's wait for
+/// the card (`SUBMISSION_US`), and what the lock holder last named as the
+/// memory it waits for (`blamed`). The sender's wait has its own count
+/// ([`SEND_STATS`]).
+fn sender_wait(done: impl Fn(&Line) -> bool) {
+    let mut line = line();
+    if done(&line) {
+        return;
+    }
+    let _waiting = crate::timeline::span("waiting for landings: lists in the air");
+    while !done(&line) {
+        line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 /// What the thread that lands flights fetches card copies' pieces with
 /// ([`relay`]): a list, a fence and an event of its own (the host's are
 /// behind the submission lock), and the memory the pieces come down to.
@@ -6251,9 +6270,7 @@ impl Host {
         // their plans stayed out and the results never started again.
         if h.flown && self.card_results_low() {
             let waiting = std::time::Instant::now();
-            relay_wait(WHY_MOST, |line| {
-                !line.settling && !line.line.iter().any(|l| matches!(l, Late::Run(f) if f.fence < h.fence))
-            });
+            sender_wait(|line| !line.settling && !line.line.iter().any(|l| matches!(l, Late::Run(f) if f.fence < h.fence)));
             SEND_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         let card = h.take.take().and_then(|take| self.card_record(take, None, h.flown));
