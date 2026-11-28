@@ -291,6 +291,7 @@ void mean() {
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
 }
 
+// The reduction changes float association: compare with the scalar pass by tolerance.
 groupshared float3 g_mean[64];
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
@@ -1165,8 +1166,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 mod tests {
     use super::*;
 
-    /// Every pass compiles: one that did not would take the stand-in away
-    /// at the first frame (and the one without a depth, itself alone).
+    /// Every scalar and tiled pass compiles. A scalar failure takes the stand-in
+    /// away; a tiled failure falls back at runtime and must not hide a broken shader.
     #[test]
     fn the_passes_compile() {
         let passes = [
