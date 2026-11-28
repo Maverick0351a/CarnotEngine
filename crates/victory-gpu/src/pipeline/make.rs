@@ -667,6 +667,50 @@ fn slow_limit() -> usize {
     })
 }
 
+/// How long nothing but known slow pipelines must have been queued before
+/// [`quiet_slow_limit`] holds.
+const QUIET: Duration = Duration::from_secs(2);
+
+/// [`slow_limit`] while the title queues nothing else
+/// (`VICTORY_PIPELINE_SLOW_QUIET`). `=all`: every worker; `=3/4`: three
+/// quarters of them; unset or `=0`: a quarter at all times, as before. Once
+/// the early list runs out, a quarter of the workers can sit on hundreds of
+/// slow ones while the rest idle, and a drive later asks for them all at once.
+fn quiet_slow_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let workers = worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get()));
+        quiet_limit(std::env::var("VICTORY_PIPELINE_SLOW_QUIET").ok().as_deref(), workers, slow_limit())
+    })
+}
+
+fn quiet_limit(asked: Option<&str>, workers: usize, slow: usize) -> usize {
+    match asked.map(str::trim) {
+        Some("all") => workers.max(slow),
+        Some("3/4") => (workers * 3 / 4).max(slow),
+        _ => slow,
+    }
+}
+
+/// `VICTORY_PIPELINE_SLOW_FIRST=1`: the slow list's longest first (by the
+/// longest each took before), and those of [`LONG_MS`] or more made at
+/// normal priority, so one that takes minutes to translate is not started
+/// last. Off by default: in the order queued.
+fn longest_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_SLOW_FIRST").is_some_and(|v| v == "1"))
+}
+
+const LONG_MS: u64 = 10_000;
+
+/// The unclaimed entry of `list` that took longest by `ms` (the first among
+/// equals); claimed ones are dropped from it.
+fn longest(list: &mut VecDeque<Arc<Pending>>, ms: impl Fn(&str) -> u64) -> Option<Arc<Pending>> {
+    list.retain(|p| p.queue_state.load(Ordering::Relaxed) == EARLY);
+    let at = (0..list.len()).max_by_key(|&i| (ms(&list[i].key), std::cmp::Reverse(i)))?;
+    list.remove(at)
+}
+
 struct Queue {
     /// Requested passes over the screen: before all others, and the only ones
     /// [`SCREEN_WORKERS`] take.
@@ -677,6 +721,8 @@ struct Queue {
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
     requested: VecDeque<Arc<Pending>>,
+    /// When a pipeline last went into a list other than the slow one.
+    others_at: Option<Instant>,
 }
 
 impl Queue {
@@ -687,7 +733,13 @@ impl Queue {
             slow: VecDeque::new(),
             slow_now: 0,
             requested: VecDeque::new(),
+            others_at: None,
         }
+    }
+
+    /// How many slow pipelines may be made at once now.
+    fn slow_cap(&self) -> usize {
+        if self.others_at.is_none_or(|at| at.elapsed() >= QUIET) { quiet_slow_limit() } else { slow_limit() }
     }
 
     /// Queues an unrequested pipeline or promotes one queued at creation.
@@ -702,6 +754,9 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
+        if priority == REQUESTED || !slow {
+            self.others_at = Some(Instant::now());
+        }
         if priority == REQUESTED && p.screen && screens_first() {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
@@ -723,7 +778,7 @@ impl Queue {
         if p.is_none() && !screens_only {
             p = newest(&mut self.requested).or_else(|| unclaimed(&mut self.early));
             if p.is_none() && self.slow_now < slow_limit {
-                p = unclaimed(&mut self.slow);
+                p = if longest_first() { longest(&mut self.slow, super::library::slow_ms) } else { unclaimed(&mut self.slow) };
                 if let Some(p) = &p {
                     p.was_slow.store(true, Ordering::Relaxed);
                     self.slow_now += 1;
@@ -791,10 +846,17 @@ const SCREEN_WORKERS: usize = 2;
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(screens_only, slow_limit()) {
+        let quiet = quiet_slow_limit() > slow_limit();
+        let cap = if quiet { queue.slow_cap() } else { slow_limit() };
+        if let Some(p) = queue.pop(screens_only, cap) {
             return p;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        if quiet {
+            // (Woken again after QUIET: the slow list's limit can have risen.)
+            queue = AVAILABLE.wait_timeout(queue, QUIET).unwrap_or_else(|e| e.into_inner()).0;
+        } else {
+            queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
@@ -839,15 +901,25 @@ fn workers() -> bool {
                     if !screens_only {
                         crate::cores::keep_off_the_frames_cores("victory-pipelines");
                     }
-                    // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                        let _ = SetThreadPriority(GetCurrentThread(), priority);
-                    }
+                    use windows::Win32::System::Threading::*;
+                    let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+                    let set = |priority| {
+                        // SAFETY: a plain call on our own thread.
+                        let _ = unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                    };
+                    set(priority);
                     loop {
                         let p = next(screens_only);
+                        let long = longest_first()
+                            && p.was_slow.load(Ordering::Relaxed)
+                            && super::library::slow_ms(&p.key) >= LONG_MS;
+                        if long {
+                            set(THREAD_PRIORITY_NORMAL);
+                        }
                         p.make();
+                        if long {
+                            set(priority);
+                        }
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
@@ -1051,6 +1123,49 @@ mod tests {
         queue.slow_now -= 1;
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &longer));
         assert!(queue.pop(false, 1).is_none());
+    }
+
+    #[test]
+    fn slow_pipelines_get_the_quiet_limit_while_nothing_else_is_queued() {
+        let mut queue = Queue::new();
+        assert_eq!(queue.slow_cap(), quiet_slow_limit());
+        let long = Arc::new(Pending::new(Vec::new(), None));
+        assert_eq!(queue.push_as(&long, EARLY, true), Some(true));
+        assert_eq!(queue.slow_cap(), quiet_slow_limit());
+        let quick = Arc::new(Pending::new(Vec::new(), None));
+        assert_eq!(queue.push_as(&quick, EARLY, false), Some(true));
+        assert_eq!(queue.slow_cap(), slow_limit());
+        queue.others_at = Instant::now().checked_sub(QUIET);
+        assert_eq!(queue.slow_cap(), quiet_slow_limit());
+    }
+
+    #[test]
+    fn the_quiet_slow_limit_follows_its_switch() {
+        assert_eq!(quiet_limit(None, 24, 6), 6);
+        assert_eq!(quiet_limit(Some("0"), 24, 6), 6);
+        assert_eq!(quiet_limit(Some("3/4"), 24, 6), 18);
+        assert_eq!(quiet_limit(Some("3/4"), 4, 2), 3);
+        assert_eq!(quiet_limit(Some("all"), 24, 6), 24);
+        assert_eq!(quiet_limit(Some("all"), 1, 1), 1);
+    }
+
+    #[test]
+    fn the_longest_unclaimed_is_taken_first() {
+        let one = |key: &str| {
+            let mut p = Pending::new(Vec::new(), None);
+            p.key = key.to_owned();
+            p.queue_state.store(EARLY, Ordering::Relaxed);
+            Arc::new(p)
+        };
+        let ms = |key: &str| match key {
+            "a" => 5_000,
+            "b" | "c" | "d" => 130_000,
+            _ => 0,
+        };
+        let mut list: VecDeque<_> = ["a", "b", "c", "d", "e"].map(one).into();
+        list[1].queue_state.store(MAKING, Ordering::Relaxed);
+        let taken: Vec<String> = std::iter::from_fn(|| longest(&mut list, ms)).map(|p| p.key.clone()).collect();
+        assert_eq!(taken, ["c", "d", "a", "e"]);
     }
 
     /// Passes over the screen go before all others, and workers of their own
