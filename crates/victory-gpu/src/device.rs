@@ -479,14 +479,22 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
-/// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
-/// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
+/// Device methods 0x1c8 `DeserializeGraphicsPipelineStateX` and 0x218
+/// `DeserializeComputePipelineStateX` (`SLOT`; the console's device method
+/// table). The title calls both (title+0x2477578 and title+0x24800d5) to
+/// load pipelines it cached from `Serialize*PipelineStateX`, asks for
+/// `ID3D12PipelineState`, and on success draws with what `out` names; on
+/// failure it goes without that pipeline, silently.
+///
+/// A description (`D3D12XBOX_DESERIALIZE_*_PIPELINE_STATE`) is a root
+/// signature, the console driver's pipeline packet and metadata, then per
+/// stage (graphics: PS, VS, GS, ES, HS, LS, FS; compute: CS) its native code
+/// and metadata, each a pointer and a size. Those are the driver's own
+/// formats; they look like the entries of the `FSPX` parts
+/// `victory_shader::native` reads (registers, code, program metadata), but
+/// that is not checked. The calls fail as they always did, with `out` null,
+/// and the first ones log the description's parts, so that the formats can
+/// be compared.
 /// shortcut: not implemented. Answering `S_OK` here without making the
 /// pipeline would hand the title whatever its stack held as an object.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
@@ -497,39 +505,61 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
 ) -> HRESULT {
     use std::sync::atomic::{AtomicU32, Ordering};
     static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
-    let calls = CALLS[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;
+    let compute = SLOT == 0x218;
+    let calls = CALLS[usize::from(compute)].fetch_add(1, Ordering::Relaxed) + 1;
     if !out.is_null() {
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
     }
     if calls <= 4 || calls.is_power_of_two() {
-        // Sixteen 64-bit words at `at`, read through the kernel: neither
-        // pointer is known to be mapped.
-        #[cfg(windows)]
-        let words = |at: usize| -> Option<Vec<u64>> {
-            let mut bytes = [0u8; 128];
-            (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then(|| {
-                bytes
-                    .as_chunks::<8>().0.iter()
-                    .map(|c| c.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b)))
-                    .collect()
-            })
-        };
-        #[cfg(not(windows))]
-        let words = |_: usize| None::<Vec<u64>>;
-        let description = words(desc as usize);
-        let first = description
-            .as_ref()
-            .and_then(|w| words(w[0] as usize));
+        let parts = deserialize_parts(desc, if compute { 1 } else { 7 });
         tracing::warn!(
-            slot = format_args!("{:#x}", SLOT),
+            method = if compute { "DeserializeComputePipelineStateX" } else { "DeserializeGraphicsPipelineStateX" },
             calls,
-            description = format_args!("{description:x?}"),
-            first_points_at = format_args!("{first:x?}"),
-            "a pipeline creation method that is not implemented: the title goes without this pipeline"
+            parts = format_args!("{parts}"),
+            "a pipeline the title cached on a console is not loaded (the driver's format is not read): the title goes without it"
         );
     }
     E_NOTIMPL
+}
+
+/// The parts of a deserialize description with `stages` shaders, for the
+/// log: each part's size and first words (read through the kernel: no
+/// pointer of it is known to be mapped).
+fn deserialize_parts(desc: *const u8, stages: usize) -> String {
+    #[cfg(windows)]
+    {
+        let read = |at: usize, len: usize| -> Option<Vec<u8>> {
+            let mut bytes = vec![0u8; len];
+            (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then_some(bytes)
+        };
+        let u64s = |b: &[u8]| -> Vec<u64> { b.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect() };
+        let u32s = |b: &[u8]| -> Vec<u32> { b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect() };
+        // Root signature, packet (pointer, size), metadata (pointer, size),
+        // then four words a stage.
+        let words = 5 + 4 * stages;
+        let Some(fields) = read(desc as usize, words * 8).map(|b| u64s(&b)) else {
+            return "(the description is not readable)".into();
+        };
+        let part = |name: &str, at: u64, size: u64| {
+            let head = read(at as usize, (size as usize).min(32)).map(|b| u32s(&b));
+            format!("{name} {size} B {head:x?}")
+        };
+        let mut out = vec![format!("root signature {:#x}", fields[0]), part("packet", fields[1], fields[2]), part("metadata", fields[3], fields[4])];
+        let names: &[&str] = if stages == 1 { &["CS"] } else { &["PS", "VS", "GS", "ES", "HS", "LS", "FS"] };
+        for (i, name) in names.iter().enumerate() {
+            let s = &fields[5 + 4 * i..9 + 4 * i];
+            if s[0] != 0 || s[1] != 0 {
+                out.push(format!("{name}: {}, {}", part("code", s[0], s[1]), part("metadata", s[2], s[3])));
+            }
+        }
+        out.join("; ")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (desc, stages);
+        String::new()
+    }
 }
 
 /// The host device's state: the console's device is removed when the host's is
@@ -582,10 +612,10 @@ static FUNCTIONS: Table<160> = {
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
-    f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
+    f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8 DeserializeGraphicsPipelineStateX
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
+    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218 DeserializeComputePipelineStateX
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
@@ -721,6 +751,35 @@ mod tests {
         let heap = Box::new(0u8);
         assert!((config.lowest..=config.highest).contains(&(&raw const *heap as u64)));
         assert_eq!(configure_virtual_memory(std::ptr::null_mut()), E_INVALIDARG);
+    }
+
+    /// A cached pipeline is refused with `out` cleared, and its description
+    /// is read as the console lays it out.
+    #[cfg(windows)]
+    #[test]
+    fn deserialized_pipelines_are_refused_and_their_parts_named() {
+        let packet = [0x11u32, 0x22];
+        let meta = [0x403u32];
+        let code = [0xbf81_0000u32; 3];
+        let words: [u64; 9] = [
+            0x1234,
+            packet.as_ptr() as u64,
+            8,
+            meta.as_ptr() as u64,
+            4,
+            code.as_ptr() as u64,
+            12,
+            0,
+            0,
+        ];
+        let parts = deserialize_parts(words.as_ptr().cast(), 1);
+        assert!(parts.starts_with("root signature 0x1234; packet 8 B Some([11, 22]); metadata 4 B Some([403])"), "{parts}");
+        assert!(parts.contains("CS: code 12 B"), "{parts}");
+        let mut out: This = 1usize as This;
+        let deserialize = unknown_pipeline::<0x218>;
+        assert_eq!(deserialize(std::ptr::null(), words.as_ptr().cast(), std::ptr::null(), &mut out), E_NOTIMPL);
+        assert!(out.is_null());
+        assert_eq!(deserialize_parts(std::ptr::null(), 7), "(the description is not readable)");
     }
 
     /// The queries engines ask past the first five, answered as the console
