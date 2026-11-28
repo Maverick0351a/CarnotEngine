@@ -1013,7 +1013,7 @@ impl<'a> AddrCtx<'a> {
                 })
             }
             Operand::Vector { reg, dwords } => (0..dwords).all(|k| {
-                inst.read(Reg::V(reg + k))
+                inst.read(Reg::V(reg + u16::from(k)))
                     .is_some_and(|v| self.is_uniform_val_at(v, use_block))
             }),
             Operand::Attr { .. } => false,
@@ -1848,7 +1848,7 @@ fn is_group_uniform_val(
                 })
             }
             Operand::Vector { reg, dwords } => (0..dwords).all(|k| {
-                inst.read(Reg::V(reg + k)).is_some_and(|rv| {
+                inst.read(Reg::V(reg + u16::from(k))).is_some_and(|rv| {
                     is_group_uniform_val(
                         p,
                         st,
@@ -1922,7 +1922,7 @@ fn is_group_uniform_val(
         Fields::Valu(valu) => {
             let is_primary_dst = match valu.dst {
                 Some(Operand::Vector { reg, dwords }) => {
-                    (0..dwords).any(|k| inst.write(Reg::V(reg + k)) == Some(v))
+                    (0..dwords).any(|k| inst.write(Reg::V(reg + u16::from(k))) == Some(v))
                 }
                 Some(Operand::Scalar { code, dwords }) => {
                     (0..dwords).any(|k| inst.write(Reg::S(code + k)) == Some(v))
