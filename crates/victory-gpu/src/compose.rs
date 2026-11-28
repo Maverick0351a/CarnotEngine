@@ -1,4 +1,4 @@
-﻿//! Two presented planes as one image: the console's display puts the second
+//! Two presented planes as one image: the console's display puts the second
 //! (the interface) over the first (the scene), each scaled to the screen.
 //! The game presents so on Series S.
 
@@ -205,7 +205,8 @@ pub(crate) fn view(d: &D3D12_RESOURCE_DESC) -> Option<DXGI_FORMAT> {
         23 => Some(DXGI_FORMAT_R10G10B10A2_UNORM),
         27 => Some(DXGI_FORMAT_R8G8B8A8_UNORM),
         90 => Some(DXGI_FORMAT_B8G8R8A8_UNORM),
-        10 | 11 | 13 | 24 | 26 | 28 | 29 | 31 | 67 | 87 | 91 => Some(d.Format),
+        92 => Some(DXGI_FORMAT_B8G8R8X8_UNORM),
+        10 | 11 | 13 | 24 | 26 | 28 | 29 | 31 | 67 | 87 | 88 | 91 | 93 => Some(d.Format),
         _ => None,
     }
 }
@@ -216,6 +217,39 @@ mod tests {
 
     #[test]
     fn composes_scaled_premultiplied_plane_on_gpu() {
+        check_composite(DXGI_FORMAT_R8G8B8A8_UNORM);
+    }
+
+    #[test]
+    fn composes_bgrx_scene_with_rgba_overlay() {
+        check_composite(DXGI_FORMAT_B8G8R8X8_UNORM);
+    }
+
+    #[test]
+    fn bgrx_plane_selects_a_typed_view() {
+        for (storage, expected) in [
+            (DXGI_FORMAT_B8G8R8X8_TYPELESS, DXGI_FORMAT_B8G8R8X8_UNORM),
+            (DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM),
+            (
+                DXGI_FORMAT_B8G8R8X8_UNORM_SRGB,
+                DXGI_FORMAT_B8G8R8X8_UNORM_SRGB,
+            ),
+        ] {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                DepthOrArraySize: 1,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Format: storage,
+                ..Default::default()
+            };
+            assert_eq!(view(&desc), Some(expected));
+        }
+    }
+
+    fn check_composite(base_format: DXGI_FORMAT) {
         let Some(host) = crate::host::host() else {
             eprintln!("skipping display-plane readback: no D3D12 device");
             return;
@@ -223,7 +257,7 @@ mod tests {
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
         let mut compositor = Composer::new(host, format).unwrap();
         let list = host.new_list().unwrap();
-        let texture = |width: u64| -> ID3D12Resource {
+        let texture = |width: u64, format: DXGI_FORMAT| -> ID3D12Resource {
             let mut resource = None;
             let desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -258,9 +292,9 @@ mod tests {
         };
         // A half-red base at one resolution. The overlay at output resolution
         // contains transparent, half-opaque green and fully opaque blue pixels.
-        let base = texture(1);
-        let overlay = texture(3);
-        let output = texture(3);
+        let base = texture(1, base_format);
+        let overlay = texture(3, format);
+        let output = texture(3, format);
         let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
         let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         let cmds = &list.list;
@@ -290,7 +324,10 @@ mod tests {
                     host,
                     0,
                     cmds,
-                    [(&base, format), (&overlay, format)],
+                    [
+                        (&base, view(&base.GetDesc()).expect("sampled display plane")),
+                        (&overlay, format),
+                    ],
                     &output,
                     (3, 1),
                 )
