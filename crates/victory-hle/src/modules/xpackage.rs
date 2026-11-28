@@ -46,7 +46,10 @@ fn is_ours(id: *const c_char) -> bool {
     text(id).is_some_and(|id| id == identifier())
 }
 
-/// Bytes in the package folder, counted once.
+/// Bytes in the package folder, counted once on a thread of its own: a
+/// large install on slow storage took seconds to walk, on whichever title
+/// thread asked first. 0 until counted (the installation is complete
+/// either way, which is what titles look at).
 fn package_bytes() -> u64 {
     fn size(dir: &Path) -> u64 {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -62,15 +65,26 @@ fn package_bytes() -> u64 {
             .sum()
     }
     static BYTES: OnceLock<u64> = OnceLock::new();
-    *BYTES.get_or_init(|| {
-        let exe = runtime::main_image().and_then(runtime::image_path);
-        exe.as_deref().and_then(Path::parent).map_or(0, size)
-    })
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let folder = runtime::main_image()
+            .and_then(runtime::image_path)
+            .and_then(|exe| exe.parent().map(Path::to_path_buf));
+        let counted = std::thread::Builder::new().name("package size".into()).spawn(move || {
+            let _ = BYTES.set(folder.as_deref().map_or(0, size));
+        });
+        if counted.is_err() {
+            let _ = BYTES.set(0);
+        }
+    });
+    BYTES.get().copied().unwrap_or(0)
 }
 
 type This = *const Object;
 
 extern "system" fn current_identifier(_: This, size: usize, buffer: *mut u8) -> HRESULT {
+    // Titles ask this early: the package's size is counted from now on.
+    package_bytes();
     put_string(&identifier(), size, buffer, std::ptr::null_mut())
 }
 
@@ -287,17 +301,65 @@ extern "system" fn mount_result(
     xasync::result(block, (&raw const MOUNT).cast(), out)
 }
 
-/// Titles enumerate content packages (kind 1); there are none.
-// shortcut: the game kind (0) also lists nothing, not this installation;
-// The title enumerates only content (kind 1, title+0x2937bf0).
+/// `XPackageDetails`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Details {
+    pub identifier: *const c_char,
+    /// `XVersion`: major, minor, build, revision.
+    pub version: [u16; 4],
+    pub kind: u32,
+    pub display_name: *const c_char,
+    pub description: *const c_char,
+    pub publisher: *const c_char,
+    pub store_id: *const c_char,
+    pub installing: bool,
+    pub index: u32,
+    pub count: u32,
+    pub age_restricted: bool,
+    pub title_id: *const c_char,
+}
+
+type EnumerationCallback = extern "system" fn(*mut c_void, *const Details) -> bool;
+
+/// The game kind (0) lists this installation, at any scope; content
+/// (kind 1, what the title enumerates at title+0x2937bf0) lists nothing,
+/// as none is installed.
+// shortcut: the version, display name, description and publisher are not
+// read from the manifest (its parser skips attributes): 0 and empty.
 extern "system" fn enumerate(
     _: This,
     kind: u32,
     _scope: u32,
-    _context: *mut c_void,
-    _callback: *const c_void,
+    context: *mut c_void,
+    callback: *const c_void,
 ) -> HRESULT {
-    tracing::debug!(kind, "packages enumerated: none");
+    if kind != 0 || callback.is_null() {
+        tracing::debug!(kind, "packages enumerated: none");
+        return S_OK;
+    }
+    let title = runtime::title();
+    let text = |s: String| std::ffi::CString::new(s).unwrap_or_default();
+    let (identifier, store_id, title_id, empty) =
+        (text(identifier()), text(title.store_id.clone()), text(format!("{:08X}", title.id)), text(String::new()));
+    let details = Details {
+        identifier: identifier.as_ptr(),
+        version: [0; 4],
+        kind: 0,
+        display_name: empty.as_ptr(),
+        description: empty.as_ptr(),
+        publisher: empty.as_ptr(),
+        store_id: store_id.as_ptr(),
+        installing: false,
+        index: 0,
+        count: 1,
+        age_restricted: false,
+        title_id: title_id.as_ptr(),
+    };
+    // SAFETY: the title's `XPackageEnumerationCallback`.
+    let callback: EnumerationCallback = unsafe { std::mem::transmute(callback) };
+    // The strings live until it returns, as the API has it.
+    callback(context, &details);
     S_OK
 }
 
@@ -450,6 +512,30 @@ mod tests {
     use crate::modules::xgameruntime::method;
 
     #[test]
+    fn the_game_kind_lists_this_installation_once() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        static KIND: AtomicU32 = AtomicU32::new(9);
+        extern "system" fn seen(context: *mut c_void, details: *const Details) -> bool {
+            assert_eq!(context as usize, 0x77);
+            // SAFETY: what the enumeration passes.
+            let d = unsafe { &*details };
+            let id = unsafe { std::ffi::CStr::from_ptr(d.identifier) }.to_str().unwrap().to_owned();
+            assert_eq!(id, identifier());
+            KIND.store(d.kind, Ordering::Relaxed);
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        type Enumerate = extern "system" fn(This, u32, u32, *mut c_void, *const c_void) -> HRESULT;
+        let enumerate = method::<Enumerate>(&OBJECT, 0x138);
+        let this: This = &OBJECT;
+        assert_eq!(enumerate(this, 0, 0, 0x77 as *mut c_void, seen as *const c_void), S_OK);
+        assert_eq!((CALLS.load(Ordering::Relaxed), KIND.load(Ordering::Relaxed)), (1, 0));
+        assert_eq!(enumerate(this, 1, 1, 0x77 as *mut c_void, seen as *const c_void), S_OK);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1, "no content is installed");
+    }
+
+    #[test]
     fn locale_kind_chunks_and_write_stats_are_answered() {
         let this: This = &OBJECT;
         type Locale = extern "system" fn(This, usize, *mut u8) -> HRESULT;
@@ -592,5 +678,10 @@ mod abi {
         });
         // XPackage.h: four uint64_t.
         assert_layout!(WriteStats, 32, { interval: 0, budget: 8, elapsed: 16, bytes_written: 24 });
+        // XPackage.h's XPackageDetails, by its fields' sizes and alignment.
+        assert_layout!(Details, 80, {
+            identifier: 0, version: 8, kind: 16, display_name: 24, description: 32, publisher: 40,
+            store_id: 48, installing: 56, index: 60, count: 64, age_restricted: 68, title_id: 72,
+        });
     }
 }
