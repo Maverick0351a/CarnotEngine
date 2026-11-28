@@ -17,7 +17,7 @@ pub extern "system" fn GetModuleHandleW(name: *const u16) -> *mut c_void {
     if name.is_null() {
         return runtime::main_image().unwrap_or(0) as *mut c_void;
     }
-    find_module(&wide(name), false).unwrap_or_else(|| host::get_module_handle_w(name))
+    find_module(&wide(name), Ask::Probe).unwrap_or_else(|| host::get_module_handle_w(name))
 }
 
 /// See [`GetModuleHandleW`].
@@ -25,7 +25,7 @@ pub extern "system" fn GetModuleHandleA(name: *const u8) -> *mut c_void {
     if name.is_null() {
         return runtime::main_image().unwrap_or(0) as *mut c_void;
     }
-    find_module(&narrow(name), false).unwrap_or_else(|| host::get_module_handle_a(name))
+    find_module(&narrow(name), Ask::Probe).unwrap_or_else(|| host::get_module_handle_a(name))
 }
 
 /// `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS`: the name is an address in the
@@ -40,7 +40,7 @@ fn title_module(flags: u32, name: Option<String>, address: usize) -> Option<*mut
     }
     match name {
         None => runtime::main_image().map(|base| base as *mut c_void),
-        Some(name) => find_module(&name, false),
+        Some(name) => find_module(&name, Ask::Probe),
     }
 }
 
@@ -170,7 +170,7 @@ pub extern "system" fn LoadLibraryExA(
     flags: u32,
 ) -> *mut c_void {
     if !name.is_null()
-        && let Some(handle) = find_module(&narrow(name), runs_code(flags))
+        && let Some(handle) = find_module(&narrow(name), Ask::library(flags))
     {
         return handle;
     }
@@ -184,18 +184,35 @@ pub extern "system" fn LoadLibraryExW(
     flags: u32,
 ) -> *mut c_void {
     if !name.is_null()
-        && let Some(handle) = find_module(&wide(name), runs_code(flags))
+        && let Some(handle) = find_module(&wide(name), Ask::library(flags))
     {
         return handle;
     }
     host::load_library_ex_w(name, file, flags)
 }
 
-/// False for loads as data or resources (`DONT_RESOLVE_DLL_REFERENCES`,
-/// `LOAD_LIBRARY_AS_DATAFILE(_EXCLUSIVE)`, `AS_IMAGE_RESOURCE`): those run
-/// no code, so a title DLL we have not mapped can go to the host.
-fn runs_code(flags: u32) -> bool {
-    flags & (0x1 | 0x2 | 0x20 | 0x40) == 0
+/// How a module is asked for by name.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ask {
+    /// `GetModuleHandle`: only what is loaded.
+    Probe,
+    /// A load that runs the module's code.
+    Load,
+    /// A load as data or resources, with the title's `LoadLibraryEx` flags.
+    Data(u32),
+}
+
+impl Ask {
+    /// Loads as data or resources (`DONT_RESOLVE_DLL_REFERENCES`,
+    /// `LOAD_LIBRARY_AS_DATAFILE(_EXCLUSIVE)`, `AS_IMAGE_RESOURCE`) run no
+    /// code, so a title DLL we have not mapped can go to the host.
+    fn library(flags: u32) -> Ask {
+        if flags & (0x1 | 0x2 | 0x20 | 0x40) == 0 {
+            Ask::Load
+        } else {
+            Ask::Data(flags)
+        }
+    }
 }
 
 pub extern "system" fn LoadLibraryA(name: *const u8) -> *mut c_void {
@@ -394,11 +411,11 @@ fn handle(m: &HleModule) -> *mut c_void {
 
 /// The title's images and our console modules by name; `None` leaves the
 /// name to the host, which only DLLs `HostPolicy` passes through get (as at
-/// import binding); others fail. With `load`, a title DLL not mapped yet is
-/// mapped now.
-fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
+/// import binding); others fail. A load maps a title DLL not mapped yet; a
+/// load as data hands it to the host from the title's folder.
+fn find_module(path: &str, ask: Ask) -> Option<*mut c_void> {
     let file = dll_file(path);
-    let found = resolve(&file, load, runtime::title_dir().as_deref());
+    let found = resolve(&file, ask, runtime::title_dir().as_deref());
     answer(&file, found)
 }
 
@@ -423,13 +440,17 @@ enum Found {
     /// One of the title's DLLs, in its folder, not mapped (yet): asked
     /// without loading it, as `GetModuleHandle` does.
     NotLoaded,
+    /// One of the title's DLLs, not mapped, loaded as data with these
+    /// flags: the host maps its file, which runs no code.
+    DataFile(std::path::PathBuf, u32),
     /// A host DLL outside the host policy.
     Refused,
 }
 
 /// [`find_module`] for the file name `file`, with the title's DLLs in
 /// `title_dir`.
-fn resolve(file: &str, load: bool, title_dir: Option<&std::path::Path>) -> Found {
+fn resolve(file: &str, ask: Ask, title_dir: Option<&std::path::Path>) -> Found {
+    let load = ask == Ask::Load;
     // Loads go through the title DLL loader first: it waits for a DLL that
     // another thread is still initialising, as the Windows loader lock does.
     if load {
@@ -458,8 +479,13 @@ fn resolve(file: &str, load: bool, title_dir: Option<&std::path::Path>) -> Found
     if host_dll {
         return Found::Host;
     }
-    if !load && title_dir.is_some_and(|dir| dir.join(file).is_file()) {
-        return Found::NotLoaded;
+    let title_file = title_dir
+        .map(|dir| dir.join(file))
+        .filter(|path| path.is_file());
+    match (ask, title_file) {
+        (Ask::Probe, Some(_)) => return Found::NotLoaded,
+        (Ask::Data(flags), Some(path)) => return Found::DataFile(path, flags),
+        _ => {}
     }
     // Any other host DLL (wininet, urlmon, ...) is beyond what we guard, and
     // the console does not have it.
@@ -467,17 +493,31 @@ fn resolve(file: &str, load: bool, title_dir: Option<&std::path::Path>) -> Found
 }
 
 /// What the title is given for `found`: `None` asks the host; a title DLL
-/// not loaded yet and a refused one are `NULL` with `ERROR_MOD_NOT_FOUND`,
-/// as the host answers for a module it does not have.
+/// loaded as data is the host's load of its file; a title DLL not loaded
+/// yet and a refused one are `NULL` with `ERROR_MOD_NOT_FOUND`, as the host
+/// answers for a module it does not have.
 fn answer(file: &str, found: Found) -> Option<*mut c_void> {
     match found {
         Found::Module(module) => return Some(module),
         Found::Host => return None,
+        Found::DataFile(path, flags) => {
+            tracing::debug!(dll = file, flags, "a title DLL loaded as data by the host");
+            let (path, none) = (wide_path(&path), std::ptr::null_mut());
+            return Some(host::load_library_ex_w(path.as_ptr(), none, flags));
+        }
         Found::NotLoaded => tracing::debug!(dll = file, "a title DLL not loaded yet"),
         Found::Refused => refuse(file),
     }
     host::set_last_error(ERROR_MOD_NOT_FOUND);
     Some(std::ptr::null_mut())
+}
+
+/// A NUL-terminated wide path, for the host.
+fn wide_path(path: &std::path::Path) -> Vec<u16> {
+    path.to_string_lossy()
+        .encode_utf16()
+        .chain(Some(0))
+        .collect()
 }
 
 /// DLL names the title was refused, each logged once.
@@ -1255,7 +1295,8 @@ mod tests {
             0x7200_0000_0000
         );
         assert!(LoadLibraryA(c"broken.dll".as_ptr().cast()).is_null());
-        // As data it runs no code, so the host loads it (and finds nothing).
+        // As data it runs no code, so it is not mapped by us (no title
+        // folder here, so nothing is loaded).
         let data = LoadLibraryExW(w("late.dll").as_ptr(), std::ptr::null_mut(), 0x2);
         assert_ne!(data as usize, 0x7200_0000_0000);
 
@@ -1276,15 +1317,15 @@ mod tests {
         std::fs::write(folder.path().join(name), b"").unwrap();
         std::fs::create_dir(folder.path().join("folder.dll")).unwrap();
         let dir = Some(folder.path());
-        assert_eq!(resolve(name, false, dir), Found::NotLoaded);
+        assert_eq!(resolve(name, Ask::Probe, dir), Found::NotLoaded);
         let upper = dll_file("AMD_FidelityFX_Upscaler_Xbox");
-        assert_eq!(resolve(&upper, false, dir), Found::NotLoaded);
-        let refused = |file, dir| resolve(file, false, dir) == Found::Refused;
+        assert_eq!(resolve(&upper, Ask::Probe, dir), Found::NotLoaded);
+        let refused = |file, dir| resolve(file, Ask::Probe, dir) == Found::Refused;
         assert!(refused("folder.dll", dir), "a folder");
         assert!(refused(name, None), "no title yet");
-        assert_eq!(resolve("wininet.dll", false, dir), Found::Refused);
+        assert_eq!(resolve("wininet.dll", Ask::Probe, dir), Found::Refused);
         // A load the title DLL loader turned down stays refused.
-        assert_eq!(resolve(name, true, dir), Found::Refused);
+        assert_eq!(resolve(name, Ask::Load, dir), Found::Refused);
 
         // SAFETY: this thread's last error.
         unsafe { SetLastError(0) };
@@ -1293,6 +1334,46 @@ mod tests {
         assert_eq!(unsafe { GetLastError() }, ERROR_MOD_NOT_FOUND);
         assert!(!REFUSED.lock().unwrap().iter().any(|f| f == name));
         assert_eq!(answer("kernel32.dll", Found::Host), None);
+    }
+
+    /// A load as data or resources of one of the title's DLLs that is not
+    /// mapped goes to the host, from the title's folder, with the title's
+    /// flags; a load that runs code and a probe do not.
+    #[cfg(windows)]
+    #[test]
+    fn title_dlls_load_as_data_from_the_title_folder() {
+        use windows_sys::Win32::Foundation::FreeLibrary as HostFreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::FindResourceW;
+        let folder = tempfile::tempdir().unwrap();
+        // Any DLL with resources stands in for the title's.
+        let system = std::env::var_os("SystemRoot").unwrap();
+        let source = std::path::Path::new(&system).join(r"System32\version.dll");
+        let name = "title_resources.dll";
+        std::fs::copy(source, folder.path().join(name)).unwrap();
+        let dir = Some(folder.path());
+        let path = folder.path().join(name);
+        for flags in [0x2, 0x20, 0x40, 0x22] {
+            let found = resolve(name, Ask::library(flags), dir);
+            assert_eq!(found, Found::DataFile(path.clone(), flags));
+        }
+        // LOAD_WITH_ALTERED_SEARCH_PATH runs code.
+        assert_eq!(Ask::library(0x8), Ask::Load);
+        assert_eq!(resolve(name, Ask::Load, dir), Found::Refused);
+        assert_eq!(resolve(name, Ask::Probe, dir), Found::NotLoaded);
+        assert_eq!(resolve("wininet.dll", Ask::Data(0x2), dir), Found::Refused);
+
+        // The host loads the file as an image resource: its version
+        // resource (RT_VERSION 16, id 1) is there.
+        let found = resolve(name, Ask::library(0x20), dir);
+        let module = answer(name, found).unwrap();
+        assert!(!module.is_null());
+        // `MAKEINTRESOURCE`: an integer resource name.
+        let id = |n: usize| std::ptr::without_provenance::<u16>(n);
+        // SAFETY: a module the host loaded; integer resource names.
+        unsafe {
+            assert!(!FindResourceW(module, id(1), id(16)).is_null());
+            assert_ne!(HostFreeLibrary(module), 0);
+        }
     }
 
     /// No buffer: nothing written, the error says it was too small.
