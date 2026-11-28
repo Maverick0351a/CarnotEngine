@@ -1590,7 +1590,12 @@ impl TextureQueue {
     /// Nothing to upload at slot `index` now: looked at again after 1, 2,
     /// 4, ... frames, at most `most`.
     fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
-        if let Some(e) = self.same(index, write) {
+        if let Some(pos) = self.same_pos(index, write) {
+            let e = &mut self.entries[pos];
+            if e.flags & FLAG_CHECKED != 0 {
+                e.flags &= !FLAG_CHECKED;
+                self.checked.remove(&index);
+            }
             e.due = frame + (1u64 << e.looks.min(16)).min(most.max(1));
             e.looks = e.looks.saturating_add(1);
         }
@@ -1638,6 +1643,11 @@ impl TextureQueue {
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         if let Some(pos) = self.same_pos(index, write) {
             let e = &mut self.entries[pos];
+            // A whole-upload fingerprint cannot describe a partial upload.
+            if e.flags & FLAG_CHECKED != 0 {
+                e.flags &= !FLAG_CHECKED;
+                self.checked.remove(&index);
+            }
             e.due = due;
             e.looks = 0;
             e.flags |= FLAG_MAPPED;
@@ -7638,10 +7648,13 @@ mod tests {
         assert_eq!(q.checked(10), Some((0x1000, 4096, 0xabc, 1, 5)));
         check_invariants(&q);
 
-        // `partly` after `recheck` keeps `checked` untouched (exact parity).
+        // A partial upload replaces the whole-upload recheck.
         q.partly(10, w10, 9, 8192);
         assert_eq!(q.mapped(10), 8192);
-        assert_eq!(q.checked(10), Some((0x1000, 4096, 0xabc, 1, 5)));
+        assert_eq!(q.checked(10), None);
+        let (due, known) = q.due_and_census(9).0.ordered(100);
+        let pos = due.iter().position(|&(slot, _)| slot == 10).unwrap();
+        assert_eq!(known[pos], None);
         check_invariants(&q);
 
         // In-place overwrite reuses slot position and clears both cold maps.
@@ -7657,6 +7670,10 @@ mod tests {
         let w20 = q.entry(20).unwrap().write;
         q.recheck(20, w20, 12, (0x2000, 1024), 99, 0, 5);
         assert!(q.checked(20).is_some());
+        q.later(20, w20, 12, 4);
+        assert_eq!(q.checked(20), None);
+        check_invariants(&q);
+        q.recheck(20, w20, 13, (0x2000, 1024), 99, 0, 5);
         check_invariants(&q);
         q.recheck(20, w20, 14, (0x2000, 1024), 0, 1, 5);
         assert_eq!(q.checked(20), None);
