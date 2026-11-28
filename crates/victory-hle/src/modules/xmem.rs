@@ -158,6 +158,21 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    if !at.is_null() && kind & MEM_WRITE_WATCH == 0 && size >= 1 << 20 {
+        // Copies of such memory on the GPU side are taken whole at every
+        // refresh: said for the first ones, to tell who makes them.
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+            tracing::info!(
+                at = format_args!("{:#x}", at as usize),
+                size,
+                kind = format_args!("{kind:#x}"),
+                flags = format_args!("{flags:#x}"),
+                asked_at = format_args!("{:#x}", base as usize),
+                "XMemVirtualAlloc without write watching (the title's own address, or a placeholder)"
+            );
+        }
+    }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {

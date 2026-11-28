@@ -4494,6 +4494,8 @@ impl Shadow {
                 return copied;
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            say_not_watched(from, to);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
@@ -4505,6 +4507,43 @@ impl Shadow {
         to - from
     }
 
+}
+
+/// Diagnostics: what Windows says of memory a copy found not write-watched
+/// (copied whole at every refresh), once for each of its first 16
+/// allocations: where the allocation starts, its region, kind and
+/// protections, to find who made it without write watching.
+#[cfg(feature = "diagnostics")]
+fn say_not_watched(from: usize, to: usize) {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    // SAFETY: plain data the query fills in.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    if unsafe { VirtualQuery(from as *const std::ffi::c_void, &mut info, size_of_val(&info)) } == 0 {
+        return;
+    }
+    let base = info.AllocationBase as usize;
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() >= 16 || seen.contains(&base) {
+            return;
+        }
+        seen.push(base);
+    }
+    tracing::info!(
+        range = format_args!("{from:#x}+{:#x}", to - from),
+        allocation = format_args!("{base:#x}"),
+        region = format_args!("{:#x}+{:#x}", info.BaseAddress as usize, info.RegionSize),
+        kind = format_args!("{:#x}", info.Type),
+        state = format_args!("{:#x}", info.State),
+        protect = format_args!("{:#x}", info.Protect),
+        allocation_protect = format_args!("{:#x}", info.AllocationProtect),
+        "memory a copy found not write-watched (copied whole at every refresh)"
+    );
+}
+
+impl Shadow {
     /// Diagnostic (`VICTORY_REFRESH_CHECK=1`; off by default): after a
     /// refresh of `[from, to)` that trusted the write watch or the guards,
     /// the first 256 bytes of every 64 KiB block of it are read from title
