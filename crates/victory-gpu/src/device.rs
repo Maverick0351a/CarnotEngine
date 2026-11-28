@@ -635,6 +635,7 @@ static FUNCTIONS: Table<160> = {
     f[133] = resource::create_at_address as *const (); // 0x428
     Table(f)
 };
+const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::DEVICE);
 
 #[cfg(test)]
 mod tests {

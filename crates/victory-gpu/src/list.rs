@@ -1662,6 +1662,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
     f[9] = object::ignore as *const (); // 0x48 allocation callback
     Table(f)
 };
+const _: () = assert!(object::slots(&ALLOCATOR_FUNCTIONS) >= object::console_slots::ALLOCATOR);
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     crate::pipeline::bound(pipeline);
@@ -2625,11 +2626,17 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+const _: () = assert!(object::slots(&LIST_FUNCTIONS) >= object::console_slots::LIST);
+const _: () = assert!(object::slots(&NEWER_LIST_FUNCTIONS) >= object::console_slots::LIST);
 /// Of lists whose calls are written down.
 #[cfg(windows)]
 static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 #[cfg(windows)]
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
+#[cfg(windows)]
+const _: () = assert!(object::slots(&THIN_FUNCTIONS) >= object::console_slots::LIST);
+#[cfg(windows)]
+const _: () = assert!(object::slots(&NEWER_THIN_FUNCTIONS) >= object::console_slots::LIST);
 
 #[cfg(test)]
 mod tests {

@@ -255,6 +255,7 @@ static FUNCTIONS: Table<24> = {
     f[12] = gpu_address as *const (); // 0x60
     Table(f)
 };
+const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::FENCE);
 
 #[cfg(test)]
 mod tests {

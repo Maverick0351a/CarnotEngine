@@ -4214,6 +4214,7 @@ static HEAP_FUNCTIONS: Table<24> = {
     f[8] = heap_desc as *const (); // 0x40
     Table(f)
 };
+const _: () = assert!(object::slots(&HEAP_FUNCTIONS) >= object::console_slots::HEAP);
 
 /// IUnknown 3, object 4, device child 1, resource 10 (7 as on PC, then 3
 /// console ones).
@@ -4229,6 +4230,7 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+const _: () = assert!(object::slots(&RESOURCE_FUNCTIONS) >= object::console_slots::RESOURCE);
 
 #[cfg(test)]
 pub(crate) fn test_buffer(width: u64) -> This {

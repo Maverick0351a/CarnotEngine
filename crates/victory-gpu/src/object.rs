@@ -66,6 +66,54 @@ pub(crate) struct Table<const N: usize>(pub [*const (); N]);
 // SAFETY: function addresses only.
 unsafe impl<const N: usize> Sync for Table<N> {}
 
+/// The number of slots in `table`, for the compile-time checks against
+/// [`console_slots`].
+pub(crate) const fn slots<const N: usize>(_: &Table<N>) -> usize {
+    N
+}
+
+/// Slots in each object's method table as the console lays it out
+/// (its methods and its base interfaces', IUnknown first), at the newest
+/// interface level it has.
+/// A table of ours that is shorter sends a call to a later method through
+/// whatever memory follows it, so each table asserts it is at least this
+/// long.
+pub(crate) mod console_slots {
+    /// `ID3D12Device11`.
+    pub(crate) const DEVICE: usize = 139;
+    /// `ID3D12CommandQueue`: `EnableLiveDebuggingX` 0x120 and
+    /// `WaitX` 0x128 are the last two.
+    pub(crate) const QUEUE: usize = 38;
+    /// `ID3D12CommandAllocator`.
+    pub(crate) const ALLOCATOR: usize = 10;
+    /// `ID3D12GraphicsCommandList8`.
+    pub(crate) const LIST: usize = 150;
+    /// `ID3D12DescriptorHeap`.
+    pub(crate) const DESCRIPTOR_HEAP: usize = 12;
+    /// `ID3D12Fence1`.
+    pub(crate) const FENCE: usize = 13;
+    /// `ID3D12Heap1`.
+    pub(crate) const HEAP: usize = 11;
+    /// `ID3D12Resource2`.
+    pub(crate) const RESOURCE: usize = 20;
+    /// `ID3D12RootSignature`.
+    pub(crate) const ROOT_SIGNATURE: usize = 9;
+    /// `ID3D12QueryHeap`.
+    pub(crate) const QUERY_HEAP: usize = 8;
+    /// `ID3D12CommandSignature`.
+    pub(crate) const COMMAND_SIGNATURE: usize = 8;
+    /// `ID3D12PipelineState`.
+    pub(crate) const PIPELINE: usize = 14;
+    /// `IDXGIDevice2`.
+    pub(crate) const DXGI_DEVICE: usize = 17;
+    /// `IDXGIAdapter2`.
+    pub(crate) const ADAPTER: usize = 12;
+    /// `IDXGIFactory2`.
+    pub(crate) const FACTORY: usize = 25;
+    /// `IDXGIOutput`.
+    pub(crate) const OUTPUT: usize = 22;
+}
+
 pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1

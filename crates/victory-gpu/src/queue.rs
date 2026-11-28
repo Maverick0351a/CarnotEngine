@@ -1515,8 +1515,11 @@ const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
 
-const fn queue_table(newer: bool) -> [*const (); 36] {
-    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 36>());
+/// All 38 slots of the console's queue (0x00-0x128): the last two,
+/// `EnableLiveDebuggingX` 0x120 and `WaitX` 0x128, log and fail like any
+/// other slot we have not written, instead of reading past the table.
+const fn queue_table(newer: bool) -> [*const (); 38] {
+    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 38>());
     let mut i = 0;
     while i < METHODS.len() {
         let (slot, method) = METHODS[i];
@@ -1526,8 +1529,10 @@ const fn queue_table(newer: bool) -> [*const (); 36] {
     f
 }
 
-static FUNCTIONS: Table<36> = Table(queue_table(false));
-static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
+static FUNCTIONS: Table<38> = Table(queue_table(false));
+static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
+const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::QUEUE);
+const _: () = assert!(object::slots(&NEWER_FUNCTIONS) >= object::console_slots::QUEUE);
 
 #[cfg(test)]
 mod tests {
@@ -1553,6 +1558,38 @@ mod tests {
         assert_eq!(std::mem::offset_of!(RetailPlane, source_rects), 0x18);
         assert_eq!(std::mem::offset_of!(RetailPlane, destination), 0x20);
         assert_eq!(std::mem::offset_of!(RetailPlane, color_space), 0x28);
+    }
+
+    /// Both queue tables reach the console's last slot: `EnableLiveDebuggingX`
+    /// 0x120 and `WaitX` 0x128 fail as unwritten slots do instead of
+    /// jumping through what follows the table. The methods we answer sit
+    /// where the console's `ID3D12CommandQueue` puts them in the
+    /// newer layout.
+    #[test]
+    fn queue_tables_cover_every_console_slot() {
+        for table in [&FUNCTIONS, &NEWER_FUNCTIONS] {
+            for offset in [0x120, 0x128] {
+                // SAFETY: an unwritten slot holds `object::missing`, which
+                // takes no arguments.
+                let f: extern "system" fn() -> HRESULT =
+                    unsafe { std::mem::transmute(table.0[offset / 8]) };
+                assert_eq!(f(), object::E_NOTIMPL, "{offset:#x}");
+            }
+        }
+        let at = |offset: usize| NEWER_FUNCTIONS.0[offset / 8];
+        for (offset, method, name) in [
+            (0x50, execute as *const (), "ExecuteCommandLists"),
+            (0x80, signal as *const (), "Signal"),
+            (0x88, wait as *const (), "Wait"),
+            (0x90, timestamp_frequency as *const (), "GetTimestampFrequency"),
+            (0xe0, desc as *const (), "GetDesc"),
+            (0xf8, copy_page_mappings as *const (), "CopyPageMappingsBatchX"),
+            (0x100, present as *const (), "PresentX"),
+            (0x110, signal2_x as *const (), "Signal2X"),
+            (0x118, execute_x as *const (), "ExecuteCommandLists2X"),
+        ] {
+            assert_eq!(at(offset), method, "{name} at {offset:#x}");
+        }
     }
 
     /// Where a queue's signal is: newer layouts have it two slots later.
