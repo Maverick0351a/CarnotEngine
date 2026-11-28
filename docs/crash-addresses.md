@@ -48,6 +48,8 @@ that.
     archives. VIctory maps the game's `G:` drive to the executable's folder. In
     #1255 the executables were at the root and the package one folder deeper,
     so the game's lookup of `G:\appdata0.rpf` missed.
+  - Check the archives are there under their own names: a download's second
+    copy is saved as `appdata0 (1).rpf`, which the game never opens (#1190).
   - Use the `appdata0.rpf` of the same package as the executable (#1102).
   - #1217 checks both before the start.
 - **Reports:** #1102, #1190, #1255.
