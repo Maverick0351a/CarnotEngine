@@ -77,6 +77,19 @@ run at once, with the slow cores idle), and it is not measured on this PC yet. C
 Import-Csv $env:LOCALAPPDATA\victory\rig-runs.csv | Format-Table
 ```
 
+Or let the launcher alternate for you and keep the score:
+
+```powershell
+.\scripts\play-rig.ps1 -Try cores      # each start takes the variant with fewer runs so far
+.\scripts\play-rig.ps1 -Try room       # texture room: the launcher's 80 % against the 16 GB card's 84 %
+.\scripts\play-rig.ps1 -Compare        # medians by settings, a verdict once each side has three runs
+```
+
+`-Compare` counts only runs with a minute or more in the game, calls a difference under 3 % of median
+fps noise, and also reports how much of Windows' commit the game took (free at the start minus the least
+free while it ran, sampled every 5 s). That is what the 32 GB / 26 GB thresholds above should be checked
+against: they came from one crashed run.
+
 The summary's numbers come from the layer's own once-a-second frame-time lines. Seconds drawn faster
 than 125 frames a second (menus, loading screens) are left out; "under 10 fps" counts the stalls.
 
@@ -89,7 +102,8 @@ than 125 frames a second (menus, loading screens) are left out; "under 10 fps" c
 | `-Summary [-Log <file>]` | a run's summary only |
 | `-Cores layer` / `pcores` | see above |
 | `-Dlss`, `-Res`, `-FrameGen 0..6`, `-NoFrameGen`, `-SeriesS`, `-Fps` | override what it picked |
-| `-Preload auto` / `yes` / `no` | the shader preload |
+| `-Preload auto` / `yes` / `no` | the shader preload. Auto asks yes / no this time / skip for this version (remembered). It counts as done only when victory.exe's preload process exits with 0; stopped early, the next start says how many pipelines are built and offers to go on |
+| `-Try cores` / `room`, `-Compare` | A/B tests and their comparison (above) |
 | `-NoFullscreen` | leave the window as the layer makes it |
 | `-Set VICTORY_X=1` | add or override any switch (`-Set "VICTORY_A=1,VICTORY_B=2"` from cmd) |
 | `-Yes` | take the default answer to every question |
