@@ -23,7 +23,8 @@ fn private_bytes() -> Option<usize> {
     c.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
     // SAFETY: our own process, a counters structure of the size given.
     let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb) };
-    (ok != 0).then_some(c.PrivateUsage)
+    // Some runtimes succeed but return only the shorter PROCESS_MEMORY_COUNTERS.
+    (ok != 0 && c.cb >= size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32).then_some(c.PrivateUsage)
 }
 
 #[derive(Default)]
