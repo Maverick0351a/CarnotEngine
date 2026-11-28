@@ -788,6 +788,10 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
+/// How long a slow-list pipeline took before for a worker making it to be
+/// held on the fast cores ([`crate::cores::hold_long_on_fast_cores`]).
+const LONG_MS: u64 = 10_000;
+
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
@@ -847,7 +851,16 @@ fn workers() -> bool {
                     }
                     loop {
                         let p = next(screens_only);
+                        let hold = crate::cores::hold_long_on_fast_cores()
+                            && p.was_slow.load(Ordering::Relaxed)
+                            && super::library::slow_ms(&p.key) >= LONG_MS;
+                        if hold {
+                            crate::cores::hold_on_fast_cores(true);
+                        }
                         p.make();
+                        if hold {
+                            crate::cores::hold_on_fast_cores(false);
+                        }
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
