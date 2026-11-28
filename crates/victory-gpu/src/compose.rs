@@ -56,6 +56,12 @@ float4 ps(V v) : SV_Target {
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
     return float4(clean(o.rgb + s.rgb * (1 - clean1(o.a))), 1);
 }
+// One plane alone, unclamped: what a copy into a swap chain of its family
+// would show (a float swap chain keeps values above one).
+[RootSignature(RS)]
+float4 ps_single(V v) : SV_Target {
+    return float4(scene.SampleLevel(smooth_, v.uv, 0).rgb, 1);
+}
 "#;
 
 /// Whether the composer's clamp keeps a NaN from coming out black
@@ -91,6 +97,13 @@ impl Composer {
         Self::for_device(&host.device, format, shadow_lift())
     }
 
+    /// Draws the first plane alone into a swap chain of `format`: for a
+    /// plane no swap chain can be copied from (the packed float formats).
+    /// [`Composer::record`] is given that plane twice; the second is unread.
+    pub(crate) fn single(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
+        Self::with_entry(&host.device, format, 0.0, s!("ps_single"))
+    }
+
     /// The back buffer format its pipeline draws into.
     pub(crate) fn format(&self) -> DXGI_FORMAT {
         self.format
@@ -101,9 +114,18 @@ impl Composer {
         format: DXGI_FORMAT,
         shadow_lift: f32,
     ) -> windows::core::Result<Self> {
+        Self::with_entry(device, format, shadow_lift, s!("ps"))
+    }
+
+    fn with_entry(
+        device: &ID3D12Device,
+        format: DXGI_FORMAT,
+        shadow_lift: f32,
+        entry: PCSTR,
+    ) -> windows::core::Result<Self> {
         let (vs, ps) = (
             compile(s!("vs"), s!("vs_5_1"))?,
-            compile(s!("ps"), s!("ps_5_1"))?,
+            compile(entry, s!("ps_5_1"))?,
         );
         // SAFETY: the blobs' own bytes, alive through the calls.
         unsafe {

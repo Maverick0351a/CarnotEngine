@@ -10259,6 +10259,9 @@ struct Presenter {
     hwnd: HWND,
     meter: Meter,
     composer: Option<crate::compose::Composer>,
+    /// Draws a single packed-float plane into the FP16 swap chain
+    /// (R11G11B10_FLOAT, R9G9B9E5); made at the first such present.
+    single: Option<crate::compose::Composer>,
     /// The numbers panel (F3), in every build.
     panel: panel::Panel,
     /// What the card does for frame generation, for the first seconds.
@@ -10915,12 +10918,18 @@ impl Host {
                 crate::compose::view(&over_desc)?,
             ))
         });
+        // A single plane the swap chain cannot take as it is (a sampleable
+        // R11G11B10_FLOAT or R9G9B9E5) is drawn by the compositor, alone, in
+        // its view format.
+        let single = (planes.is_none() && swap_format(desc.Format).is_none())
+            .then(|| crate::compose::view(&desc))
+            .flatten();
         // The scene's own format, with or without the interface over it: an
         // 8-bit back buffer under a 10-bit or float scene bands its gradients.
         // A scene the swap chain cannot take as it is (R9G9B9E5) still composes,
         // into half floats.
         let format = swap_format(desc.Format)
-            .or(planes.is_some().then_some(DXGI_FORMAT_R16G16B16A16_FLOAT));
+            .or((planes.is_some() || single.is_some()).then_some(DXGI_FORMAT_R16G16B16A16_FLOAT));
         let Some(format) = format else {
             tracing::warn!(format = desc.Format.0, "cannot present this format");
             return None;
@@ -10989,6 +10998,16 @@ impl Host {
                     tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
                     drop(presenter);
                     return self.present_planes(texture, state_u32, None, frame, video);
+                }
+            }
+        }
+        if single.is_some() && p.single.is_none() {
+            match crate::compose::Composer::single(self, format) {
+                Ok(c) => p.single = Some(c),
+                // The plane cannot be copied into this swap chain.
+                Err(e) => {
+                    tracing::warn!(error = %e, format = desc.Format.0, "cannot present this format without the compositor");
+                    return None;
                 }
             }
         }
@@ -11081,6 +11100,32 @@ impl Host {
                 } else {
                     false
                 }
+            } else if let (Some(view), Some(composer)) = (single, p.single.as_mut()) {
+                let mut pre = Vec::with_capacity(2);
+                if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                    pre.push(transition(texture, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+                }
+                pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
+                list.ResourceBarrier(&pre);
+                if let Err(err) = composer.record(
+                    self,
+                    slot.map_or(0, |i| i + 1),
+                    list,
+                    [(texture, view), (texture, view)],
+                    &back,
+                    (width, height),
+                ) {
+                    copy.close();
+                    tracing::warn!(%err, format = desc.Format.0, "could not record the single-plane draw; frame not shown");
+                    return None;
+                }
+                let mut post = Vec::with_capacity(2);
+                if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                    post.push(transition(texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, state));
+                }
+                post.push(transition(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST));
+                list.ResourceBarrier(&post);
+                true
             } else {
                 false
             };
@@ -11315,6 +11360,7 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
+                single: None,
                 panel: panel::Panel::new(),
                 notice: panel::Notice::new(),
                 advisor: panel::Advisor::new(),
