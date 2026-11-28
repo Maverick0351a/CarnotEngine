@@ -4743,6 +4743,7 @@ pub(crate) mod tests {
                         param: 1,
                         offset: 0x20,
                         dynamic: Some(c0),
+                        dynamic2: None,
                     },
                 ),
                 (
@@ -4751,6 +4752,7 @@ pub(crate) mod tests {
                         param: 1,
                         offset: 0x40,
                         dynamic: Some(c0),
+                        dynamic2: None,
                     },
                 ),
             ]
@@ -4787,6 +4789,7 @@ pub(crate) mod tests {
                     param: 1,
                     offset: 0,
                     dynamic: Some(sc0),
+                    dynamic2: None,
                 },
             )]
         );
@@ -4823,6 +4826,7 @@ pub(crate) mod tests {
                         param: 1,
                         offset: 8,
                         dynamic: Some(dc0),
+                        dynamic2: None,
                     },
                 ),
                 (
@@ -4831,6 +4835,7 @@ pub(crate) mod tests {
                         param: 1,
                         offset: 12,
                         dynamic: Some(dc0),
+                        dynamic2: None,
                     },
                 ),
                 (
@@ -4839,6 +4844,7 @@ pub(crate) mod tests {
                         param: 1,
                         offset: 20,
                         dynamic: Some(dc0),
+                        dynamic2: None,
                     },
                 ),
                 ((0, 5), at(MEMORY, 0)),
