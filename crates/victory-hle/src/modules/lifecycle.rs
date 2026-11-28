@@ -527,6 +527,10 @@ extern "system" fn window_proc(
     if message == wm::WM_SETFOCUS {
         english_input();
     }
+    if message == wm::WM_MOUSEWHEEL {
+        // The wheel as WheelUp / WheelDown in the mouse and keyboard bindings.
+        super::gameinput::mnk::wheel_scroll(hwnd, ((wparam >> 16) as u16 as i16).into());
+    }
     match message {
         wm::WM_KILLFOCUS | wm::WM_NCDESTROY => capture_mouse(hwnd, false),
         wm::WM_ACTIVATE => {
