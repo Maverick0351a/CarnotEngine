@@ -871,6 +871,21 @@ pub fn serving() -> bool {
 
 /// Whether DLSS is to take the title's upscale dispatches (`VICTORY_DLSS=1`
 /// and Streamline loaded).
+/// The last frame DLSS upscaled: its mode, the scene's size, the output's,
+/// the preset and when (for the F3 panel).
+static LAST_UPSCALE: std::sync::Mutex<Option<(u32, [u32; 2], [u32; 2], u32, std::time::Instant)>> = std::sync::Mutex::new(None);
+
+/// What DLSS upscaled in the last two seconds: the mode's name, the scene's
+/// size, the output's and the preset's letter (`None` for the default).
+pub(crate) fn upscaled_lately() -> Option<(&'static str, [u32; 2], [u32; 2], Option<char>)> {
+    let last = *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner());
+    let (mode, render, output, preset, at) = last?;
+    (at.elapsed() < std::time::Duration::from_secs(2)).then(|| {
+        let letter = (preset > 0 && preset <= 26).then(|| char::from(b'A' + (preset - 1) as u8));
+        (plan::sl_mode_name(mode), render, output, letter)
+    })
+}
+
 pub fn upscaling() -> bool {
     PLAN.get().is_some_and(|p| p.dlss)
 }
@@ -1597,6 +1612,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     }
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
+    *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, camera.render, output, plan.asked.preset, std::time::Instant::now()));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
     let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
     // SAFETY: constants for this frame and viewport.

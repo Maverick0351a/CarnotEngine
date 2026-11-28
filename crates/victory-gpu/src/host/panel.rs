@@ -181,29 +181,46 @@ fn generated(fps: f64, per: u32) -> String {
     }
 }
 
+/// The upscaling line: DLSS's mode and preset, or that the title's own
+/// upscaling runs.
+fn upscaler(dlss: Option<(&str, Option<char>)>) -> String {
+    match dlss {
+        Some((mode, Some(preset))) => format!("DLSS {mode}  PRESET {preset}").to_uppercase(),
+        Some((mode, None)) => format!("DLSS {mode}").to_uppercase(),
+        None => "DLSS OFF  THE TITLE UPSCALES".to_owned(),
+    }
+}
+
 /// The text. `c`: [`Counters`] per frame, `ms` a frame's time, `worst` the
-/// longest frame's, `cost` what this takes of a frame, in microseconds.
-fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec<String> {
+/// longest frame's, `output` the picture's size.
+fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, output: (u32, u32), host: &Host) -> Vec<String> {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    let (working, private) = process_memory();
+    let (_, private) = process_memory();
     let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
     let idle = (c[1] / 1e3).min(ms);
     let fps = 1e3 / ms.max(0.001);
+    let console = match crate::console::current() {
+        crate::console::Console::SeriesS => "SERIES S",
+        crate::console::Console::SeriesX => "SERIES X",
+    };
+    let dlss = crate::streamline::upscaled_lately();
+    let size = |[w, h]: [u32; 2]| format!("{w}X{h}");
+    let picture = match dlss {
+        Some((_, scene, out, _)) => format!("SCENE {}  OUTPUT {}", size(scene), size(out)),
+        None => format!("OUTPUT {}", size([output.0, output.1])),
+    };
+    let rays = if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") { "RAY TRACING ON" } else { "RAY TRACING OFF" };
     vec![
         format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"),
+        format!("{console}  BUILD {}", env!("VICTORY_BUILD")).to_uppercase(),
+        picture,
+        upscaler(dlss.map(|(mode, _, _, preset)| (mode, preset))),
         generated(fps, crate::streamline::shown_per_frame()),
+        rays.to_owned(),
+        format!("GPU BUSY {:.1} MS  WAITS FOR GPU {:.1}", ms - idle, c[3] / 1e3),
         format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
-        format!("SUBMIT BUSY {:.1}  WAITS FOR GPU {:.1}", c[0] / 1e3, c[3] / 1e3),
-        format!("GPU BUSY {:.1}  IDLE BEHIND US {:.1}", ms - idle, c[2] / 1e3),
-        if cfg!(feature = "diagnostics") {
-            format!("RECORDING {:.0} MS  COPY BACK {:.1}", c[9] / 1e6, c[5] / 1e3)
-        } else {
-            format!("COPY BACK {:.1} MS", c[5] / 1e3)
-        },
-        format!("MB UP {:.0}  TEXTURES {:.0}  BACK {:.0}", c[7] / 1e6, c[4] / 1e6, c[6] / 1e6),
-        format!("RAM {:.1} GB  IN MEMORY {:.1}", gb(private), gb(working)),
+        format!("RAM {:.1} GB", gb(private)),
         format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
-        format!("THIS PANEL {:.0} US A FRAME", cost),
     ]
 }
 
@@ -316,6 +333,8 @@ pub(super) struct Panel {
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
+    /// The picture's size, as the last draw had it.
+    output: (u32, u32),
 }
 
 impl Panel {
@@ -332,6 +351,7 @@ impl Panel {
             changed: false,
             buffers: None,
             failed: false,
+            output: (0, 0),
         }
     }
 
@@ -363,8 +383,7 @@ impl Panel {
         let counters = Counters::now();
         let c = counters.since(self.before, frames);
         self.before = counters;
-        let cost = self.cost.as_secs_f64() * 1e6 / frames;
-        self.lines = text(&c, elapsed.as_secs_f64() * 1e3 / frames, self.worst, cost, host);
+        self.lines = text(&c, elapsed.as_secs_f64() * 1e3 / frames, self.worst, self.output, host);
         self.changed = true;
         (self.since, self.frames, self.worst) = (now, 0, 0.0);
         self.cost = now.elapsed();
@@ -384,6 +403,7 @@ impl Panel {
             return;
         }
         let began = Instant::now();
+        self.output = (width, height);
         // Not the title's: the frame recorder leaves it out.
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
@@ -491,6 +511,15 @@ mod tests {
         assert_eq!(generated(27.5, 1), "FRAME GEN OFF");
         assert_eq!(generated(27.5, 6), "FRAME GEN 6X  SHOWN 165.0 FPS");
         assert!(generated(999.9, 6).len() <= COLUMNS as usize);
+    }
+
+    /// The upscaling line names DLSS's mode and preset, and fits the box.
+    #[test]
+    fn the_upscaler_is_told() {
+        assert_eq!(upscaler(Some(("quality", Some('K')))), "DLSS QUALITY  PRESET K");
+        assert_eq!(upscaler(Some(("ultra performance", None))), "DLSS ULTRA PERFORMANCE");
+        assert_eq!(upscaler(None), "DLSS OFF  THE TITLE UPSCALES");
+        assert!(upscaler(Some(("ultra performance", Some('M')))).len() <= COLUMNS as usize);
     }
 
     #[test]
