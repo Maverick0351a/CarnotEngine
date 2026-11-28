@@ -276,22 +276,44 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 /// its last 1,905 tiles, the lowest of the picture. The console runs what it
 /// is asked (its dispatch counts are 32 bits), and so does an AMD card, whose
 /// dispatch packets and group numbers are the same; D3D12 does not look at
-/// indirect counts. Other cards stay at 65,535.
-fn widest(amd: bool) -> u32 {
-    let on = std::env::var_os("VICTORY_INDIRECT_WIDE").is_none_or(|v| v != "0");
-    if amd && on { 1 << 20 } else { 65_535 }
+/// indirect counts.
+///
+/// An NVIDIA card runs them too (`card_runs_wide_indirect_dispatches` on an
+/// RTX 5090: every group of 67,440, 115,200 and 2^20, each under its own
+/// number). There the cut cost more than the lowest tiles: with the scene at
+/// 3840x2160 (DLAA) the two lists hold 259,200 tiles, at most 131,070 of them
+/// ran, and the tiles left out kept an earlier frame's light: streaks and
+/// blocks across faces wherever something moved. Other cards stay at 65,535
+/// unless `VICTORY_INDIRECT_WIDE=force`.
+fn widest(wide_card: bool) -> u32 {
+    let asked = std::env::var("VICTORY_INDIRECT_WIDE").ok();
+    let forced = asked.as_deref() == Some("force");
+    let on = asked.as_deref() != Some("0");
+    if forced || (wide_card && on) { 1 << 20 } else { 65_535 }
 }
 
-/// Whether `device` is an AMD card's.
-pub(crate) fn amd(device: &ID3D12Device) -> bool {
+/// The vendor of `device`'s card (PCI id), if the system tells.
+fn vendor(device: &ID3D12Device) -> Option<u32> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
     // SAFETY: plain queries.
     unsafe {
         CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
             .and_then(|a| a.GetDesc1())
-            .is_ok_and(|d| d.VendorId == 0x1002)
+            .ok()
+            .map(|d| d.VendorId)
     }
+}
+
+/// Whether `device` is an AMD card's.
+pub(crate) fn amd(device: &ID3D12Device) -> bool {
+    vendor(device) == Some(0x1002)
+}
+
+/// Whether `device`'s card runs indirect dispatches of more than 65,535
+/// groups in x as asked ([`widest`]): AMD's and NVIDIA's.
+fn wide_card(device: &ID3D12Device) -> bool {
+    matches!(vendor(device), Some(0x1002 | 0x10de))
 }
 
 /// Whether a record that does not fit in what is left of its list's budget
@@ -305,7 +327,7 @@ fn rest() -> u32 {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(wide_card(device)), rest());
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -2960,7 +2982,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         sig.unwrap()
     }
 
-    /// An AMD card runs every group of an indirect dispatch of more than
+    /// An AMD or NVIDIA card runs every group of an indirect dispatch of more than
     /// 65,535, each under its own number: the title's tile lists
     /// ([`widest`]), clamped one by one and in a batch. Others are not asked.
     #[test]
@@ -2981,7 +3003,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let Some(mut gpu) = WarpHarness::on(false) else {
             return;
         };
-        if !amd(&gpu.device) || widest(true) == 65_535 {
+        if !wide_card(&gpu.device) || widest(true) == 65_535 {
             return;
         }
         let worker = compile_cs(&gpu.device, CS).expect("the worker must compile");
