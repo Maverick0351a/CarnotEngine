@@ -60,21 +60,81 @@ fn placed_constants() -> bool {
     *ON.get_or_init(|| on() && std::env::var_os("VICTORY_PLACED_CONSTANTS").is_none_or(|v| v != "0"))
 }
 
-/// Whether GPU barriers in `place.rs` and `list.rs` are narrowed to the
-/// touched buffers, textures and shader sync stages instead of emitting
-/// unconditional global `SYNC_ALL` / `UAV_BARRIER(NULL)` drains
-/// (`VICTORY_NARROW_BARRIERS=1`; off by default).
+/// Sub-mode bitflags for `VICTORY_NARROW_BARRIERS` (off by default).
 ///
-/// Off by default, every placed copy records two global `SYNC_ALL` barriers
-/// (~52 per frame), and `barrier_groups`, legacy buffer barriers and pipeline
-/// syncs record global `UAV_BARRIER(NULL)` drains even for non-UAV texture
-/// layout transitions or read-only buffer transitions.
-pub(crate) fn narrow_barriers() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_NARROW_BARRIERS"))
+/// Accepts `1`/`all`/`on`/`true` to enable all paths, `0`/`off`/`false`/`none`
+/// (or empty/unset) to disable, or a comma-separated combination of
+/// `place`, `groups`, `legacy`, and `sync` to isolate individual paths.
+const NARROW_PLACE: u8 = 1 << 0;
+const NARROW_GROUPS: u8 = 1 << 1;
+const NARROW_LEGACY: u8 = 1 << 2;
+const NARROW_SYNC: u8 = 1 << 3;
+const NARROW_ALL: u8 = NARROW_PLACE | NARROW_GROUPS | NARROW_LEGACY | NARROW_SYNC;
+
+fn parse_narrow_barriers(raw: Option<&str>) -> u8 {
+    let Some(raw) = raw else {
+        return 0;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        return 0;
+    }
+    if trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("all")
+        || trimmed.eq_ignore_ascii_case("on")
+        || trimmed.eq_ignore_ascii_case("true")
+    {
+        return NARROW_ALL;
+    }
+    let mut mask = 0u8;
+    for token in trimmed.split([',', '+']) {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "place" => mask |= NARROW_PLACE,
+            "groups" => mask |= NARROW_GROUPS,
+            "legacy" => mask |= NARROW_LEGACY,
+            "sync" => mask |= NARROW_SYNC,
+            "all" | "1" => mask |= NARROW_ALL,
+            _ => {}
+        }
+    }
+    mask
 }
 
-/// Since the last frame-rate line (when `VICTORY_NARROW_BARRIERS=1`):
+/// Active sub-mode bitmask for `VICTORY_NARROW_BARRIERS`.
+pub(crate) fn narrow_mask() -> u8 {
+    static MASK: OnceLock<u8> = OnceLock::new();
+    *MASK.get_or_init(|| {
+        let raw = std::env::var("VICTORY_NARROW_BARRIERS").ok();
+        parse_narrow_barriers(raw.as_deref())
+    })
+}
+
+/// Whether placed-copy barriers in `place.rs` are narrowed (`place` sub-mode).
+pub(crate) fn narrow_place() -> bool {
+    narrow_mask() & NARROW_PLACE != 0
+}
+
+/// Whether enhanced `Barrier()` groups in `list.rs`/`list/thin.rs` are narrowed (`groups` sub-mode).
+pub(crate) fn narrow_groups() -> bool {
+    narrow_mask() & NARROW_GROUPS != 0
+}
+
+/// Whether legacy buffer `ResourceBarrier` calls in `list.rs` are narrowed (`legacy` sub-mode).
+pub(crate) fn narrow_legacy() -> bool {
+    narrow_mask() & NARROW_LEGACY != 0
+}
+
+/// Whether console pipeline `sync()` calls in `list.rs` are narrowed (`sync` sub-mode).
+pub(crate) fn narrow_sync() -> bool {
+    narrow_mask() & NARROW_SYNC != 0
+}
+
+/// Since the last frame-rate line (when `VICTORY_NARROW_BARRIERS` is enabled):
 /// `[0]` place buffer barriers narrowed,
 /// `[1..4]` enhanced barrier groups (skipped, narrowed, global fallback),
 /// `[4..7]` legacy buffer barriers (skipped, narrowed, global fallback),
@@ -82,12 +142,13 @@ pub(crate) fn narrow_barriers() -> bool {
 pub(crate) static NARROW_STATS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
 
 pub(super) fn log_narrow(frames: f64) {
-    if !narrow_barriers() {
+    let mask = narrow_mask();
+    if mask == 0 {
         return;
     }
     let s: Vec<f64> = NARROW_STATS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
-        "narrow barriers per frame (VICTORY_NARROW_BARRIERS=1): place {:.1} narrowed; groups {:.1} skipped, {:.1} narrowed, {:.1} global; \
+        "narrow barriers per frame (VICTORY_NARROW_BARRIERS mask={mask:#x}): place {:.1} narrowed; groups {:.1} skipped, {:.1} narrowed, {:.1} global; \
          legacy_buf {:.1} skipped, {:.1} narrowed, {:.1} global; sync {:.1} skipped, {:.1} global",
         s[0],
         s[1],
@@ -320,7 +381,7 @@ impl HostList {
         let at = to.offset(dst as u64);
         // What the title's CPU wrote around and under it so far goes first.
         to.refresh(self, dst as u64, len as u64);
-        let narrow = narrow_barriers() && enhanced_barriers(host);
+        let narrow = narrow_place() && enhanced_barriers(host);
         // SAFETY (both): an open list; live buffers (the list holds the
         // copies and its scratch memory), ranges inside them.
         if narrow {
@@ -421,14 +482,27 @@ impl HostList {
             (None, None) => return false,
         }
         if narrow {
-            let mut post = [buf_barrier(
+            let mut post = Vec::with_capacity(2);
+            post.push(buf_barrier(
                 &to.buffer,
                 D3D12_BARRIER_SYNC_COPY,
                 D3D12_BARRIER_SYNC_ALL,
                 D3D12_BARRIER_ACCESS_COPY_DEST,
                 D3D12_BARRIER_ACCESS_COMMON,
-            )];
-            // SAFETY: an open list; live destination buffer.
+            ));
+            // Order subsequent writes to `from.buffer` after this copy finishes reading it (WAR).
+            if let Some(from) = &own
+                && from.buffer.as_raw() != to.buffer.as_raw()
+            {
+                post.push(buf_barrier(
+                    &from.buffer,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_ALL,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    D3D12_BARRIER_ACCESS_COMMON,
+                ));
+            }
+            // SAFETY: an open list; live destination (and source) buffers.
             let ok = unsafe { buffer_barriers(&self.list, &post) };
             drop_buf_barriers(&mut post);
             if !ok {
@@ -554,7 +628,7 @@ impl HostList {
         let between = self.between(host, len as u64)?;
         from.refresh(self, src as u64, len as u64);
         STATS[3].fetch_add(1, Ordering::Relaxed);
-        let narrow = narrow_barriers() && enhanced_barriers(host);
+        let narrow = narrow_place() && enhanced_barriers(host);
         // SAFETY: an open list; live buffers, ranges inside them.
         unsafe {
             if narrow {
@@ -571,13 +645,23 @@ impl HostList {
                     wait_for_all(host, &self.list);
                 }
                 self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
-                let mut post = [buf_barrier(
-                    &between,
-                    D3D12_BARRIER_SYNC_COPY,
-                    D3D12_BARRIER_SYNC_COPY,
-                    D3D12_BARRIER_ACCESS_COPY_DEST,
-                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                )];
+                let mut post = [
+                    buf_barrier(
+                        &between,
+                        D3D12_BARRIER_SYNC_COPY,
+                        D3D12_BARRIER_SYNC_COPY,
+                        D3D12_BARRIER_ACCESS_COPY_DEST,
+                        D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    ),
+                    // Order subsequent writes to `from.buffer` after this copy finishes reading it (WAR).
+                    buf_barrier(
+                        &from.buffer,
+                        D3D12_BARRIER_SYNC_COPY,
+                        D3D12_BARRIER_SYNC_ALL,
+                        D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                        D3D12_BARRIER_ACCESS_COMMON,
+                    ),
+                ];
                 let ok = buffer_barriers(&self.list, &post);
                 drop_buf_barriers(&mut post);
                 if !ok {
@@ -605,6 +689,24 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn narrow_barriers_submode_parsing() {
+        use super::{NARROW_ALL, NARROW_GROUPS, NARROW_LEGACY, NARROW_PLACE, NARROW_SYNC, parse_narrow_barriers};
+        assert_eq!(parse_narrow_barriers(None), 0);
+        assert_eq!(parse_narrow_barriers(Some("")), 0);
+        assert_eq!(parse_narrow_barriers(Some("0")), 0);
+        assert_eq!(parse_narrow_barriers(Some("off")), 0);
+        assert_eq!(parse_narrow_barriers(Some("none")), 0);
+        assert_eq!(parse_narrow_barriers(Some("1")), NARROW_ALL);
+        assert_eq!(parse_narrow_barriers(Some("all")), NARROW_ALL);
+        assert_eq!(parse_narrow_barriers(Some("place")), NARROW_PLACE);
+        assert_eq!(parse_narrow_barriers(Some("groups")), NARROW_GROUPS);
+        assert_eq!(parse_narrow_barriers(Some("legacy")), NARROW_LEGACY);
+        assert_eq!(parse_narrow_barriers(Some("sync")), NARROW_SYNC);
+        assert_eq!(parse_narrow_barriers(Some("place, sync")), NARROW_PLACE | NARROW_SYNC);
+        assert_eq!(parse_narrow_barriers(Some("GROUPS+legacy")), NARROW_GROUPS | NARROW_LEGACY);
+    }
+
     /// What copies with two sides cost to make (ignored: a measurement for
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.

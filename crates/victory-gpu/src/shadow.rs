@@ -5682,6 +5682,42 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
+/// All live host copies (title buffer shadows and loose windows) whose title
+/// address range overlaps `[address, address + len)`.
+pub(crate) fn peek_overlapping(address: u64, len: u64) -> Vec<Arc<Shadow>> {
+    let Some(end) = address.checked_add(len.max(1)) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    {
+        let map = buffers_read();
+        for (_, entry) in map.range((address, 0)..(end, 0)) {
+            if let Some(shadow) = &entry.shadow {
+                out.push(shadow.clone());
+            }
+        }
+        for (_, entry) in map.range(..(address, 0)).rev().take(64) {
+            if entry.end > address
+                && let Some(shadow) = &entry.shadow
+            {
+                out.push(shadow.clone());
+            }
+        }
+    }
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        for (_, shadow) in map.range((address, 0)..(end, 0)) {
+            out.push(shadow.clone());
+        }
+        for (&(start, bytes), shadow) in map.range(..(address, 0)).rev().take(32) {
+            if start.saturating_add(bytes) > address {
+                out.push(shadow.clone());
+            }
+        }
+    }
+    out
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
