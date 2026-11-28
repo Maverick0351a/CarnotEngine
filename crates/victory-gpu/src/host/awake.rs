@@ -62,12 +62,19 @@ enum Mode {
 }
 
 fn mode() -> Mode {
+    fn of(value: Option<&str>) -> Mode {
+        match value {
+            Some("1") => Mode::On,
+            Some("turns") => Mode::ByTurns,
+            _ => Mode::Off,
+        }
+    }
+    // `VICTORY_HOT_AB` file: read at each submission (the thread starts at the first one that finds it on).
+    if let Some(v) = crate::hot::over("VICTORY_CARD_AWAKE") {
+        return of(Some(&v));
+    }
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_CARD_AWAKE").as_deref() {
-        Ok("1") => Mode::On,
-        Ok("turns") => Mode::ByTurns,
-        _ => Mode::Off,
-    })
+    *MODE.get_or_init(|| of(std::env::var("VICTORY_CARD_AWAKE").ok().as_deref()))
 }
 
 /// A submission of the title's goes to `device`'s drawing queue.
