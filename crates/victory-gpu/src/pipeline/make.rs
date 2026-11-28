@@ -23,7 +23,7 @@
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -579,11 +579,31 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
+/// Whether a draw waits only for a pipeline a worker can make now: one
+/// being made, or one queued while a worker is free. On a cold driver cache
+/// the world's first 25 s had every worker in a driver compile of about
+/// 10 s, 250 requested pipelines queued behind them, and each new one met
+/// took the frame's whole 500 ms before its draws were dropped: 2 to 3 fps.
+/// Its draws are dropped from the first frame on, as they were after the
+/// wait. Passes over the screen keep waiting.
+/// `VICTORY_PIPELINE_WAIT_FREE=1`: on. Off by default.
+fn wait_free_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_FREE").is_some_and(|v| v == "1"))
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
     let budget = if screen { screen_budget() } else { wait_budget() };
     if budget.is_zero() {
+        return;
+    }
+    if !screen
+        && wait_free_only()
+        && p.queue_state.load(Ordering::Relaxed) != MAKING
+        && GENERAL_BUSY.load(Ordering::Relaxed) >= GENERAL_WORKERS.load(Ordering::Relaxed)
+    {
         return;
     }
     // The frame the budget belongs to, and what was waited of it (or is
@@ -788,6 +808,11 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
+/// Workers that take any pipeline (not passes over the screen alone), and
+/// how many of them are making one now ([`wait_free_only`]).
+static GENERAL_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static GENERAL_BUSY: AtomicUsize = AtomicUsize::new(0);
+
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
@@ -826,6 +851,7 @@ fn workers() -> bool {
             crate::residency::limited_host_ram(),
         );
         tracing::info!(workers, "pipeline workers");
+        GENERAL_WORKERS.store(workers, Ordering::Relaxed);
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + screens {
             let screens_only = i >= workers;
@@ -847,7 +873,13 @@ fn workers() -> bool {
                     }
                     loop {
                         let p = next(screens_only);
+                        if !screens_only {
+                            GENERAL_BUSY.fetch_add(1, Ordering::Relaxed);
+                        }
                         p.make();
+                        if !screens_only {
+                            GENERAL_BUSY.fetch_sub(1, Ordering::Relaxed);
+                        }
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
