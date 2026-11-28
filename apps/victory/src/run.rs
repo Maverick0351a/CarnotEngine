@@ -395,6 +395,8 @@ pub fn run(
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
+    // In every build, so a release run can be timed on the game clock.
+    timers(image.base(), image.info().size_of_image as usize);
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -423,7 +425,6 @@ fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) 
     victory_loader::profile_on_schedule(victory_hle::frame_phase);
     victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
-    timers(image.base(), image.info().size_of_image as usize);
     poke(image.base(), image.info().size_of_image as usize);
     // Debugging aid: `VICTORY_CRASH_SAVE=<rva>:<len>,...` (hex) writes those
     // title ranges to `crash-<rva>.bin` in the cache dir on a crash.
@@ -476,7 +477,7 @@ fn watch(base: usize, size: usize) {
 /// second (`victory_loader::frame_rate`): its frame time and limiter flag,
 /// and each timer's two times, step in seconds and in milliseconds. Whether
 /// game time keeps to the wall clock at any frame rate is read from these.
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 fn timers(base: usize, size: usize) {
     use victory_loader::frame_rate::{FRAME_US, LIMITER_ON, TIMERS};
     if std::env::var("VICTORY_TIMER_LOG").ok().as_deref() != Some("1") {
