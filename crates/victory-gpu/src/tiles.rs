@@ -21,7 +21,7 @@
 //!   of that level: the upload of the texture (`texture.rs` `upload`, which
 //!   copies every level from the staging buffer every time), or, before
 //!   the card itself writes the texture (a copy, a resolve), an upload of
-//!   every level with every level given (`texture.rs` `make_whole`). The
+//!   every level with every level given (`texture.rs` `card_writes`). The
 //!   step runs when the list is submitted, before the list is executed, so
 //!   the mapping is ahead of the copy on the queue. Tiles hold what their
 //!   last owner left; no level is shown before it is written whole.
