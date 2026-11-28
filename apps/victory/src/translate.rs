@@ -423,6 +423,17 @@ fn may_hold_shaders(path: &std::path::Path) -> bool {
     }
 }
 
+/// `precompile`'s progress: the file being worked on out of all of them, and the bytes of
+/// the files before it out of all their bytes.
+fn progress_line(shaders: usize, at: (usize, usize, u64, u64), secs: f64) -> String {
+    let (file, files, bytes_before, total_bytes) = at;
+    format!(
+        "{shaders} shaders in the cache, file {file} of {files} ({} %, {} % of bytes), {secs:.0} s",
+        file * 100 / files.max(1),
+        bytes_before * 100 / total_bytes.max(1),
+    )
+}
+
 /// Every shader found into the cache runs translate from.
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let cfg = victory_core::Config::load()?;
@@ -434,45 +445,54 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let seen = Mutex::new(HashSet::new());
     let done = AtomicUsize::new(0);
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
+    // Counted first, from metadata alone, so progress has a total to print against.
+    let mut files = Vec::new();
     for root in &paths {
         for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
-            if !entry.file_type().is_file()
-                || !may_hold_shaders(entry.path())
-                || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE
-            {
+            if !entry.file_type().is_file() || !may_hold_shaders(entry.path()) {
                 continue;
             }
-            let Ok(data) = std::fs::read(entry.path()) else {
-                continue;
-            };
-            let jobs = sources(&data);
-            let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let Some(bytes) = job.bytes() else { continue };
-                            let hash = blake3::hash(&bytes);
-                            if !lock(&seen).insert(hash) {
-                                continue;
+            let len = entry.metadata().map_or(0, |m| m.len());
+            if len <= MAX_FILE {
+                files.push((entry.into_path(), len));
+            }
+        }
+    }
+    let total_bytes: u64 = files.iter().map(|f| f.1).sum();
+    let mut bytes_before = 0;
+    for (index, (path, len)) in files.iter().enumerate() {
+        let at = (index + 1, files.len(), bytes_before, total_bytes);
+        bytes_before += len;
+        let Ok(data) = std::fs::read(path) else {
+            continue;
+        };
+        let jobs = sources(&data);
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads.min(jobs.len()) {
+                s.spawn(|| {
+                    while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let Some(bytes) = job.bytes() else { continue };
+                        let hash = blake3::hash(&bytes);
+                        if !lock(&seen).insert(hash) {
+                            continue;
+                        }
+                        match victory_hle::modules::d3d12x::precompile(&bytes) {
+                            Ok(_) => {
+                                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                                if n.is_multiple_of(1000) {
+                                    println!("{}", progress_line(n, at, started.elapsed().as_secs_f64()));
+                                }
                             }
-                            match victory_hle::modules::d3d12x::precompile(&bytes) {
-                                Ok(_) => {
-                                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                                    if n.is_multiple_of(1000) {
-                                        println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
-                                    }
-                                }
-                                Err(why) => {
-                                    let mut failed = lock(&failed);
-                                    failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
-                                }
+                            Err(why) => {
+                                let mut failed = lock(&failed);
+                                failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
                             }
                         }
-                    });
-                }
-            });
-        }
+                    }
+                });
+            }
+        });
     }
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
     println!(
@@ -984,6 +1004,18 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn progress_line_prints_against_the_totals() {
+        assert_eq!(
+            super::progress_line(25000, (812, 2410, 41, 100), 173.2),
+            "25000 shaders in the cache, file 812 of 2410 (33 %, 41 % of bytes), 173 s"
+        );
+        assert_eq!(
+            super::progress_line(1000, (1, 1, 0, 0), 0.0),
+            "1000 shaders in the cache, file 1 of 1 (100 %, 0 % of bytes), 0 s"
+        );
+    }
+
     /// Shader dumps are game-derived, so a dump directory in the repo is refused.
     #[test]
     fn emit_dump_inside_repo_is_refused() {
