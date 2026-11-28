@@ -28,6 +28,60 @@ pub extern "system" fn GetModuleHandleA(name: *const u8) -> *mut c_void {
     find_module(&narrow(name), false).unwrap_or_else(|| host::get_module_handle_a(name))
 }
 
+/// `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS`: the name is an address in the
+/// module.
+const FROM_ADDRESS: u32 = 4;
+
+/// What [`GetModuleHandleW`] answers, plus a module found by an address in
+/// it; `None` leaves it to the host.
+fn title_module(flags: u32, name: Option<String>, address: usize) -> Option<*mut c_void> {
+    if flags & FROM_ADDRESS != 0 {
+        return runtime::image_containing(address).map(|base| base as *mut c_void);
+    }
+    match name {
+        None => runtime::main_image().map(|base| base as *mut c_void),
+        Some(name) => find_module(&name, false),
+    }
+}
+
+fn give_module(out: *mut *mut c_void, module: *mut c_void) -> i32 {
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    if out.is_null() {
+        host::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: checked non-null; the title passes room for a handle.
+    unsafe { out.write(module) };
+    1
+}
+
+/// See [`GetModuleHandleW`]; title images and our console modules are not
+/// counted references (the pin and unchanged-count flags change nothing).
+pub extern "system" fn GetModuleHandleExW(
+    flags: u32,
+    name: *const u16,
+    out: *mut *mut c_void,
+) -> i32 {
+    let text = (flags & FROM_ADDRESS == 0 && !name.is_null()).then(|| wide(name));
+    match title_module(flags, text, name as usize) {
+        Some(module) => give_module(out, module),
+        None => host::get_module_handle_ex_w(flags, name, out),
+    }
+}
+
+/// See [`GetModuleHandleExW`].
+pub extern "system" fn GetModuleHandleExA(
+    flags: u32,
+    name: *const u8,
+    out: *mut *mut c_void,
+) -> i32 {
+    let text = (flags & FROM_ADDRESS == 0 && !name.is_null()).then(|| narrow(name));
+    match title_module(flags, text, name as usize) {
+        Some(module) => give_module(out, module),
+        None => host::get_module_handle_ex_a(flags, name, out),
+    }
+}
+
 /// A NUL-terminated string from the title.
 fn narrow(text: *const u8) -> String {
     // SAFETY: the title passes a NUL-terminated string.
@@ -455,6 +509,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(__p___argv),
             hle_export!(GetModuleHandleW),
             hle_export!(GetModuleHandleA),
+            hle_export!(GetModuleHandleExW),
+            hle_export!(GetModuleHandleExA),
             hle_export!(GetModuleFileNameW),
             hle_export!(GetModuleFileNameA),
             hle_export!(LoadLibraryExA),
@@ -491,7 +547,8 @@ mod host {
     use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
     use windows_sys::Win32::System::LibraryLoader::{
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
-        GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
+        GetModuleHandleExA, GetModuleHandleExW, GetModuleHandleW, GetProcAddress, LoadLibraryExA,
+        LoadLibraryExW,
     };
     use windows_sys::Win32::System::Threading::TerminateProcess;
 
@@ -513,6 +570,16 @@ mod host {
     pub(super) fn get_module_handle_a(name: *const u8) -> *mut c_void {
         // SAFETY: see above.
         unsafe { GetModuleHandleA(name) }
+    }
+
+    pub(super) fn get_module_handle_ex_w(flags: u32, name: *const u16, out: *mut *mut c_void) -> i32 {
+        // SAFETY: see above.
+        unsafe { GetModuleHandleExW(flags, name, out.cast()) }
+    }
+
+    pub(super) fn get_module_handle_ex_a(flags: u32, name: *const u8, out: *mut *mut c_void) -> i32 {
+        // SAFETY: see above.
+        unsafe { GetModuleHandleExA(flags, name, out.cast()) }
     }
 
     pub(super) fn get_module_file_name_w(module: *mut c_void, out: *mut u16, size: u32) -> u32 {
@@ -630,6 +697,14 @@ mod host {
         std::ptr::null_mut()
     }
 
+    pub(super) fn get_module_handle_ex_w(_: u32, _: *const u16, _: *mut *mut c_void) -> i32 {
+        0
+    }
+
+    pub(super) fn get_module_handle_ex_a(_: u32, _: *const u8, _: *mut *mut c_void) -> i32 {
+        0
+    }
+
     pub(super) fn load_library_ex_a(_: *const u8, _: *mut c_void, _: u32) -> *mut c_void {
         std::ptr::null_mut()
     }
@@ -686,6 +761,29 @@ mod host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A title image the host loader never saw is found by an address in it.
+    #[cfg(windows)]
+    #[test]
+    fn module_handle_ex_finds_title_images_by_address() {
+        // Just the headers the lookup reads: `e_lfanew` and `SizeOfImage`.
+        let mut image = vec![0u8; 0x2000];
+        image[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        image[0xd0..0xd4].copy_from_slice(&0x2000u32.to_le_bytes());
+        let base = image.as_ptr() as usize;
+        runtime::set_image_path(base, std::path::Path::new("fake_title.dll"));
+        let mut out = std::ptr::null_mut();
+        let inside = (base + 0x1234) as *const u16;
+        assert_eq!(GetModuleHandleExW(FROM_ADDRESS | 2, inside, &mut out), 1);
+        assert_eq!(out as usize, base);
+        out = std::ptr::null_mut();
+        assert_eq!(GetModuleHandleExA(0, c"fake_title.dll".as_ptr().cast(), &mut out), 1);
+        assert_eq!(out as usize, base, "by name");
+        let past = (base + 0x2000) as *const u8;
+        // Past the image: the host's answer (no module there).
+        assert_eq!(GetModuleHandleExA(FROM_ADDRESS, past, &mut out), 0);
+        runtime::forget_image(base);
+    }
 
     /// The title's idle and lowest threads run below normal; the others as
     /// it sets them.
