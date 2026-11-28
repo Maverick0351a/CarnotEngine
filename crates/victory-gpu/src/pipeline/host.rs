@@ -600,9 +600,16 @@ impl HostPipeline {
                 return None;
             }
         };
-        // Not from the library if it has static samplers (their places in the
-        // driver's table differ between runs: `library::with_static_samplers`).
-        let _samplers = super::library::with_static_samplers(!samplers.is_empty());
+        // Not from the library if it has static samplers whose places in the
+        // driver's table may differ between runs; those `samplers::prime` made
+        // hold theirs (`library::with_static_samplers`).
+        let places = if samplers.is_empty() {
+            None
+        } else {
+            let all: Vec<_> = stages.iter().filter_map(|(s, _)| s.translated()).flat_map(|t| t.host.static_samplers.iter().copied()).collect();
+            super::samplers::primed_places(&all)
+        };
+        let _samplers = super::library::with_static_samplers(!samplers.is_empty(), places.as_deref());
         let code = |i: usize| {
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                 D3D12_SHADER_BYTECODE::default(),
