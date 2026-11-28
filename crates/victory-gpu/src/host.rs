@@ -1101,6 +1101,7 @@ fn create() -> anyhow::Result<Host> {
                  beside victory.exe); otherwise update the graphics driver"
             ),
         }
+        crate::pipeline::refused::read_caps(&device);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

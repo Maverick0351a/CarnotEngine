@@ -184,12 +184,15 @@ impl Shader {
                         samplers = t.host.samplers.len(),
                         "shader translated"
                     ),
-                    Err(e) => tracing::warn!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        error = %e,
-                        "shader does not translate; its pipelines' draws are dropped"
-                    ),
+                    Err(e) => {
+                        refused::untranslated(&self.hash);
+                        tracing::warn!(
+                            stage = self.stage,
+                            hash = %self.hash,
+                            error = %e,
+                            "shader does not translate; its pipelines' draws are dropped"
+                        )
+                    }
                 }
                 done.ok()
             })
@@ -856,6 +859,8 @@ mod library;
 mod make;
 #[cfg(windows)]
 pub(crate) mod samplers;
+#[cfg(windows)]
+pub(crate) mod refused;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
@@ -883,6 +888,7 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 /// run used, `library::finish`).
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
+    refused::summary(true);
     library::finish();
 }
 
