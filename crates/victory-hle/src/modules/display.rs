@@ -61,9 +61,29 @@ type This = *const Object;
 // shortcut: HDR output is not done (see the presentation items in
 // `TODO.md`); report enabled, with the host display's luminance, once the
 // swap chain can present HDR.
-extern "system" fn try_enable_hdr(_: This, preference: u32, _info: *mut c_void) -> u32 {
+extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut HdrModeInfo) -> u32 {
     tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
+    if !info.is_null() {
+        // An SDR display's range, chosen rather than measured: 0 to 100 nits
+        // (zeros would leave a title's tone mapping dividing by zero).
+        // SAFETY: the title passes room for the structure or null.
+        unsafe {
+            info.write(HdrModeInfo {
+                min_tone_map_luminance: 0.0,
+                max_tone_map_luminance: 100.0,
+                max_full_frame_tone_map_luminance: 100.0,
+            });
+        }
+    }
     2
+}
+
+/// `XDisplayHdrModeInfo`, in nits.
+#[repr(C)]
+pub struct HdrModeInfo {
+    min_tone_map_luminance: f32,
+    max_tone_map_luminance: f32,
+    max_full_frame_tone_map_luminance: f32,
 }
 
 /// Nothing launches URIs for the title: no store, browser or console app
@@ -208,5 +228,31 @@ mod tests {
             NOT_SUPPORTED => assert!(handle.is_null()),
             hr => panic!("unexpected display deferral HRESULT {:#010x}", hr as u32),
         }
+    }
+}
+
+#[cfg(test)]
+mod hdr {
+    use super::*;
+
+    /// `XDisplayHdrModeInfo` as the GDK 2610 header lays it out; the result
+    /// is SDR and the info is written.
+    #[test]
+    fn hdr_info_is_written_for_sdr() {
+        assert_layout!(HdrModeInfo, 12, {
+            min_tone_map_luminance: 0,
+            max_tone_map_luminance: 4,
+            max_full_frame_tone_map_luminance: 8,
+        });
+        let mut info = HdrModeInfo {
+            min_tone_map_luminance: f32::NAN,
+            max_tone_map_luminance: f32::NAN,
+            max_full_frame_tone_map_luminance: f32::NAN,
+        };
+        assert_eq!(try_enable_hdr(&HDR_OBJECT, 0, &mut info), 2, "disabled");
+        assert_eq!(info.min_tone_map_luminance, 0.0);
+        assert_eq!(info.max_tone_map_luminance, 100.0);
+        assert_eq!(info.max_full_frame_tone_map_luminance, 100.0);
+        assert_eq!(try_enable_hdr(&HDR_OBJECT, 1, std::ptr::null_mut()), 2, "no info asked for");
     }
 }
