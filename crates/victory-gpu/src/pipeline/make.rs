@@ -866,8 +866,34 @@ fn workers() -> bool {
                 running = true;
             }
         }
+        if let Some(every) = save_timer() {
+            tracing::info!(secs = every.as_secs(), "pipeline library also saved on a timer");
+            let saver = std::thread::Builder::new().name("victory-pipelines-save".into()).spawn(move || loop {
+                std::thread::sleep(every);
+                super::library::save(false);
+            });
+            if let Err(e) = saver {
+                tracing::warn!(error = %e, "no pipeline library saver");
+            }
+        }
         running
     })
+}
+
+/// `VICTORY_LIBRARY_SAVE_TIMER_S=N`: the library is also saved every N
+/// seconds (5 to 3600) on a thread of its own. The workers save only after a
+/// pipeline is made, and the save when the queue runs dry is skipped inside
+/// the 20 s window of the one before, so the last pipelines of a burst wait
+/// for the next pipeline to be saved; with none made before the process ends
+/// without an exit save, they are lost. A save with nothing added writes
+/// nothing. Unset (the default): no timer.
+fn save_timer() -> Option<Duration> {
+    save_timer_from(std::env::var("VICTORY_LIBRARY_SAVE_TIMER_S").ok().as_deref())
+}
+
+fn save_timer_from(v: Option<&str>) -> Option<Duration> {
+    let secs: u64 = v?.trim().parse().ok()?;
+    (secs > 0).then(|| Duration::from_secs(secs.clamp(5, 3600)))
 }
 
 /// The most pipelines waiting at once since the workers last ran out.
@@ -891,6 +917,15 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_timer_is_off_unless_asked() {
+        assert_eq!(save_timer_from(None), None);
+        assert_eq!(save_timer_from(Some("0")), None);
+        assert_eq!(save_timer_from(Some("x")), None);
+        assert_eq!(save_timer_from(Some("20")), Some(Duration::from_secs(20)));
+        assert_eq!(save_timer_from(Some("1")), Some(Duration::from_secs(5)));
+    }
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
