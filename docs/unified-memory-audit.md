@@ -1132,6 +1132,19 @@ The one failure is `repository_passes_policy`, and not of the branch:
 `crates/victory-shader/src/emit/lower.rs: 667523 bytes exceeds the
 655360-byte limit`, as on `923e38c` itself.
 
+**Where a small submission's refreshes go** (`frame_of_refreshes` again,
+on `923e38c`, with a timer round each phase of its `submission` for the
+run and then taken out): the 29 small submissions of the frame take
+10.5 to 10.9 ms together, 0.37 ms each. Of that, 117 us is the one asking
+of the write watch and 253 us the three flushes of refreshes; adding the
+ranges is 3 us. Keeping the helpers awake (`VICTORY_PASSES_HOT=1`) changes
+neither figure, and one thread in place of the pool makes the flushes
+278 us: this is work in a row, not threads waking. So the per-submission
+cost that section 4 calls the wall is, in this model of a frame, a third
+the kernel's answer and two thirds the copies' own bookkeeping, and neither
+is there to be had by spreading it wider. Fewer submissions, or fewer
+ranges asked again by each (4.3, item 5), is what would move it.
+
 `cargo clippy --workspace --all-targets --locked -- -D warnings` does not
 pass on `923e38c`, and so not on the branch: two findings in
 `victory-shader` `emit/lower.rs` and some dozen in `victory-gpu`, all of
