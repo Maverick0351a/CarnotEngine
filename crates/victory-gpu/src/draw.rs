@@ -2424,6 +2424,20 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_PAIR_MISSES {
+                    // Ours: where a console wave's halves note a meeting that ran out.
+                    if let Some(gpu) = crate::pairmiss::address() {
+                        // SAFETY: an open list; the buffer lives as long as the process.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootUnorderedAccessView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_MEET {
                     if let Some(gpu) = crate::host::bind_defrag_counter(&list.list) {
                         // SAFETY: an open list; the buffer lives for the process.

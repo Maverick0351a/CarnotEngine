@@ -25,6 +25,8 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 #[path = "intersect.rs"]
 pub(super) mod intersect;
 
+pub(super) mod pair;
+
 type Why = &'static str;
 
 /// How an interpolation evaluates an input channel.
@@ -415,6 +417,10 @@ struct Lower<'a> {
     /// exchange dwords ([`Self::exchange_dword`], made in the entry block).
     pair_waves: u32,
     pair_base: Option<V>,
+    /// With `pairs`: a half that ran out stops writing, and a half that left is not waited
+    /// for ([`pair`]); not in a dispatch counted in threads, whose lanes past the count leave
+    /// before the counts of lanes that left are made.
+    pair_safe: bool,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
@@ -2187,10 +2193,11 @@ impl<'a> Lower<'a> {
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
                 if PAIR_MEETINGS.get() && group > 64 && group % 64 == 0 && (split_lds || exchange.is_some()) {
-                    // a counter per console wave, then two exchange buffers of four dwords each
+                    // a counter per console wave, then two exchange buffers of four dwords each,
+                    // then the dwords of [pair]'s area
                     pairs = Some(s.lds_dwords);
                     pair_waves = group / 64;
-                    s.lds_dwords += 9 * pair_waves;
+                    s.lds_dwords += (9 + pair::AREA_DWORDS) * pair_waves;
                 }
             } else if console_lanes && group > wave && ticket_on() {
                 // the flat id rounded down is not a host wave's base on every host (#1243)
@@ -2405,6 +2412,7 @@ impl<'a> Lower<'a> {
             lds_looped: lds_order.looped.clone(),
             pair_waves,
             pair_base: None,
+            pair_safe: true,
             flat: None,
             no_barrier,
             fence_only,
@@ -3045,6 +3053,7 @@ impl<'a> Lower<'a> {
 
     fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
         let p = self.x.p;
+        self.pair_safe = !counted;
         // A host group has 32 KiB of LDS (D3D12): the program's LDS with the meetings' and
         // exchanges' dwords past it must fit (`CS_CollectTriangles_Meshlets` uses all 32 KiB).
         if self.s.lds_dwords > HOST_LDS_DWORDS && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
@@ -4910,6 +4919,7 @@ impl<'a> Lower<'a> {
             let at = self.s.m.bin(e, Bin::Add, first, n);
             let ptr = self.s.m.element(e, lds, at);
             self.s.m.store(e, ptr, zero);
+            self.pair_zero(e);
         }
         self.group_sync(e);
         let one = self.s.m.i32(1);
@@ -5019,60 +5029,23 @@ impl<'a> Lower<'a> {
 
     /// The two host waves of this thread's console wave meet: what either wrote to LDS
     /// before is seen by both after. A group barrier with an LDS fence; with
-    /// [`with_pair_meetings`], the console wave's own meeting: the first lane of each host
-    /// wave counts it in on the console wave's LDS counter (two a meeting), and the wave reads
-    /// the counter (one load every lane shares, behind a fence so that it is read again)
-    /// until it reaches the next even number, at most [`MEETING_POLLS`] times. (The first
-    /// form counted each of the 64 lanes in with an atomic and polled with an atomic per lane:
-    /// 11.9 ms a frame for `CS_DefragHeap_ComputeRelocations` alone, run 184458.) The code
-    /// after it is in a new block ([`Self::cur`]).
-    fn meet(&mut self) {
+    /// [`with_pair_meetings`], the console wave's own meeting ([`Self::meet_pair`], in
+    /// `pair.rs`: the first lane of each host wave counts it in on the console wave's LDS
+    /// counter, two a meeting, and the wave reads the counter until it reaches the next even
+    /// number, at most [`MEETING_POLLS`] times). (The first form counted each of the 64 lanes
+    /// in with an atomic and polled with an atomic per lane: 11.9 ms a frame for
+    /// `CS_DefragHeap_ComputeRelocations` alone, run 184458.) The code after it is in a new
+    /// block ([`Self::cur`]). With console waves meeting on their own, what comes back says
+    /// whether the other half was not met because it had left the program: what it wrote
+    /// for this meeting is old ([`Self::zero_if_absent`]).
+    fn meet(&mut self) -> Option<V> {
         if self.pairs.is_none() {
             let c = self.cur;
             self.group_sync(c);
-            return;
+            return None;
         }
-        let (i1t, i32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.void);
-        let fence = self.s.m.i32(8);
-        let head = self.cur;
-        self.s.op(head, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
-        if super::group_sync() == 0 {
-            return;
-        }
-        let index = self.meeting_index();
-        let lds = self.s.lds();
-        let ptr = self.s.m.element(head, lds, index);
-        let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
-        // (one lane of the host wave counts it in; every lane learns what it found)
-        let first = self.s.op(head, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
-        self.s.flags |= flags::WAVE_OPS;
-        let at = self.begin_guarded(Some(first));
-        let old = self.s.m.atomic(self.cur, Rmw::Add, ptr, one);
-        let none = self.s.m.undef(i32t);
-        let old = self.end_guarded(at, &[(old, none)])[0];
-        let c = self.cur;
-        let old = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
-        let (even, two) = (self.s.m.i32(!1u32), self.s.m.i32(2));
-        let base = self.s.m.bin(c, Bin::And, old, even);
-        let target = self.s.m.bin(c, Bin::Add, base, two);
-        let (wait, done) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(c, Term::Br(wait));
-        let n = self.s.m.phi(wait, i32t);
-        self.s.op(wait, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
-        let now = self.s.m.load(wait, ptr);
-        let now = self.s.op(wait, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[now]);
-        let short = self.s.m.bin(wait, Bin::Sub, now, target);
-        let early = self.s.m.cmp(wait, pred::SLT, short, zero);
-        let n1 = self.s.m.bin(wait, Bin::Add, n, one);
-        let limit = self.s.m.i32(MEETING_POLLS);
-        let more = self.s.m.cmp(wait, pred::IULT, n1, limit);
-        let again = self.s.m.bin(wait, Bin::And, early, more);
-        self.s.m.terminate(wait, Term::CondBr(again, wait, done));
-        self.s.m.set_phi(n, vec![(zero, c), (n1, wait)]);
-        self.cur = done;
-        self.s.op(done, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+        self.meet_pair()
     }
-
     /// With `pairs`: the LDS dword of this console wave's meeting counter (made in the entry
     /// block).
     fn meeting_index(&mut self) -> V {
@@ -5145,16 +5118,19 @@ impl<'a> Lower<'a> {
             let ptr = self.s.m.element(c, lds, dword);
             self.s.m.store(c, ptr, x);
         }
-        self.meet();
+        let absent = self.meet();
         let c = self.cur;
         let two = self.s.m.i32(2);
+        let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
         (0..mine.len())
             .map(|w| {
                 let k = self.s.m.i32(w as u32);
                 let lo = self.s.m.bin(c, Bin::Add, at, k);
                 let hi = self.s.m.bin(c, Bin::Add, lo, two);
                 let (p0, p1) = (self.s.m.element(c, lds, lo), self.s.m.element(c, lds, hi));
-                (self.s.m.load(c, p0), self.s.m.load(c, p1))
+                let (lo, hi) = (self.s.m.load(c, p0), self.s.m.load(c, p1));
+                // (a half that left before the meeting gives 0, as lanes that left do)
+                (self.zero_if_absent(absent, zero, lo), self.zero_if_absent(absent, one, hi))
             })
             .collect()
     }
@@ -10273,14 +10249,24 @@ impl<'a> Lower<'a> {
                     let ptr = self.s.m.element(self.cur, lds, k);
                     self.s.m.store(self.cur, ptr, a);
                     self.end_guarded(at, &[]);
-                    let c2 = if self.half_meet {
-                        self.order_waves(self.cur, self.reached_by_group())
+                    let (c2, absent) = if self.half_meet {
+                        (self.order_waves(self.cur, self.reached_by_group()), None)
                     } else {
-                        self.meet();
-                        self.cur
+                        let absent = self.meet();
+                        (self.cur, absent)
                     };
                     let ptr = self.s.m.element(c2, lds, k);
                     let r = self.s.m.load(c2, ptr);
+                    // (the lane of a half that left before the meeting reads 0, as a lane that left)
+                    let r = if absent.is_some() {
+                        let k5 = self.s.m.i32(5);
+                        let owner = self.s.m.bin(c2, Bin::LShr, lane, k5);
+                        let k1 = self.s.m.i32(1);
+                        let owner = self.s.m.bin(c2, Bin::And, owner, k1);
+                        self.zero_if_absent(absent, owner, r)
+                    } else {
+                        r
+                    };
                     if self.half_meet {
                         let _c2 = self.order_waves(c2, self.reached_by_group());
                     } else if self.pairs.is_none() {
@@ -14114,6 +14100,9 @@ impl<'a> Lower<'a> {
                     self.s
                         .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
                 }
+                // (a lane leaving takes its half's count of lanes in the program down)
+                let here = self.cur;
+                self.pair_leave(here);
                 Term::Ret
             }
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
@@ -14184,6 +14173,7 @@ impl<'a> Lower<'a> {
             self.s
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
         }
+        self.pair_leave(a);
         self.s.m.terminate(a, Term::Ret);
         self.abort = Some(a);
         a

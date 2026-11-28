@@ -128,9 +128,9 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, sampled_marks_on, set_host_max_wave, set_host_rdna, with_program};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_SAMPLED, SLOT_STRIDES,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -528,6 +528,10 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    // (the key its pair meetings note a run-out by, SLOT_PAIR_MISSES; and whether
+    // VICTORY_WAVE_PAIR_NOT keeps the program out of the pair form)
+    lower::pair::PROGRAM_KEY.set(program_key(container));
+    lower::pair::keep_out(container);
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
@@ -880,6 +884,33 @@ fn emit_once(
                 }
             }
         }
+        // Last of all, for a program of several console waves to a group that no other form
+        // takes: the wave-wide branches with the two host waves of each console wave meeting on
+        // their own ([`lower::pair`]), which is what lets the group's other console waves take
+        // those branches another way. Only here (the digests above and `VICTORY_WAVE_WIDE=1`
+        // keep their place): every form that translated before comes out as it did, and a
+        // program reaches this one only when none does. `VICTORY_WAVE_PAIR=0` leaves it out,
+        // and so does `VICTORY_WAVE_WIDE=0`, which turns the wave-wide forms off.
+        let several = matches!(native.io, crate::native::StageIo::Cs(cs)
+            if cs.threads.iter().product::<u32>() > 64 && cs.threads.iter().product::<u32>() % 64 == 0);
+        let wide_off = wide_option.as_ref().is_some_and(|v| v == "0");
+        if several && !wide_on && !wide_off && lower::pair::pair_allowed() {
+            let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+            let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
+            let bases = [
+                deep.as_ref().map(|f| &f.0),
+                forms[1].1.as_ref().map(|f| &f.0),
+                forms[0].1.as_ref().map(|f| &f.0),
+                Some(p),
+            ];
+            if let Some(base) = bases.into_iter().flatten().next() {
+                let again = widen(c, native, base, why, false, true);
+                report("wave-wide branches, halves meeting on their own", &again);
+                if done(&again) {
+                    return again.map(|(shader, _)| shader);
+                }
+            }
+        }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the
@@ -950,7 +981,7 @@ fn widen(
         crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
         crate::native::StageIo::Cs(cs)
-            if groups && cs.threads.iter().product::<u32>() % 64 == 0
+            if groups && lower::pair::pair_allowed() && cs.threads.iter().product::<u32>() % 64 == 0
                 || lower::half_meets() && cs.threads.iter().product::<u32>() == 128 => {}
         crate::native::StageIo::Cs(cs) => {
             if why {
