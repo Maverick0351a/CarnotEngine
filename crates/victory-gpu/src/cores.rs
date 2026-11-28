@@ -152,6 +152,7 @@ pub(crate) fn place_process() {
     ONCE.call_once(|| {
         let Some((big, rest)) = halves() else {
             tracing::info!("no larger cache on a part of 16 logical processors or more: the process is not placed");
+            carve_submit_core_alone();
             return;
         };
         let sets = cpu_sets();
@@ -206,6 +207,58 @@ pub(crate) fn place_process() {
         }
     });
 }
+
+/// Where the process is not put on one half ([`place_process`]): on a processor of one core class
+/// with two logical processors a core and six cores or more, one physical core (both its logical
+/// processors) is kept for `victory-submit` alone, every other thread of the process off it, as
+/// [`SubmitCore::VcacheCore`] does on a V-Cache half. The frame waits for that one thread; with an
+/// SMT sibling running the title's or the translating threads it ran slower (Ryzen 7 H 260, 8 cores,
+/// 16 threads: the submitting thread 50 ms a frame, the card idle behind it 16-63 ms).
+/// The last core is taken (core 0 takes most interrupts). Off unless `VICTORY_SUBMIT_CORE_ALONE=1`
+/// (and never with `VICTORY_SUBMIT_CORE=0`): on that laptop, median fps 19.0 with it against 19.6
+/// without (one run each, inside the run-to-run noise of about 1.5 fps), 20.2-20.5 with it and
+/// `VICTORY_WAIT_SPIN=500`; not shown to help yet.
+fn carve_submit_core_alone() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask, SetProcessDefaultCpuSets};
+    if submit_core_mode() == SubmitCore::Off || std::env::var_os("VICTORY_SUBMIT_CORE_ALONE").is_none_or(|v| v != "1") {
+        return;
+    }
+    let sets = cpu_sets();
+    let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
+    // Two kinds of cores: the submitting thread is kept on the fast ones already.
+    if !fast_of(&classes).is_empty() {
+        return;
+    }
+    let mut cores: Vec<u8> = sets.iter().map(|s| s.3).collect();
+    cores.sort_unstable();
+    cores.dedup();
+    if cores.len() < 6 || sets.len() < cores.len() * 2 {
+        tracing::info!(cores = cores.len(), logical = sets.len(), "no core kept for the submitting thread: fewer than six cores, or no SMT");
+        return;
+    }
+    let core = *cores.last().expect("six cores or more");
+    let Some(&(id, ..)) = sets.iter().filter(|s| s.3 == core).min_by_key(|s| s.2) else { return };
+    let others: Vec<u32> = sets.iter().filter(|s| s.3 != core).map(|s| s.0).collect();
+    let every = sets.iter().fold(0usize, |m, s| m | 1 << s.2);
+    let (mut ours, mut all) = (0usize, 0usize);
+    // SAFETY: this process's own masks.
+    if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut ours, &mut all) } != 0 && ours & every != every {
+        tracing::warn!(mask = %format!("{ours:#x}"), "the process was started with an affinity mask: no core kept for the submitting thread");
+        return;
+    }
+    // SAFETY: our own process and a list of the system's own set ids.
+    if unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), others.as_ptr(), others.len() as u32) } == 0 {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "no core kept for the submitting thread: the process's sets were refused");
+        return;
+    }
+    let _ = PROCESS_SETS.set(others);
+    SUBMIT_SET.store(id, std::sync::atomic::Ordering::Release);
+    SUBMIT_ALONE.store(true, std::sync::atomic::Ordering::Release);
+    tracing::info!(core, set = id, "a physical core kept for the submitting thread alone, every other thread off it (VICTORY_SUBMIT_CORE_ALONE=1)");
+}
+
+/// Whether [`carve_submit_core_alone`] kept a core for the submitting thread.
+static SUBMIT_ALONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The runtime's "D3D Background Thread"s (shaders compiled again, for minutes after pipelines are
 /// made or loaded) on the other half too: as threads of the process they take its default sets.
@@ -301,7 +354,13 @@ pub(crate) fn keep_submit_core(what: &str) {
     keep_on_fast_cores(what);
     let prio = match std::env::var("VICTORY_SUBMIT_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
         Some(p) => p.clamp(-2, 2),
-        None => if PLACED.load(std::sync::atomic::Ordering::Acquire) { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_ABOVE_NORMAL },
+        None => {
+            if PLACED.load(std::sync::atomic::Ordering::Acquire) || SUBMIT_ALONE.load(std::sync::atomic::Ordering::Acquire) {
+                THREAD_PRIORITY_HIGHEST
+            } else {
+                THREAD_PRIORITY_ABOVE_NORMAL
+            }
+        }
     };
     // SAFETY: our own thread.
     unsafe { SetThreadPriority(GetCurrentThread(), prio) };
