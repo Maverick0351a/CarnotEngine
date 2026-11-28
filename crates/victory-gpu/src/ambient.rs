@@ -38,6 +38,10 @@
 //! `VICTORY_AMBIENT_ONCE=1`: one bounce of the title's own light, without the
 //! stand-in's light coming back to it ([`once`]).
 //!
+//! VICTORY_AMBIENT_TILED=1 selects the tiled mean/gather compute passes.
+//! It does not enable the stand-in by itself. Unset, and after a tiled PSO
+//! creation failure, the original scalar passes remain in use.
+//!
 //! The air of a room is lit by the same probes: without rays they hold the
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
 //! bounds what the air scatters by a multiple of the light around.
@@ -286,6 +290,25 @@ void mean() {
     float3 now = sum / CELLS;
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
 }
+
+groupshared float3 g_mean[64];
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void mean_tiled(uint gi : SV_GroupIndex) {
+    float3 sum = 0;
+    for (uint i = gi; i < CELLS; i += 64) sum += cells[i].rgb;
+    g_mean[gi] = sum;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint s = 32; s > 0; s >>= 1) {
+        if (gi < s) g_mean[gi] += g_mean[gi + s];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi == 0) {
+        float4 was = cells[CELLS];
+        float3 now = g_mean[0] / CELLS;
+        cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    }
+}
 #endif
 
 #ifdef PLACE
@@ -328,6 +351,53 @@ void gather(uint3 at : SV_DispatchThreadID) {
     points[at0] = float4(red / whole - light.r * toward, light.r);
     points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
     points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+}
+
+groupshared float4 g_pos[128];
+groupshared float4 g_col[128];
+[RootSignature(RS)]
+[numthreads(16, 8, 1)]
+void gather_tiled(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    bool valid = at.x < PX && at.y < PY;
+    float2 size = float2(width, height);
+    float3 p = valid ? seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size) : float3(0.0, 0.0, 1.0);
+    float r2 = 0.25 + 0.0025 * p.z * p.z;
+    float r2_q = 0.25 * r2;
+    float whole = 0;
+    float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
+    // CELLS is 18 * 128; every lane loads one cell of each tile.
+    for (uint base = 0; base < CELLS; base += 128) {
+        g_pos[gi] = cells[CELLS + 1 + base + gi];
+        g_col[gi] = cells[base + gi];
+        GroupMemoryBarrierWithGroupSync();
+        if (valid) {
+            [unroll(8)]
+            for (uint j = 0; j < 128; j++) {
+                float4 c = g_pos[j];
+                float3 L = g_col[j].rgb;
+                float3 d = c.xyz - p;
+                float dd = dot(d, d);
+                float w = c.w / (dd + r2);
+                float3 wdir = d * (w * rsqrt(dd + r2_q));
+                whole += w;
+                toward += wdir;
+                light += w * L;
+                red += L.r * wdir;
+                green += L.g * wdir;
+                blue += L.b * wdir;
+            }
+        }
+        // Padding lanes must reach both barriers too.
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (!valid) return;
+    float inv_whole = 1.0 / max(whole, 1e-6);
+    light *= inv_whole;
+    toward *= inv_whole;
+    uint at0 = (at.y * PX + at.x) * 3;
+    points[at0] = float4(red * inv_whole - light.r * toward, light.r);
+    points[at0 + 1] = float4(green * inv_whole - light.g * toward, light.g);
+    points[at0 + 2] = float4(blue * inv_whole - light.b * toward, light.b);
 }
 #endif
 
@@ -560,12 +630,27 @@ const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
+const TILED_GATHER_DISPATCH: (u32, u32) = (10, 12);
+
+fn tiled_for(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+/// Whether the experimental groupshared mean/gather passes are requested.
+/// The scalar pipelines are always built as a fallback.
+fn tiled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| tiled_for(std::env::var_os("VICTORY_AMBIENT_TILED").as_deref()))
+}
+
 struct Pass {
     root: ID3D12RootSignature,
     keep: ID3D12PipelineState,
     mean: ID3D12PipelineState,
+    mean_tiled: Option<ID3D12PipelineState>,
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
+    gather_tiled: Option<ID3D12PipelineState>,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
@@ -598,8 +683,22 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     };
     let keep = pipeline("KEEP", s!("keep"))?;
     let mean = pipeline("KEEP", s!("mean"))?;
+    let mean_tiled = if tiled() {
+        pipeline("KEEP", s!("mean_tiled"))
+            .inspect_err(|e| tracing::warn!(error = %e, "tiled ambient mean unavailable; using scalar pass"))
+            .ok()
+    } else {
+        None
+    };
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
+    let gather_tiled = if tiled() {
+        pipeline("GATHER", s!("gather_tiled"))
+            .inspect_err(|e| tracing::warn!(error = %e, "tiled ambient gather unavailable; using scalar pass"))
+            .ok()
+    } else {
+        None
+    };
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
@@ -611,8 +710,10 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         root: root.ok_or_else(windows::core::Error::empty)?,
         keep,
         mean,
+        mean_tiled,
         place,
         gather,
+        gather_tiled,
         raise,
         air,
         reflect,
@@ -1027,17 +1128,22 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             l.Dispatch(x, y, z);
             uav_barrier(l);
         };
+        let gather = || match &pass.gather_tiled {
+            Some(p) => run(p, TILED_GATHER_DISPATCH.0, TILED_GATHER_DISPATCH.1, 1),
+            None => run(&pass.gather, 20, 45, 1),
+        };
         match role {
             Role::Radiance => {
                 run(&pass.keep, 8, 9, 1);
-                run(&pass.mean, 1, 1, 1);
+                let mean = pass.mean_tiled.as_ref().unwrap_or(&pass.mean);
+                run(mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    gather();
                     GATHERED.store(true, Ordering::Relaxed);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
@@ -1046,7 +1152,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
                 run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
+                gather();
                 GATHERED.store(true, Ordering::Relaxed);
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
@@ -1066,8 +1172,10 @@ mod tests {
         let passes = [
             ("KEEP", s!("keep")),
             ("KEEP", s!("mean")),
+            ("KEEP", s!("mean_tiled")),
             ("PLACE", s!("place")),
             ("GATHER", s!("gather")),
+            ("GATHER", s!("gather_tiled")),
             ("RAISE", s!("raise")),
             ("AIR", s!("clear_air")),
             ("REFLECT", s!("reflect_light")),
@@ -1078,6 +1186,25 @@ mod tests {
 {SOURCE}"), entry, s!("cs_5_1"));
             assert!(code.is_ok(), "{part}: {:?}", code.err());
         }
+    }
+
+    #[test]
+    fn tiled_layout_covers_points_and_cells_without_overrun() {
+        assert_eq!(CELLS, 18 * 128);
+        assert_eq!(TILED_GATHER_DISPATCH.0 * 16, 160);
+        assert!(TILED_GATHER_DISPATCH.1 * 8 >= 90);
+        assert!((TILED_GATHER_DISPATCH.1 - 1) * 8 < 90);
+        assert_eq!(TILED_GATHER_DISPATCH.0 * TILED_GATHER_DISPATCH.1 * 128, 160 * 96);
+    }
+
+    #[test]
+    fn tiled_passes_are_opt_in() {
+        use std::ffi::OsStr;
+        assert!(!tiled_for(None));
+        for value in ["", "0", "off", "true", "2"] {
+            assert!(!tiled_for(Some(OsStr::new(value))), "{value}");
+        }
+        assert!(tiled_for(Some(OsStr::new("1"))));
     }
 
     #[test]
