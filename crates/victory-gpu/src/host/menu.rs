@@ -118,11 +118,12 @@ const S_RES: &str = "VICTORY_MENU_S_RES";
 /// The Series S scene sizes and the DLSS mode of each (the picture is 1920x1080). Only DLSS
 /// changes it: the title's own FidelityFX path from 540 stopped it at the start (0xc0000094,
 /// a division by zero in the title, 2026-11-28), so with DLSS off the scene stays at 720.
-const S_MODES: [(&str, &str); 4] = [("1080", "dlaa"), ("720", "quality"), ("626", "balanced"), ("540", "performance")];
+const S_MODES: [(&str, &str); 5] =
+    [("1080", "dlaa"), ("720", "quality"), ("626", "balanced"), ("540", "performance"), ("360", "ultraperformance")];
 const ABOUT_S_RES: [&str; 3] = [
     "THE SIZE THE GAME RENDERS AT. THE PICTURE IS 1920X1080.",
-    "OTHER THAN 720 NEEDS DLSS: THIS SETS ITS MODE (1080 IS",
-    "DLAA, 720 QUALITY, 626 BALANCED, 540 PERFORMANCE).",
+    "OTHER THAN 720 NEEDS DLSS, AND SETS ITS MODE: 1080 DLAA, 720",
+    "QUALITY, 626 BALANCED, 540 PERFORMANCE, 360 ULTRA PERF.",
 ];
 /// The note after the first Enter on it: the second one does it.
 const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
@@ -148,7 +149,7 @@ const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
     // The launcher's own choices.
-    Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
+    Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
     Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
     // DLSS Frame Generation where it runs (RTX 40 and later), else AMD's FSR 3 (2X only).
     Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (OLDER CARDS)")], live: false },
@@ -159,34 +160,41 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
+    // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
+    Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: UNSET_ON, live: false },
+    Item { var: BINDS, label: "KEY BINDINGS", values: &[("", "ENTER OPENS")], live: false },
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
     Item { var: X_RES, label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
     // In place of SERIES X PICTURE when CONSOLE is Series S.
-    Item { var: S_RES, label: "SERIES S PICTURE", values: &[("1080", "1920X1080 (DLAA)"), ("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540 (FASTEST)")], live: false },
+    Item { var: S_RES, label: "SERIES S PICTURE", values: &[("1080", "1920X1080 (DLAA)"), ("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
     // The layer's switches.
     Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
     Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
+    Item { var: "VICTORY_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
     Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "NONE")], live: false },
     Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING (SLOW, BROKEN)", values: UNSET_ON, live: false },
     // On unless "0": a file saved by an earlier version holds an empty value (its OFF) or "1",
     // and both start it on, so nobody keeps it off from before by accident (2026-11-27).
     Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: &[("", "ON"), ("0", "OFF")], live: false },
-    Item { var: "VICTORY_LEAVE_OUT", label: "HEAT HAZE AND DECAL DEFRAG", values: &[("02384a60fda6f2d0,731a39171b568298", "LEFT OUT"), ("", "RUN (SLOWER, SMEARS)")], live: false },
+    Item { var: "VICTORY_LEAVE_OUT", label: "FACE RELOCATION AND HEAT HAZE", values: &[("02384a60fda6f2d0,731a39171b568298", "LEFT OUT"), ("", "RUN (SLOWER, SMEARS)")], live: false },
     Item { var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST", values: ON_UNSET, live: false },
     Item { var: "VICTORY_WC_NO_BACK", label: "SKIP BIG COPY-BACKS", values: ON_UNSET, live: false },
     Item { var: "VICTORY_SOFT_VIEWS", label: "SOFT VIEWS (NO CUT FREEZES)", values: &[("copies", "ON"), ("", "OFF")], live: false },
     Item { var: "VICTORY_TEXTURE_NO_WAIT", label: "TEXTURE NO WAIT", values: ON_UNSET, live: false },
     Item { var: "VICTORY_RELAY", label: "RELAY (SPEED, TRIANGLES)", values: STAGES, live: false },
     Item { var: "VICTORY_CARD_STEPS", label: "CARD STEPS", values: STAGES, live: false },
+    Item { var: "VICTORY_PLACED_FILLS", label: "CONSTANTS AFTER PLACED COPIES", values: UNSET_ON, live: false },
     Item { var: "VICTORY_INDIRECT_BATCH", label: "INDIRECT BATCH", values: STAGES, live: false },
     Item { var: "VICTORY_CARD_BUFFERS_MIN_KB", label: "CARD COMPARES FROM (KB)", values: &[("64", "64"), ("1024", "1024")], live: false },
     Item { var: "VICTORY_PORT_CONSTANTS", label: "CONSTANTS HEAP IN PLACE", values: UNSET_ON, live: false },
-    // THIN records the title's list calls on our threads. On an RTX 5080 with a 6-core CPU heads did not
-    // draw with it and frames were slower (14 a second with it, 21 to 28 without): switches for it and for
-    // what goes with it. Frame generation needs the line of submissions: without THIN, ASYNC SUBMIT gives it.
-    Item { var: "VICTORY_THIN", label: "THIN LISTS (HEADS MAY BE MISSING)", values: ON_UNSET, live: false },
+    // THIN records the title's list calls on our threads: switches for it and for what goes with it.
+    // Faces without skin come from the first start, before the pipelines are made, with THIN on or off
+    // (PR 66: RTX 5070, 5070 Ti and 5080); on a Ryzen 5 9600X with an RTX 5080 THIN was the faster
+    // (23.6 frames a second against 21.1, warm cache). Frame generation needs the line of submissions:
+    // without THIN, ASYNC SUBMIT gives it.
+    Item { var: "VICTORY_THIN", label: "THIN LISTS", values: ON_UNSET, live: false },
     Item { var: "VICTORY_JOIN_PARTS", label: "JOIN PARTS", values: &[("8", "8"), ("", "1 (OFF)")], live: false },
     Item { var: "VICTORY_ASYNC_SUBMIT", label: "ASYNC SUBMIT (FRAME GEN WITHOUT THIN)", values: UNSET_ON, live: false },
 ];
@@ -199,6 +207,18 @@ const ACTIONS: [&str; 7] = [
     "EXPORT SAVE (TO SAVES IN THE GAME FOLDER)",
     "IMPORT SAVE (PICK FROM SAVES)",
     "CLOSE",
+];
+/// The line under MOUSE AND KEYBOARD that opens the list of key bindings ([`binds`]):
+/// a setting of one value, never saved.
+const BINDS: &str = "VICTORY_MENU_KEY_BINDINGS";
+const BINDS_TITLE: &str = "KEY BINDINGS                      ESC GOES BACK";
+const BINDS_HELP: &str = "UP/DOWN PICK  ENTER, THEN A KEY OR MOUSE BUTTON";
+const BINDS_BACK: &str = "BACK TO THE SETTINGS";
+const BINDS_OFF: &str = "TURN ON MOUSE AND KEYBOARD AND RESTART FIRST";
+const ABOUT_BINDS: [&str; 3] = [
+    "THE KEY OR MOUSE BUTTON PRESSED REPLACES THE LINE KEYS.",
+    "ESC CANCELS. LEFT/RIGHT CHANGES THE SENSITIVITY.",
+    "SAVED TO BINDINGS.INI AND USED AT ONCE.",
 ];
 
 fn get(var: &str) -> String {
@@ -480,6 +500,8 @@ pub(super) struct Menu {
     imports: Vec<String>,
     import_at: usize,
     picking: bool,
+    /// The key bindings list, while it is shown.
+    binds: Option<binds::Binds>,
 }
 
 impl Menu {
@@ -491,7 +513,7 @@ impl Menu {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false }
+        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
     }
 
     fn open() -> bool {
@@ -527,6 +549,9 @@ impl Menu {
     fn lines(&self) -> Vec<String> {
         if self.picking {
             return self.pick_lines();
+        }
+        if let Some(b) = &self.binds {
+            return self.bind_lines(b);
         }
         let rows = self.rows();
         let total = rows.len();
@@ -579,6 +604,43 @@ impl Menu {
         out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
         out.push(REPO.to_owned());
         out
+    }
+
+    /// The list KEY BINDINGS opens, in the box's lines.
+    fn bind_lines(&self, b: &binds::Binds) -> Vec<String> {
+        let mut out = vec![BINDS_TITLE.to_owned(), BINDS_HELP.to_owned(), String::new()];
+        let total = binds::ROWS.len() + 1;
+        let first = b.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
+        for row in first..(first + ROWS).min(total) {
+            let cursor = if row == b.at { '>' } else { ' ' };
+            let line = match binds::ROWS.get(row) {
+                Some((name, label)) => {
+                    let value = b.value(name);
+                    format!("{cursor} {label:<27} {}", if value.is_empty() { "NONE" } else { &value })
+                }
+                None => format!("{cursor} {BINDS_BACK}"),
+            };
+            out.push(line.chars().take(COLUMNS as usize).collect());
+        }
+        while out.len() < 3 + ROWS {
+            out.push(String::new());
+        }
+        out.push(String::new());
+        out.extend(ABOUT_BINDS.iter().map(|l| (*l).to_owned()));
+        out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
+        out.push(REPO.to_owned());
+        out
+    }
+
+    /// While a binding waits for its key: the key or button pressed is written.
+    fn hear_binding(&mut self) {
+        let Some(b) = self.binds.as_mut() else { return };
+        let Some(vk) = b.heard() else { return };
+        let (name, label) = binds::ROWS[b.at];
+        let key = binds::name(vk);
+        self.note = if b.set(name, &key) { format!("{label}: {}", key.to_ascii_uppercase()) } else { "COULD NOT SAVE BINDINGS.INI".to_owned() };
+        self.note = self.note.chars().take(COLUMNS as usize).collect();
+        self.changed = true;
     }
 
     /// The list IMPORT SAVE opens, in the box's lines.
@@ -869,10 +931,20 @@ impl Menu {
         self.warmup();
         let pressed = std::mem::take(&mut *keys().lock().unwrap_or_else(|e| e.into_inner()));
         if pressed.is_empty() {
+            self.hear_binding();
             return;
         }
         for vk in pressed {
             let open = Self::open();
+            // Esc in the key bindings: a wait for a key ends, else back to the settings.
+            if open && vk == VK_ESCAPE && let Some(b) = self.binds.as_mut() {
+                if b.waiting.take().is_none() {
+                    self.binds = None;
+                }
+                self.note.clear();
+                self.changed = true;
+                continue;
+            }
             // Esc in the list of saves goes back to the settings.
             if open && self.picking && vk == VK_ESCAPE {
                 self.picking = false;
@@ -884,6 +956,7 @@ impl Menu {
                 crate::SETTINGS_MENU_OPEN.store(!open && vk == VK_F1, Ordering::Relaxed);
                 self.note.clear();
                 self.picking = false;
+                self.binds = None;
                 if !open {
                     self.read_imports();
                 }
@@ -911,11 +984,43 @@ impl Menu {
                 self.changed = true;
                 continue;
             }
+            if let Some(b) = self.binds.as_mut() {
+                let n = binds::ROWS.len() + 1;
+                let sensitivity = binds::ROWS.get(b.at).is_some_and(|(name, _)| *name == binds::SENSITIVITY);
+                if b.waiting.is_none() {
+                    match vk {
+                        VK_UP => b.at = (b.at + n - 1) % n,
+                        VK_DOWN => b.at = (b.at + 1) % n,
+                        VK_RETURN if b.at == binds::ROWS.len() => self.binds = None,
+                        VK_LEFT | VK_RIGHT if sensitivity => {
+                            self.note = match b.sensitivity(if vk == VK_LEFT { -1 } else { 1 }) {
+                                Some(v) => format!("MOUSE SENSITIVITY: {v}"),
+                                None => "COULD NOT SAVE BINDINGS.INI".to_owned(),
+                            };
+                        }
+                        VK_RETURN if !sensitivity => {
+                            let label = binds::ROWS[b.at].1;
+                            b.listen();
+                            self.note = format!("PRESS A KEY OR MOUSE BUTTON: {label}").chars().take(COLUMNS as usize).collect();
+                        }
+                        _ => {}
+                    }
+                }
+                self.changed = true;
+                continue;
+            }
             match vk {
                 VK_UP => self.at = self.step(-1),
                 VK_DOWN => self.at = self.step(1),
                 VK_LEFT if self.at < ITEMS.len() => self.change_and_save(self.at, -1),
                 VK_RIGHT if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
+                VK_RETURN if ITEMS.get(self.at).is_some_and(|i| i.var == BINDS) => match binds::Binds::open() {
+                    Some(b) => {
+                        self.binds = Some(b);
+                        self.note.clear();
+                    }
+                    None => BINDS_OFF.clone_into(&mut self.note),
+                },
                 VK_RETURN if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
                 VK_RETURN => match self.at - ITEMS.len() {
                     0 => {
@@ -945,6 +1050,7 @@ impl Menu {
             }
             self.changed = true;
         }
+        self.hear_binding();
     }
 
     /// Records the copy of the box onto `back` (in the copy-destination state).
@@ -1016,6 +1122,164 @@ impl Menu {
     }
 }
 
+/// The mouse and keyboard bindings (`bindings.ini`, F1's MOUSE AND KEYBOARD) as KEY BINDINGS
+/// edits them: a line's keys replaced by the one pressed, written at once.
+mod binds {
+    use std::path::PathBuf;
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+
+    pub(super) const SENSITIVITY: &str = "Sensitivity";
+    /// The name in the file, and on the line.
+    pub(super) const ROWS: [(&str, &str); 21] = [
+        ("MoveUp", "MOVE FORWARD"),
+        ("MoveDown", "MOVE BACK"),
+        ("MoveLeft", "MOVE LEFT"),
+        ("MoveRight", "MOVE RIGHT"),
+        ("RT", "RT (SHOOT, ACCELERATE)"),
+        ("LT", "LT (AIM, BRAKE)"),
+        ("A", "A (CONFIRM)"),
+        ("B", "B (BACK)"),
+        ("X", "X"),
+        ("Y", "Y (CAR IN OR OUT)"),
+        ("LB", "LB"),
+        ("RB", "RB"),
+        ("LS", "LEFT STICK CLICK"),
+        ("RS", "RIGHT STICK CLICK"),
+        ("Menu", "MENU"),
+        ("View", "VIEW"),
+        ("DpadUp", "D-PAD UP"),
+        ("DpadDown", "D-PAD DOWN"),
+        ("DpadLeft", "D-PAD LEFT"),
+        ("DpadRight", "D-PAD RIGHT"),
+        (SENSITIVITY, "MOUSE SENSITIVITY"),
+    ];
+
+    pub(super) struct Binds {
+        file: PathBuf,
+        text: String,
+        pub(super) at: usize,
+        /// Waiting for a key: what was held when the wait began (it must be let go first).
+        pub(super) waiting: Option<[bool; 256]>,
+    }
+
+    impl Binds {
+        /// The file the game was started with (VICTORY_MNK_BINDINGS), if any.
+        pub(super) fn open() -> Option<Binds> {
+            let file = PathBuf::from(std::env::var_os("VICTORY_MNK_BINDINGS")?);
+            let text = std::fs::read_to_string(&file).ok()?;
+            Some(Binds { file, text, at: 0, waiting: None })
+        }
+
+        #[cfg(test)]
+        pub(super) fn of(text: &str) -> Binds {
+            Binds { file: PathBuf::new(), text: text.to_owned(), at: 0, waiting: None }
+        }
+
+        /// What the file sets `name` to, upper case ("" if nothing).
+        pub(super) fn value(&self, name: &str) -> String {
+            self.text.lines().find_map(|l| setting(l, name)).map(|v| v.trim().to_ascii_uppercase()).unwrap_or_default()
+        }
+
+        /// `name` set to `value` (its first line replaced, others of it dropped), written.
+        pub(super) fn set(&mut self, name: &str, value: &str) -> bool {
+            self.text = with(&self.text, name, value);
+            let written = std::fs::write(&self.file, &self.text).is_ok();
+            if written {
+                crate::MNK_BINDINGS_CHANGED.fetch_add(1, Relaxed);
+            }
+            written
+        }
+
+        /// The sensitivity a step up or down (0.015 each), written; the new value.
+        pub(super) fn sensitivity(&mut self, step: isize) -> Option<String> {
+            let now = self.value(SENSITIVITY).parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.135);
+            let next = format!("{:.3}", (now + 0.015 * step as f32).clamp(0.015, 1.5));
+            self.set(SENSITIVITY, &next).then_some(next)
+        }
+
+        pub(super) fn listen(&mut self) {
+            self.waiting = Some(held());
+        }
+
+        /// While waiting: a key or mouse button pressed since (not Esc, which cancels, nor F1).
+        pub(super) fn heard(&mut self) -> Option<u8> {
+            let was = self.waiting.as_mut()?;
+            let now = held();
+            let key = (1..255).find(|&vk| now[vk] && !was[vk] && !matches!(vk, 0x1B | 0x70)).map(|vk| vk as u8);
+            *was = now;
+            if key.is_some() {
+                self.waiting = None;
+            }
+            key
+        }
+    }
+
+    fn held() -> [bool; 256] {
+        let mut down = [false; 256];
+        for (vk, d) in down.iter_mut().enumerate().skip(1).take(254) {
+            // SAFETY: a plain query.
+            *d = unsafe { GetAsyncKeyState(vk as i32) } < 0;
+        }
+        down
+    }
+
+    /// The value of a `name = value` line (case aside), comments cut.
+    fn setting<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+        let (k, v) = line.split('#').next()?.split_once('=')?;
+        k.trim().eq_ignore_ascii_case(name).then_some(v)
+    }
+
+    fn with(text: &str, name: &str, value: &str) -> String {
+        let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        let mut out: Vec<String> = Vec::new();
+        let mut done = false;
+        for line in text.lines() {
+            if setting(line, name).is_some() {
+                if !done {
+                    out.push(format!("{name} = {value}"));
+                    done = true;
+                }
+                continue;
+            }
+            out.push(line.to_owned());
+        }
+        if !done {
+            out.push(format!("{name} = {value}"));
+        }
+        out.join(end) + end
+    }
+
+    /// A key as the bindings file names it (what the input module reads).
+    pub(super) fn name(vk: u8) -> String {
+        match vk {
+            b'A'..=b'Z' | b'0'..=b'9' => (vk as char).to_string(),
+            1 => "Mouse1".into(),
+            2 => "Mouse2".into(),
+            4 => "Mouse3".into(),
+            5 => "Mouse4".into(),
+            6 => "Mouse5".into(),
+            8 => "Backspace".into(),
+            9 => "Tab".into(),
+            13 => "Enter".into(),
+            16 => "Shift".into(),
+            17 => "Ctrl".into(),
+            18 => "Alt".into(),
+            32 => "Space".into(),
+            37 => "Left".into(),
+            38 => "Up".into(),
+            39 => "Right".into(),
+            40 => "Down".into(),
+            _ => format!("0x{vk:02X}"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn edited(text: &str, name: &str, value: &str) -> String {
+        with(text, name, value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1042,7 +1306,7 @@ mod tests {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
@@ -1059,7 +1323,7 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         for at in 0..ITEMS.len() + ACTIONS.len() {
             menu.at = at;
@@ -1074,7 +1338,7 @@ mod tests {
 
     #[test]
     fn the_link_is_always_right_under_the_note() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         for note in ["", "SAVED"] {
             menu.note = note.to_owned();
@@ -1146,7 +1410,7 @@ mod tests {
 
     #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
@@ -1189,8 +1453,37 @@ mod tests {
     }
 
     #[test]
+    fn key_bindings_are_shown_and_written() {
+        let text = "# keys\r\nSensitivity = 0.135\r\nRT = Mouse1\r\nY = F # car\r\nY = G\r\n";
+        let edited = binds::edited(text, "Y", "E");
+        assert_eq!(edited, "# keys\r\nSensitivity = 0.135\r\nRT = Mouse1\r\nY = E\r\n");
+        assert!(binds::edited("A = Shift\n", "LB", "Tab").ends_with("LB = Tab\n"));
+        let b = binds::Binds::of(&edited);
+        assert_eq!((b.value("rt").as_str(), b.value("Y").as_str(), b.value("LB").as_str()), ("MOUSE1", "E", ""));
+        assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
+        menu.started = menu.values.clone();
+        let mut fixed = [BINDS_TITLE, BINDS_HELP, BINDS_BACK, BINDS_OFF, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
+        fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
+        for at in 0..=binds::ROWS.len() {
+            menu.binds.as_mut().expect("shown").at = at;
+            let lines = menu.lines();
+            assert_eq!(lines.len(), 3 + ROWS + 1 + 3 + 2);
+            assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_BINDS);
+            assert!(lines.iter().any(|l| l.starts_with('>')));
+            fixed.extend(lines);
+        }
+        for line in fixed.iter().map(String::as_str).chain(ABOUT_BINDS) {
+            assert!(line.len() <= COLUMNS as usize, "{line}");
+            for c in line.bytes() {
+                assert_ne!(glyph(c.to_ascii_uppercase()), glyph(b'#'), "{line}: {}", c as char);
+            }
+        }
+    }
+
+    #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {
@@ -1204,7 +1497,7 @@ mod tests {
     #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
         let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "Jason's boat ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {
             let lines = menu.lines();
