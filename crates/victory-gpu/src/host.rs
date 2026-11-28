@@ -62,6 +62,9 @@ pub(crate) struct Host {
     /// omits a view or sampler heap while using directly-indexed root signatures.
     fallback_view: OnceLock<Option<ID3D12DescriptorHeap>>,
     fallback_sampler: OnceLock<Option<ID3D12DescriptorHeap>>,
+    /// With [`relay_copy`]: the card's copy queue and the list for it, made
+    /// once ([`Host::relay_copying`]); `None` inside if they could not be.
+    relay_copying: OnceLock<Option<(Prelude, ID3D12CommandQueue)>>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1068,6 +1071,7 @@ fn create() -> anyhow::Result<Host> {
             adapter,
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
+            relay_copying: OnceLock::new(),
         })
     }
 }
@@ -3225,7 +3229,11 @@ pub(crate) fn off_line() -> bool {
 /// next submission while [`sender`] sends this one. Only with the relay's
 /// second stage, its fetches on the copy queue and the sends taken at
 /// preparing (`relay_exact`, `relay_copy` = `VICTORY_RELAY_COPY=1`,
-/// `send::own`); without any of those the switch does nothing.
+/// `send::own`); without any of those the switch does nothing. The copy
+/// queue must really be there ([`Host::relay_copying`]): if the card gave
+/// none, the fetches go to the drawing queue, and one of those takes every
+/// flight in the line as given to the queue already (`line().target`,
+/// [`QUEUE_ORDER`]), which a published one is not until it is sent.
 ///
 /// Ported from Biskwit/VIctory-reloaded (commit d5bd9d8, "perf(host): prepare
 /// a submission while one is sent", GPL-3.0-or-later), where it is on by
@@ -3282,7 +3290,14 @@ fn split_send() -> bool {
     // With `VICTORY_AB` naming it (diagnostics builds) it goes on and off
     // while the title runs; a submission sent here first waits for those
     // published ([`wait_sent`]).
-    crate::asked_for!("VICTORY_SUBMIT_SPLIT") && relay_exact() && relay_copy() && send::own()
+    // The copy queue is asked for last: only a run with the switch on makes
+    // it here, before the first submission is published, and the answer
+    // stays (the thread that lands flights takes the same one).
+    crate::asked_for!("VICTORY_SUBMIT_SPLIT")
+        && relay_exact()
+        && relay_copy()
+        && send::own()
+        && host_made().is_some_and(|host| host.relay_copying().is_some())
 }
 
 /// What [`Host::submit`] took for copies in the card's memory, for
@@ -5462,29 +5477,44 @@ impl Host {
         }
     }
 
+    /// With [`relay_copy`]: the card's copy queue and the list that goes to
+    /// it, for the fetches of [`Host::relay_card_back`]; `None` if they could
+    /// not be made (said once), and the fetches go to the drawing queue.
+    /// Made once, by whoever asks first: the thread that lands flights at
+    /// its first fetch, as before, or [`split_send`] before anything is
+    /// published, which must know that the fetches will not be on the
+    /// drawing queue. Only the thread that lands flights uses the list.
+    fn relay_copying(&self) -> Option<&(Prelude, ID3D12CommandQueue)> {
+        self.relay_copying
+            .get_or_init(|| {
+                // SAFETY: plain object creation.
+                let made = unsafe {
+                    (|| -> windows::core::Result<(Prelude, ID3D12CommandQueue)> {
+                        let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+                        let list: ID3D12GraphicsCommandList =
+                            self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+                        list.Close()?;
+                        let queue: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                            Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                            Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                            ..Default::default()
+                        })?;
+                        Ok(((allocator, list), queue))
+                    })()
+                };
+                made.inspect_err(|e| {
+                    tracing::warn!(error = %e, "no copy queue: what shaders wrote to the card's memory is fetched on the drawing queue");
+                })
+                .ok()
+            })
+            .as_ref()
+    }
+
     /// The relay's own list, fence, event for [`Host::relay_card_back`].
     fn make_relay_fetch(&self) -> Option<RelayFetch> {
-        // SAFETY: plain object creation.
-        let copying = relay_copy().then(|| unsafe {
-            (|| -> windows::core::Result<(Prelude, ID3D12CommandQueue)> {
-                let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
-                let list: ID3D12GraphicsCommandList =
-                    self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
-                list.Close()?;
-                let queue: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                    Type: D3D12_COMMAND_LIST_TYPE_COPY,
-                    Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
-                    ..Default::default()
-                })?;
-                Ok(((allocator, list), queue))
-            })()
-        });
+        let copying = if relay_copy() { self.relay_copying() } else { None };
         let (list, queue) = match copying {
-            Some(Ok((list, queue))) => (list, Some(queue)),
-            Some(Err(e)) => {
-                tracing::warn!(error = %e, "no copy queue: what shaders wrote to the card's memory is fetched on the drawing queue");
-                (self.make_prelude()?, None)
-            }
+            Some((list, queue)) => (list.clone(), Some(queue.clone())),
             None => (self.make_prelude()?, None),
         };
         // SAFETY: plain objects of our own.
