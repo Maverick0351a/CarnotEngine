@@ -13,6 +13,23 @@
 >    in `%LOCALAPPDATA%\VIctory\data\7952987A\temp\`.
 >
 > Also say which GPU, Windows version (10 or 11) and release you used.
+>
+> **Labels.** Please label your issue or pull request so it reaches the right
+> list. If GitHub doesn't let you set labels, put the label in your title instead,
+> for example `[crash] Stops after the first cutscene`, and we'll set it.
+>
+> - **What it is:** `bug`, `crash`, `performance`, `enhancement`, `question`,
+>   `documentation` or `report` (a test report or results, nothing to fix).
+> - **Where it shows:** `rendering`, `lighting`, `shaders`, `dlss`,
+>   `frame-generation`, `memory`, `startup`, `audio`, `input` or `cutscene`.
+> - **Your setup:** `NVIDIA`, `AMD` or `INTEL`, plus `RAYTRACING` if ray tracing
+>   was on, `series-s` for the Series S profile and `linux-proton` on Linux.
+>
+> **Opening a pull request?** Label it with what it does: `pr-fix`,
+> `pr-feature`, `pr-performance`, `pr-diagnostics`, `pr-refactor`, `pr-docs` or
+> `pr-tests`. Add the area labels above too, and link the issue it fixes
+> (`Fixes #123`). Say how you tested it: your GPU, and what you saw before and
+> after.
 
 ## Frame generation: what your card supports
 
