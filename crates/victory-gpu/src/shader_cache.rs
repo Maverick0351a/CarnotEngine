@@ -174,16 +174,29 @@ pub(crate) fn linked_shader(container: &[u8], link: MeshLink<'_>) -> Result<Host
     shader_variant(container, Some(link))
 }
 
+/// The translation of a pixel shader container for draws under the
+/// console's sample mask (`victory_shader::emit::with_pixel_mask`), cached
+/// apart from its plain one.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn host_shader_masked(container: &[u8]) -> Result<HostShader, String> {
+    shader_variant_as(container, None, true)
+}
+
 fn shader_variant(container: &[u8], link: Option<MeshLink<'_>>) -> Result<HostShader, String> {
+    shader_variant_as(container, link, false)
+}
+
+fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<HostShader, String> {
     use victory_shader::emit;
     // (The container's name as run logs give it, for the settings that name programs.)
     let translate = |c: &[u8]| {
         let hash = blake3::hash(c).to_hex();
-        emit::with_program(&hash[..16], || match &link {
+        let run = || match &link {
             None => emit::translate(c),
             Some(MeshLink::Pixel) => emit::link_pixel(c),
             Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
-        })
+        };
+        emit::with_program(&hash[..16], || if masked { emit::with_pixel_mask(run) } else { run() })
         .map_err(|e| e.to_string())
     };
     let mut key = build();
@@ -201,6 +214,12 @@ fn shader_variant(container: &[u8], link: Option<MeshLink<'_>>) -> Result<HostSh
                 }
             }
         }
+        key = *hasher.finalize().as_bytes();
+    }
+    if masked {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&key);
+        hasher.update(b"pixel-mask");
         key = *hasher.finalize().as_bytes();
     }
     let shader = match CACHE.get() {

@@ -1776,6 +1776,27 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     at
 }
 
+/// `OMSetSampleMaskX(mask)`: which samples of a 2x2 quad's pixels draws
+/// may write, 16 bits per pixel.
+/// Draws with a pixel shader under a mask that leaves pixels out take a
+/// pipeline whose pixel shader discards them (`State::pixel_mask`), by each
+/// pixel's sample 0 bit: host targets have one sample. The first mask that
+/// leaves samples out is logged.
+extern "system" fn sample_mask_x(this: This, mask: u64) {
+    #[cfg(windows)]
+    with_binding(this, |s| s.set_sample_mask(mask));
+    #[cfg(not(windows))]
+    let _ = this;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SEEN: AtomicBool = AtomicBool::new(false);
+    if mask != u64::MAX && !SEEN.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            mask = format_args!("{mask:#018x}"),
+            "a sample mask that leaves samples out: masked draws discard those pixels"
+        );
+    }
+}
+
 /// Draw state the host has no use for (root signatures: ours come with
 /// the pipeline; depth order and shading rate hints): any arguments,
 /// nothing returned.
@@ -2607,13 +2628,12 @@ const fn newer_slot(slot: usize) -> usize {
 }
 
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
-/// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
-/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// `Barrier(group count, groups)`, with 16-byte groups `(type, count,
+/// barriers)` and 40-byte buffer barriers (title+0x95e0 builds them).
+/// 0x470: `OMSetSampleMaskX(quad sample mask)`, from the title's state
+/// flush. 0x4a0: `AllocateFromCommandAllocatorX`.
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, sample_mask_x as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];

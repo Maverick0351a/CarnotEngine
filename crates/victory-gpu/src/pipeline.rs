@@ -66,6 +66,12 @@ pub(crate) struct Shader {
     pub(crate) ambient: Option<crate::ambient::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// A pixel shader translated for draws under the console's sample mask
+    /// ([`Shader::masked`]).
+    #[cfg(windows)]
+    masked: bool,
+    #[cfg(windows)]
+    masked_twin: OnceLock<Arc<Shader>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -118,6 +124,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                masked: false,
+                #[cfg(windows)]
+                masked_twin: OnceLock::new(),
             })
         })
         .clone()
@@ -150,7 +160,7 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let done = translate(&self.container);
+                let done = translate(&self.container, self.masked);
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
@@ -189,6 +199,25 @@ impl Shader {
 
 #[cfg(windows)]
 impl Shader {
+    /// This pixel shader as translated for draws under the console's sample
+    /// mask (`victory_shader::emit::with_pixel_mask`): another shader to
+    /// pipelines and the pipeline library (its hash ends in "-mask").
+    pub(crate) fn masked(&self) -> Arc<Shader> {
+        self.masked_twin
+            .get_or_init(|| {
+                Arc::new(Shader {
+                    stage: self.stage,
+                    hash: format!("{}-mask", self.hash),
+                    container: self.container.clone(),
+                    ambient: None,
+                    translated: OnceLock::new(),
+                    masked: true,
+                    masked_twin: OnceLock::new(),
+                })
+            })
+            .clone()
+    }
+
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::{Container, FourCC};
@@ -199,7 +228,7 @@ impl Shader {
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8]) -> Result<Translated, String> {
+fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -208,7 +237,11 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let host = if masked {
+        crate::shader_cache::host_shader_masked(container)?
+    } else {
+        crate::shader_cache::host_shader(container)?
+    };
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -430,6 +463,11 @@ struct Pipeline {
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
     host: Arc<make::Pending>,
+    /// The host pipeline with its pixel shader translated for the console's
+    /// sample mask, made on the first draw under one ([`host_pipeline_masked`]);
+    /// `None` without a pixel shader.
+    #[cfg(windows)]
+    masked: OnceLock<Option<Arc<make::Pending>>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -469,6 +507,30 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// The host pipeline of a title pipeline for a draw under the console's
+/// sample mask: its pixel shader discards the pixels the mask leaves out
+/// (`victory_shader::emit::with_pixel_mask`). `None` while it is being made
+/// (its first use starts that) or when there is none; the draw then takes
+/// [`host_pipeline`].
+#[cfg(windows)]
+pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    let masked = p
+        .masked
+        .get_or_init(|| {
+            let ps = p.shaders.iter().position(|s| s.stage == "pixel")?;
+            let mut shaders = p.shaders.clone();
+            shaders[ps] = shaders[ps].masked();
+            let graphics = p.host.graphics.as_deref().map(|g| Box::new(g.clone()));
+            Some(Arc::new(make::Pending::new(shaders, graphics)))
+        })
+        .as_ref()?;
+    make::made_or_start(masked)
 }
 
 /// Whether one of the containers of the title pipeline `this` is one `f`
@@ -613,6 +675,8 @@ fn hand_out(
         packet: [0; 8],
         #[cfg(windows)]
         host,
+        #[cfg(windows)]
+        masked: OnceLock::new(),
         #[cfg(windows)]
         builder,
         shaders,

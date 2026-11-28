@@ -464,6 +464,25 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
+/// The host pipeline if it is made; otherwise queues it (on first use) and
+/// returns `None` at once, for a draw that has another pipeline to fall back
+/// on meanwhile.
+pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if p.left_out.is_some() {
+        return None;
+    }
+    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+        super::library::note_used(&p.key);
+    }
+    match p.made.get() {
+        Some(made) => made.as_ref(),
+        None => {
+            start(p, REQUESTED);
+            None
+        }
+    }
+}
+
 /// Whether a dispatch waits for its compute pipeline until it is made,
 /// whatever the frame's budget ([`wait_budget`]); a draw still waits within
 /// the budget and is dropped while its pipeline is not there.
