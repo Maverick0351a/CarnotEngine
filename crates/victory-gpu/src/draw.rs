@@ -3418,6 +3418,30 @@ impl State {
         }
         let mut refused = 0;
         let baking = crate::texture::BAKING.get();
+        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        let frame_pass = !required && !baking && sync.is_none();
+        static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
+        let pressured = crate::residency::pressured();
+        let vram_budget = memory.map(|[budget, ..]| budget);
+        // With `VICTORY_DUE_INDEX=1` and `VICTORY_TEXSPK_PASS_MS` set, skip the
+        // queue prep and due snapshot when this frame's pass time ceiling is
+        // already spent (even under catch-up scaling), while still flipping
+        // views whose uploads finished.
+        if crate::descriptor::host::due_index()
+            && frame_pass
+            && let Some(cap) = texspk_pass_ms()
+            && PASS_FRAME.load(Ordering::Relaxed) == frame
+        {
+            let max_cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup && room && !pressured);
+            if PASS_FRAME_NANOS.load(Ordering::Relaxed) >= max_cap.saturating_mul(1_000_000) {
+                before(1, || {
+                    host.texture_views_remade();
+                    host.texture_slots_flip();
+                });
+                return false;
+            }
+        }
         before(0, || {
             // Room again: the slots held back while the card was full are
             // due now (`full_card_pass`).
@@ -3445,7 +3469,6 @@ impl State {
         if room {
             before(0, || host.texture_slots_waiting(frame));
         }
-        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
         // (And what the queue knew of each, `known`: see `Tells`.)
         let (mut due, mut known, census) =
             before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }));
@@ -3505,9 +3528,6 @@ impl State {
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
         // surfaces at 192 MB a frame) gets three times the bytes and the time until it
         // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
-        static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
-        let pressured = crate::residency::pressured();
         let catchup_active = catchup && on_time >= 1024 && room && !pressured;
         let (per_frame, span) = if catchup_active { (per_frame * 3, span * 3) } else { (per_frame, span) };
         // A run made early (`State::early_textures`) has a budget of its
@@ -3536,8 +3556,6 @@ impl State {
         // A frame's runs of the pass (its own and the early ones, not those
         // before a bake) within `VICTORY_TEXSPK_PASS_MS` together
         // ([`texspk_pass_ms`]).
-        let frame_pass = !required && !baking && sync.is_none();
-        let vram_budget = memory.map(|[budget, ..]| budget);
         let span = match texspk_pass_ms() {
             Some(cap) if frame_pass => {
                 if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {

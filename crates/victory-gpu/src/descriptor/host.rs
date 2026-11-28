@@ -1254,19 +1254,269 @@ fn host_texture_left_out() {
     });
 }
 
+/// Whether [`TextureQueue`] indexes queued entries by their `due` frame in a
+/// `BTreeMap<u64, Vec<Entry>>` with O(1)-maintained census counters
+/// (`VICTORY_DUE_INDEX=1`; off by default: linear scan over `entries`).
+///
+/// Even with dense 32-byte [`Entry`] records, `collect_due_and_census` scans
+/// every queued slot (25,000-33,000 entries, 800-1,060 KiB) under the queue
+/// mutex on every pass, even when only a small subset has `due <= frame`.
+/// Grouping the same 32-byte entries per `due` frame keeps each bucket
+/// contiguous in cache while visiting only `due <= frame`.
+///
+/// A/B on RTX 3060 12 GB (1440p, release, same binary, warm cache, logs
+/// 20261128-214143 vs 20261128-214522): `held taking the slots due` per 5 s
+/// dropped from 75.0 ms median (72.8 mean, 100 max; 27-48 ms steady state) to
+/// 41.0 ms median (38.2 mean, 60 max; 3-9 ms steady state); total queue-lock
+/// wait dropped from 721.9 ms mean (1,120 max) to 593.3 ms (915 max); 3D
+/// median/p95/longest frame times improved from 82.9/125.3/640.7 ms to
+/// 77.8/108.9/268.7 ms (0 spikes >= 300 ms vs 2).
+pub(crate) fn due_index() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_DUE_INDEX"))
+}
+
+/// Which global census bucket (`c[2]`, `c[3]`, `c[5]`) an [`Entry`] contributes
+/// to, independent of the query frame:
+/// - `Some(0)` -> `c[2]` (waiting for memory: `!mapped && !again && looks > 0`)
+/// - `Some(1)` -> `c[3]` (uploaded in part: `mapped`)
+/// - `Some(2)` -> `c[5]` (uploaded whole, waiting for recheck: `!mapped && again`)
+#[inline]
+fn entry_census_kind(e: &Entry) -> Option<usize> {
+    if e.flags & FLAG_MAPPED != 0 {
+        Some(1)
+    } else if e.flags & FLAG_CHECKED != 0 {
+        Some(2)
+    } else if e.looks > 0 {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+/// Per-`due`-frame bucketed storage for [`TextureQueue`] when
+/// `VICTORY_DUE_INDEX=1`. Keeps 32-byte [`Entry`] values contiguous inside
+/// each `due` frame bucket, with O(1) slot lookup and swap-remove via
+/// `by_slot` and O(1)-maintained global census counters `[c[2], c[3], c[5]]`.
+#[derive(Default)]
+struct DueBuckets {
+    by_due: std::collections::BTreeMap<u64, Vec<Entry>>,
+    by_slot: FastMap<u32, (u64, u32)>,
+    len: usize,
+    counts: [u64; 3],
+    /// Recycled empty bucket buffer so steady-state frame buckets do not
+    /// re-allocate on every frame advance.
+    spare: Option<Vec<Entry>>,
+}
+
+impl DueBuckets {
+    const MAX_SPARE_CAP: usize = 8192;
+
+    #[inline]
+    fn add_count(&mut self, e: &Entry) {
+        if let Some(k) = entry_census_kind(e) {
+            self.counts[k] += 1;
+        }
+    }
+
+    #[inline]
+    fn sub_count(&mut self, e: &Entry) {
+        if let Some(k) = entry_census_kind(e) {
+            self.counts[k] -= 1;
+        }
+    }
+
+    fn recycle_bucket(&mut self, mut bucket: Vec<Entry>) {
+        if bucket.capacity() > 0 && bucket.capacity() <= Self::MAX_SPARE_CAP {
+            bucket.clear();
+            let replace = self.spare.as_ref().is_none_or(|cur| bucket.capacity() > cur.capacity());
+            if replace {
+                self.spare = Some(bucket);
+            }
+        }
+    }
+
+    fn push_into_due(&mut self, due: u64, entry: Entry) {
+        let index = entry.index;
+        let spare = &mut self.spare;
+        let bucket = self
+            .by_due
+            .entry(due)
+            .or_insert_with(|| spare.take().unwrap_or_default());
+        let pos = bucket.len() as u32;
+        bucket.push(entry);
+        self.by_slot.insert(index, (due, pos));
+    }
+
+    fn remove_from_due(&mut self, due: u64, pos: u32) -> Entry {
+        let bucket = self.by_due.get_mut(&due).expect("by_slot points to existing due bucket");
+        let removed = bucket.swap_remove(pos as usize);
+        if let Some(moved) = bucket.get(pos as usize) {
+            self.by_slot.insert(moved.index, (due, pos));
+        }
+        if bucket.is_empty()
+            && let Some(empty) = self.by_due.remove(&due)
+        {
+            self.recycle_bucket(empty);
+        }
+        removed
+    }
+
+    fn entry(&self, index: u32) -> Option<&Entry> {
+        let &(due, pos) = self.by_slot.get(&index)?;
+        Some(&self.by_due.get(&due)?[pos as usize])
+    }
+
+    fn contains(&self, index: u32) -> bool {
+        self.by_slot.contains_key(&index)
+    }
+
+    fn has_same(&self, index: u32, write: u64) -> bool {
+        self.entry(index).is_some_and(|e| e.write == write)
+    }
+
+    /// Inserts or overwrites `entry` for `index`. Returns the previous entry's
+    /// flags (`0` if newly inserted) so the caller can clear cold side maps.
+    fn put(&mut self, index: u32, entry: Entry) -> u8 {
+        debug_assert_eq!(entry.index, index);
+        if let Some(&(old_due, old_pos)) = self.by_slot.get(&index) {
+            if old_due == entry.due {
+                let old = {
+                    let bucket = self.by_due.get_mut(&old_due).expect("by_slot points to due bucket");
+                    std::mem::replace(&mut bucket[old_pos as usize], entry)
+                };
+                self.sub_count(&old);
+                self.add_count(&entry);
+                old.flags
+            } else {
+                let old = self.remove_from_due(old_due, old_pos);
+                self.sub_count(&old);
+                self.push_into_due(entry.due, entry);
+                self.add_count(&entry);
+                old.flags
+            }
+        } else {
+            self.push_into_due(entry.due, entry);
+            self.len += 1;
+            self.add_count(&entry);
+            0
+        }
+    }
+
+    fn take_out(&mut self, index: u32) -> Option<Entry> {
+        let (due, pos) = self.by_slot.remove(&index)?;
+        let removed = self.remove_from_due(due, pos);
+        debug_assert_eq!(removed.index, index);
+        self.len -= 1;
+        self.sub_count(&removed);
+        Some(removed)
+    }
+
+    /// Mutates slot `index` in place if its write matches `write`, keeping
+    /// `counts` and its `by_due` bucket consistent if flags, `looks` or `due`
+    /// changed. Returns whether the slot matched.
+    fn update_same(&mut self, index: u32, write: u64, f: impl FnOnce(&mut Entry)) -> bool {
+        let Some(&(old_due, pos)) = self.by_slot.get(&index) else {
+            return false;
+        };
+        let (old_kind, new_kind, new_due) = {
+            let bucket = self.by_due.get_mut(&old_due).expect("by_slot points to due bucket");
+            let e = &mut bucket[pos as usize];
+            if e.write != write {
+                return false;
+            }
+            let old_kind = entry_census_kind(e);
+            f(e);
+            (old_kind, entry_census_kind(e), e.due)
+        };
+        if old_kind != new_kind {
+            if let Some(k) = old_kind {
+                self.counts[k] -= 1;
+            }
+            if let Some(k) = new_kind {
+                self.counts[k] += 1;
+            }
+        }
+        if new_due != old_due {
+            let moved = self.remove_from_due(old_due, pos);
+            self.push_into_due(new_due, moved);
+        }
+        true
+    }
+
+    fn collect_due_and_census(&self, frame: u64, checked_map: &FastMap<u32, Checked>, due: &mut Due) -> [u64; 6] {
+        let mut c = [self.len as u64, 0, self.counts[0], self.counts[1], 0, self.counts[2]];
+        for (_, bucket) in self.by_due.range(..=frame) {
+            c[1] += bucket.len() as u64;
+            for e in bucket {
+                let mapped = e.flags & FLAG_MAPPED != 0;
+                let again = e.flags & FLAG_CHECKED != 0;
+                if !again {
+                    c[4] = c[4].max(frame.saturating_sub(e.written));
+                }
+                if e.looks > 0 || mapped {
+                    let checked_pos = if again {
+                        if let Some(&checked) = checked_map.get(&e.index) {
+                            let pos = due.checked.len() as u32;
+                            due.checked.push(checked);
+                            pos
+                        } else {
+                            NO_CHECKED
+                        }
+                    } else {
+                        NO_CHECKED
+                    };
+                    due.again.push((e.index, e.write, checked_pos));
+                } else {
+                    due.fresh.push((e.index, e.write));
+                }
+            }
+        }
+        c
+    }
+
+    fn census(&self, frame: u64) -> [u64; 6] {
+        let mut c = [self.len as u64, 0, self.counts[0], self.counts[1], 0, self.counts[2]];
+        for (_, bucket) in self.by_due.range(..=frame) {
+            c[1] += bucket.len() as u64;
+            for e in bucket {
+                if e.flags & FLAG_CHECKED == 0 {
+                    c[4] = c[4].max(frame.saturating_sub(e.written));
+                }
+            }
+        }
+        c
+    }
+
+    fn all_due(&self, frame: u64) -> Vec<(u32, bool)> {
+        let mut out = Vec::new();
+        for (_, bucket) in self.by_due.range(..=frame) {
+            out.reserve(bucket.len());
+            for e in bucket {
+                out.push((e.index, e.flags & (FLAG_MAPPED | FLAG_CHECKED) != 0));
+            }
+        }
+        out
+    }
+}
+
 /// The queue of title slots whose texture view waits to be brought up to
 /// date for shaders that pick textures by index: which are due, and in
 /// which order (no host heap needed, so it is tested without one).
 ///
 /// Dense `entries` + `by_slot` index keeps full-queue scans contiguous in
 /// cache and slot updates O(1); cold recheck and partial-mapped metadata live
-/// in side maps keyed by slot and guarded by entry flags.
+/// in side maps keyed by slot and guarded by entry flags. When
+/// `VICTORY_DUE_INDEX=1`, entries instead live in `due_buckets` grouped by
+/// their `due` frame so `collect_due_and_census` visits only `due <= frame`.
 #[derive(Default)]
 pub(crate) struct TextureQueue {
     /// Dense 32-byte hot entries; `by_slot[index] == pos` iff
-    /// `entries[pos].index == index`.
+    /// `entries[pos].index == index` (used when `due_buckets` is `None`).
     entries: Vec<Entry>,
     by_slot: FastMap<u32, u32>,
+    /// Opt-in per-`due`-frame indexed storage (`VICTORY_DUE_INDEX=1`).
+    due_buckets: Option<DueBuckets>,
     /// Cold metadata for slots uploaded whole and waiting for a look again;
     /// contains `index` iff the entry's [`FLAG_CHECKED`] bit is set (`c.2 != 0`).
     checked: FastMap<u32, Checked>,
@@ -1284,14 +1534,36 @@ pub(crate) struct TextureQueue {
 }
 
 impl TextureQueue {
-    /// An empty queue whose marks are `marks`.
+    /// An empty queue whose marks are `marks` (default flat storage).
+    #[cfg(test)]
     fn with_marks(marks: std::sync::Arc<QueueMarks>) -> Self {
-        TextureQueue { marks, ..Default::default() }
+        Self::with_marks_and_index(marks, false)
+    }
+
+    /// An empty queue whose marks are `marks`, optionally indexed by `due`
+    /// frame (`VICTORY_DUE_INDEX=1`).
+    fn with_marks_and_index(marks: std::sync::Arc<QueueMarks>, indexed: bool) -> Self {
+        TextureQueue {
+            marks,
+            due_buckets: indexed.then(DueBuckets::default),
+            ..Default::default()
+        }
     }
 
     fn entry(&self, index: u32) -> Option<&Entry> {
+        if let Some(buckets) = &self.due_buckets {
+            return buckets.entry(index);
+        }
         let &pos = self.by_slot.get(&index)?;
         Some(&self.entries[pos as usize])
+    }
+
+    fn contains(&self, index: u32) -> bool {
+        if let Some(buckets) = &self.due_buckets {
+            buckets.contains(index)
+        } else {
+            self.by_slot.contains_key(&index)
+        }
     }
 
     /// Slot `index` holds fresh `entry` (`flags == 0`) now.
@@ -1299,6 +1571,16 @@ impl TextureQueue {
         debug_assert_eq!(entry.index, index);
         debug_assert_eq!(entry.flags, 0);
         self.marks.set(index, entry.write);
+        if let Some(buckets) = &mut self.due_buckets {
+            let old_flags = buckets.put(index, entry);
+            if old_flags & FLAG_CHECKED != 0 {
+                self.checked.remove(&index);
+            }
+            if old_flags & FLAG_MAPPED != 0 {
+                self.mapped.remove(&index);
+            }
+            return;
+        }
         if let Some(&pos) = self.by_slot.get(&index) {
             let slot = &mut self.entries[pos as usize];
             let old_flags = slot.flags;
@@ -1318,14 +1600,22 @@ impl TextureQueue {
 
     /// Slot `index` leaves the queue; whether it was there.
     fn take_out(&mut self, index: u32) -> bool {
-        let Some(pos) = self.by_slot.remove(&index) else {
-            return false;
+        let removed = if let Some(buckets) = &mut self.due_buckets {
+            let Some(removed) = buckets.take_out(index) else {
+                return false;
+            };
+            removed
+        } else {
+            let Some(pos) = self.by_slot.remove(&index) else {
+                return false;
+            };
+            let removed = self.entries.swap_remove(pos as usize);
+            debug_assert_eq!(removed.index, index);
+            if let Some(moved) = self.entries.get(pos as usize) {
+                self.by_slot.insert(moved.index, pos);
+            }
+            removed
         };
-        let removed = self.entries.swap_remove(pos as usize);
-        debug_assert_eq!(removed.index, index);
-        if let Some(moved) = self.entries.get(pos as usize) {
-            self.by_slot.insert(moved.index, pos);
-        }
         if removed.flags & FLAG_CHECKED != 0 {
             self.checked.remove(&index);
         }
@@ -1341,7 +1631,7 @@ impl TextureQueue {
     /// the host slot from a view the queue may hold already, which then
     /// stays as it is.
     fn written(&mut self, index: u32, frame: u64, due: u64, seen: bool) {
-        if seen && self.by_slot.contains_key(&index) {
+        if seen && self.contains(index) {
             return;
         }
         self.writes += 1;
@@ -1378,6 +1668,9 @@ impl TextureQueue {
     /// title's recording threads, whose every descriptor copy notes its slot
     /// here, waited that long behind it (run timeline, 2026-11-26).
     fn collect_due_and_census(&self, frame: u64, due: &mut Due) -> [u64; 6] {
+        if let Some(buckets) = &self.due_buckets {
+            return buckets.collect_due_and_census(frame, &self.checked, due);
+        }
         let mut c = [self.entries.len() as u64, 0, 0, 0, 0, 0];
         for e in &self.entries {
             let mapped = e.flags & FLAG_MAPPED != 0;
@@ -1427,6 +1720,9 @@ impl TextureQueue {
     /// Every queued slot due at `frame`, and whether it was already uploaded
     /// (in part, or whole and waiting for another look).
     fn all_due(&self, frame: u64) -> Vec<(u32, bool)> {
+        if let Some(buckets) = &self.due_buckets {
+            return buckets.all_due(frame);
+        }
         self.entries
             .iter()
             .filter(|e| e.due <= frame)
@@ -1568,21 +1864,33 @@ impl Due {
 
 impl TextureQueue {
     /// Position of `index` in `self.entries` if it is still the write the pass
-    /// was handed.
+    /// was handed (flat storage path).
     fn same_pos(&self, index: u32, write: u64) -> Option<usize> {
         let &pos = self.by_slot.get(&index)?;
         (self.entries[pos as usize].write == write).then_some(pos as usize)
     }
 
-    /// The entry of `index` if it is still the write the pass was handed.
-    fn same(&mut self, index: u32, write: u64) -> Option<&mut Entry> {
-        let pos = self.same_pos(index, write)?;
-        Some(&mut self.entries[pos])
+    /// Mutates slot `index` if its write matches `write`, in either flat or
+    /// `due_buckets` storage. Returns whether the slot matched.
+    fn update_same(&mut self, index: u32, write: u64, f: impl FnOnce(&mut Entry)) -> bool {
+        if let Some(buckets) = &mut self.due_buckets {
+            return buckets.update_same(index, write, f);
+        }
+        let Some(pos) = self.same_pos(index, write) else {
+            return false;
+        };
+        f(&mut self.entries[pos]);
+        true
     }
 
     /// Slot `index` is up to date: out of the queue until written again.
     fn done(&mut self, index: u32, write: u64) {
-        if self.same_pos(index, write).is_some() {
+        let matched = if let Some(buckets) = &self.due_buckets {
+            buckets.has_same(index, write)
+        } else {
+            self.same_pos(index, write).is_some()
+        };
+        if matched {
             self.take_out(index);
         }
     }
@@ -1590,10 +1898,10 @@ impl TextureQueue {
     /// Nothing to upload at slot `index` now: looked at again after 1, 2,
     /// 4, ... frames, at most `most`.
     fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
-        if let Some(e) = self.same(index, write) {
+        self.update_same(index, write, |e| {
             e.due = frame + (1u64 << e.looks.min(16)).min(most.max(1));
             e.looks = e.looks.saturating_add(1);
-        }
+        });
     }
 
     /// The card has no room for the host copy slot `index` needs: it is
@@ -1607,9 +1915,7 @@ impl TextureQueue {
     /// to date, and the ones whose memory went, which is what lets host
     /// copies go and makes room.)
     fn hold(&mut self, index: u32, write: u64, due: u64) {
-        if let Some(pos) = self.same_pos(index, write) {
-            let e = &mut self.entries[pos];
-            e.due = e.due.max(due);
+        if self.update_same(index, write, |e| e.due = e.due.max(due)) {
             self.held.insert(index, write);
             self.marks.set_held(true);
         }
@@ -1625,8 +1931,7 @@ impl TextureQueue {
         self.marks.set_held(false);
         let mut back = 0;
         for (index, write) in held {
-            if let Some(e) = self.same(index, write) {
-                e.due = e.due.min(frame);
+            if self.update_same(index, write, |e| e.due = e.due.min(frame)) {
                 back += 1;
             }
         }
@@ -1636,11 +1941,11 @@ impl TextureQueue {
     /// Slot `index` was uploaded with `mapped` bytes of its memory there,
     /// not all of it: looked at again from frame `due`.
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
-        if let Some(pos) = self.same_pos(index, write) {
-            let e = &mut self.entries[pos];
+        if self.update_same(index, write, |e| {
             e.due = due;
             e.looks = 0;
             e.flags |= FLAG_MAPPED;
+        }) {
             self.mapped.insert(index, mapped.max(1));
         }
     }
@@ -1651,19 +1956,28 @@ impl TextureQueue {
     /// `looks`-th such look; `uploaded` is the upload's frame).
     #[allow(clippy::too_many_arguments)]
     fn recheck(&mut self, index: u32, write: u64, due: u64, at: (u64, u64), print: u64, looks: u8, uploaded: u64) {
-        if let Some(pos) = self.same_pos(index, write) {
-            let e = &mut self.entries[pos];
+        let mut clear_mapped = false;
+        let mut clear_checked = false;
+        if self.update_same(index, write, |e| {
             e.due = due;
             e.looks = 1;
             if e.flags & FLAG_MAPPED != 0 {
                 e.flags &= !FLAG_MAPPED;
-                self.mapped.remove(&index);
+                clear_mapped = true;
             }
             if print != 0 {
                 e.flags |= FLAG_CHECKED;
-                self.checked.insert(index, (at.0, at.1, print, looks, uploaded));
             } else if e.flags & FLAG_CHECKED != 0 {
                 e.flags &= !FLAG_CHECKED;
+                clear_checked = true;
+            }
+        }) {
+            if clear_mapped {
+                self.mapped.remove(&index);
+            }
+            if print != 0 {
+                self.checked.insert(index, (at.0, at.1, print, looks, uploaded));
+            } else if clear_checked {
                 self.checked.remove(&index);
             }
         }
@@ -1704,6 +2018,9 @@ impl TextureQueue {
     /// coolfox-20261126-223059 17:02:04, where 1,700 looks in all had found
     /// memory not there.)
     fn census(&self, frame: u64) -> [u64; 6] {
+        if let Some(buckets) = &self.due_buckets {
+            return buckets.census(frame);
+        }
         let mut c = [self.entries.len() as u64, 0, 0, 0, 0, 0];
         for e in &self.entries {
             let mapped = e.flags & FLAG_MAPPED != 0;
@@ -2495,7 +2812,7 @@ impl HostHeap {
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
-            textures: Mutex::new(TextureQueue::with_marks(marks.clone())),
+            textures: Mutex::new(TextureQueue::with_marks_and_index(marks.clone(), due_index())),
             marks,
             due_hints: [const { std::sync::atomic::AtomicUsize::new(0) }; 3],
             tabled: (0..if sampler { 0 } else { count })
@@ -7867,6 +8184,192 @@ mod tests {
         for slot in 0..80u32 {
             assert_eq!(a.texture_slot_write(slot), b.texture_slot_write(slot));
         }
+    }
+
+    /// `VICTORY_DUE_INDEX=1` (`DueBuckets`) must match the default flat
+    /// `TextureQueue` across randomized mixed operations, including `written`,
+    /// `remove`, `done`, `later`, `hold`, `room`, `partly`, `recheck`
+    /// (`print == 0` and `print != 0`), `changed`, and `QueueBatch::apply`.
+    #[test]
+    fn due_buckets_matches_flat_texture_queue() {
+        let marks_flat = std::sync::Arc::new(QueueMarks::new(128));
+        let marks_idx = std::sync::Arc::new(QueueMarks::new(128));
+        let mut flat = TextureQueue::with_marks_and_index(marks_flat.clone(), false);
+        let mut idx = TextureQueue::with_marks_and_index(marks_idx.clone(), true);
+
+        let check_invariants = |q: &TextureQueue| {
+            let b = q.due_buckets.as_ref().expect("indexed queue");
+            assert!(q.entries.is_empty() && q.by_slot.is_empty());
+            assert_eq!(b.len, b.by_slot.len());
+            let mut total = 0usize;
+            let mut counts = [0u64; 3];
+            let mut checked_count = 0usize;
+            let mut mapped_count = 0usize;
+            for (&due_frame, bucket) in &b.by_due {
+                assert!(!bucket.is_empty(), "empty bucket left in by_due at frame {due_frame}");
+                for (pos, e) in bucket.iter().enumerate() {
+                    total += 1;
+                    assert_eq!(e.due, due_frame);
+                    assert_eq!(b.by_slot.get(&e.index), Some(&(due_frame, pos as u32)));
+                    assert_eq!(q.marks.get(e.index), Some(e.write));
+                    if let Some(k) = entry_census_kind(e) {
+                        counts[k] += 1;
+                    }
+                    if e.flags & FLAG_CHECKED != 0 {
+                        checked_count += 1;
+                        assert!(q.checked.contains_key(&e.index));
+                    } else {
+                        assert!(!q.checked.contains_key(&e.index));
+                    }
+                    if e.flags & FLAG_MAPPED != 0 {
+                        mapped_count += 1;
+                        assert!(q.mapped.contains_key(&e.index));
+                    } else {
+                        assert!(!q.mapped.contains_key(&e.index));
+                    }
+                }
+            }
+            assert_eq!(total, b.len);
+            assert_eq!(counts, b.counts);
+            assert_eq!(checked_count, q.checked.len());
+            assert_eq!(mapped_count, q.mapped.len());
+            assert_eq!(q.marks.writes(), q.writes);
+            assert_eq!(q.marks.has_held(), !q.held.is_empty());
+        };
+
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        for step in 0..4000u64 {
+            let frame = 10 + step / 15;
+            let slot = (next() % 112) as u32;
+            let cur_write = flat.entry(slot).map_or(0, |e| e.write);
+            let use_write = if next() % 6 == 0 { cur_write.wrapping_add(1) } else { cur_write };
+            match next() % 11 {
+                0 | 1 => {
+                    let due = frame + (next() % 8);
+                    let seen = next() % 3 == 0;
+                    flat.written(slot, frame, due, seen);
+                    idx.written(slot, frame, due, seen);
+                }
+                2 => {
+                    flat.remove(slot);
+                    idx.remove(slot);
+                }
+                3 => {
+                    flat.done(slot, use_write);
+                    idx.done(slot, use_write);
+                }
+                4 => {
+                    let most = 1 + (next() % 32);
+                    flat.later(slot, use_write, frame, most);
+                    idx.later(slot, use_write, frame, most);
+                }
+                5 => {
+                    let due = frame + 1 + (next() % 40);
+                    flat.hold(slot, use_write, due);
+                    idx.hold(slot, use_write, due);
+                }
+                6 => {
+                    let r_flat = flat.room(frame);
+                    let r_idx = idx.room(frame);
+                    assert_eq!(r_flat, r_idx);
+                }
+                7 => {
+                    let due = frame + (next() % 12);
+                    let mapped = next() % 65536;
+                    flat.partly(slot, use_write, due, mapped);
+                    idx.partly(slot, use_write, due, mapped);
+                }
+                8 => {
+                    let due = frame + (next() % 16);
+                    let print = if next() % 4 == 0 { 0 } else { next() | 1 };
+                    let looks = (next() % 5) as u8;
+                    flat.recheck(slot, use_write, due, (0x1000 + u64::from(slot), 4096), print, looks, frame);
+                    idx.recheck(slot, use_write, due, (0x1000 + u64::from(slot), 4096), print, looks, frame);
+                }
+                9 => {
+                    let due = frame + (next() % 10);
+                    flat.changed(slot, frame, due);
+                    idx.changed(slot, frame, due);
+                }
+                _ => {
+                    let mut b_flat = QueueBatch::default();
+                    let mut b_idx = QueueBatch::default();
+                    let op = if next() % 2 == 0 {
+                        QueueOp::Write { index: slot, frame, due: frame + (next() % 5), seen: next() % 2 == 0 }
+                    } else {
+                        QueueOp::RemoveIf { index: slot, write: use_write }
+                    };
+                    b_flat.ops.push(op);
+                    b_idx.ops.push(op);
+                    b_flat.apply(&mut flat);
+                    b_idx.apply(&mut idx);
+                }
+            }
+
+            if step % 25 == 0 {
+                check_invariants(&idx);
+                for probe in [0, frame.saturating_sub(2), frame, frame + 5, u64::MAX] {
+                    let (df, cf) = flat.due_and_census(probe);
+                    let (di, ci) = idx.due_and_census(probe);
+                    assert_eq!(cf, ci, "census mismatch at step {step} probe {probe}");
+                    assert_eq!(flat.census(probe), idx.census(probe), "census() mismatch at step {step}");
+                    assert_eq!(df.ordered(17), di.ordered(17), "ordered(17) mismatch at step {step}");
+                    let (df2, _) = flat.due_and_census(probe);
+                    let (di2, _) = idx.due_and_census(probe);
+                    assert_eq!(df2.ordered(200), di2.ordered(200), "ordered(200) mismatch at step {step}");
+                    let mut af = flat.all_due(probe);
+                    let mut ai = idx.all_due(probe);
+                    af.sort_unstable();
+                    ai.sort_unstable();
+                    assert_eq!(af, ai, "all_due mismatch at step {step}");
+                }
+                for s in 0..112u32 {
+                    assert_eq!(flat.checked(s), idx.checked(s));
+                    assert_eq!(flat.mapped(s), idx.mapped(s));
+                    assert_eq!(flat.was_uploaded(s), idx.was_uploaded(s));
+                    assert_eq!(marks_flat.get(s), marks_idx.get(s));
+                }
+            }
+        }
+        check_invariants(&idx);
+    }
+
+    /// Verifies `DueBuckets` skips future buckets when nothing is due and
+    /// recycles empty bucket capacity into `spare`.
+    #[test]
+    fn due_buckets_skips_future_and_recycles_spare() {
+        let marks = std::sync::Arc::new(QueueMarks::new(32));
+        let mut q = TextureQueue::with_marks_and_index(marks, true);
+        for slot in 0..16u32 {
+            q.written(slot, 10, 50, false);
+        }
+        let (due_early, census_early) = q.due_and_census(49);
+        assert!(due_early.again.is_empty() && due_early.fresh.is_empty());
+        assert_eq!(census_early, [16, 0, 0, 0, 0, 0]);
+        assert_eq!(q.census(49), census_early);
+
+        // Drain frame 50 completely: bucket is removed and its Vec capacity
+        // is retained in `spare` for the next new bucket.
+        for slot in 0..16u32 {
+            let w = q.entry(slot).unwrap().write;
+            q.done(slot, w);
+        }
+        let buckets = q.due_buckets.as_ref().unwrap();
+        assert!(buckets.by_due.is_empty());
+        assert!(buckets.spare.as_ref().is_some_and(|v| v.capacity() >= 16));
+
+        // Inserting into frame 51 reuses `spare`.
+        q.written(0, 51, 51, false);
+        let buckets = q.due_buckets.as_ref().unwrap();
+        assert!(buckets.spare.is_none());
+        assert!(buckets.by_due[&51].capacity() >= 16);
     }
 
     #[test]
