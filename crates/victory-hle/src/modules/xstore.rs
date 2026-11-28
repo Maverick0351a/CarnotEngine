@@ -37,10 +37,29 @@ pub const DURABLES_IID: Guid = Guid::new(
     [0x97, 0xcd, 0xc5, 0x0a, 0xfb, 0xb3, 0xae, 0x5d],
 );
 
+/// What xgameruntime.lib (2610) asks for before slots 0x268-0x288
+/// (`XStoreQueryAssociatedProductsForStoreId*`, `XStoreQueryPackageUpdates*`).
+pub const STORE_ID_IID: Guid = Guid::new(
+    0x5c48_dedf,
+    0x0b67,
+    0x4492,
+    [0xa4, 0xb5, 0x68, 0x29, 0xb8, 0xe7, 0x96, 0xe1],
+);
+/// And before slot 0x230 (`XStoreIsAvailabilityPurchasable`).
+pub const AVAILABILITY_IID: Guid = Guid::new(
+    0x60b0_9f4e,
+    0x1b85,
+    0x45b1,
+    [0x82, 0x6c, 0x16, 0x91, 0x18, 0xe2, 0x30, 0xe1],
+);
+
 pub static OBJECT: Object = Object::new("store", &VTABLE);
+/// One table answers all of them: each slot is the same method under each.
 pub const INTERFACES: &[Interface] = &[
     (PROVIDER, IID_2026, &OBJECT),
     (PROVIDER, DURABLES_IID, &OBJECT),
+    (PROVIDER, STORE_ID_IID, &OBJECT),
+    (PROVIDER, AVAILABILITY_IID, &OBJECT),
 ];
 
 /// The documented "failed to communicate with the store network".
@@ -389,6 +408,32 @@ extern "system" fn gifting_ui_async(
 ) -> HRESULT {
     offline(block, "gifting page")
 }
+extern "system" fn associated_for_store_id_async(
+    _: This,
+    _: Handle,
+    _store_id: *const c_char,
+    _kinds: u32,
+    _per_page: u32,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    offline(block, "associated products for a store id")
+}
+extern "system" fn package_updates_async(
+    _: This,
+    _: Handle,
+    _ids: *const *const c_char,
+    _count: usize,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    offline(block, "package update check")
+}
+/// `XStoreIsAvailabilityPurchasable(availability)`, the 0x30-byte value
+/// passed by address: what can be bought is the store's to say, and it
+/// cannot be reached.
+extern "system" fn is_purchasable(_: This, _availability: *const c_void) -> bool {
+    false
+}
+
 /// The result functions of failed calls with one out parameter (a query
 /// handle, a can-acquire or rate-and-review result): their status, and the
 /// out parameter left alone.
@@ -500,18 +545,18 @@ static VTABLE: Methods<84> = Methods([
     unregister as *const (),                 // 0x218
     register as *const (),                   // 0x220 package licence lost
     unregister as *const (),                 // 0x228
-    missing::<70> as *const (),              // 0x230
+    is_purchasable as *const (),             // 0x230 XStoreIsAvailabilityPurchasable
     license_for_durables_async as *const (), // 0x238
     license_result as *const (),             // 0x240
     associated_products_ui_async as *const (), // 0x248 associated products page
     status as *const (),                     // 0x250
     product_page_ui_async as *const (),      // 0x258
     status as *const (),                     // 0x260
-    missing::<77> as *const (), // 0x268
-    missing::<78> as *const (), // 0x270
-    missing::<79> as *const (), // 0x278
-    missing::<80> as *const (), // 0x280
-    missing::<81> as *const (), // 0x288
+    associated_for_store_id_async as *const (), // 0x268
+    out_status as *const (),                 // 0x270
+    package_updates_async as *const (),      // 0x278
+    count_status as *const (),               // 0x280
+    array_status as *const (),               // 0x288
     gifting_ui_async as *const (),           // 0x290 gifting page
     status as *const (),                     // 0x298
 ]);
@@ -759,15 +804,14 @@ mod tests {
         )(this, l));
     }
 
-    /// Every slot the 2610 library calls up to the gifting page is served:
-    /// none is the E_NOTIMPL placeholder any more, except the three the
-    /// public API has no function for (0x170-0x180) and the ones of other
-    /// interfaces (0x230, 0x268-0x288).
+    /// Every slot the 2610 library calls is served: none is the E_NOTIMPL
+    /// placeholder any more, except the three the public API has no function
+    /// for (0x170-0x180).
     #[test]
     fn the_public_store_calls_are_all_served() {
         let placeholder = |slot: usize| VTABLE.0[slot / 8] == missing_at(slot / 8);
         for slot in (0x18..=0x298).step_by(8) {
-            let left = matches!(slot, 0x170..=0x180 | 0x230 | 0x268..=0x288);
+            let left = matches!(slot, 0x170..=0x180);
             assert_eq!(placeholder(slot), left, "slot {slot:#x}");
         }
     }
@@ -831,6 +875,34 @@ mod tests {
         type Licenses = extern "system" fn(This, *mut AsyncBlock, u32, *mut c_void) -> HRESULT;
         assert_eq!(method::<Licenses>(&OBJECT, 0x100)(this, &mut b, 0, std::ptr::null_mut()), S_OK);
         assert_eq!(method::<Licenses>(&OBJECT, 0x100)(this, &mut b, 1, std::ptr::null_mut()), E_INVALIDARG);
+    }
+
+    /// The 2610 library's two newer interfaces reach the store, offline.
+    #[test]
+    fn the_newer_interfaces_answer_offline() {
+        use crate::modules::xgameruntime::QueryApiImpl;
+        for iid in [STORE_ID_IID, AVAILABILITY_IID] {
+            let mut object = std::ptr::null_mut();
+            assert_eq!(QueryApiImpl(&PROVIDER, &iid, &mut object), S_OK, "{iid}");
+            assert_eq!(object.cast_const().cast::<Object>(), &raw const OBJECT);
+        }
+        let this: This = &OBJECT;
+        let availability = [0u8; 0x30];
+        assert!(!method::<extern "system" fn(This, *const c_void) -> bool>(&OBJECT, 0x230)(
+            this,
+            availability.as_ptr().cast()
+        ));
+        type Updates = extern "system" fn(This, Handle, *const *const c_char, usize, *mut AsyncBlock) -> HRESULT;
+        type Count = extern "system" fn(This, *mut AsyncBlock, *mut u32) -> HRESULT;
+        let ids = [c"9X".as_ptr()];
+        let mut b = block();
+        assert_eq!(method::<Updates>(&OBJECT, 0x278)(this, handle(&CONTEXT), ids.as_ptr(), 1, &mut b), S_OK);
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), NETWORK_ERROR);
+        assert_eq!(method::<Count>(&OBJECT, 0x280)(this, &mut b, &mut 0), NETWORK_ERROR);
+        type ForStoreId = extern "system" fn(This, Handle, *const c_char, u32, u32, *mut AsyncBlock) -> HRESULT;
+        let mut b = block();
+        assert_eq!(method::<ForStoreId>(&OBJECT, 0x268)(this, handle(&CONTEXT), c"9X".as_ptr(), 0, 25, &mut b), S_OK);
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), NETWORK_ERROR);
     }
 
     #[test]
