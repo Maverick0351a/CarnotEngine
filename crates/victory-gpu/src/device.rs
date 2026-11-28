@@ -29,9 +29,11 @@ pub static IID: Iid = guid(
 );
 
 /// The levels the device answers to, as on PC: `ID3D12Device1` to
-/// `ID3D12Device8`, and `ID3D12Device11`, which the title creates
-/// its device as. Each level's table is the one before plus its methods.
-const LEVEL_IIDS: [Iid; 9] = [
+/// `ID3D12Device11`, which the title creates its device as (on PC it
+/// derives from `ID3D12Device10`, which derives from `ID3D12Device9`).
+/// Each level's table is the one before plus its methods. The ids are the
+/// Windows SDK's (d3d12.h).
+const LEVEL_IIDS: [Iid; 11] = [
     guid(
         0x77acce80,
         0x638e,
@@ -81,12 +83,27 @@ const LEVEL_IIDS: [Iid; 9] = [
         [0x9b, 0x52, 0x9b, 0x42, 0xa4, 0x84, 0xd5, 0xc9],
     ),
     guid(
+        0x4c80e962,
+        0xf032,
+        0x4f60,
+        [0xbc, 0x9e, 0xeb, 0xc2, 0xcf, 0xa1, 0xd8, 0x3c],
+    ),
+    guid(
+        0x517f8718,
+        0xaa66,
+        0x49f9,
+        [0xb0, 0x2b, 0xa7, 0xab, 0x89, 0xc0, 0x60, 0x31],
+    ),
+    guid(
         0x5405c344,
         0xd457,
         0x444e,
         [0xb4, 0xdd, 0x23, 0x66, 0xe4, 0x5a, 0xee, 0x39],
     ),
 ];
+
+/// `ID3D12Device11` in [`LEVEL_IIDS`].
+const DEVICE11: usize = 10;
 
 /// Whether `iid` names the device: its first interface or a newer level.
 pub(crate) fn is_device(iid: *const Iid) -> bool {
@@ -214,7 +231,7 @@ pub fn note_runtime_build(build: u64) {
 /// shortcut: for an older or unknown stub the creation interface is the
 /// only sign we have.
 fn layout_is_newer(iid: &Iid, build: u64) -> bool {
-    build >= NEWER_LAYOUT_BUILD || *iid == LEVEL_IIDS[8]
+    build >= NEWER_LAYOUT_BUILD || *iid == LEVEL_IIDS[DEVICE11]
 }
 
 pub(crate) fn newer() -> bool {
@@ -950,11 +967,17 @@ mod tests {
     #[test]
     fn newer_device_levels_are_the_same_device() {
         // ID3D12Device11, as the title asks for it.
-        let (hr, device) = create_as(&LEVEL_IIDS[8]);
+        let (hr, device) = create_as(&LEVEL_IIDS[DEVICE11]);
         assert_eq!((hr, device), (S_OK, super::device()));
         let mut same = std::ptr::null();
         assert_eq!(query_interface(device, &LEVEL_IIDS[4], &mut same), S_OK);
         assert_eq!(same, device);
+        // ID3D12Device9 and 10, which Device11 derives from.
+        for level in [8, 9] {
+            let mut same = std::ptr::null();
+            assert_eq!(query_interface(device, &LEVEL_IIDS[level], &mut same), S_OK);
+            assert_eq!(same, device);
+        }
         // A Device8 method we have not written fails without crashing.
         let missing = slot::<extern "system" fn() -> HRESULT>(device, 0x3a0);
         assert_eq!(missing(), E_NOTIMPL);
@@ -970,7 +993,8 @@ mod tests {
         assert!(layout_is_newer(&LEVEL_IIDS[3], NEWER_LAYOUT_BUILD));
         assert!(!layout_is_newer(&IID, NEWER_LAYOUT_BUILD - 1));
         assert!(!layout_is_newer(&IID, 0));
-        assert!(layout_is_newer(&LEVEL_IIDS[8], 0));
+        assert!(layout_is_newer(&LEVEL_IIDS[DEVICE11], 0));
+        assert!(!layout_is_newer(&LEVEL_IIDS[DEVICE11 - 1], 0));
     }
 
     /// `D3D12CreateDevice` hands out the one device for levels up to 12_2.
