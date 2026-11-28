@@ -39,6 +39,14 @@ impl Up {
             len: *len,
         })
     }
+
+    fn readback<R: Clone>(&self, dst: &R, base: &R, src: &R) -> [(R, u64, u64); 3] {
+        [
+            (dst.clone(), self.dst_at, self.len),
+            (base.clone(), self.dst_at, self.len),
+            (src.clone(), self.src_at, self.len),
+        ]
+    }
 }
 
 /// A word a copy brings that the card holds another value of: its offset,
@@ -234,9 +242,11 @@ impl Player {
                         else {
                             bail!("a copy up without a base");
                         };
-                        asked.push((self.objects[&up.dst].res.clone(), up.dst_at, up.len));
-                        asked.push((base.clone(), up.dst_at, up.len));
-                        asked.push((self.objects[&up.src].res.clone(), up.src_at, up.len));
+                        asked.extend(up.readback(
+                            &self.objects[&up.dst].res,
+                            base,
+                            &self.objects[&up.src].res,
+                        ));
                     }
                     let bytes = self.slices(&asked)?;
                     for (k, up) in ups.iter().enumerate() {
@@ -388,5 +398,15 @@ mod tests {
         assert_eq!((up.src, up.src_at), (20, 0x80));
         assert_eq!((up.dst, up.dst_at), (10, 0x200));
         assert_eq!(up.len, 0x40);
+
+        let asked = up.readback(&"destination", &"base", &"source");
+        assert_eq!(
+            asked,
+            [
+                ("destination", 0x200, 0x40),
+                ("base", 0x200, 0x40),
+                ("source", 0x80, 0x40),
+            ]
+        );
     }
 }
