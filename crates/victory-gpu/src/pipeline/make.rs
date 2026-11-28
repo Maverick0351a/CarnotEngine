@@ -52,6 +52,8 @@ pub(crate) struct Pending {
     /// The last title frame a draw asked for it and found it not made
     /// ([`newest`]).
     asked_frame: AtomicU64,
+    /// A pass over the screen whose wait ran out ([`screen_wait_once`]).
+    ran_out: AtomicBool,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -316,6 +318,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             asked_frame: AtomicU64::new(0),
+            ran_out: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -579,9 +582,23 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
+/// Whether a pass over the screen whose wait ran out once is not waited for
+/// again: its draws are dropped until a worker has made it, as other draws'
+/// are past their budget. In one run's world loading every screen wait that
+/// reached the 10 s budget ended without the pipeline (55 waits, 550 s) and
+/// 34 of the 43 waits after such a one ran out again, while every wait under
+/// 5 s got its pipeline. `VICTORY_SCREEN_WAIT_ONCE=1`; off by default.
+fn screen_wait_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_WAIT_ONCE").is_some_and(|v| v == "1"))
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
+    if screen && p.ran_out.load(Ordering::Relaxed) {
+        return;
+    }
     let budget = if screen { screen_budget() } else { wait_budget() };
     if budget.is_zero() {
         return;
@@ -617,6 +634,17 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
+    if screen
+        && screen_wait_once()
+        && p.made.get().is_none()
+        && !p.ran_out.swap(true, Ordering::Relaxed)
+    {
+        tracing::info!(
+            ms = waited.as_millis() as u64,
+            shaders = ?p.shaders,
+            "a pass over the screen ran out its wait: later frames draw without it until it is made (VICTORY_SCREEN_WAIT_ONCE)"
+        );
+    }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
