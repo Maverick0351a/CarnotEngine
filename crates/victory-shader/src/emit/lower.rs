@@ -7614,7 +7614,7 @@ impl<'a> Lower<'a> {
         }
         let m = &mut self.s.m;
         let _ = m;
-        let (r, carry): (V, Option<V>) = match name {
+        let (r, scc_value): (V, Option<V>) = match name {
             "s_mov_b32" => (src32(self, 0)?, None),
             "s_movk_i32" => (sext16(self), None),
             "s_quadmask_b32" => {
@@ -7646,18 +7646,32 @@ impl<'a> Lower<'a> {
                     src32(self, 1)?
                 };
                 let r = self.s.m.bin(c, Bin::Add, a, b);
-                let carry = if name == "s_add_u32" {
-                    Some(self.s.m.cmp(c, pred::IULT, r, a))
+                let overflow = if name == "s_add_u32" {
+                    self.s.m.cmp(c, pred::IULT, r, a)
                 } else {
-                    None
+                    // Signed overflow: the sum's sign differs from both inputs.
+                    let ar = self.s.m.bin(c, Bin::Xor, a, r);
+                    let br = self.s.m.bin(c, Bin::Xor, b, r);
+                    let signs = self.s.m.bin(c, Bin::And, ar, br);
+                    let zero = self.s.m.i32(0);
+                    self.s.m.cmp(c, pred::SLT, signs, zero)
                 };
-                (r, carry)
+                (r, Some(overflow))
             }
             "s_sub_u32" | "s_sub_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let r = self.s.m.bin(c, Bin::Sub, a, b);
-                let carry = (name == "s_sub_u32").then(|| self.s.m.cmp(c, pred::IULT, a, b));
-                (r, carry)
+                let overflow = if name == "s_sub_u32" {
+                    self.s.m.cmp(c, pred::IULT, a, b)
+                } else {
+                    // Signed overflow: the operands differ in sign and the difference flips a's.
+                    let ab = self.s.m.bin(c, Bin::Xor, a, b);
+                    let ar = self.s.m.bin(c, Bin::Xor, a, r);
+                    let signs = self.s.m.bin(c, Bin::And, ab, ar);
+                    let zero = self.s.m.i32(0);
+                    self.s.m.cmp(c, pred::SLT, signs, zero)
+                };
+                (r, Some(overflow))
             }
             "s_addc_u32" | "s_subb_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -7787,7 +7801,7 @@ impl<'a> Lower<'a> {
         };
         self.set(lo, Val::I32(r));
         if let Some(scc) = scc {
-            let val = match carry {
+            let val = match scc_value {
                 Some(k) => Val::Bit(k),
                 None if matches!(
                     name,
