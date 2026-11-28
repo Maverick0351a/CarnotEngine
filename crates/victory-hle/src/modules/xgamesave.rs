@@ -962,6 +962,11 @@ extern "system" fn initialize(
     _sync_on_demand: bool,
     out: *mut *mut Provider,
 ) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: checked non-null; null until the provider is made.
+    unsafe { out.write(std::ptr::null_mut()) };
     let saves = runtime::title().saves();
     if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
         return NO_ACCESS;
@@ -1009,6 +1014,82 @@ extern "system" fn submit(_: This, update: *const Update) -> HRESULT {
     get(update).map_or(E_INVALIDARG, Update::submit)
 }
 
+/// The folder `XGameSaveFiles` keeps the only user's files of a
+/// configuration in (none: "default"), apart from the container saves.
+fn files_folder(config: Option<&str>) -> Option<PathBuf> {
+    let saves = runtime::title().saves();
+    if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+        return None;
+    }
+    Some(files_folder_in(&saves, config))
+}
+
+fn files_folder_in(saves: &Path, config: Option<&str>) -> PathBuf {
+    let config = config.filter(|c| !c.is_empty()).unwrap_or("default");
+    saves
+        .join("files")
+        .join(format!("{:016X}", xuser::XUID))
+        .join(file_name(config))
+}
+
+static FILES_FOLDER: u8 = 0;
+
+/// `XGameSaveFilesGetFolderWithUiAsync(user, config, block)`: no UI on an
+/// offline console with one user; the folder, made if need be, as the root
+/// of a drive of its own, as persistent local storage is (`storage`).
+extern "system" fn files_folder_async(
+    _: This,
+    _user: *const c_void,
+    config: *const c_char,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    let folder = files_folder(text(config).as_deref()).ok_or(NO_ACCESS);
+    let result = folder.and_then(|dir| {
+        std::fs::create_dir_all(&dir).map_err(|_| NO_ACCESS)?;
+        #[cfg(windows)]
+        let path = super::files::mount(&dir).map(|letter| format!("{letter}:\\"));
+        #[cfg(not(windows))]
+        let path = Some(dir.display().to_string());
+        let mut bytes = path.ok_or(NO_ACCESS)?.into_bytes();
+        bytes.push(0);
+        Ok(bytes)
+    });
+    xasync::finished_with(block, (&raw const FILES_FOLDER).cast(), result)
+}
+
+/// The folder's path, NUL included, into the title's `size` bytes.
+extern "system" fn files_folder_result(
+    _: This,
+    block: *mut AsyncBlock,
+    size: usize,
+    out: *mut c_char,
+) -> HRESULT {
+    let none = std::ptr::null_mut();
+    xasync::XAsyncGetResult(
+        block,
+        (&raw const FILES_FOLDER).cast(),
+        size,
+        out.cast(),
+        none,
+    )
+}
+
+/// The quota left to a configuration's files: [`QUOTA`] less what its
+/// folder holds, or less if the host disk is fuller.
+extern "system" fn files_quota(
+    _: This,
+    _user: *const c_void,
+    config: *const c_char,
+    out: *mut i64,
+) -> HRESULT {
+    let Some(dir) = files_folder(text(config).as_deref()) else {
+        return NO_ACCESS;
+    };
+    let used = storage::used_bytes(&dir);
+    let left = QUOTA.saturating_sub(used).min(storage::disk_free(&dir));
+    put(out, left as i64)
+}
+
 static VTABLE: Methods<33> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
@@ -1040,9 +1121,9 @@ static VTABLE: Methods<33> = Methods([
     submit as *const (),               // 0xd8
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
-    missing::<30> as *const (), // 0xf0 XGameSaveFilesGetFolderWithUiAsync
-    missing::<31> as *const (), // 0xf8 XGameSaveFilesGetFolderWithUiResult
-    missing::<32> as *const (), // 0x100 XGameSaveFilesGetRemainingQuota
+    files_folder_async as *const (),           // 0xf0 XGameSaveFilesGetFolderWithUiAsync
+    files_folder_result as *const (),          // 0xf8 XGameSaveFilesGetFolderWithUiResult
+    files_quota as *const (),                  // 0x100 XGameSaveFilesGetRemainingQuota
 ]);
 
 #[cfg(test)]
@@ -1414,6 +1495,141 @@ mod tests {
         found.sort();
         assert_eq!(found, ["Other", "Slot_1"]);
         close_provider(this, provider);
+    }
+
+    /// The blocking calls answer as their async twins: quota, a submitted
+    /// update, enumeration by name prefix and of every blob, deletion.
+    #[test]
+    fn blocking_calls_answer_as_the_async_ones() {
+        let this: This = &OBJECT;
+        let saves = tempfile::tempdir().unwrap();
+        let provider = give(Provider::open(saves.path(), Some("blocking")).unwrap());
+
+        type Quota = extern "system" fn(This, *const Provider, *mut i64) -> HRESULT;
+        let mut before = 0;
+        assert_eq!(
+            method::<Quota>(&OBJECT, 0x38)(this, provider, &mut before),
+            S_OK
+        );
+        assert!(before > 0);
+        assert_eq!(
+            method::<Quota>(&OBJECT, 0x38)(this, std::ptr::null(), &mut before),
+            E_INVALIDARG
+        );
+
+        let mut container = std::ptr::null_mut();
+        assert_eq!(
+            create_container(this, provider, c"Slot_2".as_ptr(), &mut container),
+            S_OK
+        );
+        let mut update = std::ptr::null_mut();
+        assert_eq!(create_update(this, container, c"Two".as_ptr(), &mut update), S_OK);
+        let data = [9u8; 100];
+        assert_eq!(write_blob(this, update, c"a".as_ptr(), data.as_ptr(), 100), S_OK);
+        assert_eq!(write_blob(this, update, c"b".as_ptr(), data.as_ptr(), 10), S_OK);
+        type Submit = extern "system" fn(This, *const Update) -> HRESULT;
+        assert_eq!(method::<Submit>(&OBJECT, 0xd8)(this, update), S_OK);
+        close_update(this, update);
+        let mut after = 0;
+        assert_eq!(
+            method::<Quota>(&OBJECT, 0x38)(this, provider, &mut after),
+            S_OK
+        );
+        assert!(after < before);
+
+        extern "system" fn count_container(_: *const ContainerInfo, n: *mut c_void) -> bool {
+            // SAFETY: the test passes a counter.
+            unsafe { *n.cast::<u32>() += 1 };
+            true
+        }
+        type ByName = extern "system" fn(
+            This,
+            *const Provider,
+            *const c_char,
+            *mut c_void,
+            Option<ContainerCallback>,
+        ) -> HRESULT;
+        let by_name = method::<ByName>(&OBJECT, 0x78);
+        let found = |prefix: *const c_char| {
+            let mut n = 0u32;
+            let hr = by_name(
+                this,
+                provider,
+                prefix,
+                (&raw mut n).cast(),
+                Some(count_container),
+            );
+            (hr, n)
+        };
+        assert_eq!(found(c"Slot".as_ptr()), (S_OK, 1));
+        assert_eq!(found(c"Other".as_ptr()), (S_OK, 0));
+        assert_eq!(found(std::ptr::null()), (S_OK, 1));
+
+        extern "system" fn sum_blobs(info: *const BlobInfo, n: *mut c_void) -> bool {
+            // SAFETY: the test passes a total; the runtime passes the info.
+            unsafe { *n.cast::<u32>() += (*info).size };
+            true
+        }
+        type AllBlobs = extern "system" fn(
+            This,
+            *const Container,
+            *mut c_void,
+            Option<BlobCallback>,
+        ) -> HRESULT;
+        let mut total = 0u32;
+        assert_eq!(
+            method::<AllBlobs>(&OBJECT, 0x90)(
+                this,
+                container,
+                (&raw mut total).cast(),
+                Some(sum_blobs)
+            ),
+            S_OK
+        );
+        assert_eq!(total, 110);
+        close_container(this, container);
+
+        type Delete = extern "system" fn(This, *const Provider, *const c_char) -> HRESULT;
+        let delete = method::<Delete>(&OBJECT, 0x50);
+        assert_eq!(delete(this, provider, c"bad name".as_ptr()), INVALID_CONTAINER_NAME);
+        assert_eq!(delete(this, provider, c"Slot_2".as_ptr()), S_OK);
+        assert_eq!(found(std::ptr::null()), (S_OK, 0));
+
+        // The blocking initialisation fails without room for the provider.
+        type Init = extern "system" fn(
+            This,
+            *const c_void,
+            *const c_char,
+            bool,
+            *mut *mut Provider,
+        ) -> HRESULT;
+        let init = method::<Init>(&OBJECT, 0x18);
+        assert_eq!(
+            init(
+                this,
+                std::ptr::null(),
+                c"x".as_ptr(),
+                false,
+                std::ptr::null_mut()
+            ),
+            E_INVALIDARG
+        );
+        close_provider(this, provider);
+    }
+
+    /// `XGameSaveFiles` keeps each configuration's files in a folder of the
+    /// user's own, beside the container saves.
+    #[test]
+    fn save_files_have_a_folder_per_configuration() {
+        let saves = Path::new("saves");
+        let a = files_folder_in(saves, Some("scid-a"));
+        assert_eq!(a, files_folder_in(saves, Some("scid-a")));
+        assert_ne!(a, files_folder_in(saves, Some("scid-b")));
+        assert_eq!(
+            files_folder_in(saves, None),
+            files_folder_in(saves, Some(""))
+        );
+        assert!(a.starts_with(saves.join("files")));
     }
 
     #[test]
