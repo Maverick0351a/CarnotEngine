@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
-    UI::{Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging as wm},
+    UI::{Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState}, WindowsAndMessaging as wm},
 };
 
 const BUTTONS: &[(&str, u32)] = &[
@@ -256,7 +256,14 @@ pub(super) fn sample() -> Option<PadState> {
         m.update_look(delta, now, elapsed, b.sensitivity);
         m.last = Some(now);
     }
-    let held = |vk: u8| (unsafe { GetAsyncKeyState(vk.into()) }) < 0;
+    // Both reads: `GetAsyncKeyState` can miss a button the window still
+// holds (the cursor is re-centred every 8 ms, and a press that lands
+// during the move is not always in this thread's queue); `GetKeyState`
+// reports the thread's own view of it. Either one saying "down" counts,
+// so two triggers can be held together.
+    let held = |vk: u8| {
+        (unsafe { GetAsyncKeyState(vk.into()) }) < 0 || (unsafe { GetKeyState(vk.into()) }) < 0
+    };
     let axes = b
         .axes
         .each_ref()
