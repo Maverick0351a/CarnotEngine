@@ -31,6 +31,8 @@ pub mod media;
 pub mod net;
 pub mod rpcrt4;
 pub mod speech;
+#[cfg(windows)]
+pub mod theme;
 pub mod storage;
 pub mod xasync;
 pub mod xg;

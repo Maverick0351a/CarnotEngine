@@ -501,6 +501,7 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
         if wm::GetParent(hwnd).is_null() {
             fullscreen(hwnd, orig_w, orig_h);
             english_input();
+            super::theme::apply(hwnd);
             capture_mouse(hwnd, true);
         }
     }
@@ -526,6 +527,11 @@ extern "system" fn window_proc(
     }
     if message == wm::WM_SETFOCUS {
         english_input();
+    }
+    // A live theme switch: the top-level window's caption follows it.
+    // SAFETY: a plain query on our window.
+    if message == wm::WM_SETTINGCHANGE && unsafe { wm::GetParent(hwnd) }.is_null() {
+        super::theme::apply_for_setting(hwnd, lparam);
     }
     match message {
         wm::WM_KILLFOCUS | wm::WM_NCDESTROY => capture_mouse(hwnd, false),

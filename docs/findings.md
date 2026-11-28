@@ -345,3 +345,7 @@ cache, 227 do not translate (198 non-graphics/compute containers, 24 wave64 prog
 wave32 lowering, 5 with a descriptor read only as data), finished in 155 s on the 9800X3D.
 `victory warm --used --jobs 8` compiled 4,010 used pipelines in 567 s (0 crashes, 6 without
 a host pipeline; median 202 ms, p90 2,977 ms, p99 10,764 ms, max 19,421 ms).
+
+- **Title bar follows the system theme** (`VICTORY_DARK_TITLE`: unset/`auto` follows the apps
+  setting, `1` always dark, `0` off). Sets `DWMWA_USE_IMMERSIVE_DARK_MODE` at the first top-level
+  window and again on a live theme switch. Not yet checked in a run.
