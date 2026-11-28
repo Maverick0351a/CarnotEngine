@@ -1891,7 +1891,7 @@ mod tests {
         const CTRL7_OFFSET: usize = MODELS * BUCKETS * 2 + 256 + 64 + 256 + 64 + 64;
         let mut raw = tables();
         let ctrls: [u16; 8] = [
-            (3 << 6) | 0,
+            3 << 6,
             (2 << 6) | 1,
             (3 << 6) | 2,
             (2 << 6) | 3,
