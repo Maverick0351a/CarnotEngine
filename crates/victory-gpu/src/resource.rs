@@ -1453,6 +1453,14 @@ pub(crate) fn want_level(this: This, first: u32) {
     if host.base == 0 || host.base <= base_level(&r.desc, first) {
         return;
     }
+    // One the host GPU wrote holds what title memory does not: made again
+    // from title memory it lost it (a baked make-up copied into such a
+    // view's resource went black when the face came closer; ScarlettPort,
+    // 2026-11-27). Kept; the copies into it make it whole first
+    // (`crate::list`, [`placed_twins`]).
+    if placed_copied() && crate::texture::host_wrote(this as usize) {
+        return;
+    }
     r.host.wanted.store(first, Relaxed);
     // Under the lock, as in `let_go_idle`.
     crate::texture::unstage(this);
@@ -3994,6 +4002,50 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
     *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether views placed over a title texture the host copied into read
+/// that texture, and copies into it reach the views placed there before
+/// (`VICTORY_PLACED_COPIED=0`: no, as before). Ported from ScarlettPort.
+#[cfg(windows)]
+pub(crate) fn placed_copied() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_COPIED").is_none_or(|v| v != "0"))
+}
+
+/// The resources [`texture_at`] made for views placed where title texture
+/// `this` lies, before the host copied into `this`, laid out alike: the same
+/// width, height and layers, the same bytes per element or block, and no
+/// more levels than `this` (each with its levels). They were filled from
+/// title memory, and a copy into `this` is made into them too, level by
+/// level. The title copies compressed blocks through a texture of another
+/// block format (a BC3 texture of 11 levels the make-up is copied into, a
+/// BC7 view of 9 levels over the same memory that the face samples): on the
+/// console those are the same bytes.
+#[cfg(windows)]
+pub(crate) fn placed_twins(this: This) -> Vec<(This, u32)> {
+    if this.is_null() || !placed_copied() {
+        return Vec::new();
+    }
+    let Some((at, d)) = texture_memory(this) else {
+        return Vec::new();
+    };
+    // SAFETY: 56 bytes in the description's layout.
+    let words = unsafe { std::ptr::from_ref(&d).cast::<[u32; 14]>().read_unaligned() };
+    let address = at as u64;
+    let block = |f: u32| element(pc_format(f));
+    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    map.range((address, [0; 14])..=(address, [u32::MAX; 14]))
+        .filter(|&((_, k), &r)| {
+            r != this as usize
+                && (k[4], k[5], k[6]) == (words[4], words[5], words[6])
+                && k[7] & 0xFFFF == words[7] & 0xFFFF
+                && (1..=words[7] >> 16).contains(&(k[7] >> 16))
+                && block(k[8]).is_some()
+                && block(k[8]) == block(words[8])
+        })
+        .map(|((_, k), &r)| (r as This, k[7] >> 16))
+        .collect()
+}
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
@@ -4015,6 +4067,20 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[13] = 0;
     }
     let desc = &key;
+    // A title texture at that address that the host copied into, laid out
+    // alike, is what the view reads: on the console the copy wrote this very
+    // memory. A resource of our own for the view was filled from title
+    // memory, which the copy never reached (`VICTORY_PLACED_COPIED=0`: as
+    // before). The decoration bake copies a character's make-up, stubble and
+    // beard into a new 256x256 BC7 texture, and the face samples it through
+    // such a view: the face showed zeros (no beard, no make-up) or another
+    // texture's bytes, a different face in every launch (ScarlettPort,
+    // 2026-11-27; VIctory-NVIDIA, the boat man's beard, 2026-11-28).
+    if placed_copied()
+        && let Some(written) = crate::texture::host_written_like(address, desc)
+    {
+        return Some(written);
+    }
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`). Diagnostics builds only: without
@@ -4058,6 +4124,15 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     map.insert((address, *desc), out as usize);
+    // (The table's lock goes before anything below takes it again.)
+    drop(map);
+    // Over a texture the host copied into, of another block format: its
+    // levels from that texture, not from title memory.
+    if placed_copied()
+        && let Some(source) = crate::texture::host_written_block_like(address, desc)
+    {
+        crate::texture::seed_later(out as This, source);
+    }
     crate::texture::placed_in_host_written(address, desc);
     placed_inside_target(address, out);
     resource(out)

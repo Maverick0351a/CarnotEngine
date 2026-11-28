@@ -1059,6 +1059,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // ahead of this list (`crate::tiles`).
             crate::texture::card_writes(list, dst, to, None);
             crate::texture::host_written(dst);
+            crate::texture::host_write_listed(list, dst);
             if same {
                 SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1077,6 +1078,31 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
             unsafe { list.list.CopyResource(to, from) };
+            // As for a region copy (`crate::resource::placed_twins`).
+            for (twin, twin_levels) in crate::resource::placed_twins(dst) {
+                // A whole copy only into a twin of as many levels and a format
+                // of the same family; others get region copies only.
+                let same = crate::resource::texture_memory(dst).zip(crate::resource::texture_memory(twin)).is_some_and(|((_, a), (_, b))| {
+                    // SAFETY: 56 bytes in the description's layout each.
+                    let (a, b) = unsafe {
+                        (std::ptr::from_ref(&a).cast::<[u32; 14]>().read_unaligned(), std::ptr::from_ref(&b).cast::<[u32; 14]>().read_unaligned())
+                    };
+                    a[7] >> 16 == twin_levels
+                        && crate::resource::family(crate::resource::pc_format(a[8])) == crate::resource::family(crate::resource::pc_format(b[8]))
+                });
+                if !same {
+                    continue;
+                }
+                if !crate::texture::host_wrote(twin as usize) {
+                    crate::resource::want_level(twin, 0);
+                }
+                let Some(other) = crate::resource::host_resource(twin) else { continue };
+                crate::texture::host_written(twin);
+                crate::texture::host_write_listed(list, twin);
+                ensure_state(list, twin, COPY_DEST);
+                // SAFETY: an open list; live textures laid out alike.
+                unsafe { list.list.CopyResource(other, from) };
+            }
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
@@ -1262,6 +1288,7 @@ extern "system" fn copy_texture_region(
         // a copy into a level without memory is dropped.
         crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
         crate::texture::host_written(dst.resource);
+        crate::texture::host_write_listed(list, dst.resource);
         if same {
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
@@ -1306,6 +1333,43 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        // Views placed over the destination before this copy have resources
+        // of their own (`crate::resource::placed_twins`): they get the copy too.
+        let dst_levels = crate::resource::texture_memory(dst.resource).map_or(1, |(_, d)| {
+            // SAFETY: 56 bytes in the description's layout.
+            (unsafe { std::ptr::from_ref(&d).cast::<[u32; 14]>().read_unaligned() }[7] >> 16).max(1)
+        });
+        for (twin, twin_levels) in crate::resource::placed_twins(dst.resource) {
+            // The same level and layer in the twin, which may have fewer levels.
+            let sub = dst.footprint.offset as u32;
+            let (level, layer) = (sub % dst_levels, sub / dst_levels);
+            if level >= twin_levels.max(1) {
+                continue;
+            }
+            // All of its levels, as the destination has (a copy made of the
+            // levels views showed would take the copy's levels at other indices).
+            if !crate::texture::host_wrote(twin as usize) {
+                crate::resource::want_level(twin, 0);
+            }
+            let Some(other) = crate::resource::host_resource(twin) else { continue };
+            crate::texture::host_written(twin);
+            crate::texture::host_write_listed(list, twin);
+            ensure_state(list, twin, COPY_DEST);
+            let mut location = dst;
+            location.resource = other.as_raw().cast_const().cast();
+            location.footprint.offset = u64::from(level + layer * twin_levels.max(1));
+            // SAFETY: as above; the twin is laid out as the destination.
+            unsafe {
+                list.list.CopyTextureRegion(
+                    (&raw const location).cast(),
+                    x,
+                    y,
+                    z,
+                    (&raw const from).cast(),
+                    host_box,
+                )
+            };
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -1423,6 +1487,7 @@ extern "system" fn resolve(
         ensure_state(list, dst, RESOLVE_DEST);
         ensure_state(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
+        crate::texture::host_write_listed(list, dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         // SAFETY: an open list and live textures; the region is inside both.
