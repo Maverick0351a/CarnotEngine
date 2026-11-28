@@ -2984,6 +2984,142 @@ extern "system" fn title_virtual_protect(address: *const c_void, size: usize, pr
     unsafe { VirtualProtect(address, size, protect, old) }
 }
 
+/// Hysteresis set per memory type and heap size, as the title set it.
+static HYSTERESIS: Mutex<BTreeMap<(u32, bool), usize>> = Mutex::new(BTreeMap::new());
+
+/// `XMemGetAllocationHysteresis(type, large)`: what the title set (0 until
+/// it does). `XMemAllocDefault` serves each allocation as it comes, so
+/// nothing else changes with it.
+pub extern "system" fn XMemGetAllocationHysteresis(kind: u32, large: BOOL) -> usize {
+    let hysteresis = HYSTERESIS.lock().unwrap_or_else(|e| e.into_inner());
+    hysteresis.get(&(kind, large != 0)).copied().unwrap_or(0)
+}
+
+pub extern "system" fn XMemSetAllocationHysteresis(kind: u32, large: BOOL, size: usize) -> BOOL {
+    let mut hysteresis = HYSTERESIS.lock().unwrap_or_else(|e| e.into_inner());
+    hysteresis.insert((kind, large != 0), size);
+    1
+}
+
+/// `XMemPreallocateFreeSpace(type, large)`: there is no pool to fill ahead;
+/// the host's memory is taken as allocations come.
+pub extern "system" fn XMemPreallocateFreeSpace(_kind: u32, _large: BOOL) -> BOOL {
+    1
+}
+
+/// `XMemCreateWin32Heap(flags, base)`: a host heap with the flags the host
+/// knows (no serialization, exceptions, executable); the XMem memory type
+/// in the others and the base address are not used.
+pub extern "system" fn XMemCreateWin32Heap(flags: u64, _base: *mut c_void) -> HANDLE {
+    use windows_sys::Win32::System::Memory::{
+        HEAP_CREATE_ENABLE_EXECUTE, HEAP_GENERATE_EXCEPTIONS, HEAP_NO_SERIALIZE, HeapCreate,
+    };
+    let known = HEAP_NO_SERIALIZE | HEAP_GENERATE_EXCEPTIONS | HEAP_CREATE_ENABLE_EXECUTE;
+    // SAFETY: a growable heap with flags the host accepts.
+    unsafe { HeapCreate(flags as u32 & known, 0, 0) }
+}
+
+/// `XMemGetTitleHeap()`: the process heap.
+pub extern "system" fn XMemGetTitleHeap() -> *mut c_void {
+    // SAFETY: a plain query.
+    unsafe { windows_sys::Win32::System::Memory::GetProcessHeap() }
+}
+
+/// Heap names the title set, by heap.
+static HEAP_NAMES: Mutex<BTreeMap<usize, String>> = Mutex::new(BTreeMap::new());
+
+/// `XMemSetWin32HeapName(heap, name, size)`: kept for `XMemGetWin32HeapName`.
+pub extern "system" fn XMemSetWin32HeapName(heap: HANDLE, name: *const u8, size: usize) -> BOOL {
+    if heap.is_null() || name.is_null() {
+        return 0;
+    }
+    // SAFETY: the title passes `size` bytes of name, NUL-terminated or not.
+    let bytes = unsafe { std::slice::from_raw_parts(name, size) };
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let name = String::from_utf8_lossy(&bytes[..end]).into_owned();
+    HEAP_NAMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(heap as usize, name);
+    1
+}
+
+/// `XMemGetWin32HeapName(heap, buffer, size, length)`: the name set, NUL
+/// included in `length`; fails for a heap without one or a buffer too small
+/// (`length` still says how much it takes).
+pub extern "system" fn XMemGetWin32HeapName(
+    heap: HANDLE,
+    buffer: *mut u8,
+    size: usize,
+    length: *mut usize,
+) -> BOOL {
+    let names = HEAP_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(name) = names.get(&(heap as usize)) else {
+        return 0;
+    };
+    let needed = name.len() + 1;
+    if !length.is_null() {
+        // SAFETY: checked non-null.
+        unsafe { length.write(needed) };
+    }
+    if buffer.is_null() || size < needed {
+        return 0;
+    }
+    // SAFETY: the buffer holds `size` bytes, checked above.
+    unsafe {
+        buffer.copy_from_nonoverlapping(name.as_ptr(), name.len());
+        buffer.add(name.len()).write(0);
+    }
+    1
+}
+
+/// `XMEM_OPTION`: an option and its value.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MemOption {
+    pub option: u32,
+    pub value: u64,
+}
+
+/// `XMemSetOption(option)`: XMem's own debugging and tagging options, for
+/// its allocators, which ours stand in for.
+/// shortcut: logged, not acted on.
+pub extern "system" fn XMemSetOption(option: MemOption) {
+    tracing::info!(
+        option = option.option,
+        value = option.value,
+        "XMemSetOption: logged only"
+    );
+}
+
+/// `XMemGetWriteWatch` and `XMemResetWriteWatch`: the host's write watch,
+/// with the same arguments and results.
+pub extern "system" fn XMemGetWriteWatch(
+    flags: u32,
+    base: *mut c_void,
+    size: usize,
+    addresses: *mut *mut c_void,
+    count: *mut usize,
+    granularity: *mut u32,
+) -> u32 {
+    // SAFETY: the title's own arguments.
+    unsafe {
+        windows_sys::Win32::System::Memory::GetWriteWatch(
+            flags,
+            base,
+            size,
+            addresses,
+            count,
+            granularity,
+        )
+    }
+}
+
+pub extern "system" fn XMemResetWriteWatch(base: *mut c_void, size: usize) -> u32 {
+    // SAFETY: the title's own arguments.
+    unsafe { windows_sys::Win32::System::Memory::ResetWriteWatch(base, size) }
+}
+
 pub(crate) fn module() -> HleModule {
     // (Asked of the environment here, not of [`soft_views`], which says what
     // it does to a log that is not open yet.)
@@ -3016,6 +3152,16 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemVirtualQuery),
             hle_export!(XMemGetWorkingSetStatistics),
             hle_export!(XMemTransferMemory),
+            hle_export!(XMemGetAllocationHysteresis),
+            hle_export!(XMemSetAllocationHysteresis),
+            hle_export!(XMemPreallocateFreeSpace),
+            hle_export!(XMemCreateWin32Heap),
+            hle_export!(XMemGetTitleHeap),
+            hle_export!(XMemSetWin32HeapName),
+            hle_export!(XMemGetWin32HeapName),
+            hle_export!(XMemSetOption),
+            hle_export!(XMemGetWriteWatch),
+            hle_export!(XMemResetWriteWatch),
             hle_export!(GlobalMemoryStatusEx),
         ])
         .collect(),
@@ -4140,11 +4286,50 @@ mod abi {
             tools_gpu_optimal_limit: 56, tools_gpu_optimal_used: 64, kernel_pool_used: 72,
             kernel_pool_limit: 76,
         });
+        assert_layout!(MemOption, 16, { option: 0, value: 8 });
         // The rest of the newer layout, from 0x50: 80 + 40 = 0x78.
         assert_layout!(WorkingSetTail, 40, {
             direct_storage_used: 0, frame_preserve_bytes: 4, title_used_peak: 8,
             gpu_page_table_bytes: 16, cpu_page_table_bytes: 20, reserved: 24,
         });
+    }
+
+    /// The smaller XMem exports: hysteresis kept per memory type and heap
+    /// size, a named host heap, the title heap, write watch refused for
+    /// memory that does not watch writes.
+    #[test]
+    fn heaps_and_hysteresis_are_answered() {
+        assert_eq!(XMemGetAllocationHysteresis(7, 1), 0);
+        assert_eq!(XMemSetAllocationHysteresis(7, 1, 4 << 20), 1);
+        assert_eq!(XMemGetAllocationHysteresis(7, 1), 4 << 20);
+        assert_eq!(XMemGetAllocationHysteresis(7, 0), 0);
+        assert_eq!(XMemPreallocateFreeSpace(7, 1), 1);
+
+        let heap = XMemCreateWin32Heap(0, std::ptr::null_mut());
+        assert!(!heap.is_null());
+        let mut length = 0;
+        let mut name = [0xffu8; 8];
+        let get = |size, name: &mut [u8; 8], length: &mut usize| {
+            XMemGetWin32HeapName(heap, name.as_mut_ptr(), size, length)
+        };
+        assert_eq!(get(8, &mut name, &mut length), 0);
+        assert_eq!(XMemSetWin32HeapName(heap, c"Audio".as_ptr().cast(), 6), 1);
+        assert_eq!(get(3, &mut name, &mut length), 0);
+        assert_eq!(length, 6);
+        assert_eq!(get(8, &mut name, &mut length), 1);
+        assert_eq!(&name[..6], b"Audio\0");
+        // SAFETY: the heap made above.
+        let destroyed = unsafe { windows_sys::Win32::System::Memory::HeapDestroy(heap) };
+        assert_ne!(destroyed, 0);
+
+        assert!(!XMemGetTitleHeap().is_null());
+        XMemSetOption(MemOption {
+            option: 1,
+            value: 1,
+        });
+        let mut plain = [0u8; 64];
+        let refused = XMemResetWriteWatch(plain.as_mut_ptr().cast(), plain.len());
+        assert_ne!(refused, 0);
     }
 
     /// Only titles linked with runtime stub 26100.9661 or a newer one
