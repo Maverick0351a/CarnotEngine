@@ -1041,6 +1041,107 @@ pub extern "system" fn XGComputeOptimalSwizzleMode(
     layout_swizzle(dim, layout, flags).map_or(NO_MODE, |s| s.0)
 }
 
+/// `XG_BUFFER_DESC` (D3D11's buffer description).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct BufferDesc {
+    pub byte_width: u32,
+    pub usage: u32,
+    pub bind: u32,
+    pub cpu_access: u32,
+    pub misc: u32,
+    pub stride: u32,
+}
+
+/// `XGComputeBufferLayout(description, layout out)`: one plane of one
+/// mip, sized and aligned as the device places a buffer (64 KiB; see
+/// `victory_gpu::resource::footprint`), so the two agree.
+pub extern "system" fn XGComputeBufferLayout(desc: *const BufferDesc, out: *mut LayoutOut) -> HRESULT {
+    const KIB_64: u64 = 64 << 10;
+    const BUFFER: u32 = 1;
+    // SAFETY: the title passes a description (null tolerated).
+    let Some(desc) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    if out.is_null() || desc.byte_width == 0 {
+        return E_INVALIDARG;
+    }
+    let size = u64::from(desc.byte_width).next_multiple_of(KIB_64);
+    // SAFETY: plain integers; every field is written or zero.
+    let mut layout: LayoutOut = unsafe { std::mem::zeroed() };
+    (layout.size, layout.alignment, layout.mips, layout.planes, layout.dimension) = (size, KIB_64, 1, 1, BUFFER);
+    let plane = &mut layout.plane[0];
+    (plane.usage, plane.size, plane.slice_size, plane.alignment, plane.element_bytes, plane.standard_mips) =
+        (1, size, size, KIB_64, 1, 1);
+    plane.mips[0] = MipOut {
+        size,
+        slice_size: size,
+        pitch_texels: desc.byte_width,
+        pitch_bytes: desc.byte_width,
+        alignment: KIB_64 as u32,
+        padded: [desc.byte_width, 1, 1],
+        elements: [desc.byte_width, 1],
+        texels: [desc.byte_width, 1],
+        depth_or_array: 1,
+        samples: 1,
+        swizzle: Swizzle::LINEAR.0,
+        ..MipOut::default()
+    };
+    // SAFETY: the title's layout out parameter.
+    unsafe { out.write(layout) };
+    S_OK
+}
+
+/// The depth formats (XG's numbers are DXGI's): with stencil, 32- and
+/// 24-bit (typed and typeless), 32-bit float and 16-bit.
+fn is_depth_format(format: u32) -> bool {
+    matches!(format, 19 | 20 | 39 | 40 | 44 | 45 | 53 | 55)
+}
+
+/// `XGComputeOptimalDepthStencilSwizzleMode(format, width, height, depth or
+/// array, samples, compressed, tiled, texture compatible, mode out)`,
+/// deprecated for `XGSuggestSwizzleMode`: the depth mode it picks
+/// (`SW_64KB_Z_X`), none for a tiled depth buffer, as
+/// [`XGComputeOptimalSwizzleMode`] answers.
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn XGComputeOptimalDepthStencilSwizzleMode(
+    _format: u32,
+    _width: u32,
+    _height: u32,
+    _depth_or_array: u32,
+    _samples: u32,
+    _compressed: i32,
+    tiled: i32,
+    _texture_compatible: i32,
+    out: *mut u32,
+) {
+    if out.is_null() {
+        return;
+    }
+    let misc = if tiled != 0 { MISC_TILED } else { 0 };
+    let mode = XGComputeOptimalSwizzleMode(TEXTURE_2D, 0, 0, 0, 0, 0, BIND_DEPTH_STENCIL, misc);
+    // SAFETY: the title's out parameter.
+    unsafe { out.write(mode) };
+}
+
+/// `XGValidateDepthStencilSwizzleMode(format, samples, mode)`: S_OK for a
+/// depth format in the depth mode the layouts here have (`SW_64KB_Z_X`),
+/// at 1, 2, 4 or 8 samples; E_INVALIDARG otherwise.
+pub extern "system" fn XGValidateDepthStencilSwizzleMode(format: u32, samples: u32, mode: u32) -> HRESULT {
+    let ok = is_depth_format(format) && matches!(samples, 1 | 2 | 4 | 8) && mode == Swizzle::SW_64KB_Z_X.0;
+    if ok { S_OK } else { E_INVALIDARG }
+}
+
+/// `XGValidateDescriptor(dwords, descriptor, flags)`: a descriptor of the
+/// console's sizes (4 dwords for a buffer or sampler, 8 for a texture).
+// shortcut: the descriptor's fields are not checked.
+pub extern "system" fn XGValidateDescriptor(dwords: u32, descriptor: *const u32, _flags: u32) -> HRESULT {
+    if descriptor.is_null() || !matches!(dwords, 4 | 8) {
+        return E_INVALIDARG;
+    }
+    S_OK
+}
+
 /// `XGComputeTileShape(dimension, format, bytes per element, samples,
 /// texels out, elements out)`: the shape of one 64 KiB tile, as the tiled
 /// layout ([`layout_swizzle`]: `SW_64KB_S`) blocks it; 1D tiles are 64 KiB
@@ -1150,6 +1251,10 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XGComputeTexture2DLayout),
             hle_export!(XGComputeTexture3DLayout),
             hle_export!(XGComputeOptimalSwizzleMode),
+            hle_export!(XGComputeBufferLayout),
+            hle_export!(XGComputeOptimalDepthStencilSwizzleMode),
+            hle_export!(XGValidateDepthStencilSwizzleMode),
+            hle_export!(XGValidateDescriptor),
             hle_export!(XGComputeTileShape),
             hle_export!(XGInitializeLibrary),
             hle_export!(XGTerminateLibrary),
@@ -1164,6 +1269,37 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffers_lay_out_as_the_device_places_them() {
+        assert_eq!(size_of::<BufferDesc>(), 24);
+        let desc = BufferDesc { byte_width: 1000, usage: 0, bind: 0, cpu_access: 0, misc: 0, stride: 0 };
+        // SAFETY: plain integers.
+        let mut layout: LayoutOut = unsafe { std::mem::zeroed() };
+        assert_eq!(XGComputeBufferLayout(&desc, &mut layout), S_OK);
+        assert_eq!((layout.size, layout.alignment, layout.mips, layout.planes, layout.dimension), (64 << 10, 64 << 10, 1, 1, 1));
+        assert_eq!((layout.plane[0].size, layout.plane[0].mips[0].pitch_bytes), (64 << 10, 1000));
+        let empty = BufferDesc { byte_width: 0, ..desc };
+        assert_eq!(XGComputeBufferLayout(&empty, &mut layout), E_INVALIDARG);
+        assert_eq!(XGComputeBufferLayout(std::ptr::null(), &mut layout), E_INVALIDARG);
+    }
+
+    #[test]
+    fn depth_buffers_use_the_depth_mode() {
+        let mut mode = 0;
+        XGComputeOptimalDepthStencilSwizzleMode(40, 1920, 1080, 1, 1, 1, 0, 1, &mut mode);
+        assert_eq!(mode, Swizzle::SW_64KB_Z_X.0);
+        XGComputeOptimalDepthStencilSwizzleMode(40, 1920, 1080, 1, 1, 1, 1, 1, &mut mode);
+        assert_eq!(mode, NO_MODE, "no tiled depth mode");
+        assert_eq!(XGValidateDepthStencilSwizzleMode(45, 4, Swizzle::SW_64KB_Z_X.0), S_OK);
+        assert_eq!(XGValidateDepthStencilSwizzleMode(28, 1, Swizzle::SW_64KB_Z_X.0), E_INVALIDARG, "a colour format");
+        assert_eq!(XGValidateDepthStencilSwizzleMode(40, 1, Swizzle::SW_4KB_S.0), E_INVALIDARG, "not a depth mode");
+        assert_eq!(XGValidateDepthStencilSwizzleMode(40, 3, Swizzle::SW_64KB_Z_X.0), E_INVALIDARG);
+        let words = [0u32; 8];
+        assert_eq!(XGValidateDescriptor(8, words.as_ptr(), 0), S_OK);
+        assert_eq!(XGValidateDescriptor(5, words.as_ptr(), 0), E_INVALIDARG);
+        assert_eq!(XGValidateDescriptor(4, std::ptr::null(), 0), E_INVALIDARG);
+    }
 
     fn desc(width: u64, height: u32, mips: u16, format: u32, layout: u32) -> ResourceDesc {
         ResourceDesc {
@@ -1597,6 +1733,6 @@ mod tests {
         assert_eq!(XGCreateTextureComputer(&bad, &mut c), E_INVALIDARG);
         let bad = desc(256, 256, 1, 28, 0x103);
         assert_eq!(XGCreateTextureComputer(&bad, &mut c), E_INVALIDARG);
-        assert_eq!(module().exports.len(), 16);
+        assert_eq!(module().exports.len(), 20);
     }
 }
