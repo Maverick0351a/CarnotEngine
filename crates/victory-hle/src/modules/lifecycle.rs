@@ -501,6 +501,7 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
         if wm::GetParent(hwnd).is_null() {
             fullscreen(hwnd, orig_w, orig_h);
             english_input();
+            super::icon::start(hwnd);
             capture_mouse(hwnd, true);
         }
     }
@@ -526,6 +527,10 @@ extern "system" fn window_proc(
     }
     if message == wm::WM_SETFOCUS {
         english_input();
+    }
+    // The title's own icon is let through; ours arrive the same way.
+    if message == wm::WM_SETICON && !super::icon::is_ours(lparam) {
+        tracing::debug!(big = wparam == wm::ICON_BIG as usize, "icon: the title set its own");
     }
     match message {
         wm::WM_KILLFOCUS | wm::WM_NCDESTROY => capture_mouse(hwnd, false),

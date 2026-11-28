@@ -345,3 +345,9 @@ cache, 227 do not translate (198 non-graphics/compute containers, 24 wave64 prog
 wave32 lowering, 5 with a descriptor read only as data), finished in 155 s on the 9800X3D.
 `victory warm --used --jobs 8` compiled 4,010 used pipelines in 567 s (0 crashes, 6 without
 a host pipeline; median 202 ms, p90 2,977 ms, p99 10,764 ms, max 19,421 ms).
+
+- **Window and taskbar icon** (`VICTORY_ICON`; on by default, `0`: off). At the first top-level
+  window a worker thread reads the logo files the user's own `MicrosoftGame.config` names in
+  `ShellVisuals`, scales them with WIC to the DPI-correct big and small icon sizes and posts
+  `WM_SETICON`. `VICTORY_ICON=<file.ico|file.png>` uses that file instead. Nothing of the
+  title is stored in the repository. Not yet checked in a run (title bar, Alt+Tab, taskbar).
