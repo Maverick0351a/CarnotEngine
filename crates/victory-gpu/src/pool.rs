@@ -541,6 +541,13 @@ pub(crate) fn texture_room() -> u64 {
     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
+/// The widest free range of the texture blocks now: a texture no wider is
+/// placed without a new block. Unlike [`texture_room`], pieces that rest are
+/// not in it, nor is free space split into ranges too small to use.
+pub(crate) fn texture_widest_free() -> u64 {
+    lock(&TEXTURES).blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0)
+}
+
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
