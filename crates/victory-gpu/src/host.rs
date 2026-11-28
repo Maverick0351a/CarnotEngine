@@ -10747,8 +10747,9 @@ impl Host {
 
     /// Shows `texture`, optionally alpha-compositing a second `overlay` plane
     /// over it (Series S two-plane presentation), and returns them to their
-    /// states. `video` is the movie class decided at the title's Present; it
-    /// travels through composer fallbacks and frame generation unchanged.
+    /// states. Each is shown whole over the whole screen. `video` is the movie
+    /// class decided at the title's Present; it travels through composer
+    /// fallbacks and frame generation unchanged.
     pub(crate) fn present_planes(
         &self,
         texture: &ID3D12Resource,
@@ -10757,19 +10758,38 @@ impl Host {
         frame: u64,
         video: bool,
     ) -> Option<bool> {
+        self.present_placed(texture, state, overlay, [crate::compose::Placement::WHOLE; 2], frame, video)
+    }
+
+    /// [`Host::present_planes`] with each plane's source rectangle and place
+    /// on the screen (`placement`: the base plane's, the overlay's). A base
+    /// plane shown whole with no overlay is copied as it is; anything else
+    /// is drawn by the composer.
+    pub(crate) fn present_placed(
+        &self,
+        texture: &ID3D12Resource,
+        state: u32,
+        overlay: Option<(&ID3D12Resource, u32)>,
+        placement: [crate::compose::Placement; 2],
+        frame: u64,
+        video: bool,
+    ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
-        let planes = overlay.and_then(|(over, over_state)| {
+        let base_view = crate::compose::view(&desc);
+        let over = overlay.and_then(|(over, over_state)| {
             // SAFETY: a live overlay resource.
             let over_desc = unsafe { over.GetDesc() };
-            Some((
-                over,
-                D3D12_RESOURCE_STATES(over_state as i32),
-                crate::compose::view(&desc)?,
-                crate::compose::view(&over_desc)?,
-            ))
+            Some((over, D3D12_RESOURCE_STATES(over_state as i32), crate::compose::view(&over_desc)?))
         });
-        let format = if planes.is_some() {
+        // The composer's work: the base plane's view format, and the overlay
+        // if there is one (both must be views a shader can read).
+        let planes = match (base_view, over) {
+            (Some(base_fmt), Some(over)) => Some((base_fmt, Some(over))),
+            (Some(base_fmt), None) if !placement[0].is_whole(desc.Width, desc.Height) => Some((base_fmt, None)),
+            _ => None,
+        };
+        let format = if planes.is_some_and(|(_, over)| over.is_some()) {
             DXGI_FORMAT_R8G8B8A8_UNORM
         } else {
             let Some(format) = swap_format(desc.Format) else {
@@ -10877,14 +10897,18 @@ impl Host {
             copy.reset();
             copy.keep(texture);
             let list = &copy.list;
-            let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
-                copy.keep(over);
+            let composed = if let Some((base_fmt, over)) = planes {
+                if let Some((over, ..)) = over {
+                    copy.keep(over);
+                }
                 if let Some(composer) = p.composer.as_mut() {
                     let mut pre = Vec::with_capacity(3);
                     if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
                         pre.push(transition(texture, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
                     }
-                    if over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                    if let Some((over, over_state, _)) = over
+                        && over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                    {
                         pre.push(transition(over, over_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
                     }
                     pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
@@ -10894,7 +10918,8 @@ impl Host {
                         self,
                         compose_slot,
                         list,
-                        [(texture, base_fmt), (over, over_fmt)],
+                        (texture, base_fmt, placement[0]),
+                        over.map(|(over, _, over_fmt)| (over, over_fmt, placement[1])),
                         &back,
                         (width, height),
                     ) {
@@ -10904,22 +10929,26 @@ impl Host {
                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
                         return self.present_planes(texture, state_u32, None, frame, video);
                     }
-                    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                    if !ONCE.swap(true, Ordering::Relaxed) {
+                    // Once for two planes, once for one plane placed.
+                    static ONCE: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+                    if !ONCE[usize::from(over.is_none())].swap(true, Ordering::Relaxed) {
                         tracing::info!(
                             frame,
                             width,
                             height,
                             base_format = base_fmt.0,
-                            overlay_format = over_fmt.0,
-                            "display output: compositing two planes (overlay active)"
+                            overlay_format = over.map(|(_, _, f)| f.0),
+                            ?placement,
+                            "display output: compositing the planes (an overlay, or part of a plane or a place on the screen)"
                         );
                     }
                     let mut post = Vec::with_capacity(3);
                     if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
                         post.push(transition(texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, state));
                     }
-                    if over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                    if let Some((over, over_state, _)) = over
+                        && over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                    {
                         post.push(transition(over, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, over_state));
                     }
                     post.push(transition(

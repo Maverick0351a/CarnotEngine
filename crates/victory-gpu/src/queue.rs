@@ -709,6 +709,61 @@ struct RetailPlane {
 #[cfg(windows)]
 const _: () = assert!(size_of::<RetailPlane>() == 72);
 
+/// Where plane `index` of a retail PresentX is shown: its first source
+/// rectangle (`pSrcViewRects`, a `D3D12_RECT` per resource) and its place
+/// (`pDestPlacementBase`, fractions of the screen). Only values that make
+/// sense are kept: a source inside the plane's texture, a place inside the
+/// screen, each with an area; else that part is the whole (as before, and
+/// what a caller passing only the prefix gets for what follows it).
+#[cfg(windows)]
+fn placement(parameters: *const Plane, index: usize, texture: This) -> crate::compose::Placement {
+    let mut whole = crate::compose::Placement::WHOLE;
+    let at = parameters.cast::<RetailPlane>().wrapping_add(index).cast::<u8>();
+    let mut bytes = [0; size_of::<RetailPlane>()];
+    if parameters.is_null() || !crate::host::read_into(at, &mut bytes) {
+        return whole;
+    }
+    // SAFETY: the bytes of a `RetailPlane`, copied.
+    let plane = unsafe { bytes.as_ptr().cast::<RetailPlane>().read_unaligned() };
+    let size = crate::resource::host_resource(texture).map(|t| {
+        // SAFETY: a live host resource.
+        let d = unsafe { t.GetDesc() };
+        (d.Width, d.Height)
+    });
+    if !plane.source_rects.is_null()
+        && let Some((width, height)) = size
+    {
+        let mut rect = [0; 16];
+        if crate::host::read_into(plane.source_rects.cast(), &mut rect) {
+            let r: [i32; 4] = std::array::from_fn(|i| i32::from_ne_bytes(rect[i * 4..i * 4 + 4].try_into().unwrap()));
+            whole.source = source_rect(r, width, height);
+        }
+    }
+    if !plane.destination.is_null() {
+        let mut rect = [0; 16];
+        if crate::host::read_into(plane.destination.cast(), &mut rect) {
+            let r: [f32; 4] = std::array::from_fn(|i| f32::from_ne_bytes(rect[i * 4..i * 4 + 4].try_into().unwrap()));
+            whole.dest = dest_rect(r);
+        }
+    }
+    whole
+}
+
+/// A source rectangle (left, top, right, bottom) inside a `width` by
+/// `height` texture, with an area.
+fn source_rect([l, t, r, b]: [i32; 4], width: u64, height: u32) -> Option<[i32; 4]> {
+    let inside = 0 <= l && l < r && i64::from(r) <= width as i64 && 0 <= t && t < b && b as u32 <= height;
+    inside.then_some([l, t, r, b])
+}
+
+/// A place on the screen (fractions: left, top, right, bottom) inside it,
+/// with an area.
+fn dest_rect([l, t, r, b]: [f32; 4]) -> Option<[f32; 4]> {
+    let unit = |v: f32| (0.0..=1.0).contains(&v);
+    let inside = [l, t, r, b].into_iter().all(unit) && l < r && t < b;
+    inside.then_some([l, t, r, b])
+}
+
 #[cfg(windows)]
 fn overlay_resource(parameters: *const Plane) -> Option<This> {
     // Read only the second prefix at the 72-byte retail PresentX stride. A
@@ -937,10 +992,12 @@ pub(crate) fn frame_count() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
-/// Shows the first plane's first resource in our window.
+/// Shows the first plane's first resource in our window, the second plane's
+/// over it, each from its source rectangle into its place on the screen.
 ///
-/// shortcut: one plane, no scaling or placement, the source expected in
-/// the common state.
+/// shortcut: two planes at most, one resource (view) of each, linear
+/// filtering whatever the plane's scale filter, and no colour-space
+/// conversion between planes.
 extern "system" fn present(
     this: This,
     planes: u32,
@@ -1047,21 +1104,24 @@ extern "system" fn present(
             })
         };
         let texture = base_res.and_then(take_copy);
-        let overlay = (planes > 1 && !plane_parameters.is_null())
+        let over_res = (planes > 1 && !plane_parameters.is_null())
             .then(|| overlay_resource(plane_parameters))
             .flatten()
-            .filter(|&over_res| base_res != Some(over_res))
-            .and_then(take_copy);
+            .filter(|&over_res| base_res != Some(over_res));
+        let overlay = over_res.and_then(take_copy);
         let resource = texture.as_ref().map_or(0, |t| t.0);
         // The movie class belongs to this title frame. Decide it here, before
         // the async line can separate the present from the plane upload that
         // caused it, and carry the answer with the present.
         let video = crate::streamline::take_movie_plane(frame);
+        let placement = base_res.map_or([crate::compose::Placement::WHOLE; 2], |base| {
+            placements(plane_parameters, base, over_res.filter(|_| overlay.is_some()))
+        });
         behind::present(
             this,
             texture.map(|(_, copy, state)| (copy, state)),
             overlay.map(|(_, copy, state)| (copy, state)),
-            Shown { frame, resource, video },
+            Shown { frame, resource, video, placement },
         );
         called.end();
         #[cfg(feature = "diagnostics")]
@@ -1094,11 +1154,12 @@ extern "system" fn present(
                 })
             });
         let video = crate::streamline::take_movie_plane(frame);
+        let placement = placements(plane_parameters, resource, overlay.as_ref().map(|(over_res, ..)| *over_res));
         show_planes(
             texture,
             state,
             overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
-            Shown { frame, resource: resource as usize, video },
+            Shown { frame, resource: resource as usize, video, placement },
         );
         crate::resource::host_transition(resource, state);
         if let Some((over_res, _, over_state)) = overlay {
@@ -1134,6 +1195,18 @@ struct Shown {
     frame: u64,
     resource: usize,
     video: bool,
+    /// Where the base plane and the overlay are shown.
+    placement: [crate::compose::Placement; 2],
+}
+
+/// Where the base plane (`base`) and the overlay (`overlay`) of a present
+/// are shown.
+#[cfg(windows)]
+fn placements(parameters: *const Plane, base: This, overlay: Option<This>) -> [crate::compose::Placement; 2] {
+    [
+        placement(parameters, 0, base),
+        overlay.map_or(crate::compose::Placement::WHOLE, |o| placement(parameters, 1, o)),
+    ]
 }
 
 /// Shows `texture` (with optional `overlay` plane blended over it) in our window.
@@ -1147,7 +1220,7 @@ fn show_planes(
     let Some(host) = crate::host::host() else {
         return;
     };
-    let shown = host.present_planes(texture, state, overlay, what.frame, what.video);
+    let shown = host.present_placed(texture, state, overlay, what.placement, what.frame, what.video);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]
@@ -1394,6 +1467,27 @@ static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// Only rectangles inside the texture or the screen, with an area, are
+    /// kept: anything else (including what follows a caller's short prefix)
+    /// leaves the plane whole.
+    #[test]
+    fn present_rectangles_are_kept_only_when_they_make_sense() {
+        assert_eq!(source_rect([0, 0, 1280, 720], 1920, 1080), Some([0, 0, 1280, 720]));
+        assert_eq!(source_rect([0, 0, 1920, 1080], 1920, 1080), Some([0, 0, 1920, 1080]));
+        for bad in [[0, 0, 1921, 1080], [0, 0, 1920, 1081], [-1, 0, 10, 10], [10, 0, 10, 10], [0, 10, 10, 5]] {
+            assert_eq!(source_rect(bad, 1920, 1080), None, "{bad:?}");
+        }
+        assert_eq!(dest_rect([0.0, 0.0, 1.0, 1.0]), Some([0.0, 0.0, 1.0, 1.0]));
+        assert_eq!(dest_rect([0.125, 0.0, 0.875, 1.0]), Some([0.125, 0.0, 0.875, 1.0]));
+        for bad in [[0.0, 0.0, 1.5, 1.0], [-0.1, 0.0, 1.0, 1.0], [0.5, 0.0, 0.5, 1.0], [f32::NAN, 0.0, 1.0, 1.0]] {
+            assert_eq!(dest_rect(bad), None, "{bad:?}");
+        }
+        assert_eq!(size_of::<RetailPlane>(), 72);
+        assert_eq!(std::mem::offset_of!(RetailPlane, source_rects), 0x18);
+        assert_eq!(std::mem::offset_of!(RetailPlane, destination), 0x20);
+        assert_eq!(std::mem::offset_of!(RetailPlane, color_space), 0x28);
+    }
 
     /// Where a queue's signal is: newer layouts have it two slots later.
     /// Another test may switch layouts while this one runs, so the queue's

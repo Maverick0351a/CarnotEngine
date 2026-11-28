@@ -1,6 +1,8 @@
-//! Two presented planes as one image: the console's display puts the second
-//! (the interface) over the first (the scene), each scaled to the screen.
-//! The game presents so on Series S.
+//! Presented planes as one image: the console's display shows each plane's
+//! source rectangle scaled into its place on the screen, and puts the
+//! second (the interface) over the first (the scene). The game presents two
+//! planes on Series S; a title with a dynamic resolution presents part of
+//! its texture (`D3D12XBOX_PRESENT_PLANE_PARAMETERS::pSrcViewRects`).
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -21,12 +23,50 @@ fn shadow_lift() -> f32 {
         .clamp(0.0, 0.3)
 }
 
+/// Where a plane is shown: its source rectangle (pixels of its texture,
+/// left, top, right, bottom; `None`: all of it) and its place on the screen
+/// (fractions of it, the same order; `None`: all of it), as
+/// `pSrcViewRects` and `pDestPlacementBase` give them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Placement {
+    pub source: Option<[i32; 4]>,
+    pub dest: Option<[f32; 4]>,
+}
+
+impl Placement {
+    pub const WHOLE: Placement = Placement { source: None, dest: None };
+
+    /// The texture shown whole over the whole screen.
+    pub(crate) fn is_whole(&self, width: u64, height: u32) -> bool {
+        self.uv(width, height) == [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0]
+    }
+
+    /// The shader's constants: the source as texture coordinates, then the
+    /// place on the screen.
+    pub(crate) fn uv(&self, width: u64, height: u32) -> [f32; 8] {
+        let [w, h] = [width as f32, height as f32];
+        let source = self.source.map_or([0.0, 0.0, 1.0, 1.0], |[l, t, r, b]| {
+            [l as f32 / w, t as f32 / h, r as f32 / w, b as f32 / h]
+        });
+        let dest = self.dest.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+        [source[0], source[1], source[2], source[3], dest[0], dest[1], dest[2], dest[3]]
+    }
+}
+
+/// Root constants: each plane's source and place (8 each), whether there
+/// is a second plane, then the shadow lift.
+const CONSTANTS: u32 = 18;
+
 const SOURCE: &str = r#"
-#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants=1, b0, visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "RootConstants(num32BitConstants=18, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
-cbuffer Settings : register(b0) { float shadow_lift; };
+cbuffer Planes : register(b0) {
+    float4 scene_source; float4 scene_place;
+    float4 over_source; float4 over_place;
+    uint has_over; float shadow_lift;
+};
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 [RootSignature(RS)]
 V vs(uint id : SV_VertexID) {
@@ -34,6 +74,13 @@ V vs(uint id : SV_VertexID) {
     v.uv = float2((id << 1) & 2, id & 2);
     v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return v;
+}
+// A plane at screen position `uv`: its source rectangle stretched over its
+// place, nothing (zero) outside that place.
+float4 plane(Texture2D<float4> t, float4 source, float4 place, float2 uv) {
+    float2 f = (uv - place.xy) / (place.zw - place.xy);
+    if (any(f < 0) || any(f > 1)) return 0;
+    return t.SampleLevel(smooth_, lerp(source.xy, source.zw, f), 0);
 }
 [RootSignature(RS)]
 // Bit-level NaN/Inf-safe saturate (from aki-gta6/aki-runtime 33c21b9 via ProjectLeonida/mandy a8d2f48):
@@ -49,12 +96,12 @@ float3 clean(float3 x) {
     return float3(clean1(x.r), clean1(x.g), clean1(x.b));
 }
 float4 ps(V v) : SV_Target {
-    float4 s = scene.SampleLevel(smooth_, v.uv, 0);
+    float4 s = plane(scene, scene_source, scene_place, v.uv);
     // Preserve bright and saturated highlights. The overlay is blended only
     // afterwards, so opaque phone/interface pixels retain their own colour.
     float dark = saturate(1.0 - 2.0 * max(s.r, max(s.g, s.b)));
     s.rgb += shadow_lift * dark * dark;
-    float4 o = over.SampleLevel(smooth_, v.uv, 0);
+    float4 o = has_over != 0 ? plane(over, over_source, over_place, v.uv) : 0;
     return float4(clean(o.rgb + s.rgb * (1 - clean1(o.a))), 1);
 }
 "#;
@@ -166,10 +213,23 @@ impl Composer {
         host: &Host,
         slot: usize,
         list: &ID3D12GraphicsCommandList,
-        planes: [(&ID3D12Resource, DXGI_FORMAT); 2],
+        base: (&ID3D12Resource, DXGI_FORMAT, Placement),
+        overlay: Option<(&ID3D12Resource, DXGI_FORMAT, Placement)>,
         back: &ID3D12Resource,
         (width, height): (u32, u32),
     ) -> windows::core::Result<()> {
+        let mut constants = [0u32; CONSTANTS as usize];
+        let planes = [Some(base), overlay];
+        for (i, plane) in planes.iter().enumerate() {
+            let Some((resource, _, placement)) = plane else { continue };
+            // SAFETY: a live resource.
+            let desc = unsafe { resource.GetDesc() };
+            for (k, v) in placement.uv(desc.Width, desc.Height).into_iter().enumerate() {
+                constants[i * 8 + k] = v.to_bits();
+            }
+        }
+        constants[16] = u32::from(overlay.is_some());
+        constants[17] = self.shadow_lift.to_bits();
         while self.views.len() <= slot {
             let heap = unsafe {
                 host.device
@@ -194,8 +254,10 @@ impl Composer {
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE {
                     ptr: cpu.ptr + (i * self.step as usize),
                 };
+                // No second plane: an empty view (the shader does not read it).
+                let (resource, format) = plane.map_or((None, DXGI_FORMAT_R8G8B8A8_UNORM), |(r, f, _)| (Some(r), f));
                 let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: plane.1,
+                    Format: format,
                     ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
                     Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                     Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -205,16 +267,15 @@ impl Composer {
                         },
                     },
                 };
-                host.device
-                    .CreateShaderResourceView(Some(plane.0), Some(&desc), at);
+                host.device.CreateShaderResourceView(resource, Some(&desc), at);
             }
             let rtv = host.rtv(Some(back), None);
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
-            list.SetGraphicsRootDescriptorTable(0, gpu);
-            list.SetGraphicsRoot32BitConstant(1, self.shadow_lift.to_bits(), 0);
+            list.SetGraphicsRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
+            list.SetGraphicsRootDescriptorTable(1, gpu);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
@@ -393,8 +454,15 @@ mod tests {
                 l.SetDescriptorHeaps(&[Some(views.clone())]);
                 l.SetGraphicsRootSignature(&composer.root);
                 l.SetPipelineState(&composer.pso);
-                l.SetGraphicsRootDescriptorTable(0, views.GetGPUDescriptorHandleForHeapStart());
-                l.SetGraphicsRoot32BitConstant(1, composer.shadow_lift.to_bits(), 0);
+                // Both planes whole over the whole screen, then the lift.
+                let mut constants = [0u32; CONSTANTS as usize];
+                for (i, v) in Placement::WHOLE.uv(1, 1).into_iter().cycle().take(16).enumerate() {
+                    constants[i] = v.to_bits();
+                }
+                constants[16] = 1;
+                constants[17] = composer.shadow_lift.to_bits();
+                l.SetGraphicsRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
+                l.SetGraphicsRootDescriptorTable(1, views.GetGPUDescriptorHandleForHeapStart());
                 l.IASetPrimitiveTopology(
                     windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
                 );
@@ -544,7 +612,8 @@ mod tests {
                     host,
                     0,
                     cmds,
-                    [(&base, format), (&overlay, format)],
+                    (&base, format, Placement::WHOLE),
+                    Some((&overlay, format, Placement::WHOLE)),
                     &output,
                     (3, 1),
                 )
@@ -575,5 +644,106 @@ mod tests {
             }
             eprintln!("D3D12 display-plane readback RGBA: {pixels:?}");
         }
+    }
+
+    /// One plane, part of it shown (a dynamic resolution's source
+    /// rectangle), then all of it in the right half of the screen.
+    #[test]
+    fn shows_a_planes_source_rectangle_in_its_place() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipping display-plane readback: no D3D12 device");
+            return;
+        };
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let mut composer = Composer::new(host, format).unwrap();
+        let texture = |width: u64| -> ID3D12Resource {
+            let mut resource = None;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: width,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            // SAFETY: a description and an out pointer of ours.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        None,
+                        &mut resource,
+                    )
+                    .unwrap()
+            };
+            resource.unwrap()
+        };
+        let mut shown = |placement: Placement| -> [u8; 8] {
+            let list = host.new_list().unwrap();
+            // Red, green, blue, white.
+            let base = texture(4);
+            let output = texture(2);
+            let (target, read) = (D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            let cmds = &list.list;
+            // SAFETY: an open list and live textures of ours.
+            unsafe {
+                let rtv = host.rtv(Some(&base), None);
+                let colors = [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [1.0; 4]];
+                for (i, color) in colors.iter().enumerate() {
+                    let rect = windows::Win32::Foundation::RECT { left: i as i32, right: i as i32 + 1, top: 0, bottom: 1 };
+                    cmds.ClearRenderTargetView(rtv, color, Some(&[rect]));
+                }
+                cmds.ResourceBarrier(&[crate::host::transition(&base, target, read)]);
+                composer.record(host, 0, cmds, (&base, format, placement), None, &output, (2, 1)).unwrap();
+                cmds.ResourceBarrier(&[crate::host::transition(&output, target, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let (buffer, footprint) = crate::capture::read_back(&host.device, cmds, &output).unwrap();
+                list.close();
+                host.execute(&[&list]);
+                host.device.GetDeviceRemovedReason().unwrap();
+                let mut mapped = std::ptr::null_mut();
+                buffer.Map(0, None, Some(&mut mapped)).unwrap();
+                let start = mapped.cast::<u8>().add(footprint.Offset as usize);
+                let pixels = std::slice::from_raw_parts(start, 8).try_into().unwrap();
+                buffer.Unmap(0, None);
+                pixels
+            }
+        };
+        // Texels 1 and 2 (green, blue) over the two pixels of the screen.
+        assert_eq!(
+            shown(Placement { source: Some([1, 0, 3, 1]), dest: None }),
+            [0, 255, 0, 255, 0, 0, 255, 255]
+        );
+        // The first texel alone, in the right half: black, then red.
+        assert_eq!(
+            shown(Placement { source: Some([0, 0, 1, 1]), dest: Some([0.5, 0.0, 1.0, 1.0]) }),
+            [0, 0, 0, 255, 255, 0, 0, 255]
+        );
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::Placement;
+
+    #[test]
+    fn placements_are_texture_coordinates_and_screen_fractions() {
+        assert!(Placement::WHOLE.is_whole(1920, 1080));
+        // A source rectangle that is the whole texture is whole too.
+        let all = Placement { source: Some([0, 0, 1920, 1080]), dest: Some([0.0, 0.0, 1.0, 1.0]) };
+        assert!(all.is_whole(1920, 1080));
+        // A dynamic resolution's 1280x720 of a 1920x1080 texture.
+        let part = Placement { source: Some([0, 0, 1280, 720]), dest: None };
+        assert!(!part.is_whole(1920, 1080));
+        let uv = part.uv(1920, 1080);
+        assert!((uv[2] - 2.0 / 3.0).abs() < 1e-6 && (uv[3] - 2.0 / 3.0).abs() < 1e-6, "{uv:?}");
+        assert_eq!(&uv[4..], &[0.0, 0.0, 1.0, 1.0]);
+        let placed = Placement { source: None, dest: Some([0.25, 0.0, 0.75, 1.0]) };
+        assert_eq!(placed.uv(8, 8), [0.0, 0.0, 1.0, 1.0, 0.25, 0.0, 0.75, 1.0]);
     }
 }
