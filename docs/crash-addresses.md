@@ -56,6 +56,22 @@ that.
   listed in #474, and take them all from one complete copy of the package.
 - **Reports:** #474, #602, #727, #1102.
 
+## `+0x29defb1`: damaged game files of the right size
+
+- **What you see:** an `0x80000003` one to four minutes into the start, while
+  the loading screen is up. The stack is `+0x2225c03`, `+0x21b7851`,
+  `+0x2afe5c3`.
+- **What it is:** a lookup table of the game's own is left almost empty. In
+  Marvisak/VIctory#3492, three files had the right sizes but zero-filled blocks,
+  written by a download that was paused and resumed. One of them was
+  `pack\story000_restofworld\story000_restofworld.rpf`, with its first 16 MiB
+  zeroed. Replacing them ended the stop.
+- **What to do:** check the files themselves, including the `pack` folder.
+  Every `.rpf` should start with the bytes `9FPR`. #1217 checks that before the
+  start. Blocks zeroed further into a file only show by comparing whole-file
+  hashes with a copy known to be good.
+- **Reports:** #1250.
+
 ## `+0x2215c35` or `+0x23cf683`: the game's hang watchdog
 
 - **What you see:** a write to address 0 on a thread of the game's own (its
