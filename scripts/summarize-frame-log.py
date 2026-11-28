@@ -32,7 +32,10 @@ def read_samples(lines):
         stamp = TIMESTAMP.match(line)
         if not stamp:
             continue
-        time = datetime.fromisoformat(stamp[0]).timestamp()
+        try:
+            time = datetime.fromisoformat(stamp[0]).timestamp()
+        except ValueError:
+            continue
         if match:
             fps, milliseconds, preparing, draws, building = match.groups()
             frames.append((time, float(fps), float(milliseconds), float(preparing),
