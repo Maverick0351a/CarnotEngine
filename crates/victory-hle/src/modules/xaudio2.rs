@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use victory_formats::xma;
 
-use super::xgameruntime::{HRESULT, S_OK};
+use super::xgameruntime::HRESULT;
 use crate::{HleExport, HleModule, hle_export};
 
 type Ptr = *mut c_void;
@@ -505,6 +505,7 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modules::xgameruntime::S_OK;
 
     #[test]
     fn layouts_match_the_headers() {
