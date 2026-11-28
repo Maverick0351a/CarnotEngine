@@ -34,22 +34,64 @@ fn same(bytes: &[u8], hash: &str) -> bool {
 }
 
 pub(super) const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-/// The output size: 2560x1440, or `VICTORY_NATIVE_SIZE=WxH` (for example
-/// 3440x1440 on a 21:9 monitor; the title then draws a picture of that
-/// shape, the scene at the temporal or DLSS scale of it).
+/// The output size. `VICTORY_NATIVE_SIZE=WxH` asks for one (1280..=7680 by
+/// 720..=4320, multiples of 8). Otherwise it follows the shape of the main
+/// monitor: 2560x1440 on a 16:9 one (as before), and on another shape the
+/// same height (the monitor's, if lower) with the width of that shape, so
+/// the title draws a picture of the monitor's shape and nothing is stretched
+/// or boxed: 3440x1440 on 21:9, 5120x1440 on 32:9, 2304x1440 on a
+/// 2560x1600 one (1920x1200 on a 1920x1200 one).
 pub(super) fn size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        std::env::var("VICTORY_NATIVE_SIZE")
-            .ok()
-            .and_then(|v| {
-                let (w, h) = v.trim().split_once(['x', 'X'])?;
-                Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
-            })
-            .filter(|&(w, h)| (1280..=7680).contains(&w) && (720..=4320).contains(&h) && w % 8 == 0 && h % 8 == 0)
-            .unwrap_or((2560, 1440))
+        let asked = std::env::var("VICTORY_NATIVE_SIZE").ok().and_then(|v| {
+            let (w, h) = v.trim().split_once(['x', 'X'])?;
+            Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
+        });
+        match asked {
+            Some(size) if usable(size) => size,
+            _ => monitor_size().map_or(DEFAULT, for_monitor),
+        }
     })
 }
+
+/// The output size before this was settable, and still the one for 16:9.
+const DEFAULT: (u32, u32) = (2560, 1440);
+
+fn usable((w, h): (u32, u32)) -> bool {
+    (1280..=7680).contains(&w) && (720..=4320).contains(&h) && w % 8 == 0 && h % 8 == 0
+}
+
+/// The output size for a monitor of `w` by `h` pixels (see [`size`]).
+fn for_monitor((w, h): (u32, u32)) -> (u32, u32) {
+    if w == 0 || h == 0 {
+        return DEFAULT;
+    }
+    // 16:9 within 1%: as before.
+    if (u64::from(w) * 9).abs_diff(u64::from(h) * 16) * 100 <= u64::from(h) * 16 {
+        return DEFAULT;
+    }
+    let height = h.min(DEFAULT.1) / 8 * 8;
+    let width = (u64::from(height) * u64::from(w) / u64::from(h)) as u32 / 8 * 8;
+    let size = (width.min(7680), height);
+    if usable(size) { size } else { DEFAULT }
+}
+
+/// The main monitor's size in pixels.
+#[cfg(windows)]
+fn monitor_size() -> Option<(u32, u32)> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    // SAFETY: plain queries. (The process is not DPI aware yet, so a scaled
+    // desktop reports its scaled size; the shape is what counts here.)
+    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?))
+}
+
+#[cfg(not(windows))]
+fn monitor_size() -> Option<(u32, u32)> {
+    None
+}
+
 pub(super) fn width() -> u32 {
     size().0
 }
@@ -271,6 +313,18 @@ mod tests {
     /// With the retail executable named by `VICTORY_DISPLAY_PROFILE_TEST_IMAGE`
     /// (not part of the repository): the four fields hold what a 1440p
     /// output needs, for both scene sizes; without it, nothing is checked.
+    #[test]
+    fn the_output_follows_the_monitor_shape() {
+        assert_eq!(for_monitor((1920, 1080)), (2560, 1440));
+        assert_eq!(for_monitor((3840, 2160)), (2560, 1440));
+        assert_eq!(for_monitor((3440, 1440)), (3440, 1440));
+        assert_eq!(for_monitor((2560, 1080)), (2560, 1080));
+        assert_eq!(for_monitor((5120, 1440)), (5120, 1440));
+        assert_eq!(for_monitor((1920, 1200)), (1920, 1200));
+        assert_eq!(for_monitor((2560, 1600)), (2304, 1440));
+        assert_eq!(for_monitor((0, 0)), (2560, 1440));
+    }
+
     #[test]
     fn patches_the_retail_image_for_1440p() {
         let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
