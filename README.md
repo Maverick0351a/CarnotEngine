@@ -346,6 +346,12 @@ delete that file to go back to them. Full screen: start the game, then run
 `.\scripts\fullscreen.ps1` in another window. Logs go to
 `%LOCALAPPDATA%\victory\logs`, saves to `%LOCALAPPDATA%\victory\data`.
 
+`Play-MyRig.cmd` (`scripts\play-rig.ps1`) is a wrapper around `victory.exe play`
+that checks the PC first (commit room, a game process left behind, fast and slow
+cores, the card's memory) and picks the settings for it. Its `-Summary` turns a
+run's log into frame rate, stalls and memory numbers, so settings can be compared.
+See [docs/rig-launcher.md](docs/rig-launcher.md).
+
 If the menu works but loading a scene closes the game, see the
 [Windows memory troubleshooting guide](docs/windows-memory.md). It shows how
 to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
