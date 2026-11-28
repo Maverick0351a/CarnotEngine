@@ -194,17 +194,34 @@ fn shipping_sizes(render: [u32; 2], output: [u32; 2]) -> Option<([u32; 2], [u32;
     ((render, output) != (SHIPPING_MAX_RENDER, SHIPPING_MAX_OUTPUT)).then_some((SHIPPING_MAX_RENDER, SHIPPING_MAX_OUTPUT))
 }
 
+/// The description of type `kind` in the chain from `desc` (the API lets
+/// the main one be anywhere in it; titles put it first), at most 16 deep.
+fn find(desc: *mut Header, kind: u64) -> Option<*mut Header> {
+    let mut at = desc;
+    for _ in 0..16 {
+        if at.is_null() {
+            return None;
+        }
+        // SAFETY: the title passes a chain of descriptions, each starting
+        // with its type and the next one's address.
+        let header = unsafe { at.read() };
+        if header.kind == kind {
+            return Some(at);
+        }
+        at = header.next;
+    }
+    None
+}
+
 extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, memory: *const c_void) -> u32 {
     let Some(create) = original(0) else { return PARAMETER };
     // SAFETY: the title's own function, with its arguments.
     let call = |desc: *mut Header| unsafe { std::mem::transmute::<*const (), Create>(create)(context, desc, memory) };
-    // SAFETY: the title passes a chain of descriptions.
-    let upscaler = !desc.is_null() && unsafe { (*desc).kind } == CREATE_UPSCALE;
-    if !upscaler {
+    let Some(upscale) = find(desc, CREATE_UPSCALE) else {
         return call(desc);
-    }
+    };
     // SAFETY: an upscaler description, by its type.
-    let asked = unsafe { desc.cast::<CreateUpscale>().read() };
+    let asked = unsafe { upscale.cast::<CreateUpscale>().read() };
     // With DLSS taking the upscalings, the title's own context only has to
     // exist (for its queries and our bookkeeping): it is made at a size its
     // shipping tables accept, and DLSS gets the sizes the title asked for.
@@ -214,11 +231,12 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
         let mut fitted = asked;
         fitted.max_render = render;
         fitted.max_output = output;
-        // SAFETY: the title's description, rewritten for the call and put back.
-        unsafe { desc.cast::<CreateUpscale>().write(fitted) };
+        // SAFETY: the title's description, rewritten for the call and put
+        // back; the chain is passed as the title gave it.
+        unsafe { upscale.cast::<CreateUpscale>().write(fitted) };
         let code = call(desc);
         // SAFETY: as above.
-        unsafe { desc.cast::<CreateUpscale>().write(asked) };
+        unsafe { upscale.cast::<CreateUpscale>().write(asked) };
         tracing::info!(
             asked_render = ?asked.max_render,
             asked_output = ?asked.max_output,
@@ -300,17 +318,17 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     if context.is_null() || desc.is_null() {
         return own();
     }
-    // SAFETY: the title passes a description and its context.
-    let (kind, handle) = unsafe { ((*desc).kind, *context as usize) };
-    if kind != DISPATCH_UPSCALE {
+    // SAFETY: the title passes its context.
+    let handle = unsafe { *context as usize };
+    let Some(asked) = find(desc, DISPATCH_UPSCALE) else {
         return own();
-    }
+    };
     let Some(created) = contexts(|c| c.get(&handle).copied()) else {
         once!(warn, "FidelityFX: an upscale dispatch on a context we did not see made; the title's own runs");
         return own();
     };
     // SAFETY: an upscaling, by its type.
-    let d = unsafe { desc.cast::<DispatchUpscale>().read() };
+    let d = unsafe { asked.cast::<DispatchUpscale>().read() };
     first_dispatch(&d, &created);
     let up = upscale(&d, &created, handle);
     match streamline::upscale(&up) {
@@ -487,6 +505,22 @@ mod tests {
                 Resolution::Missing
             }
         }
+    }
+
+    /// The upscale description is found wherever it is in the chain.
+    #[test]
+    fn the_upscale_description_is_found_along_the_chain() {
+        let mut upscale = Header { kind: CREATE_UPSCALE, next: null_mut() };
+        let mut backend = Header { kind: 0x7, next: &mut upscale };
+        let head: *mut Header = &mut backend;
+        assert_eq!(find(head, CREATE_UPSCALE), Some(&raw mut upscale));
+        assert_eq!(find(head, 0x7), Some(head));
+        assert_eq!(find(head, DISPATCH_UPSCALE), None);
+        assert_eq!(find(null_mut(), CREATE_UPSCALE), None);
+        // A chain that loops back is given up on.
+        // SAFETY: the chain's second element, `upscale`.
+        unsafe { backend.next.write(Header { kind: 0x8, next: head }) };
+        assert_eq!(find(head, CREATE_UPSCALE), None);
     }
 
     /// Without Streamline the title's imports bind as before; the names we
