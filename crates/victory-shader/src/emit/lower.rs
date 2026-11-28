@@ -332,7 +332,7 @@ struct Lower<'a> {
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     /// The title's heap index of each texture handle made from the heap,
     /// for [`Lower::mark_sampled`].
-    heap_indices: HashMap<V, V>,
+    heap_indices: HashMap<V, (V, bool)>,
     /// Texture handles the image instruction being lowered read, marked
     /// after it.
     pending_marks: Vec<V>,
@@ -8650,21 +8650,28 @@ impl<'a> Lower<'a> {
         // A texture (kinds 1 to 9) that is read, not written (no UAV bit).
         let texture = matches!(props.0 & 0xff, 1..=9) && props.0 & 0x1000 == 0;
         if !sampler && !bounded && texture && sampled_marks_on() {
-            self.heap_indices.insert(h, index);
+            self.heap_indices.insert(h, (index, per_lane));
         }
         h
     }
 
     /// With [`sampled_marks_on`]: sets the bit of the heap slot that texture
-    /// handle `h` was picked from in [`super::shader::SLOT_SAMPLED`]. The
-    /// dword is read first, and the atomic OR runs only for a bit not set
-    /// yet: every pixel of a draw reads the same slot, and an atomic on one
-    /// address from all of them would queue at the card's cache. A lane that
-    /// does not run marking a slot only keeps a texture longer.
+    /// handle `h` was picked from in [`super::shader::SLOT_SAMPLED`]. For
+    /// wave-uniform handles (`!per_lane`, the vast majority of texture
+    /// samples), only the first active lane in the wave runs (`WaveIsFirstLane`),
+    /// cutting shader ALU and L1/L2 traffic by 32x. The dword is read first,
+    /// and the atomic OR runs only for a bit not set yet.
     fn mark_sampled(&mut self, h: V) {
         use super::shader::{SAMPLED_MARKS, SLOT_SAMPLED};
-        let Some(&index) = self.heap_indices.get(&h) else {
+        let Some(&(index, per_lane)) = self.heap_indices.get(&h) else {
             return;
+        };
+        let wave_at = if !per_lane {
+            let first = self.s.op(self.cur, "waveIsFirstLane", Attr::NoUnwind, self.s.t.i1, 110, &[]);
+            self.s.flags |= flags::WAVE_OPS;
+            Some(self.begin_guarded(Some(first)))
+        } else {
+            None
         };
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let marks = self.s.root_uav_handle(SLOT_SAMPLED);
@@ -8690,6 +8697,9 @@ impl<'a> Lower<'a> {
         self.s
             .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[marks, or, byte, iu, iu, bit]);
         self.end_guarded(at, &[]);
+        if let Some(wave_at) = wave_at {
+            self.end_guarded(wave_at, &[]);
+        }
     }
 
     /// A handle for the descriptor `src` read at `site`.
