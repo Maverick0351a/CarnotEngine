@@ -27,6 +27,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
@@ -52,6 +54,9 @@ pub(crate) struct Pending {
     /// The last title frame a draw asked for it and found it not made
     /// ([`newest`]).
     asked_frame: AtomicU64,
+    /// The first frame whose draw of this pass over the screen was dropped
+    /// after the whole wait (`u64::MAX`: none, or already drawn since).
+    screen_dropped: AtomicU64,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -316,6 +321,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             asked_frame: AtomicU64::new(0),
+            screen_dropped: AtomicU64::new(u64::MAX),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -460,6 +466,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         } else {
             wait(p, crate::frame::current());
         }
+    }
+    if p.screen && p.screen_dropped.load(Ordering::Relaxed) != u64::MAX {
+        screen_drawn(p);
     }
     p.made.get()?.as_ref()
 }
@@ -621,9 +630,14 @@ fn wait(p: &Pending, frame: u64) {
         tracing::info!(
             ms = waited.as_millis() as u64,
             made = p.made.get().is_some(),
+            frame,
+            formats = ?target_formats(p),
             shaders = ?p.shaders,
             "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
         );
+    }
+    if screen && p.made.get().is_none() {
+        let _ = p.screen_dropped.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed);
     }
     {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
@@ -641,6 +655,31 @@ fn wait(p: &Pending, frame: u64) {
         crate::copystat::C::PipelineWaitUs,
         started.elapsed().as_micros() as u64,
     );
+}
+
+/// The formats a draw with `p` draws into.
+fn target_formats(p: &Pending) -> &[DXGI_FORMAT] {
+    p.graphics.as_ref().map_or(&[], |g| &g.targets.RTFormats[..g.targets.NumRenderTargets.min(8) as usize])
+}
+
+/// Logs the first draw of a pass over the screen that finds its pipeline
+/// made after a frame had dropped it: whether the title draws such a pass
+/// again or only once (a lighting table filled once and never again).
+#[cold]
+fn screen_drawn(p: &Pending) {
+    if p.made.get().is_none_or(Option::is_none) {
+        return;
+    }
+    let first = p.screen_dropped.swap(u64::MAX, Ordering::Relaxed);
+    if first != u64::MAX {
+        tracing::info!(
+            dropped_at = first,
+            frame = crate::frame::current(),
+            formats = ?target_formats(p),
+            shaders = ?p.shaders,
+            "a pass over the screen dropped after its wait is drawn"
+        );
+    }
 }
 
 const NOT_QUEUED: u8 = 0;
