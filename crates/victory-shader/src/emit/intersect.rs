@@ -41,6 +41,10 @@ thread_local! {
     /// ([`no_hit`]).
     pub(in crate::emit) static TEST_NO_HIT: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// The tests' way to translate as with `VICTORY_BVH_MISS=1`
+    /// ([`bvh_miss`]).
+    pub(in crate::emit) static TEST_MISS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// Whether a node test answers "no hit" and reads nothing
@@ -87,8 +91,14 @@ struct Ray {
 /// `VICTORY_BVH_MISS=1`: the node test misses every node. While the title's
 /// structure builder is off its structures are never built, and a walk of
 /// what lies in their memory brings back garbage light (purple/magenta on
-/// plants). Ported from rorodev6's victory-nvidia-megafork.
+/// plants). Ported from rorodev6's victory-nvidia-megafork. Lowered as
+/// [`no_hit`] is: a box returns no child, anything else the triangle miss,
+/// and nothing is read, so a walk ends at its first node.
 fn bvh_miss() -> bool {
+    #[cfg(test)]
+    if TEST_MISS.get() {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Never while the title's own builder runs (VICTORY_BVH_BUILDER=1, the F1
     // menu's ray tracing): then the structures are real.
@@ -174,10 +184,13 @@ impl<'a> Lower<'a> {
             inverse: [f[7], f[8], f[9]],
         };
         let c = self.cur;
-        if no_hit() {
+        if no_hit() || bvh_miss() {
             // No structures: a box enters no child, anything else is missed
-            // ([`no_hit`]). Nothing is read, and nothing is asked of the
-            // directory of title memory.
+            // ([`no_hit`], [`bvh_miss`]). Nothing is read, and nothing is
+            // asked of the directory of title memory: a look there for a
+            // node no branch reads cost a directory load per test, and a
+            // page without a copy was noted, so that the host made and sent
+            // up 64 KiB of the card's memory for it (`take_faults`).
             let _ = &ray;
             let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
             let pair = self.s.m.bin(c, Bin::And, pointer, k6);
@@ -246,22 +259,11 @@ impl<'a> Lower<'a> {
             .m
             .terminate(leaf_block, Term::CondBr(is_triangle, triangle_block, join));
         self.cur = box_block;
-        // With `VICTORY_BVH_MISS=1` every node is missed without being read:
-        // a box returns no child and a triangle the triangle miss, so a walk
-        // ends at its first node.
-        let boxes = if bvh_miss() {
-            [self.s.m.i32(bvh::NONE); 4]
-        } else {
-            self.bvh_boxes(at, kind, &ray, sort)
-        };
+        let boxes = self.bvh_boxes(at, kind, &ray, sort);
         let box_end = self.cur;
         self.s.m.terminate(box_end, Term::Br(join));
         self.cur = triangle_block;
-        let triangle = if bvh_miss() {
-            bvh::MISS.map(|f| self.s.m.i32(f.to_bits()))
-        } else {
-            self.bvh_triangle(at, kind, &ray)
-        };
+        let triangle = self.bvh_triangle(at, kind, &ray);
         let triangle_end = self.cur;
         self.s.m.terminate(triangle_end, Term::Br(join));
         self.cur = join;
