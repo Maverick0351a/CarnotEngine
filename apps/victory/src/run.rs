@@ -395,6 +395,12 @@ pub fn run(
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
+    // The capture is diagnostics only: a run set up for it on a plain build
+    // would otherwise save no picture and say nothing.
+    #[cfg(not(feature = "diagnostics"))]
+    if std::env::var_os("VICTORY_CAPTURE").is_some() {
+        eprintln!("VIctory: VICTORY_CAPTURE is set, but this build has no diagnostics feature: nothing is captured");
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
