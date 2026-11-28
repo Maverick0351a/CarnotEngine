@@ -78,13 +78,62 @@ fn damaged_archives(title_dir: &Path) -> Vec<std::path::PathBuf> {
     damaged
 }
 
-/// Before a known build runs: its archives start as RPF9 ones ([`damaged_archives`]), else an
-/// error that names them, unless `VICTORY_ARCHIVE_CHECK=0`.
+/// The archives of `names` not beside the executable, each with the files there whose name
+/// begins as its own and ends in `.rpf`: a second copy of a download is saved as
+/// `appdata0 (1).rpf`, which the title never opens (#1190: its stop was the one a missing
+/// `appdata0.rpf` gives, until the files were renamed).
 #[cfg(windows)]
-fn check_archives(title_dir: &Path) -> Result<()> {
+fn missing_archives(title_dir: &Path, names: &[&str]) -> Vec<(String, Vec<String>)> {
+    let present: Vec<String> = std::fs::read_dir(title_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names
+        .iter()
+        .filter(|name| !title_dir.join(name).is_file())
+        .map(|name| {
+            let stem = name.strip_suffix(".rpf").unwrap_or(name).to_ascii_lowercase();
+            let mut alike: Vec<String> = present
+                .iter()
+                .filter(|p| {
+                    let p = p.to_ascii_lowercase();
+                    p.starts_with(&stem) && p.ends_with(".rpf")
+                })
+                .cloned()
+                .collect();
+            alike.sort();
+            ((*name).to_owned(), alike)
+        })
+        .collect()
+}
+
+/// Before a known build runs: its archives are beside the executable by their names
+/// ([`missing_archives`]) and start as RPF9 ones ([`damaged_archives`]), else an error that
+/// names them, unless `VICTORY_ARCHIVE_CHECK=0`.
+#[cfg(windows)]
+fn check_archives(title_dir: &Path, names: &[&str]) -> Result<()> {
     if std::env::var(ARCHIVE_CHECK_ENV).is_ok_and(|v| v.trim() == "0") {
         return Ok(());
     }
+    let missing: Vec<String> = missing_archives(title_dir, names)
+        .into_iter()
+        .map(|(name, alike)| match alike.as_slice() {
+            [] => name,
+            _ => format!("{name} (there is {}: rename it if it is that archive)", alike.join(", ")),
+        })
+        .collect();
+    anyhow::ensure!(
+        missing.is_empty(),
+        "{} of the game's archives are not beside {}: {}. The title stops without them. Put the \
+         package's archives in the folder of game_scarlett_master.exe (`--set {ARCHIVE_CHECK_ENV}=0` \
+         starts anyway)",
+        missing.len(),
+        title_dir.display(),
+        missing.join("; ")
+    );
     let damaged = damaged_archives(title_dir);
     let names: Vec<String> =
         damaged.iter().map(|p| p.strip_prefix(title_dir).unwrap_or(p).display().to_string()).collect();
@@ -239,9 +288,10 @@ pub fn run(
             // before any window, which names nothing (Marvisak/VIctory#8 and #12).
             if execute {
                 let title_dir = exe.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                // Every archive of the package first, by name (a look-alike named) and by its
+                // start (`missing_archives`, `damaged_archives`), then upstream's check.
+                check_archives(title_dir, build.archives)?;
                 check_startup_archive(&title_dir.join(build.startup_archive))?;
-                // And every archive of the package (`damaged_archives`).
-                check_archives(title_dir)?;
             }
         }
         None => println!("build          unknown ({hash})"),
@@ -875,7 +925,7 @@ mod startup_archive_tests {
             damaged,
             ["audio.rpf", "pack/story000/data/short.rpf", "pack/story000_restofworld/story000_restofworld.rpf"]
         );
-        let error = format!("{:#}", super::check_archives(&dir).unwrap_err());
+        let error = format!("{:#}", super::check_archives(&dir, &[]).unwrap_err());
         assert!(error.starts_with("3 of the game's archives") && error.contains("audio.rpf"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
         // a whole package passes
@@ -883,8 +933,40 @@ mod startup_archive_tests {
         std::fs::create_dir_all(whole.join("pack/a")).unwrap();
         std::fs::write(whole.join("common.rpf"), b"9FPR\0\0\0\0").unwrap();
         std::fs::write(whole.join("pack/a/b.rpf"), b"9FPR\0\0\0\0").unwrap();
-        assert!(super::check_archives(&whole).is_ok());
+        assert!(super::check_archives(&whole, &["common.rpf"]).is_ok());
         let _ = std::fs::remove_dir_all(&whole);
+    }
+
+    /// An archive of the known build missing beside the executable is named, with a download's
+    /// second copy beside it (`appdata0 (1).rpf`, as in #1190) offered as what it may be; the
+    /// build's own list names the twelve.
+    #[test]
+    fn missing_archives_are_named_with_their_look_alikes() {
+        let build = victory_game::identify("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").unwrap();
+        assert_eq!(build.archives.len(), 12);
+        assert!(build.archives.contains(&build.startup_archive));
+        let dir = std::env::temp_dir().join(format!("victory-archives-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in build.archives.iter().filter(|n| !["appdata0.rpf", "levels.rpf", "data.rpf"].contains(n)) {
+            std::fs::write(dir.join(name), b"9FPR\0\0\0\0").unwrap();
+        }
+        std::fs::write(dir.join("appdata0 (1).rpf"), b"9FPR\0\0\0\0").unwrap();
+        std::fs::write(dir.join("levels(2).rpf"), b"9FPR\0\0\0\0").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+        let missing = super::missing_archives(&dir, build.archives);
+        assert_eq!(
+            missing,
+            [
+                ("appdata0.rpf".to_owned(), vec!["appdata0 (1).rpf".to_owned()]),
+                ("data.rpf".to_owned(), vec![]),
+                ("levels.rpf".to_owned(), vec!["levels(2).rpf".to_owned()]),
+            ]
+        );
+        let error = format!("{:#}", super::check_archives(&dir, build.archives).unwrap_err());
+        assert!(error.starts_with("3 of the game's archives are not beside"), "{error}");
+        assert!(error.contains("appdata0.rpf (there is appdata0 (1).rpf: rename it"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

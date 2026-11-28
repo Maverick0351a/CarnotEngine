@@ -16,6 +16,8 @@ pub struct KnownBuild {
     pub patches: &'static [CodePatch],
     /// The RPF9 archive the title opens first during its start, beside the executable.
     pub startup_archive: &'static str,
+    /// The archives beside the executable, by name.
+    pub archives: &'static [&'static str],
 }
 
 /// A change to title code: at `rva`, the bytes `expect` (a short signature
@@ -63,6 +65,20 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
         },
     ],
     startup_archive: "appdata0.rpf",
+    archives: &[
+        "anim.rpf",
+        "appdata0.rpf",
+        "audio.rpf",
+        "common.rpf",
+        "data.rpf",
+        "levels.rpf",
+        "movies.rpf",
+        "navmeshes.rpf",
+        "packs.rpf",
+        "script.rpf",
+        "shaders.rpf",
+        "textures.rpf",
+    ],
 }];
 
 /// Looks up a build by the BLAKE3 hash of its executable.
