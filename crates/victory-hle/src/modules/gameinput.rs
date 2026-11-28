@@ -72,6 +72,10 @@ const RIGHT_SHOULDER: u32 = 0x800;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
 
+#[cfg(windows)]
+#[path = "mnk.rs"]
+pub(super) mod mnk;
+
 /// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
 const PADS: usize = 4;
 const FALLBACK: usize = PADS;
@@ -212,6 +216,10 @@ trait Source: Send {
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
+    #[cfg(windows)]
+    if let Some(state) = mnk::sample() {
+        return state;
+    }
     let on = |vk: u8| {
         if keys.iter().any(|k| pad_key(k) == vk) {
             1.0
@@ -1327,7 +1335,8 @@ mod host {
             // XInput first; HID PlayStation pads (PS4 and PS5) take the slots XInput leaves free
             // (`VICTORY_DUALSENSE`: 0 off, 1 both).
             if slot == 0 {
-                let xinput = std::array::from_fn(|slot| self.xinput(slot));
+                let mnk = super::mnk::enabled();
+                let xinput = if mnk { [None; PADS] } else { std::array::from_fn(|slot| self.xinput(slot)) };
                 let previous_hid = self.hid_slots[0];
                 self.pads = super::playstation::slots(
                     super::playstation::mode(),
@@ -1337,11 +1346,20 @@ mod host {
                 );
                 let mode = victory_gpu::settings_pad_mode();
                 // XInput and Sony HID can trade slot zero without an empty sample in between.
-                if mode != victory_gpu::SettingsPadMode::Off && previous_hid != self.hid_slots[0] && self.pads[0].is_some() {
+                if mode != victory_gpu::SettingsPadMode::Off && previous_hid != self.hid_slots[0] {
                     self.menu_pad.disconnected(victory_gpu::settings_pad_key);
                 }
+                // Mouse and keyboard owns the gameplay slot. A physical XInput
+                // sample for menu navigation must never enter the game snapshot.
+                let mut menu_only;
+                let input = if mnk && mode != victory_gpu::SettingsPadMode::Off && self.pads[0].is_none() {
+                    menu_only = self.xinput(0);
+                    &mut menu_only
+                } else {
+                    &mut self.pads[0]
+                };
                 self.menu_pad.filter(
-                    &mut self.pads[0],
+                    input,
                     mode,
                     || {
                         let (open, pending) = victory_gpu::settings_pad_capture();
