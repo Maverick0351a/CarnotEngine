@@ -291,6 +291,8 @@ struct Live {
     frame_id: u64,
     /// The frame generation context could not be made for these sizes.
     refused: Option<([u32; 2], [u32; 2])>,
+    /// The generation rectangle (`VICTORY_FG_RECT`; the whole back buffer by default).
+    bars: super::fg_rect::Bars,
 }
 
 // SAFETY: FidelityFX contexts, used under the lock by one thread at a time.
@@ -440,7 +442,7 @@ pub(crate) fn swap_chain(
             return None;
         }
     };
-    *live() = Some(Live { swap_chain_context: context, swap_chain: swap_chain.as_raw(), framegen: None, frame_id: 0, refused: None });
+    *live() = Some(Live { swap_chain_context: context, swap_chain: swap_chain.as_raw(), framegen: None, frame_id: 0, refused: None, bars: super::fg_rect::Bars::new() });
     SWAP_CHAIN.store(true, Release);
     // The colour without the interface is copied in front of the title's interface composite, as for DLSS
     // Frame Generation (`VICTORY_FRAMEGEN_HUDLESS=0`: not).
@@ -632,6 +634,10 @@ pub(crate) fn before_present(
         let camera = inputs.camera;
         let depth = Resource::texture(&inputs.depth.0, inputs.depth.1);
         let motion = Resource::texture(&inputs.motion.0, inputs.motion.1);
+        live.bars.before_prepare(list, &camera, size, (&inputs.depth.0, inputs.depth.1), (&inputs.motion.0, inputs.motion.1));
+        // SAFETY: live textures.
+        let (depth_desc, motion_desc) = unsafe { (inputs.depth.0.GetDesc(), inputs.motion.0.GetDesc()) };
+        live.bars.note(size, [depth_desc.Width as u32, depth_desc.Height], [motion_desc.Width as u32, motion_desc.Height]);
         let mut prepare = PrepareV2 {
             header: Header::new(DISPATCH_PREPARE_V2),
             frame_id,
@@ -664,6 +670,9 @@ pub(crate) fn before_present(
                 render = ?camera.render,
                 output = ?camera.output,
                 back_buffer = ?size,
+                depth_size = ?[depth_desc.Width as u32, depth_desc.Height],
+                motion_size = ?[motion_desc.Width as u32, motion_desc.Height],
+                generation_rect = ?live.bars.band(),
                 depth_state = format_args!("{:#x}", inputs.depth.1),
                 motion_state = format_args!("{:#x}", inputs.motion.1),
                 near = camera.near,
@@ -695,7 +704,10 @@ pub(crate) fn before_present(
         },
         flags: debug,
         only_present_generated: false,
-        generation_rect: Rect { left: 0, top: 0, width: size[0] as i32, height: size[1] as i32 },
+        generation_rect: {
+            let (top, bottom) = live.bars.band().unwrap_or((0, size[1]));
+            Rect { left: 0, top: top as i32, width: size[0] as i32, height: (bottom - top) as i32 }
+        },
         frame_id,
     };
     // SAFETY: our context and a filled description.
