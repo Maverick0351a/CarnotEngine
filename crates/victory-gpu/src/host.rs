@@ -2466,7 +2466,7 @@ fn upload_pool_most() -> u64 {
 }
 
 fn take_upload(shared: bool, class: u64) -> Option<Chunk> {
-    UPLOAD_SPARE[usize::from(shared)].lock().unwrap_or_else(|e| e.into_inner()).take(class)
+    UPLOAD_SPARE[usize::from(shared)].lock().unwrap_or_else(|e| e.into_inner()).take_if(class, |c| !c.wb)
 }
 
 /// The copy sources of a list whose submissions have run.
@@ -8036,7 +8036,7 @@ impl HostList {
                     {
                         // SAFETY: a live buffer.
                         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-                        Chunk { buffer, data: data as usize, gpu }
+                        Chunk { buffer, data: data as usize, gpu, wb: false }
                     }
                 }
             };
