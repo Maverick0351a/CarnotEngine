@@ -557,16 +557,16 @@ fn title_command_line() -> &'static (std::ffi::CString, Vec<u16>) {
         let program = std::env::args_os().next().unwrap_or_default();
         let line = command_line(&program.to_string_lossy(), runtime::title_args());
         tracing::info!(%line, "the title's command line");
-        let wide = line.encode_utf16().chain(Some(0)).collect();
-        // A NUL inside an argument ends the line there, as in [`title_argv`].
-        let narrow =
-            std::ffi::CString::new(line.split('\0').next().unwrap_or_default()).unwrap_or_default();
-        (narrow, wide)
+        let wide: Vec<u16> = line.encode_utf16().chain(Some(0)).collect();
+        (host::ansi(&wide), wide)
     })
 }
 
 /// The command line that matches [`__p___argv`]: the host's is ours
-/// (`victory play <exe> --res ...`), options the title must not see.
+/// (`victory play <exe> --res ...`), options the title must not see. The
+/// narrow line is the wide one in the ANSI code page, as Windows gives it
+/// (a character the code page lacks becomes its default character); a NUL
+/// inside an argument ends it there, as in [`title_argv`].
 pub extern "system" fn GetCommandLineA() -> *const c_char {
     title_command_line().0.as_ptr()
 }
@@ -780,6 +780,34 @@ mod host {
         victory_loader::note_title_output(line);
     }
 
+    /// A NUL-terminated wide string in the ANSI code page (`CP_ACP`), up to
+    /// its first NUL.
+    pub(super) fn ansi(wide: &[u16]) -> std::ffi::CString {
+        use windows_sys::Win32::Globalization::{CP_ACP, WideCharToMultiByte};
+        let (null, no_default) = (std::ptr::null(), std::ptr::null_mut());
+        // SAFETY: `wide` is NUL-terminated (-1 reads up to the NUL); the
+        // first call only sizes, the second writes at most `len` bytes.
+        let bytes = unsafe {
+            let size_only = std::ptr::null_mut();
+            let len =
+                WideCharToMultiByte(CP_ACP, 0, wide.as_ptr(), -1, size_only, 0, null, no_default);
+            let mut bytes = vec![0u8; len.max(1) as usize];
+            let len = WideCharToMultiByte(
+                CP_ACP,
+                0,
+                wide.as_ptr(),
+                -1,
+                bytes.as_mut_ptr(),
+                bytes.len() as i32,
+                null,
+                no_default,
+            );
+            bytes.truncate(len.max(1) as usize - 1);
+            bytes
+        };
+        std::ffi::CString::new(bytes).unwrap_or_default()
+    }
+
     /// Our caller's callers, as `module+rva`.
     pub(super) fn callers() -> String {
         let mut frames = [std::ptr::null_mut(); 12];
@@ -867,6 +895,12 @@ mod host {
     pub(super) fn report_unhandled(_: *const c_void) {}
 
     pub(super) fn note_title_output(_: &str) {}
+
+    /// UTF-8, up to the first NUL.
+    pub(super) fn ansi(wide: &[u16]) -> std::ffi::CString {
+        let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+        std::ffi::CString::new(String::from_utf16_lossy(&wide[..len])).unwrap_or_default()
+    }
 
     pub(super) fn callers() -> String {
         String::new()
@@ -1047,6 +1081,45 @@ mod tests {
             crate::registry::lookup(dll, "GetCommandLineA"),
             Some(GetCommandLineA as *const () as usize)
         );
+    }
+
+    /// The narrow command line is in the ANSI code page, as the host
+    /// encodes it, and reads back to the wide one where the code page has
+    /// every character; ASCII is unchanged, and a NUL ends the line.
+    #[cfg(windows)]
+    #[test]
+    fn the_narrow_command_line_is_in_the_ansi_code_page() {
+        use windows_sys::Win32::Globalization::{
+            CP_ACP, GetACP, MultiByteToWideChar, WideCharToMultiByte,
+        };
+        let line = command_line(r"C:\victory.exe", &["-name=Zoë".into(), "日本".into()]);
+        let wide = w(&line);
+        let narrow = host::ansi(&wide);
+        let (mut expected, mut defaulted) = (vec![0u8; 256], 0);
+        let null = std::ptr::null();
+        // SAFETY: a NUL-terminated line into a buffer of 256 bytes.
+        let len = unsafe {
+            let out = expected.as_mut_ptr();
+            WideCharToMultiByte(CP_ACP, 0, wide.as_ptr(), -1, out, 256, null, &mut defaulted)
+        };
+        assert!(len > 0);
+        expected.truncate(len as usize - 1);
+        assert_eq!(narrow.as_bytes(), expected, "as the host encodes it");
+        // SAFETY: reads the process's code page.
+        if unsafe { GetACP() } != 65001 {
+            assert_ne!(narrow.as_bytes(), line.as_bytes(), "not UTF-8");
+        }
+        if defaulted == 0 {
+            let mut back = vec![0u16; 256];
+            // SAFETY: a NUL-terminated string into a buffer of 256 units.
+            let len = unsafe {
+                MultiByteToWideChar(CP_ACP, 0, narrow.as_ptr().cast(), -1, back.as_mut_ptr(), 256)
+            };
+            assert_eq!(&back[..len as usize], wide, "round trip");
+        }
+        let ascii = r#"C:\victory.exe -skipToIIS "a b""#;
+        assert_eq!(host::ansi(&w(ascii)).as_bytes(), ascii.as_bytes());
+        assert_eq!(host::ansi(&w("a\0b")).as_bytes(), b"a");
     }
 
     #[cfg(windows)]
