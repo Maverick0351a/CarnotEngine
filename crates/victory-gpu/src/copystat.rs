@@ -753,6 +753,121 @@ fn log_memory_map() {
         groups.len(),
         biggest.join("; ")
     );
+    log_console_private(&regions, &whole);
+}
+
+/// Splits the title's heaps of [`log_memory_map`] (private memory at console
+/// addresses) by who made them. The title's allocations from
+/// `XMemVirtualAlloc` at an address of our choosing are write-watched, as are
+/// the arenas of lists' uploads and of memory read by address; what is not
+/// was made by someone else (the driver, a library, a call that went round
+/// the runtime). With the card's buffers off this kind grew from 3 to 33 GB
+/// in 20 minutes of play, about 265 MB a heavy frame, while the title asked
+/// for no memory. Then the others by whole size
+/// and protection, the biggest of them, and what came, grew and went since
+/// the last map.
+fn log_console_private(regions: &[(usize, usize, usize, bool, u32, u32)], whole: &HashMap<usize, usize>) {
+    use windows_sys::Win32::System::Memory::{GetWriteWatch, MEM_PRIVATE};
+    const HOST: usize = 1 << 40;
+    let mb = |v: u64| v >> 20;
+    // Committed bytes and the first committed region's protection, by allocation.
+    let mut allocations: HashMap<usize, (u64, u32, usize)> = HashMap::new();
+    for r in regions.iter().filter(|r| r.3 && r.0 < HOST && r.4 == MEM_PRIVATE) {
+        allocations.entry(r.0).or_insert((0, r.5, r.1)).0 += r.2 as u64;
+    }
+    let watched = |at: usize| {
+        let mut address = std::ptr::null_mut();
+        let mut count = 1usize;
+        let mut granularity = 0u32;
+        // SAFETY: a read of one committed page's state, without a reset
+        // (flags 0); fails on memory that is not write-watched.
+        unsafe { GetWriteWatch(0, at as *const _, 4096, &mut address, &mut count, &mut granularity) == 0 }
+    };
+    let (mut ours, mut ours_bytes) = (0u64, 0u64);
+    let mut others: HashMap<usize, (u64, u32, usize)> = HashMap::new();
+    for (&base, &(bytes, protect, first)) in &allocations {
+        if watched(first) {
+            ours += 1;
+            ours_bytes += bytes;
+        } else {
+            others.insert(base, (bytes, protect, whole.get(&base).copied().unwrap_or(0)));
+        }
+    }
+    let group = |list: &mut dyn Iterator<Item = (usize, u32, u64)>, most: usize| -> (usize, usize, String) {
+        let mut groups: HashMap<(usize, u32), (u64, u64)> = HashMap::new();
+        for (size, protect, bytes) in list {
+            let g = groups.entry((size, protect)).or_default();
+            g.0 += 1;
+            g.1 += bytes;
+        }
+        let n = groups.len();
+        let mut groups: Vec<_> = groups.into_iter().collect();
+        groups.sort_by_key(|g| std::cmp::Reverse(g.1.1));
+        let text: Vec<String> = groups
+            .iter()
+            .take(most)
+            .map(|&((size, protect), (n, bytes))| {
+                format!("{n} of {:.2} MB protection {protect:#x}: {} MB", size as f64 / (1 << 20) as f64, mb(bytes))
+            })
+            .collect();
+        (n, text.len(), text.join("; "))
+    };
+    let others_bytes: u64 = others.values().map(|o| o.0).sum();
+    let (kinds, shown, by_size) = group(&mut others.values().map(|&(bytes, protect, size)| (size, protect, bytes)), 12);
+    let mut biggest: Vec<(&usize, &(u64, u32, usize))> = others.iter().collect();
+    biggest.sort_by_key(|(_, o)| std::cmp::Reverse(o.0));
+    let biggest: Vec<String> = biggest
+        .iter()
+        .take(8)
+        .map(|(base, &(bytes, protect, size))| {
+            format!("{:#x}: {} of {} MB, protection {protect:#x}", **base, mb(bytes), mb(size as u64))
+        })
+        .collect();
+    tracing::info!(
+        "memory map, the title's heaps by maker: write-watched (the title's allocations, our arenas) {ours} \
+         allocations, {} MB; others {} allocations, {} MB, by size and protection, the {shown} biggest groups of \
+         {kinds}: {by_size}; the biggest: {}",
+        mb(ours_bytes),
+        others.len(),
+        mb(others_bytes),
+        biggest.join("; ")
+    );
+    static BEFORE: Mutex<Option<HashMap<usize, (u64, u32, usize)>>> = Mutex::new(None);
+    let mut before = BEFORE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(was) = before.as_ref() {
+        let came: Vec<(usize, u32, u64)> = others
+            .iter()
+            .filter(|(base, _)| !was.contains_key(base))
+            .map(|(_, &(bytes, protect, size))| (size, protect, bytes))
+            .collect();
+        let came_bytes: u64 = came.iter().map(|c| c.2).sum();
+        let (mut grew, mut grew_bytes) = (0u64, 0u64);
+        for (base, o) in &others {
+            if let Some(w) = was.get(base)
+                && o.0 > w.0
+            {
+                grew += 1;
+                grew_bytes += o.0 - w.0;
+            }
+        }
+        let (mut went, mut went_bytes) = (0u64, 0u64);
+        for (base, w) in was {
+            if !others.contains_key(base) {
+                went += 1;
+                went_bytes += w.0;
+            }
+        }
+        let (_, _, came_by_size) = group(&mut came.iter().copied(), 8);
+        tracing::info!(
+            "memory map, the title's heaps not write-watched since the last map: {} allocations came, {} MB \
+             ({came_by_size}); {grew} grew by {} MB; {went} went, {} MB",
+            came.len(),
+            mb(came_bytes),
+            mb(grew_bytes),
+            mb(went_bytes)
+        );
+    }
+    *before = Some(others);
 }
 
 /// Logs where the memory is: the process and the PC, then what this crate
