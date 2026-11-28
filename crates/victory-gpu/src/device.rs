@@ -297,10 +297,7 @@ extern "system" fn check_feature_support(
         FEATURE_LEVELS => size_of::<FeatureLevels>(),
         FORMAT_SUPPORT => 12,
         MULTISAMPLE => 16,
-        _ => {
-            tracing::warn!(feature, size, "device feature query not implemented");
-            return E_NOTIMPL;
-        }
+        _ => return more_features(feature, data, size),
     };
     if data.is_null() || size as usize != expected {
         return E_INVALIDARG;
@@ -339,6 +336,124 @@ extern "system" fn check_feature_support(
             S_OK
         }
         _ => feature_levels(data),
+    }
+}
+
+/// The queries past the first five, as the console answers them (the
+/// console's layouts; values of the consoles' RDNA 2 GPUs, and what is
+/// always so on Xbox). Each data block is 32-bit words: what the title
+/// fills in is read, the rest written.
+fn more_features(feature: u32, data: *mut c_void, size: u32) -> HRESULT {
+    let words = |n: usize| -> Option<&mut [u32]> {
+        // SAFETY: the title's `size` bytes at `data`, checked to be `n` words.
+        (!data.is_null() && size as usize == n * 4).then(|| unsafe { std::slice::from_raw_parts_mut(data.cast::<u32>(), n) })
+    };
+    let answer = |n: usize, f: &dyn Fn(&mut [u32]) -> HRESULT| match words(n) {
+        Some(w) => f(w),
+        None => E_INVALIDARG,
+    };
+    let fixed = |values: &'static [u32]| {
+        answer(values.len(), &|w| {
+            w.copy_from_slice(values);
+            S_OK
+        })
+    };
+    match feature {
+        // FORMAT_INFO: format in, plane count out (a byte; the word's other
+        // three bytes are padding).
+        5 => answer(2, &|w| match planes(w[0]) {
+            Some(n) => {
+                w[1] = n;
+                S_OK
+            }
+            None => E_INVALIDARG,
+        }),
+        // GPU_VIRTUAL_ADDRESS_SUPPORT: bits per resource (as OPTIONS says)
+        // and per process.
+        6 => fixed(&[40, 44]),
+        // SHADER_MODEL: the highest asked for, up to 6.7.
+        7 => answer(1, &|w| {
+            if w[0] < 0x51 {
+                return E_INVALIDARG;
+            }
+            w[0] = w[0].min(0x67);
+            S_OK
+        }),
+        // OPTIONS1: wave ops, 32 to 64 lanes, lanes in all (64 per compute
+        // unit: 52 on Series X, 20 on Series S), expanded compute states,
+        // 64-bit integers.
+        8 => answer(6, &|w| {
+            let units = match crate::console::current() {
+                crate::console::Console::SeriesX => 52,
+                crate::console::Console::SeriesS => 20,
+            };
+            w.copy_from_slice(&[1, 32, 64, units * 64, 1, 1]);
+            S_OK
+        }),
+        // ROOT_SIGNATURE: the highest asked for, up to 1.1.
+        12 => answer(1, &|w| {
+            if w[0] == 0 {
+                return E_INVALIDARG;
+            }
+            w[0] = w[0].min(2);
+            S_OK
+        }),
+        // ARCHITECTURE1: one node; not tile-based, cache-coherent unified
+        // memory, an isolated MMU.
+        16 => answer(5, &|w| {
+            if w[0] != 0 {
+                return E_INVALIDARG;
+            }
+            w[1..].copy_from_slice(&[0, 1, 1, 1]);
+            S_OK
+        }),
+        // OPTIONS2: depth bounds test, programmable sample positions tier 2.
+        18 => fixed(&[1, 2]),
+        // SHADER_CACHE: single pipelines and libraries.
+        19 => fixed(&[0x1 | 0x2]),
+        // COMMAND_QUEUE_PRIORITY: normal and high on every type, not global
+        // realtime.
+        20 => answer(3, &|w| {
+            w[2] = u32::from(matches!(w[1], 0 | 100));
+            S_OK
+        }),
+        // OPTIONS3: copy-queue timestamps, casting fully typed formats,
+        // immediate buffer writes on direct, compute and copy lists, view
+        // instancing tier 1, barycentrics.
+        21 => fixed(&[1, 1, 0x1 | 0x4 | 0x8, 1, 1]),
+        // EXISTING_HEAPS: not on the console.
+        22 => fixed(&[0]),
+        // OPTIONS4: 64 KiB-aligned MSAA textures, no shared resource tier,
+        // native 16-bit shader operations.
+        23 => fixed(&[1, 0, 1]),
+        // OPTIONS5: SRV-only tiled resource tier 3, render passes tier 0,
+        // ray tracing tier 1.1.
+        27 => fixed(&[1, 0, 11]),
+        // OPTIONS6, as the console has it: no additional shading
+        // rates, per-primitive rates with viewport indexing, variable rate
+        // shading tier 2, 8x8 shading rate tiles, no background processing.
+        30 => fixed(&[0, 1, 2, 8, 0]),
+        // OPTIONS7: mesh shaders tier 1, sampler feedback tier 1.0.
+        32 => fixed(&[10, 100]),
+        _ => {
+            tracing::warn!(feature, size, "device feature query not implemented");
+            E_NOTIMPL
+        }
+    }
+}
+
+/// `D3D12_FEATURE_DATA_FORMAT_INFO`'s plane count: two for depth with
+/// stencil and the two-plane video formats, one for any other format.
+fn planes(format: u32) -> Option<u32> {
+    match format {
+        0 => None,
+        // R32G8X24_TYPELESS, D32_FLOAT_S8X24_UINT, R32_FLOAT_X8X24_TYPELESS,
+        // X32_TYPELESS_G8X24_UINT, R24G8_TYPELESS, D24_UNORM_S8_UINT,
+        // R24_UNORM_X8_TYPELESS, X24_TYPELESS_G8_UINT; NV12, P010, P016,
+        // 420_OPAQUE, NV11, P208.
+        19..=22 | 44..=47 | 103..=106 | 110 | 130 => Some(2),
+        f if f < 0x1_0000 => Some(1),
+        _ => None,
     }
 }
 
@@ -606,6 +721,43 @@ mod tests {
         let heap = Box::new(0u8);
         assert!((config.lowest..=config.highest).contains(&(&raw const *heap as u64)));
         assert_eq!(configure_virtual_memory(std::ptr::null_mut()), E_INVALIDARG);
+    }
+
+    /// The queries engines ask past the first five, answered as the console
+    /// does, at the sizes of the console's structures.
+    #[test]
+    fn more_feature_queries_are_answered_as_the_console() {
+        type Check = extern "system" fn(This, u32, *mut c_void, u32) -> HRESULT;
+        let device = device();
+        let check = slot::<Check>(device, 0x68);
+        let ask = |feature: u32, mut words: Vec<u32>| {
+            let hr = check(device, feature, words.as_mut_ptr().cast(), (words.len() * 4) as u32);
+            (hr, words)
+        };
+        // Shader model and root signature: the highest asked, capped.
+        assert_eq!(ask(7, vec![0x68]), (S_OK, vec![0x67]));
+        assert_eq!(ask(7, vec![0x65]), (S_OK, vec![0x65]));
+        assert_eq!(ask(12, vec![3]), (S_OK, vec![2]));
+        // Two planes for depth with stencil and NV12, one for colour.
+        assert_eq!(ask(5, vec![45, 0]).1[1], 2);
+        assert_eq!(ask(5, vec![103, 0]).1[1], 2);
+        assert_eq!(ask(5, vec![28, 0]).1[1], 1);
+        assert_eq!(ask(5, vec![0, 0]).0, E_INVALIDARG);
+        // Wave sizes 32 to 64; unified memory on node 0 only.
+        let (hr, options1) = ask(8, vec![0; 6]);
+        assert_eq!((hr, &options1[..3]), (S_OK, &[1, 32, 64][..]));
+        assert_eq!(ask(16, vec![0, 9, 9, 9, 9]), (S_OK, vec![0, 0, 1, 1, 1]));
+        assert_eq!(ask(16, vec![1, 0, 0, 0, 0]).0, E_INVALIDARG);
+        // Normal and high queue priorities.
+        assert_eq!(ask(20, vec![0, 100, 0]).1[2], 1);
+        assert_eq!(ask(20, vec![0, 10_000, 1]).1[2], 0);
+        // Ray tracing 1.1, mesh shaders and sampler feedback, VRS tier 2.
+        assert_eq!(ask(27, vec![0; 3]).1[2], 11);
+        assert_eq!(ask(32, vec![0; 2]), (S_OK, vec![10, 100]));
+        assert_eq!(ask(30, vec![0; 5]).1[2], 2);
+        // The wrong size is refused; an unknown query is not implemented.
+        assert_eq!(ask(8, vec![0; 5]).0, E_INVALIDARG);
+        assert_eq!(ask(43, vec![0; 4]).0, E_NOTIMPL);
     }
 
     #[test]
