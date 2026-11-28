@@ -20,18 +20,18 @@ $repo = Split-Path $PSScriptRoot -Parent
 
 # A game folder holds the executable and its data (a lone copy of the exe does not count).
 function Test-GameDir([string]$d) {
-    if (-not $d -or -not (Test-Path (Join-Path $d 'game_scarlett_master.exe'))) { return $false }
-    return (Test-Path (Join-Path $d 'shaders.rpf')) -or (Test-Path (Join-Path $d 'MicrosoftGame.config'))
+    if (-not $d -or -not (Test-Path -LiteralPath (Join-Path $d 'game_scarlett_master.exe'))) { return $false }
+    return (Test-Path -LiteralPath (Join-Path $d 'shaders.rpf')) -or (Test-Path -LiteralPath (Join-Path $d 'MicrosoftGame.config'))
 }
 function Find-GameDir {
     $txt = Join-Path $repo 'game_dir.txt'
-    if (Test-Path $txt) {
-        $d = (Get-Content $txt -Encoding UTF8 -TotalCount 1).Trim().Trim('"')
+    if (Test-Path -LiteralPath $txt) {
+        $d = (Get-Content -LiteralPath $txt -Encoding UTF8 -TotalCount 1).Trim().Trim('"')
         if (Test-GameDir $d) { return $d }
     }
     foreach ($drive in (Get-PSDrive -PSProvider FileSystem | Where-Object { $null -ne $_.Free })) {
-        $cands = @(Get-ChildItem $drive.Root -Directory -ErrorAction SilentlyContinue)
-        $cands += @($cands | ForEach-Object { Get-ChildItem $_.FullName -Directory -ErrorAction SilentlyContinue })
+        $cands = @(Get-ChildItem -LiteralPath $drive.Root -Directory -ErrorAction SilentlyContinue)
+        $cands += @($cands | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Directory -ErrorAction SilentlyContinue })
         foreach ($c in $cands) { if (Test-GameDir $c.FullName) { return $c.FullName } }
     }
     return $null
@@ -83,18 +83,18 @@ if (-not $NoBackup) {
     # (#751). A data_dir in victory.toml is not read here.
     $data = if ($env:VICTORY_DATA_DIR) { $env:VICTORY_DATA_DIR } elseif ($env:VICTORY_HOME) { Join-Path $env:VICTORY_HOME 'data' } else { Join-Path $env:LOCALAPPDATA 'victory\data' }
     $src = Join-Path $data '7952987A'
-    if (-not (Test-Path $src)) { Write-Host "No saves at $src yet: nothing to back up." }
-    if (Test-Path $src) {
+    if (-not (Test-Path -LiteralPath $src)) { Write-Host "No saves at $src yet: nothing to back up." }
+    if (Test-Path -LiteralPath $src) {
         $root = if (Test-Path 'D:\') { 'D:\victory-save-backups' } else { Join-Path $env:USERPROFILE 'victory-save-backups' }
         $dst = Join-Path $root ('7952987A-{0:yyyyMMdd-HHmmss}-before-nvidia' -f (Get-Date))
         New-Item -ItemType Directory -Force $root | Out-Null
-        Copy-Item $src $dst -Recurse -Force
-        $files = @(Get-ChildItem $src -Recurse -File)
+        Copy-Item -LiteralPath $src -Destination $dst -Recurse -Force
+        $files = @(Get-ChildItem -LiteralPath $src -Recurse -File)
         $bad = 0
         foreach ($f in $files) {
             $t = Join-Path $dst $f.FullName.Substring($src.Length)
             try {
-                if (-not (Test-Path $t) -or (Get-FileHash $f.FullName).Hash -ne (Get-FileHash $t).Hash) { $bad++ }
+                if (-not (Test-Path -LiteralPath $t) -or (Get-FileHash -LiteralPath $f.FullName).Hash -ne (Get-FileHash -LiteralPath $t).Hash) { $bad++ }
             } catch { $bad++ }
         }
         if ($bad) { Write-Host "Save backup check failed ($bad of $($files.Count) files). Not starting."; exit 1 }
