@@ -150,7 +150,14 @@ pub extern "system" fn create(
     if out.is_null() {
         return S_FALSE;
     }
-    if *iid == LEVEL_IIDS[8] {
+    let build = RUNTIME_BUILD.load(std::sync::atomic::Ordering::Relaxed);
+    let newer = layout_is_newer(iid, build);
+    tracing::info!(
+        newer,
+        runtime_build = format_args!("{}.{}", build >> 32, build & 0xffff_ffff),
+        "list and queue layouts"
+    );
+    if newer {
         NEWER.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     object::answer(object::DEVICE, iid, Some(device()), out)
@@ -174,13 +181,41 @@ pub extern "system" fn create_with_level(
     create(adapter, &version, iid, out)
 }
 
-/// Set when the title creates the device as `ID3D12Device11`. Its lists and
-/// queues then have the newer layouts (two more methods each; see
-/// `list` and `queue`), although the interface version stays 2.4.
-/// shortcut: the creation interface is the only sign of the newer layouts
-/// we have (the title, April 2026, versus Minecraft, March 2022);
-/// look for a better one if a title breaks the rule.
+/// Set when the device is created for a title whose lists and queues have
+/// the newer layouts (two more methods each; see `list` and `queue`),
+/// although the interface version stays 2.4. See [`layout_is_newer`].
 static NEWER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The build of the game runtime stub linked into the title, as the first
+/// `InitializeApiImpl*` call passes it (major in the high 32 bits, minor in
+/// the low); 0 until then.
+static RUNTIME_BUILD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The oldest runtime stub build known to come with the newer layouts:
+/// 26100.7901, the title's (April 2026). Newer stubs
+/// pass later builds, such as 26100.9661. Builds
+/// between Minecraft's (March 2022, older layouts) and this one are not
+/// known either way.
+pub const NEWER_LAYOUT_BUILD: u64 = (26100 << 32) | 7901;
+
+/// Records the runtime stub build the title initialised with (`xgameruntime`
+/// calls this). The first one counts: the title's own image initialises the
+/// runtime before the DLLs it loads do, and those may be built with other
+/// stubs.
+pub fn note_runtime_build(build: u64) {
+    use std::sync::atomic::Ordering;
+    let _ = RUNTIME_BUILD.compare_exchange(0, build, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+/// Whether a device created as `iid`, for a title whose runtime stub is
+/// `build` (0 when unknown), has the newer list and queue layouts: a stub
+/// at least [`NEWER_LAYOUT_BUILD`], or the device asked for as
+/// `ID3D12Device11` (which titles before the newer layouts did not do).
+/// shortcut: for an older or unknown stub the creation interface is the
+/// only sign we have.
+fn layout_is_newer(iid: &Iid, build: u64) -> bool {
+    build >= NEWER_LAYOUT_BUILD || *iid == LEVEL_IIDS[8]
+}
 
 pub(crate) fn newer() -> bool {
     NEWER.load(std::sync::atomic::Ordering::Relaxed)
@@ -855,6 +890,19 @@ mod tests {
         // A Device8 method we have not written fails without crashing.
         let missing = slot::<extern "system" fn() -> HRESULT>(device, 0x3a0);
         assert_eq!(missing(), E_NOTIMPL);
+    }
+
+    /// A title whose runtime stub is the title's build or newer (such as
+    /// 26100.9661) gets the newer layouts whatever interface it creates the
+    /// device as; an older or unknown stub only as `ID3D12Device11`.
+    #[test]
+    fn the_layouts_follow_the_runtime_build() {
+        let stub_build = (26100 << 32) | 9661;
+        assert!(layout_is_newer(&IID, stub_build));
+        assert!(layout_is_newer(&LEVEL_IIDS[3], NEWER_LAYOUT_BUILD));
+        assert!(!layout_is_newer(&IID, NEWER_LAYOUT_BUILD - 1));
+        assert!(!layout_is_newer(&IID, 0));
+        assert!(layout_is_newer(&LEVEL_IIDS[8], 0));
     }
 
     /// `D3D12CreateDevice` hands out the one device for levels up to 12_2.

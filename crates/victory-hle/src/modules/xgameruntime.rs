@@ -195,14 +195,33 @@ pub extern "system" fn XGameRuntimeUninitialize() {
     tracing::info!("XGameRuntimeUninitialize");
 }
 
+/// The build of the runtime stub the title was linked with (major in the
+/// high 32 bits, minor in the low), from the first initialisation; 0
+/// before it. The stub passes the same `version` across GDKs and its own
+/// build as `build` (26100.9661 for the 2610 GDK).
+static RUNTIME_BUILD: AtomicU64 = AtomicU64::new(0);
+
+pub fn runtime_build() -> u64 {
+    RUNTIME_BUILD.load(Ordering::Relaxed)
+}
+
+/// Keeps the first stub build seen: the title's own image initialises
+/// first; DLLs it loads may come from other GDKs.
+fn note_build(build: u64) {
+    let _ = RUNTIME_BUILD.compare_exchange(0, build, Ordering::Relaxed, Ordering::Relaxed);
+    victory_gpu::device::note_runtime_build(build);
+}
+
 /// The arguments identify the title's build of the stub; not checked.
 pub extern "system" fn InitializeApiImpl(version: u64, build: u64) -> HRESULT {
     tracing::info!(version, build, "InitializeApiImpl");
+    note_build(build);
     S_OK
 }
 
 pub extern "system" fn InitializeApiImplEx(version: u64, build: u64, flags: u64) -> HRESULT {
     tracing::info!(version, build, flags, "InitializeApiImplEx");
+    note_build(build);
     S_OK
 }
 
@@ -216,6 +235,7 @@ pub extern "system" fn InitializeApiImplEx2(
     options: *const c_void,
 ) -> HRESULT {
     tracing::info!(version, build, flags, ?options, "InitializeApiImplEx2");
+    note_build(build);
     S_OK
 }
 
