@@ -693,10 +693,7 @@ impl Work for Job {
         crate::heap_marks::set_mark(0);
         let elapsed_us = began.elapsed().as_micros() as u64;
         STATS[BUSY].fetch_add(elapsed_us, Relaxed);
-        static TRACE_SUBMIT: OnceLock<bool> = OnceLock::new();
-        if elapsed_us >= 10_000
-            && *TRACE_SUBMIT.get_or_init(|| std::env::var_os("VICTORY_SUBMISSION_TIMING").is_some_and(|v| v == "1"))
-        {
+        if elapsed_us >= 10_000 && crate::host::submission_timing() {
             tracing::info!(operation, elapsed_us, queued = QUEUED.load(Relaxed), forced, "slow submission worker job");
         }
     }

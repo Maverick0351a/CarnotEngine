@@ -545,15 +545,34 @@ fn bury_lag() -> u64 {
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
-    let done: Vec<(u64, Retired)> = {
+    let timing = relay_timing().then(Instant::now);
+    let (done, lock_time): (Vec<(u64, Retired)>, _) = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        let lock_time = timing.map(|start| start.elapsed());
         let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n == 0 {
+        if n == 0 && timing.is_none() {
             return;
         }
-        retired.drain(..n).collect()
+        (retired.drain(..n).collect(), lock_time)
     };
+    let count = done.len();
+    let drained = timing.map(|_| Instant::now());
     drop(done);
+    if let (Some(start), Some(lock_time), Some(drained)) = (timing, lock_time, drained) {
+        let total = start.elapsed();
+        if total >= Duration::from_millis(5) {
+            tracing::info!(
+                finished,
+                objects = count,
+                thread = std::thread::current().name().unwrap_or("unnamed"),
+                total_us = total.as_micros() as u64,
+                lock_us = lock_time.as_micros() as u64,
+                drain_us = drained.duration_since(start).saturating_sub(lock_time).as_micros() as u64,
+                release_us = total.saturating_sub(drained.duration_since(start)).as_micros() as u64,
+                "slow retirement"
+            );
+        }
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -5742,14 +5761,17 @@ impl Host {
                 }
             };
         }
+        let retire_started = trace.then(Instant::now);
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
             bury(last);
         }
+        let retire_time = retire_started.map(|start| start.elapsed());
         stage.next("landing: the rest");
         self.log_messages();
         crate::land::spent(crate::land::stat::REST, telling);
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let line_started = trace.then(Instant::now);
         {
             let mut line = line();
             let Line {
@@ -5785,8 +5807,11 @@ impl Host {
         }
         LINE_MOVED.notify_all();
         LINE_LANDED.notify_all();
-        if let Some(copy_back_time) = copy_back_time {
-            let total = landing.elapsed();
+        if let (Some(copy_back_time), Some(retire_time), Some(line_started)) =
+            (copy_back_time, retire_time, line_started)
+        {
+            let finished = Instant::now();
+            let total = finished.duration_since(landing);
             if total >= Duration::from_millis(5) {
                 tracing::info!(
                     items = item_count,
@@ -5795,6 +5820,8 @@ impl Host {
                     copy_back_cpu_us = copy_back_time.saturating_sub(fetch_fence_time).as_micros() as u64,
                     fetch_fence_us = fetch_fence_time.as_micros() as u64,
                     publish_us = total.saturating_sub(copy_back_time).as_micros() as u64,
+                    retire_us = retire_time.as_micros() as u64,
+                    line_update_us = finished.duration_since(line_started).as_micros() as u64,
                     "slow relay landing"
                 );
             }
@@ -6297,7 +6324,15 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
+        let mut timing = (late && submission_timing()).then(|| SubmissionTiming::new(called, runs.len(), parts.len() + 1));
+        let mut next = |name| {
+            stage.next(name);
+            if let Some(timing) = &mut timing {
+                timing.next(name);
+            }
+        };
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        next("submit: upscaling bookkeeping");
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation).
         for run in runs {
@@ -6334,14 +6369,14 @@ impl Host {
         });
         // Whether flights were settled for the sweep meanwhile.
         let mut settled_for_sweep = false;
-        stage.next("submit: steps given to the card");
+        next("submit: steps given to the card");
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
         let own = if late { self.card_steps(runs) } else { None };
         ahead.part(12);
-        stage.next("submit: waiting for flights it reads from");
+        next("submit: waiting for flights it reads from");
         let mut waited_for_flights = false;
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
@@ -6396,7 +6431,7 @@ impl Host {
         // The plan for two queues: the textures' states before the preludes
         // move them.
         let probe = two_queues::on().then(|| two_queues::probe(runs));
-        stage.next("submit: the sweep");
+        next("submit: the sweep");
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the
@@ -6421,7 +6456,7 @@ impl Host {
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         let behind = late && flying();
-        stage.next("submit: gathering what to ask about");
+        next("submit: gathering what to ask about");
         // The helpers awake from here to the end (`VICTORY_PASSES_HOT`,
         // `crate::shadow::passes_hot_us`): this submission's passes find
         // them so, the waking overlapping the asking below.
@@ -6451,7 +6486,7 @@ impl Host {
             ranges.clear();
             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
-            stage.next("submit: asking the write watch");
+            next("submit: asking the write watch");
             match asked_first {
                 // Begun beside the first steps: waited for here. Made again,
                 // whole, if flights were waited for or settled since (what
@@ -6471,7 +6506,7 @@ impl Host {
                 None => crate::watch::ask_once(&batch.ranges),
             }
             split.part(0);
-            stage.next("submit: title bytes under flights' writes");
+            next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
             // may write too, and this submission refreshes it. The flights
             // are settled, and the asking made again: the copy-back wrote
@@ -6496,13 +6531,13 @@ impl Host {
         split.part(1);
         // What flights in the air may write.
         let air = line().written.clone();
-        stage.next("submit: refreshes ahead of writes");
+        next("submit: refreshes ahead of writes");
         if refresh_front() {
             batch.refresh_front(runs, &parts);
         } else if ahead_of_writes() {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
-        stage.next("submit: the lists' steps");
+        next("submit: the lists' steps");
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
@@ -6514,11 +6549,11 @@ impl Host {
             lists.push(list.list.cast().ok());
         }
         batch.fill();
-        stage.next("submit: the last refreshes");
+        next("submit: the last refreshes");
         batch.flush();
         crate::watch::ask_once_end();
         split.part(2);
-        stage.next("submit: snapshots");
+        next("submit: snapshots");
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
         // lists have not gone to the card.
@@ -6530,7 +6565,7 @@ impl Host {
             crate::copystat::add(crate::copystat::C::SnapshotUs, snapshots.elapsed().as_micros() as u64);
         }
         split.part(3);
-        stage.next("submit: copies in the card's memory");
+        next("submit: copies in the card's memory");
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
         // write follows them in the same submission.
@@ -6561,7 +6596,7 @@ impl Host {
             lists.push(Some(check));
         }
         split.part(4);
-        stage.next("submit: waiting for the heaps' records");
+        next("submit: waiting for the heaps' records");
         let heaps_began = std::time::Instant::now();
         drop(heaps_synced);
         if crate::heap_marks::on() {
@@ -6572,7 +6607,7 @@ impl Host {
         crate::descriptor::make_waiting();
         split.part(15);
         let prepared = std::time::Instant::now();
-        stage.next("submit: sending");
+        next("submit: sending");
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
         let stamp = stamps::take();
@@ -6606,7 +6641,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
             self.card_sent();
-            stage.next("submit: noting what is in the air");
+            next("submit: noting what is in the air");
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
@@ -6731,7 +6766,7 @@ impl Host {
             ));
         }
         submitting(3, runs.len());
-        stage.next("submit: copying back");
+        next("submit: copying back");
         // What shaders wrote goes back before the bottom-of-pipe writes,
         // which tell the title the GPU is done; each range once per
         // submission, however many dispatches declared it (the world's
@@ -8762,6 +8797,48 @@ static HEAP_SYNC_FIRST: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::
 /// made it again after flights were waited for or settled; and those that
 /// asked for more where it was made before.
 static ASKED_FIRST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+pub(crate) fn submission_timing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMISSION_TIMING").is_some_and(|v| v == "1"))
+}
+
+/// Wall times in microseconds for the existing submission phases. Keep
+/// only phases of at least 1 ms and report submissions of at least 10 ms.
+struct SubmissionTiming {
+    start: Instant,
+    phase_start: Instant,
+    phase: &'static str,
+    lists: usize,
+    parts: usize,
+    phases: Vec<(&'static str, u64)>,
+}
+
+impl SubmissionTiming {
+    fn new(start: Instant, lists: usize, parts: usize) -> Self {
+        Self { start, phase_start: start, phase: "submit: the submission lock", lists, parts, phases: Vec::new() }
+    }
+
+    fn next(&mut self, phase: &'static str) {
+        let now = Instant::now();
+        let us = now.duration_since(self.phase_start).as_micros() as u64;
+        if us >= 1_000 {
+            self.phases.push((self.phase, us));
+        }
+        self.phase = phase;
+        self.phase_start = now;
+    }
+}
+
+impl Drop for SubmissionTiming {
+    fn drop(&mut self) {
+        let total_us = self.start.elapsed().as_micros() as u64;
+        if total_us >= 10_000 {
+            self.next("");
+            tracing::info!(lists = self.lists, parts = self.parts, total_us, phases_us = ?self.phases, "slow host submission");
+        }
+    }
+}
 
 /// Counts into [`SPLIT`].
 struct Split(std::cell::Cell<std::time::Instant>);
