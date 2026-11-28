@@ -63,13 +63,33 @@ impl Cache {
         let (tmp, mut file) = tempfile_in(dir)?;
         let written = file.write_all(&output);
         drop(file);
-        let published = written.and_then(|()| std::fs::rename(&tmp, &path));
-        if published.is_err() {
+        if let Err(error) = written {
             let _ = std::fs::remove_file(&tmp);
+            return Err(error.into());
         }
-        published?;
+        publish_staging(&tmp, &path, |staging, destination| {
+            std::fs::rename(staging, destination)
+        })?;
         Ok(path)
     }
+}
+
+fn publish_staging(
+    staging: &Path,
+    destination: &Path,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    if let Err(error) = rename(staging, destination) {
+        let _ = std::fs::remove_file(staging);
+        // Another publisher may have won the rename race (notably on Windows).
+        // Return its file to the existing decode validation, but do not hide
+        // the rename error when no regular file was published.
+        if destination.is_file() {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn tempfile_in(dir: &Path) -> io::Result<(PathBuf, File)> {
@@ -154,6 +174,49 @@ mod tests {
             std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
             1
         );
+    }
+
+    #[test]
+    fn rename_race_returns_the_other_publishers_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let destination = dir.path().join("destination");
+        std::fs::write(&staging, b"local output").unwrap();
+
+        publish_staging(&staging, &destination, |_, _| {
+            std::fs::write(&destination, b"other publisher output").unwrap();
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "destination was published first",
+            ))
+        })
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read(&destination).unwrap(),
+            b"other publisher output"
+        );
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn failed_rename_without_a_destination_returns_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let destination = dir.path().join("destination");
+        std::fs::write(&staging, b"local output").unwrap();
+
+        let error = publish_staging(&staging, &destination, |_, _| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "rename failed",
+            ))
+        })
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!destination.exists());
+        assert!(!staging.exists());
     }
 
     #[test]
