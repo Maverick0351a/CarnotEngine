@@ -2165,12 +2165,16 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let mut mark = crate::copystat::stage_mark();
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::stage("bind.early_textures", &mut mark);
         // A list without a view heap: one of the title's for the views the
         // host itself puts into heap slots.
         if self.heaps[0] == 0
@@ -2250,6 +2254,8 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::stage("bind.heaps_root_pso", &mut mark);
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
@@ -2258,6 +2264,8 @@ impl State {
             }
             let made = self.tables(list, &t.tables, compute);
             STORES.set(true);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::stage("bind.tables", &mut mark);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return false;
@@ -2287,6 +2295,8 @@ impl State {
             } else {
                 None
             };
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::stage("bind.memory_ready", &mut mark);
             if let Some((param, dwords)) = stage.user_data {
                 // (A root signature holds 64 dwords.)
                 let mut room = [0u32; 64];
@@ -2476,6 +2486,8 @@ impl State {
                     return false;
                 }
             }
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::stage("bind.roots", &mut mark);
         }
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
@@ -5584,6 +5596,8 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let mut mark = crate::copystat::stage_mark();
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -5655,6 +5669,8 @@ impl State {
             },
             None => None,
         };
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::stage("ei.lookup", &mut mark);
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
             .flatten()
@@ -5810,6 +5826,8 @@ impl State {
             joined
         };
         merge::count(verdict, joined);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::stage("ei.window_bound", &mut mark);
         if !joined {
             let ran = match kind {
                 DRAW | INDEXED => self.prepare(list, kind == INDEXED),
@@ -5827,6 +5845,8 @@ impl State {
                 why("prepare failed");
                 return false;
             }
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::stage("ei.prepare_bind", &mut mark);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| {
                 self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -5898,6 +5918,8 @@ impl State {
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::stage("ei.after", &mut mark);
         true
     }
 }

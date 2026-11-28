@@ -1128,6 +1128,21 @@ pub(crate) fn by_method(method: &'static str, started: std::time::Instant) {
     });
 }
 
+/// With [`call_stats_on`]: now, the start of a call's first stage
+/// ([`stage`]).
+pub(crate) fn stage_mark() -> Option<std::time::Instant> {
+    call_stats_on().then(std::time::Instant::now)
+}
+
+/// With [`call_stats_on`]: the time since `mark` is counted as `stage` (as a
+/// method of [`by_method`]), and the next stage begins now.
+pub(crate) fn stage(stage: &'static str, mark: &mut Option<std::time::Instant>) {
+    if let Some(at) = *mark {
+        by_method(stage, at);
+        *mark = Some(std::time::Instant::now());
+    }
+}
+
 /// `victory_gpu::list::state::draw_indexed::{{closure}}` as `draw_indexed`.
 fn method_name(full: &str) -> &str {
     let full = full.split('<').next().unwrap_or(full);
@@ -1537,7 +1552,7 @@ pub(crate) fn log(frames: f64) {
         all.sort_by_key(|c| std::cmp::Reverse(c.2));
         let top: Vec<String> = all
             .iter()
-            .take(16)
+            .take(26)
             .map(|&(m, n, t)| {
                 format!(
                     "{} {:.0}/frame {:.1} us {:.1} ms",
