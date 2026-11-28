@@ -647,7 +647,7 @@ pub(crate) struct State {
 impl Drop for State {
     fn drop(&mut self) {
         for &(heap, id, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, id, first, n);
+            crate::descriptor::release_dynamic(heap, id, first, n, true);
         }
     }
 }
@@ -660,7 +660,7 @@ impl State {
     /// slots out, and up to 4,900 draws a frame went without their tables.
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
-    pub(crate) fn tables_done(&mut self) {
+    pub(crate) fn tables_done(&mut self, retire_resources: bool) {
         if self.tables_gone && self.dynamic.is_empty() {
             return;
         }
@@ -669,7 +669,7 @@ impl State {
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
         for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n);
+            crate::descriptor::release_dynamic(heap, id, first, n, retire_resources);
         }
         self.fresh_tables.clear();
         self.recording = 0;
@@ -1560,7 +1560,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n);
+            crate::descriptor::release_dynamic(heap, id, first, n, true);
         }
         self.pipeline = pipeline as usize;
         self.heaps = [0; 2];
