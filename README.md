@@ -30,6 +30,10 @@
 > `pr-tests`. Add the area labels above too, and link the issue it fixes
 > (`Fixes #123`). Say how you tested it: your GPU, and what you saw before and
 > after.
+>
+> **Before you start on a fix,** search the open pull requests (and #1138) for
+> the issue number and the files you plan to change, and comment `/claim` on the
+> issue so others know you're on it. Opening a draft pull request early works too.
 
 ## Frame generation: what your card supports
 
