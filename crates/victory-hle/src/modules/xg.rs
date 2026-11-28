@@ -446,7 +446,9 @@ extern "system" fn copy_into(
 }
 
 /// `(linear, plane, subresource, sample, tiled base, row pitch, depth
-/// pitch)`.
+/// pitch)`. The sample is not needed: a multisampled layout is not
+/// addressable here, so its copies are refused (E_NOTIMPL) rather than
+/// given sample 0.
 #[allow(clippy::too_many_arguments)]
 extern "system" fn copy_from(
     this: This,
