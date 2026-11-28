@@ -84,8 +84,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_POOL", "1"),
     ("VICTORY_RIPE_BLOCKS", "0"),
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
-    ("VICTORY_TEXTURE_CATCHUP", "0"),
-    ("VICTORY_TEXTURE_STAGE_MS", "16"),
+    ("VICTORY_TEXTURE_CATCHUP", "1"),
+    ("VICTORY_TEXTURE_STAGE_MS", "24"),
     ("VICTORY_LEVELS_ON_DEMAND", "auto"),
     ("VICTORY_PRELUDE_UPLOADS", "1"),
     ("VICTORY_SHOW_NEW_LATER", "1"),
@@ -102,9 +102,16 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_AMBIENT_AIR", "1.5"),
     ("VICTORY_AMBIENT_SPECULAR", "1"),
+    // Rays miss every node while the structure builder is off (no garbage
+    // light from unbuilt structures: purple/magenta plants)
+    ("VICTORY_BVH_MISS", "1"),
+    // NaN and infinity in written colours become 0 (no black blobs spread
+    // by blur and the temporal upscaler)
+    ("VICTORY_NAN_SCRUB", "1"),
     // Pixel programs keep the console's early depth test
     ("VICTORY_EARLY_DEPTH", "1"),
-    // Left out: the decal heap's defragmentation and the heat-haze pass
+    // 默认跳过人脸重定位和热浪过程；启用人脸修复的启动器会只保留热浪跳过。
+    // Left out: the face-relocation compute and the heat-haze pass
     ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
     // Pipelines the title makes are written down, for `victory warm`
     ("VICTORY_PIPELINE_BOOK", "1"),
@@ -142,12 +149,15 @@ const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
 const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
 
 const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
-const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performance"];
+const DLSS_MODES: [&str; 6] = ["off", "dlaa", "quality", "balanced", "performance", "ultraperformance"];
 /// The Series S scene heights the F1 menu offers and the DLSS mode of each: the picture
 /// is 1920x1080, the scene that mode's share of it (720: the game's own size, and what
 /// it stays at without DLSS: the title's own FidelityFX path from 540 stopped it at the
 /// start, 0xc0000094, a division by zero in the title, 2026-11-28).
-const S_SIZES: [(&str, &str); 4] = [("1080", "dlaa"), ("720", "quality"), ("626", "balanced"), ("540", "performance")];
+/// 360 (ultra performance) is also the one size DLSS takes where a driver-side DLSS override
+/// at ultra performance answers 640x360 for every mode (an RTX 3060, 2026-11-28).
+const S_SIZES: [(&str, &str); 5] =
+    [("1080", "dlaa"), ("720", "quality"), ("626", "balanced"), ("540", "performance"), ("360", "ultraperformance")];
 
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct Play {
@@ -225,6 +235,19 @@ pub(crate) fn preload(exe: &Path) {
         Ok(s) if s.success() => println!("Shaders preloaded in {minutes:.1} min. Starting the game."),
         Ok(s) => println!("The preload stopped ({s}) after {minutes:.1} min; what it did is kept. Starting the game."),
         Err(e) => println!("The preload did not start ({e}). Starting the game."),
+    }
+}
+
+/// `path` without the verbatim prefix `fs::canonicalize` gives it on Windows:
+/// `\\?\C:\x` becomes `C:\x`, and a network share's `\\?\UNC\server\share\x`
+/// (or a mapped drive's) becomes `\\server\share\x`.
+fn without_verbatim_prefix(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    match text.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => PathBuf::from(format!(r"\\{rest}")),
+        None => PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text)),
     }
 }
 
@@ -729,7 +752,15 @@ pub(crate) fn get_d3d12() -> Result<()> {
 /// heaps indexed directly), and the title closed a second after its first
 /// frame (2026-11-27, Windows 10 21H2 LTSC with an RTX 4060, issue #290;
 /// #123 and discussion #186 found the same refusal).
+///
+/// Under Wine and Proton nothing is checked or fetched: Wine says Windows 10,
+/// but its Direct3D 12 is vkd3d-proton, which never loads Microsoft's
+/// D3D12Core.dll and takes those root signatures (and the fetcher needs a
+/// PowerShell that Proton does not have, so it asked at every start).
 fn check_shader_model() -> Result<()> {
+    if crate::on_wine() {
+        return Ok(());
+    }
     let needed = victory_hle::streamline::SHADER_MODEL_NEEDED;
     let Some(found) = shader_model() else { return Ok(()) };
     let to = d3d12_dir()?;
@@ -843,9 +874,8 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         })?,
     };
     anyhow::ensure!(exe.is_file(), "no {}", exe.display());
-    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
-    // (Windows' own long form `\\?\C:\...` back to the plain one.)
-    let exe = PathBuf::from(exe.to_string_lossy().trim_start_matches(r"\\?\").to_owned());
+    let exe =
+        std::fs::canonicalize(&exe).map_or(exe, |canonical| without_verbatim_prefix(&canonical));
 
     check_shader_model()?;
 
@@ -1057,6 +1087,24 @@ mod tests {
     }
 
     #[test]
+    fn the_verbatim_prefix_goes_and_a_share_keeps_its_server() {
+        let plain = |p: &str| without_verbatim_prefix(Path::new(p));
+        assert_eq!(
+            plain(r"\\?\C:\Games\GTA6\game_scarlett_master.exe"),
+            Path::new(r"C:\Games\GTA6\game_scarlett_master.exe")
+        );
+        // What `canonicalize` gives a title on a network share or mapped drive: still a share.
+        assert_eq!(
+            plain(r"\\?\UNC\nas\games\GTA6\game_scarlett_master.exe"),
+            Path::new(r"\\nas\games\GTA6\game_scarlett_master.exe")
+        );
+        assert_eq!(
+            plain(r"D:\dump\game_scarlett_master.exe"),
+            Path::new(r"D:\dump\game_scarlett_master.exe")
+        );
+    }
+
+    #[test]
     fn a_plain_start_is_the_launchers() {
         let dir = Path::new(r"C:\nvidia");
         let (s, series_s) = settings(&options(), &[], Some(dir));
@@ -1151,6 +1199,12 @@ mod tests {
         assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("performance"));
         assert_eq!(get(&s, "VICTORY_MENU_DLSS").as_deref(), Some("performance"));
         assert_eq!(get(&s, "VICTORY_FSR_PATH"), None);
+        // 360 with DLSS: ultra performance
+        let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=quality
+VICTORY_MENU_S_RES=360
+"), Some(Path::new("x")));
+        assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("ultraperformance"));
+        assert_eq!(get(&s, "VICTORY_MENU_S_RES").as_deref(), Some("360"));
         // DLAA is 1080
         let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=dlaa\r\n"), Some(Path::new("x")));
         assert_eq!((get(&s, "VICTORY_DLSS_MODE").as_deref(), get(&s, "VICTORY_MENU_S_RES").as_deref()), (Some("dlaa"), Some("1080")));

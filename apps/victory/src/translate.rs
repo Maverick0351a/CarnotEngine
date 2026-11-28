@@ -203,8 +203,15 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
                                 counts[3].fetch_add(1, Ordering::Relaxed);
                                 break;
                             }
-                            if (!all && !wanted.contains(&hash)) || !lock(&done).insert(hash) {
+                            if (!all && !wanted.contains(&hash)) || !lock(&done).insert(hash.clone()) {
                                 continue;
+                            }
+                            // `VICTORY_SHADER_SAVE=<dir>` (outside the repository): each container asked for,
+                            // as `<hash>.cdxil`, for `shader-info --disasm` and `translate --list`.
+                            if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE")
+                                && victory_core::ensure_outside_repo(Path::new(&dir)).is_ok()
+                            {
+                                let _ = std::fs::write(Path::new(&dir).join(format!("{hash}.cdxil")), &bytes);
                             }
                             let n = counts[4].fetch_add(1, Ordering::Relaxed) + 1;
                             if n.is_multiple_of(1000) {
@@ -634,6 +641,14 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                     match emit::emit(container, &p, &program, &s, &i, &r) {
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
+                            let line = label();
+                            if line.contains("02384a60fda6f2d0") {
+                                let (lds_reads, lds_writes) = emit::defrag_lds_sites();
+                                eprintln!(
+                                    "meet sites={} lds_reads={lds_reads} lds_writes={lds_writes}",
+                                    emit::defrag_meet_sites()
+                                );
+                            }
                             *counter(t, p.stage, 1) += 1;
                             check(shader, t, checks, label);
                         }
