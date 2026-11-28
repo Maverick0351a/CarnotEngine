@@ -1089,6 +1089,40 @@ fn painted_every() -> u64 {
     *EVERY.get_or_init(|| std::env::var("VICTORY_PAINTED_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(120))
 }
 
+/// The memory (start addresses) of textures a look found painted, with
+/// [`painted_every`]: one uploaded there again starts at that pace, under
+/// whatever slot, and not by [`RECHECK_FRAMES`]. The mark is a slot's, and a
+/// slot written again lost it: in a run on an RTX 3080 Ti such textures were
+/// found changed for the first time 56 and 176 frames after their upload,
+/// at the schedule's second and third looks, shown as they were before for
+/// up to that long. At most [`PAINTED_AT_MOST`] addresses; memory used again
+/// for another texture costs that one a look a frame.
+static PAINTED_AT: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+
+const PAINTED_AT_MOST: usize = 4096;
+
+/// `at` holds a texture a look found painted ([`PAINTED_AT`]).
+fn painted_at(at: u64) {
+    let mut set = PAINTED_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let set = set.get_or_insert_with(Default::default);
+    if set.len() >= PAINTED_AT_MOST {
+        set.clear();
+    }
+    set.insert(at);
+}
+
+/// The wait and look count of an upload's first look: at [`painted_every`]'s
+/// pace for memory found painted before ([`PAINTED_AT`]), else as given.
+fn first_look(at: u64, wait: u64, looks: u8) -> (u64, u8) {
+    if painted_every() > 0
+        && PAINTED_AT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(&at))
+    {
+        (painted_every(), PAINTED)
+    } else {
+        (wait, looks)
+    }
+}
+
 /// Looks at uploaded textures picked by index that found the memory as it
 /// was, and that found it changed (uploaded again), since the start.
 pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -3655,6 +3689,7 @@ impl State {
                 }
                 if painted_every() > 0 {
                     (again_in, looks_next) = (painted_every(), PAINTED);
+                    painted_at(at);
                 }
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
                 if n < 200 || n.is_multiple_of(1000) {
@@ -3904,7 +3939,10 @@ impl State {
                     memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
                 });
                 tells.tell(index, write, match memory {
-                    Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, looks_next, frame),
+                    Some((at, len, print)) => {
+                        let (wait, looks) = first_look(at, again_in, looks_next);
+                        Told::Recheck(frame + wait, (at, len), print, looks, frame)
+                    }
                     None => Told::Done(again),
                 });
                 continue;
@@ -4037,7 +4075,10 @@ impl State {
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
             tells.tell(index, write, match memory {
                 // Whole and uploaded: looked at again (see above).
-                Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, looks_next, frame),
+                Some((at, len, print)) => {
+                    let (wait, looks) = first_look(at, again_in, looks_next);
+                    Told::Recheck(frame + wait, (at, len), print, looks, frame)
+                }
                 None => Told::Done(again),
             });
         }
