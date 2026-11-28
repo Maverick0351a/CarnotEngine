@@ -1030,10 +1030,11 @@ fn loops_wave(native: &NativeProgram) -> bool {
 /// one given if it needs no wider waves and the host has waves that wide ([`too_wide`]).
 /// One that still asks for 64 lanes on a host of 32 is no better than the first, and the
 /// first keeps the blocks its lowering named ([`lower::take_needs`]), around which
-/// [`widen`] takes the per-lane branches wave-wide: taken with the retry, `widen` saw none,
-/// stopped at waves of 64 and the program was refused (likely issue #539: from 64d4931 on,
-/// a compute program bound in dives no longer translates, "no wave32 lowering for this
-/// wave64 program", and the scene under water is not drawn).
+/// [`widen`] takes the per-lane branches wave-wide. Taken with the retry, `widen` saw none
+/// and stopped at waves of 64: [`emit_once`] went on to its approximate forms, and the
+/// program was refused ("no wave32 lowering for this wave64 program") unless it also
+/// translates with no loop branches taken together ([`emit`]'s second try).
+/// `02384a60fda6f2d0` (`CS_DefragHeap_ComputeRelocations`) did not (main at 8fc2254).
 ///
 /// Why: the lowering turns the console's wave loops into loops each lane leaves on its own,
 /// and takes the code behind a loop as code the whole wave runs together. On NVIDIA the lanes
