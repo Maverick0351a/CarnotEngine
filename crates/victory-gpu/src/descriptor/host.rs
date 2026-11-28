@@ -1389,7 +1389,10 @@ impl TextureQueue {
             } else if e.looks > 0 {
                 c[2] += 1;
             }
-            if e.due <= frame {
+            let sampled_wake = e.due > frame
+                && self.held.get(&e.index) == Some(&e.write)
+                && crate::sampled::sampled_lately(e.index, 24) == Some(true);
+            if e.due <= frame || sampled_wake {
                 c[1] += 1;
                 if !again {
                     c[4] = c[4].max(frame.saturating_sub(e.written));
@@ -1528,6 +1531,23 @@ impl Due {
         }
         let need = max - order.len();
         if need > 0 && !fresh.is_empty() {
+            let mut hot = Vec::new();
+            fresh.retain(|&(index, write)| {
+                if crate::sampled::sampled_lately(index, 60) == Some(true) {
+                    hot.push((index, write));
+                    false
+                } else {
+                    true
+                }
+            });
+            if !hot.is_empty() {
+                hot.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+                for item in hot.into_iter().take(max - order.len()) {
+                    order.push(item);
+                }
+            }
+            let need = max - order.len();
+            if need > 0 && !fresh.is_empty() {
             if fresh.len() > need {
                 // Only select the `top_n` newest and `bot_n` oldest entries
                 // instead of sorting the entire fresh backlog.
@@ -1559,6 +1579,7 @@ impl Due {
                         order.push(fresh[old]);
                     }
                 }
+            }
             }
         }
         known.resize(order.len(), None);
@@ -3584,7 +3605,7 @@ impl HostHeap {
                 raws.contains(&raw).then(|| {
                     let i = i as u32;
                     let title = i < self.count && !self.sampler;
-                    let ok = title && self.tabled_lately(i, frame);
+                    let ok = title && tabled_out() && self.tabled_stamp(i) != 0;
                     // The fifth: a title slot shaders pick by index (no
                     // table showed it lately).
                     (i, raw, ok, seen_since(self.tabled_stamp(i), cutoff, frame), title && !ok)

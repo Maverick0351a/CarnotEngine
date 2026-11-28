@@ -3681,6 +3681,10 @@ impl State {
                     }
                     partly = Some(mapped);
                 }
+            } else if let Some(View::Shader(object, _)) = &held
+                && let Some(len) = crate::resource::object_texture_bytes(*object as This)
+            {
+                placed_len = len.max(1);
             }
             // A texture object the host renders to or writes holds the
             // host's own contents: nothing to bring up to date, and this
@@ -3717,7 +3721,9 @@ impl State {
                     // number of first uploads just over the line, up to the
                     // hard 80% ceiling that keeps the target/buffer reserves.
                     let reserve = placed_len;
-                    first_upload = rest(6, || crate::resource::room_for_first_upload(memory, reserve))
+                    let visible = crate::sampled::sampled_lately(index, 120).unwrap_or(true);
+                    first_upload = visible
+                        && rest(6, || crate::resource::room_for_first_upload(memory, reserve))
                         // Both checks use the bytes this upload actually
                         // takes. The old 64 MiB floor let only two small
                         // faces through per window and could refuse a face

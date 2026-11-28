@@ -118,6 +118,8 @@ const SETTINGS: &[(&str, &str)] = &[
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
     ("VICTORY_SLOT_EVICT", "1"),
+    ("VICTORY_SAMPLED_MARKS", "1"),
+    ("VICTORY_SAMPLED_EVICT", "1"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
 ];
