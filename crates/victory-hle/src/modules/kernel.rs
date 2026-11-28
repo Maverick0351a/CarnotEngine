@@ -486,6 +486,79 @@ pub extern "C" fn __p___argv() -> *mut *mut *mut c_char {
     argv().list.get()
 }
 
+/// One argument as `CommandLineToArgvW` and the C runtime read it back:
+/// quoted when empty or holding a blank or quote, a quote escaped, and the
+/// backslashes before a quote (or the closing one) doubled.
+fn quote_arg(arg: &str, line: &mut String) {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\x0b', '"']) {
+        line.push_str(arg);
+        return;
+    }
+    line.push('"');
+    let mut slashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => slashes += 1,
+            '"' => {
+                line.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
+                slashes = 0;
+            }
+            _ => {
+                line.extend(std::iter::repeat_n('\\', slashes));
+                slashes = 0;
+            }
+        }
+        if c != '\\' {
+            line.push(c);
+        }
+    }
+    line.extend(std::iter::repeat_n('\\', slashes * 2));
+    line.push('"');
+}
+
+/// The program and the title's arguments as one command line. The program
+/// is read without escapes (up to the first blank, or between quotes), so
+/// it is only quoted, which a path without quotes survives.
+fn command_line(program: &str, args: &[String]) -> String {
+    let mut line = if program.contains([' ', '\t']) {
+        format!("\"{program}\"")
+    } else {
+        program.to_owned()
+    };
+    for arg in args {
+        line.push(' ');
+        quote_arg(arg, &mut line);
+    }
+    line
+}
+
+/// The title's command line, both widths, kept for the whole run: the
+/// title may hold on to the pointer.
+fn title_command_line() -> &'static (std::ffi::CString, Vec<u16>) {
+    static LINE: std::sync::OnceLock<(std::ffi::CString, Vec<u16>)> = std::sync::OnceLock::new();
+    LINE.get_or_init(|| {
+        let program = std::env::args_os().next().unwrap_or_default();
+        let line = command_line(&program.to_string_lossy(), runtime::title_args());
+        tracing::info!(%line, "the title's command line");
+        let wide = line.encode_utf16().chain(Some(0)).collect();
+        // A NUL inside an argument ends the line there, as in [`title_argv`].
+        let narrow =
+            std::ffi::CString::new(line.split('\0').next().unwrap_or_default()).unwrap_or_default();
+        (narrow, wide)
+    })
+}
+
+/// The command line that matches [`__p___argv`]: the host's is ours
+/// (`victory play <exe> --res ...`), options the title must not see.
+pub extern "system" fn GetCommandLineA() -> *const c_char {
+    title_command_line().0.as_ptr()
+}
+
+/// See [`GetCommandLineA`].
+pub extern "system" fn GetCommandLineW() -> *const u16 {
+    title_command_line().1.as_ptr()
+}
+
 /// The title's thread priorities, but for the lowest two, which become
 /// "below normal". Six of the title's threads run at "idle", the streaming
 /// pager's among them; on the console they have what the rest of the title
@@ -524,11 +597,14 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processthreads-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
+            "api-ms-win-core-processenvironment-*",
             "api-ms-win-crt-runtime-*",
         ],
         exports: vec![
             hle_export!(__p___argc),
             hle_export!(__p___argv),
+            hle_export!(GetCommandLineA),
+            hle_export!(GetCommandLineW),
             hle_export!(GetModuleHandleW),
             hle_export!(GetModuleHandleA),
             hle_export!(GetModuleHandleExW),
@@ -897,6 +973,63 @@ mod tests {
 
     fn w(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(Some(0)).collect()
+    }
+
+    /// The command line reads back, as the host splits one, to the same
+    /// list as the title's argv, and has none of our own options.
+    #[cfg(windows)]
+    #[test]
+    fn the_command_line_reads_back_as_the_title_arguments() {
+        use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+        let split = |line: &[u16]| -> Vec<String> {
+            let mut count = 0;
+            // SAFETY: a NUL-terminated line; the list is freed below.
+            unsafe {
+                let list = CommandLineToArgvW(line.as_ptr(), &mut count);
+                assert!(!list.is_null());
+                let args = (0..count as usize).map(|i| wide(*list.add(i))).collect();
+                windows_sys::Win32::Foundation::LocalFree(list.cast());
+                args
+            }
+        };
+        let program = r"C:\Program Files\victory\victory.exe";
+        #[rustfmt::skip]
+        let args: Vec<String> = [
+            "-skipToIIS", "", "a b", "say \"hi\"", r"C:\dir\", r"C:\dir with space\",
+            r"back\\slash", r#"x\"y"#, "tab\there", r"trailing\\",
+        ]
+        .map(String::from)
+        .into();
+        let line = command_line(program, &args);
+        let mut expected = vec![program.to_owned()];
+        expected.extend(args.iter().cloned());
+        assert_eq!(split(&w(&line)), expected, "{line}");
+        assert_eq!(command_line("victory.exe", &[]), "victory.exe");
+
+        // What the title is given: the same pointer every time, the same
+        // list as argv, and nothing of ours.
+        assert_eq!(GetCommandLineA(), GetCommandLineA());
+        assert_eq!(GetCommandLineW(), GetCommandLineW());
+        // SAFETY: NUL-terminated, kept for the whole run.
+        let (narrow, wide_line) = unsafe { (CStr::from_ptr(GetCommandLineA()), GetCommandLineW()) };
+        let given = split(&w(&wide(wide_line)));
+        assert_eq!(split(&w(narrow.to_str().unwrap())), given);
+        // SAFETY: as in `the_title_gets_its_own_arguments`.
+        let argv: Vec<String> = unsafe {
+            let list = *__p___argv();
+            (0..*__p___argc() as usize)
+                .map(|i| CStr::from_ptr(*list.add(i)).to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(given, argv);
+        for ours in ["play", "--res", "--dlss", "--fps"] {
+            assert!(!given[1..].iter().any(|a| a == ours), "{ours} in {given:?}");
+        }
+        let dll = "api-ms-win-core-processenvironment-l1-1-0.dll";
+        assert_eq!(
+            crate::registry::lookup(dll, "GetCommandLineA"),
+            Some(GetCommandLineA as *const () as usize)
+        );
     }
 
     #[cfg(windows)]
