@@ -93,6 +93,38 @@ against: they came from one crashed run.
 The summary's numbers come from the layer's own once-a-second frame-time lines. Seconds drawn faster
 than 125 frames a second (menus, loading screens) are left out; "under 10 fps" counts the stalls.
 
+## Live watch (`scripts\watch-rig.ps1`, or `-Watch`)
+
+Read-only, at below-normal priority, every 5 s: the newest play log, Windows' commit, the game's
+processes and `nvidia-smi`. Every minute (`-ReportEvery`) a line with rendered fps (median and slowest
+5 %), seconds under 10 fps, commit free, the game's memory and CPU, GPU load, VRAM, temperature and power;
+while the shader preload runs, its progress instead. At once (and not more than every minute or two):
+commit under 5 GB, the layer's memory-pressure and out-of-memory lines, errors in the log, 15 s under
+10 fps, the GPU at 84 C, and a hang: the game's log still for 60 s (not with `VICTORY_LOG=warn`) or
+Windows finding its window not responding for 15 s. When the game has ended, one line for the whole run.
+
+## Processes left behind
+
+Before a start the launcher lists every `victory.exe` with what it is: the game (`play` / `run`), the
+shader preload, or one of its pipeline workers (`warm`). It offers to end only those left behind: a game
+without a window, or a preload or worker whose parent process is gone (a closed window or a killed
+preload leaves those). A game with its window, or a preload or warm run whose parent still runs, is
+listed but left alone: it may be someone's work in progress.
+
+## Tests
+
+```powershell
+Invoke-Pester .\scripts\tests      # Pester 3.4 (Windows 10's own) or later 3.x / 4.x; about 3 minutes
+```
+
+They run the launcher and the watcher as separate processes against a stand-in `victory.exe` compiled
+for the purpose, in a temporary `VICTORY_HOME`: no game files, and nothing of a real setup is read or
+changed. Covered: the log summary (crash, close, menus left out), `-Compare` (verdict, noise, too few
+runs), `-Set` with commas, `-Check` starting nothing, processes left behind vs work in progress, the
+preload's exit code (stopped early, done), the skip choice, the runs file's new columns with older rows
+kept, and the watcher's end-of-run line. Not covered: the real game, the window changes and the
+fast-core preference (see above for those).
+
 ## Options
 
 | Option | What |
@@ -105,5 +137,6 @@ than 125 frames a second (menus, loading screens) are left out; "under 10 fps" c
 | `-Preload auto` / `yes` / `no` | the shader preload. Auto asks yes / no this time / skip for this version (remembered). It counts as done only when victory.exe's preload process exits with 0; stopped early, the next start says how many pipelines are built and offers to go on |
 | `-Try cores` / `room`, `-Compare` | A/B tests and their comparison (above) |
 | `-NoFullscreen` | leave the window as the layer makes it |
+| `-Watch` | a second window with `scripts\watch-rig.ps1` (below) |
 | `-Set VICTORY_X=1` | add or override any switch (`-Set "VICTORY_A=1,VICTORY_B=2"` from cmd) |
 | `-Yes` | take the default answer to every question |

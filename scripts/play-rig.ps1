@@ -56,6 +56,8 @@ param(
     # Only the comparison of the runs in rig-runs.csv, by settings, and what they say about the memory needed.
     [switch]$Compare,
     [switch]$NoFullscreen,
+    # A second window with scripts\watch-rig.ps1: fps, memory and GPU every minute, alerts at once, until the game ends.
+    [switch]$Watch,
     # Add or override a switch: -Set VICTORY_X=1,VICTORY_Y=2
     [string[]]$Set = @(),
     # Take the default answer to every question.
@@ -287,6 +289,28 @@ function Get-Rig([string]$gameExe, [string]$victoryExe) {
     }
 }
 
+# Every victory.exe, what it is (game: `play` / `run`; preload; warm: a pipeline worker or a warm run; other)
+# and whether it was left behind: a game without a window, or a preload or warm process whose parent is gone.
+function Get-VictoryProcesses {
+    $all = @(Get-CimInstance Win32_Process -Filter "Name='victory.exe'" -ErrorAction SilentlyContinue)
+    $alive = @{}; foreach ($p in Get-Process -ErrorAction SilentlyContinue) { $alive[[int]$p.Id] = $p }
+    foreach ($w in $all) {
+        $cmd = [string]$w.CommandLine
+        $kind = if ($cmd -match '\spreload(\s|$)') { 'preload' } elseif ($cmd -match '\swarm(\s|$)') { 'warm' } elseif ($cmd -match '\s(play|run)(\s|$)') { 'game' } else { 'other' }
+        $proc = $alive[[int]$w.ProcessId]
+        $window = $proc -and $proc.MainWindowHandle -ne [IntPtr]::Zero
+        # A parent id can be reused after the parent ended: it only counts if that process started before this one.
+        $parent = $alive[[int]$w.ParentProcessId]
+        $parentAlive = $false
+        if ($parent -and $proc) { try { $parentAlive = $parent.StartTime -le $proc.StartTime } catch { $parentAlive = $true } }
+        $leftBehind = switch ($kind) { 'game' { -not $window } { $_ -in 'preload', 'warm' } { -not $parentAlive } default { $false } }
+        $state = if ($kind -eq 'game') { if ($window) { 'with a window' } else { 'no window (left behind)' } }
+                 elseif ($kind -in 'preload', 'warm') { if ($parentAlive) { 'its parent is still running' } else { 'its parent is gone (left behind)' } }
+                 else { 'not started by the launcher' }
+        [pscustomobject]@{ Id = [int]$w.ProcessId; Kind = $kind; CommitGB = if ($proc) { $proc.PrivateMemorySize64 / 1GB } else { 0 }; State = $state; LeftBehind = [bool]$leftBehind }
+    }
+}
+
 function Show-Rig($rig) {
     Write-Host ''
     Write-Host 'This PC' -ForegroundColor Cyan
@@ -315,17 +339,26 @@ function Test-Rig($rig, [string]$victoryExe) {
     Write-Host 'Checks' -ForegroundColor Cyan
 
     # A game process left behind (the F1 menu's SAVE AND RESTART can leave one without a window) holds its memory.
-    $left = @(Get-Process victory -ErrorAction SilentlyContinue)
+    # So can the shader preload's pipeline workers (`victory warm`) when their parent was closed or killed. Only
+    # those left behind are offered to be ended: a game with its window, or a preload or warm run whose parent
+    # is still there (started by hand, or by a build or test elsewhere), is someone's work in progress.
+    $left = @(Get-VictoryProcesses)
     if ($left.Count) {
-        foreach ($p in $left) {
-            Write-Line 'FIX' ("victory.exe already running: pid {0}, {1:N1} GB committed, {2}" -f $p.Id, ($p.PrivateMemorySize64 / 1GB), $(if ($p.MainWindowHandle -ne 0) { 'with a window' } else { 'no window (left behind)' }))
+        foreach ($v in $left) {
+            $tag = if ($v.LeftBehind) { 'FIX' } else { 'WARN' }
+            Write-Line $tag ("victory.exe already running: pid {0}, {1}, {2:N1} GB committed, {3}" -f $v.Id, $v.Kind, $v.CommitGB, $v.State)
         }
-        if (Read-YesNo '         End these victory.exe processes first? Their memory counts against this run.' $false) {
-            $left | ForEach-Object { Stop-Process -Id $_.Id -ErrorAction SilentlyContinue }
+        $stale = @($left | Where-Object LeftBehind)
+        if ($stale.Count -and (Read-YesNo ("         End the {0} left behind (and anything they started)? Their memory counts against this run." -f $stale.Count) $false)) {
+            foreach ($v in $stale) { & taskkill.exe /PID $v.Id /T /F 2>&1 | Out-Null }
             Start-Sleep -Seconds 2
             $os = Get-CimInstance Win32_OperatingSystem
             $rig.CommitFreeGB = [math]::Round($os.FreeVirtualMemory / 1MB, 1)
             Write-Line 'OK' ("ended; commit free now {0:N1} GB" -f $rig.CommitFreeGB)
+        }
+        if (@($left | Where-Object { -not $_.LeftBehind }).Count) {
+            Write-Host '         The others look like work in progress (a running game, or a preload or warm run whose parent is'
+            Write-Host '         still there); close them yourself if they are yours and not needed.'
         }
     } else {
         Write-Line 'OK' 'no victory.exe left running'
@@ -774,7 +807,9 @@ Save-State $state
 $sync = [hashtable]::Synchronized(@{ Stop = $false; Notes = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
     PreloadExit = $null; MinCommitMB = $null; PeakGameMB = 0 })
 $pin = if ($Cores -eq 'pcores' -and $rig.Hybrid) { $rig.FastIds } else { $null }
-$watch = {
+# (Not $watch: names are not case-sensitive, and -Watch is the script's switch; assigned to it, this
+# script block became the word False.)
+$watchScript = {
     param($RunnerPath, $PinIds, $MakeBorderless, $Sync, $LogsDir, $SettleSeconds)
     $seen = @{}
     $tick = 0
@@ -837,7 +872,7 @@ $watch = {
     }
 }
 $ps = [powershell]::Create()
-[void]$ps.AddScript($watch).AddArgument($runner).AddArgument($pin).AddArgument(-not $NoFullscreen).AddArgument($sync).AddArgument((Join-Path $vhome 'logs')).AddArgument(15)
+[void]$ps.AddScript($watchScript).AddArgument($runner).AddArgument($pin).AddArgument(-not $NoFullscreen).AddArgument($sync).AddArgument((Join-Path $vhome 'logs')).AddArgument(15)
 $handle = $ps.BeginInvoke()
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -845,6 +880,13 @@ $handle = $ps.BeginInvoke()
 # ---------------------------------------------------------------------------------------------------------------
 $began = Get-Date
 $preloadOk = $false
+if ($Watch) {
+    $watcher = Join-Path $PSScriptRoot 'watch-rig.ps1'
+    if (Test-Path -LiteralPath $watcher) {
+        Start-Process powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', "`"$watcher`"") | Out-Null
+        Write-Host '  live watch: a second window (fps, memory and GPU every minute; it stays open after the game ends)'
+    } else { Write-Line 'WARN' "no $watcher" }
+}
 Write-Host ''
 Write-Host 'Starting. F1 in the game: settings; F3: the stats panel.' -ForegroundColor Cyan
 & $runner @playArgs 2>&1 | ForEach-Object {
@@ -857,6 +899,11 @@ $code = $LASTEXITCODE
 while (@(Get-Process victory -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -eq $runner } catch { $false } }).Count) { Start-Sleep -Seconds 2 }
 $sync.Stop = $true
 [void]$ps.EndInvoke($handle)
+# The watcher runs in a runspace of its own; an error there would otherwise go unseen.
+if ($ps.Streams.Error.Count) {
+    $first = $ps.Streams.Error[0]
+    Write-Line 'WARN' ("the watcher stopped on an error ({0} in all): {1} (line {2})" -f $ps.Streams.Error.Count, $first.Exception.Message, $first.InvocationInfo.ScriptLineNumber)
+}
 $ps.Dispose()
 foreach ($n in $sync.Notes) { Write-Host "  $n" }
 
