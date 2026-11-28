@@ -10,12 +10,20 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
+use std::fs::File;
+use std::io;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
@@ -395,22 +403,141 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 // Physical pages: on the console, 64 KiB frames a title maps into its own
 // reservations, at more than one address if it likes. Here each allocation
-// is a pagefile-backed section, its pages are 64 KiB slices of it, and a
-// mapping is a view of consecutive slices in place of a host placeholder.
+// is a section, its pages are 64 KiB slices of it, and a mapping is a view
+// of consecutive slices in place of a host placeholder.
 
 const PAGE: usize = 64 << 10;
+
+/// An explicitly configured directory for Wine's sparse physical-page
+/// section files. Set before title code starts.
+static PAGE_FILES: OnceLock<PathBuf> = OnceLock::new();
+
+/// Uses uniquely owned sparse files for physical-page sections under Wine.
+/// The caller has already applied the repository path policy and created
+/// `dir`. A repeated setup cannot change the backing of a running title.
+pub fn use_page_files(dir: PathBuf) {
+    let _ = PAGE_FILES.set(dir);
+}
+
+/// A new file no other process can open while it backs a section. The
+/// delete-on-close flag handles normal lifetime; existing names are never
+/// opened or removed, because they may belong to another Wine process.
+fn page_file(dir: &Path) -> io::Result<File> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..64 {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("victory-pages-{}-{id}.tmp", std::process::id()));
+        match File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(path)
+        {
+            Ok(file) => return Ok(file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create a unique physical-page backing file",
+    ))
+}
 
 struct Section {
     handle: HANDLE,
     pages: usize,
+    /// Kept until the final page token or view owner goes. Dropping it
+    /// requests deletion only after the section handle and views are gone.
+    backing: Option<File>,
+    /// Pagefile sections made with `SEC_RESERVE` need each mapped view
+    /// committed. File sections and Wine's `SEC_COMMIT` sections do not.
+    reserved: bool,
     /// A view of the whole section, kept ([`Section::window`]); 0 if the
     /// host gave none.
-    window: std::sync::OnceLock<usize>,
+    window: OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
 }
 
 impl Section {
+    fn new(size: usize, pages: usize, dir: Option<&Path>) -> io::Result<Self> {
+        let backing = if let Some(dir) = dir {
+            let file = page_file(dir)?;
+            let mut returned = 0;
+            // SAFETY: a new writable file; no input or output buffer.
+            if unsafe {
+                DeviceIoControl(
+                    file.as_raw_handle(),
+                    FSCTL_SET_SPARSE,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            file.set_len(size as u64)?;
+            Some(file)
+        } else {
+            None
+        };
+        // Wine already implements a committed pagefile section as a sparse
+        // file. On Windows, reserve pagefile-backed sections until mapped.
+        // A real file mapping takes neither SEC_COMMIT nor SEC_RESERVE.
+        let flags = if backing.is_some() {
+            0
+        } else if on_wine() {
+            SEC_COMMIT
+        } else {
+            SEC_RESERVE
+        };
+        // SAFETY: an unnamed section of our file, or the system pagefile as
+        // before. The File remains owned by this Section on success.
+        let handle = unsafe {
+            CreateFileMappingW(
+                backing
+                    .as_ref()
+                    .map_or(INVALID_HANDLE_VALUE, AsRawHandle::as_raw_handle),
+                std::ptr::null(),
+                PAGE_READWRITE | flags,
+                (size as u64 >> 32) as u32,
+                size as u32,
+                std::ptr::null(),
+            )
+        };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            handle,
+            pages,
+            backing,
+            reserved: flags == SEC_RESERVE,
+            window: OnceLock::new(),
+            committed: (0..pages.div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+        })
+    }
+
+    /// File-backed sections are deliberately not eligible for native GPU
+    /// heap imports: a successful host API call is not proof that this
+    /// backing preserves GPU-visible bytes under Wine.
+    fn native_gpu_importable(&self) -> bool {
+        self.backing.is_none()
+    }
+
+    fn commit_view(&self, base: usize, len: usize) -> bool {
+        !self.reserved || commit(base, len)
+    }
+
     /// Where bytes of `n` pages from page `index` on can be written,
     /// whether or not the pages are mapped anywhere, committed.
     ///
@@ -447,7 +574,7 @@ impl Section {
             if run == 0 {
                 continue; // another worker committed it meanwhile
             }
-            if !commit(base + page * PAGE, run * PAGE) {
+            if !self.commit_view(base + page * PAGE, run * PAGE) {
                 return None;
             }
             for p in page..page + run {
@@ -457,9 +584,7 @@ impl Section {
         }
         Some(base + index * PAGE)
     }
-}
 
-impl Section {
     /// Commits the pages from `index` on that a view at `base` shows, unless
     /// all of them are ([`lean`]): committed for one view is for all.
     fn commit_shown(&self, index: usize, base: usize, len: usize) -> bool {
@@ -475,7 +600,7 @@ impl Section {
         if lean() && done() {
             return true;
         }
-        if !counted(Call::Commit, || commit(base, len)) {
+        if self.reserved && !counted(Call::Commit, || commit(base, len)) {
             return false;
         }
         for p in pages {
@@ -486,7 +611,7 @@ impl Section {
     }
 }
 
-// SAFETY: a section handle may be used from any thread.
+// SAFETY: a section handle and File may be held and used from any thread.
 unsafe impl Send for Section {}
 // SAFETY: as above.
 unsafe impl Sync for Section {}
@@ -505,7 +630,8 @@ impl Drop for Section {
             };
         }
         victory_gpu::title_memory_section_gone(self.handle as usize);
-        // SAFETY: our handle; views keep the section alive on their own.
+        // SAFETY: our handle. `backing` drops after this method, requesting
+        // deletion only after this section and its Arc-owned views are gone.
         unsafe { CloseHandle(self.handle) };
     }
 }
@@ -733,45 +859,44 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, its pages committed when
-    // first mapped or written (`commit`): the title asks for 6.1
-    // GiB at once, which a busy host often cannot commit (error 1450).
-    // SAFETY: plain section creation.
-    let handle = unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            std::ptr::null(),
-            // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
-            (size as u64 >> 32) as u32,
-            size as u32,
-            std::ptr::null(),
-        )
+    // The configured directory applies only under Wine. Native Windows
+    // retains its existing pagefile sections even if it reads the same
+    // cross-platform configuration.
+    let dir = on_wine().then(|| PAGE_FILES.get()).flatten().map(PathBuf::as_path);
+    let section = match Section::new(size, n, dir) {
+        Ok(section) => Arc::new(section),
+        Err(error) => {
+            tracing::warn!(n, file_backed = dir.is_some(), %error, "XMemAllocatePhysicalPages failed");
+            // Requested file backing is fail-closed: never retry this large
+            // allocation against the pagefile and consume the host's RAM.
+            // SAFETY: checked non-null.
+            unsafe { count.write(0) };
+            return 0;
+        }
     };
-    if handle.is_null() {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
-        // SAFETY: checked non-null.
-        unsafe { count.write(0) };
-        return 0;
+    if dir.is_some() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!(
+                pages = n,
+                bytes = size,
+                "XMem physical pages backed by temporary sparse files"
+            )
+        });
     }
     tracing::debug!(
         n,
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
-    // For the GPU side's in-place census: only a committed section can be
-    // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    let section = Arc::new(Section {
-        handle,
-        pages: n,
-        window: std::sync::OnceLock::new(),
-        committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
-    });
+    // Eligibility belongs to this exact section, not an environment flag.
+    // Disk mappings under Wine have returned success from native GPU import
+    // APIs while exposing corrupt bytes, so they are always excluded.
+    victory_gpu::title_memory_section(
+        section.handle as usize,
+        size as u64,
+        section.native_gpu_importable(),
+    );
     let mut table = page_table_mut();
     let Some(first) = table.take(n) else {
         drop(table);
@@ -823,6 +948,9 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
 struct View {
     at: MEMORY_MAPPED_VIEW_ADDRESS,
     len: usize,
+    /// Keeps the section and its delete-on-close file alive for the view.
+    #[expect(dead_code, reason = "held for the mapped view")]
+    owner: Arc<Section>,
 }
 
 impl View {
@@ -844,8 +972,12 @@ impl View {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not mapped for a write");
             return None;
         }
-        let view = View { at, len };
-        if !commit(at.Value as usize, len) {
+        let view = View {
+            at,
+            len,
+            owner: slice.section.clone(),
+        };
+        if !slice.section.commit_view(at.Value as usize, len) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }
@@ -3023,6 +3155,84 @@ mod tests {
         assert_eq!(free_run([], PAGE_LIMIT - FIRST_PAGE + FRAMES), None);
         let p = free_run([PAGE_LIMIT - FRAMES], FRAMES).unwrap();
         assert_eq!((p >> 4 & 0x1f_ffff) << 4, p);
+    }
+
+    fn files_in(dir: &Path) -> usize {
+        std::fs::read_dir(dir).unwrap().count()
+    }
+
+    #[test]
+    fn file_backed_pages_alias_data_and_the_last_view_owns_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let section = Arc::new(Section::new(2 * PAGE, 2, Some(dir.path())).unwrap());
+        assert!(!section.native_gpu_importable());
+        assert_eq!(files_in(dir.path()), 1);
+
+        let slice = Slice {
+            section: section.clone(),
+            index: 0,
+        };
+        let mut first = View::map(&slice, 2).unwrap();
+        let mut alias = View::map(&slice, 2).unwrap();
+        first.bytes()[PAGE + 19] = 0x5a;
+        assert_eq!(alias.bytes()[PAGE + 19], 0x5a);
+
+        drop(slice);
+        drop(section);
+        drop(first);
+        assert_eq!(files_in(dir.path()), 1, "the alias still owns the section");
+        alias.bytes()[31] = 7;
+        drop(alias);
+        assert_eq!(files_in(dir.path()), 0, "the final view releases the backing file");
+    }
+
+    #[test]
+    fn file_backed_retained_window_accepts_directstorage_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let section = Arc::new(Section::new(2 * PAGE, 2, Some(dir.path())).unwrap());
+        let slice = Slice {
+            section: section.clone(),
+            index: 0,
+        };
+        let base = section.window(0, 2).expect("retained section window");
+        let mut retained = PageWindow {
+            view: Window::Kept(base, section.clone()),
+            within: PAGE - 4,
+            len: 8,
+        };
+        let mut alias = View::map(&slice, 2).unwrap();
+        drop(slice);
+        drop(section);
+
+        retained.bytes().copy_from_slice(b"storage!");
+        assert_eq!(&alias.bytes()[PAGE - 4..PAGE + 4], b"storage!");
+        drop(alias);
+        assert_eq!(files_in(dir.path()), 1, "the retained DirectStorage window owns the section");
+        drop(retained);
+        assert_eq!(files_in(dir.path()), 0);
+    }
+
+    #[test]
+    fn file_backing_lives_until_the_final_page_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let section = Arc::new(Section::new(PAGE, 1, Some(dir.path())).unwrap());
+        let token = Slice {
+            section: section.clone(),
+            index: 0,
+        };
+        drop(section);
+        assert_eq!(files_in(dir.path()), 1);
+        drop(token);
+        assert_eq!(files_in(dir.path()), 0);
+    }
+
+    #[test]
+    fn invalid_backing_directory_fails_without_a_pagefile_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_directory = dir.path().join("regular-file");
+        std::fs::write(&not_a_directory, []).unwrap();
+        assert!(Section::new(PAGE, 1, Some(&not_a_directory)).is_err());
+        assert!(not_a_directory.is_file());
     }
 
     #[test]

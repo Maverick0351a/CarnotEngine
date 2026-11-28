@@ -6142,3 +6142,6 @@ pub(crate) fn near(va: u64) -> String {
     }
     text
 }
+
+#[cfg(test)]
+mod file_backing_tests;

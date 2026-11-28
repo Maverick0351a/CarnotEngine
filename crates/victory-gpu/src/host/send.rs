@@ -327,3 +327,66 @@ impl Own {
         self.memory
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A compiler that drops the embedded root signature must not silently
+    /// turn submission-owned short uploads into missing writes.
+    #[test]
+    #[ignore = "requires a D3D12 adapter and a working helper-shader compiler"]
+    fn scatter_updates_selected_words_and_keeps_the_rest() {
+        let host = host().expect("a real D3D12 host is required");
+        let pass = pass(host).expect("the submission-owned scatter shader must be available");
+        let initial: [u32; 64] = std::array::from_fn(|i| 0x1234_0000 | i as u32);
+        let updates = [(3usize, 0xdead_beefu32), (29, 0x0123_4567), (61, 0x89ab_cdef)];
+        let mut expected = initial;
+        for &(index, value) in &updates {
+            expected[index] = value;
+        }
+        let (upload, data) = host.upload_buffer(296).expect("upload buffer");
+        let output = host.uav_buffer(256).expect("scatter destination");
+        let readback = host.read_back_buffer(256).expect("readback buffer");
+        let commands = host.new_list().expect("command list");
+        // SAFETY: all mappings and copies stay inside their owned buffers.
+        // Every resource remains alive until the synchronous submission ends.
+        let actual = unsafe {
+            data.cast::<u32>().copy_from_nonoverlapping(initial.as_ptr(), initial.len());
+            data.add(256).write_bytes(0, 40);
+            for (i, &(index, value)) in updates.iter().enumerate() {
+                let pair = data.add(272 + i * 8).cast::<u32>();
+                pair.write((index * 4) as u32);
+                pair.add(1).write(value);
+            }
+            commands.list.ResourceBarrier(&[transition(
+                &output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+            commands.list.CopyBufferRegion(&output, 0, &upload, 0, 256);
+            commands.list.ResourceBarrier(&[transition(
+                &output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            commands.list.SetComputeRootSignature(&pass.root);
+            commands.list.SetPipelineState(&pass.pso);
+            let constants = [16u32, updates.len() as u32];
+            commands.list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+            commands.list.SetComputeRootShaderResourceView(1, upload.GetGPUVirtualAddress() + 256);
+            commands.list.SetComputeRootUnorderedAccessView(2, output.GetGPUVirtualAddress());
+            commands.list.Dispatch(1, 1, 1);
+            commands.list.ResourceBarrier(&[transition(
+                &output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            commands.list.CopyBufferRegion(&readback, 0, &output, 0, 256);
+            commands.list.Close().expect("close scatter list");
+            host.execute_sync_internal(&commands);
+            let mut mapped = std::ptr::null_mut();
+            readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 256 }), Some(&mut mapped))
+                .expect("map completed readback");
+            let words = *mapped.cast::<[u32; 64]>();
+            readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+            host.device.GetDeviceRemovedReason().expect("device remains healthy");
+            words
+        };
+        assert_eq!(actual, expected, "changed words and untouched neighbors");
+    }
+}
