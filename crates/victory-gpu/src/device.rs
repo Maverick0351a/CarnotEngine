@@ -156,6 +156,24 @@ pub extern "system" fn create(
     object::answer(object::DEVICE, iid, Some(device()), out)
 }
 
+/// `d3d12_xs!D3D12CreateDevice(adapter, minimum feature level, iid, out)`:
+/// the same device as [`create`] (there is one), made without the title's
+/// creation parameters (the interface asked for is the device's). A minimum
+/// level above the device's fails as on PC ([`UNSUPPORTED`]).
+pub extern "system" fn create_with_level(
+    adapter: *const c_void,
+    minimum: u32,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    if minimum > HIGHEST_FEATURE_LEVEL {
+        tracing::warn!(minimum = format_args!("{minimum:#x}"), "device asked for a feature level above ours");
+        return UNSUPPORTED;
+    }
+    let version = CHECKED_VERSION;
+    create(adapter, &version, iid, out)
+}
+
 /// Set when the title creates the device as `ID3D12Device11`. Its lists and
 /// queues then have the newer layouts (two more methods each; see
 /// `list` and `queue`), although the interface version stays 2.4.
@@ -513,6 +531,17 @@ mod tests {
         // A Device8 method we have not written fails without crashing.
         let missing = slot::<extern "system" fn() -> HRESULT>(device, 0x3a0);
         assert_eq!(missing(), E_NOTIMPL);
+    }
+
+    /// `D3D12CreateDevice` hands out the one device for levels up to 12_2.
+    #[test]
+    fn creation_by_feature_level() {
+        let mut device = std::ptr::null();
+        assert_eq!(create_with_level(std::ptr::null(), 0xc000, &IID, &mut device), S_OK);
+        assert_eq!(device, super::device());
+        let mut none = std::ptr::null();
+        assert_eq!(create_with_level(std::ptr::null(), 0xc300, &IID, &mut none), UNSUPPORTED);
+        assert!(none.is_null());
     }
 
     /// A device child, and the DXGI device, hand out the device as any

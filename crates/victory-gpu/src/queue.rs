@@ -439,11 +439,14 @@ pub(crate) fn release_held(all: bool) {
 }
 
 /// What a present does with what queues still hold ([`forces`]), for a
-/// thread of the title's that blocks on a fence and so cannot present.
+/// blocking fence wait that nothing else moves (`crate::fence`). With the
+/// line of [`behind`], its thread runs what queues hold; it is woken.
 #[cfg(windows)]
-pub(crate) fn release_forced() {
-    if !behind::on() {
-        release_held(forces());
+pub(crate) fn force_held() {
+    if behind::on() {
+        behind::wake();
+    } else if forces() {
+        release_held(true);
     }
 }
 
