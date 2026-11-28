@@ -116,6 +116,7 @@ const AREAS: &[&[Interface]] = &[
     xstore::INTERFACES,
     xgameui::INTERFACES,
     speech::INTERFACES,
+    ERROR_INTERFACES,
 ];
 
 /// `AddRef` and `Release`.
@@ -291,14 +292,71 @@ pub extern "system" fn QueryApiImpl(
 }
 
 pub extern "system" fn XErrorReport(hr: HRESULT, message: *const c_char) {
-    let message = if message.is_null() {
+    let text = if message.is_null() {
         "".into()
     } else {
         // SAFETY: a non-null message is a NUL-terminated string.
         unsafe { CStr::from_ptr(message) }.to_string_lossy()
     };
-    tracing::warn!(hr = format_args!("{:#010x}", hr as u32), %message, "XErrorReport");
+    tracing::warn!(hr = format_args!("{:#010x}", hr as u32), message = %text, "XErrorReport");
+    let callback = *ERROR_CALLBACK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((callback, context)) = callback {
+        // SAFETY: the title's callback, as it set it.
+        let callback: ErrorCallback = unsafe { std::mem::transmute(callback) };
+        let message = if message.is_null() {
+            c"".as_ptr()
+        } else {
+            message
+        };
+        callback(hr, message, context as *mut c_void);
+    }
 }
+
+/// `XErrorCallback`: the error and its message, with the title's context.
+type ErrorCallback = extern "system" fn(HRESULT, *const c_char, *mut c_void) -> bool;
+
+/// The title's error callback and its context, from `XErrorSetCallback`.
+static ERROR_CALLBACK: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+/// The error area: xgameruntime.lib's `XErrorReport`, `XErrorSetCallback`
+/// and `XErrorSetOptions` ask for it (its interface id is the provider's)
+/// rather than calling the export.
+pub const ERROR_AREA: Guid = Guid::new(
+    0x8ca4_67f7,
+    0x22e8,
+    0x4096,
+    [0x84, 0x56, 0xbb, 0x8a, 0xa1, 0x3f, 0x79, 0xd8],
+);
+static ERROR_OBJECT: Object = Object::new("errors", &ERROR_METHODS);
+const ERROR_INTERFACES: &[Interface] = &[(ERROR_AREA, ERROR_AREA, &ERROR_OBJECT)];
+
+extern "system" fn error_report(_: *const Object, hr: HRESULT, message: *const c_char) {
+    XErrorReport(hr, message);
+}
+/// Each report is passed to `callback` (none: no longer).
+extern "system" fn error_set_callback(
+    _: *const Object,
+    callback: Option<ErrorCallback>,
+    context: *mut c_void,
+) {
+    *ERROR_CALLBACK.lock().unwrap_or_else(|e| e.into_inner()) =
+        callback.map(|c| (c as usize, context as usize));
+}
+/// What to do on an error with and without a debugger (debug output, a
+/// break, failing fast).
+/// shortcut: logged, not acted on; our own reports are not all ones the
+/// console would make, and failing fast on them would end the title.
+extern "system" fn error_set_options(_: *const Object, debugger: u32, no_debugger: u32) {
+    tracing::info!(debugger, no_debugger, "XErrorSetOptions: logged only");
+}
+static ERROR_METHODS: Methods<6> = Methods([
+    missing::<0> as *const (),
+    add_ref as *const (),
+    add_ref as *const (),
+    error_report as *const (),       // 0x18 XErrorReport
+    error_set_callback as *const (), // 0x20 XErrorSetCallback
+    error_set_options as *const (),  // 0x28 XErrorSetOptions
+]);
 
 pub(crate) fn module() -> HleModule {
     HleModule {
@@ -351,6 +409,10 @@ mod tests {
             (0x0dd1_12ac, 0x2d42_fea5, 0x240),
             (0xdfcd_4649, 0xeaf6_69df, 0x190),
             (0x3e24_1977, 0xd722_b373, 0xa8),
+            (0x0651_aae2, 0x014d_1cc3, 0x38),
+            (0x7f0f_e8b8, 0x2e4f_76fe, 0x28),
+            (0x95fd_18d2, 0x026b_010c, 0x20),
+            (0x8ca4_67f7, 0x8ca4_67f7, 0x28),
         ];
         let interfaces: Vec<_> = AREAS.iter().flat_map(|area| area.iter()).collect();
         for &(provider, iid, last) in GDK_LAST_SLOT {
@@ -366,6 +428,70 @@ mod tests {
                 object.area,
                 object.slots * 8 - 8,
             );
+        }
+    }
+
+    /// The 2610 stubs' error area: a report reaches the title's callback
+    /// with its context until the callback is cleared; options are taken.
+    #[test]
+    fn reported_errors_reach_the_titles_callback() {
+        use std::sync::atomic::{AtomicI32, AtomicUsize};
+        static SEEN: AtomicI32 = AtomicI32::new(0);
+        static CONTEXT: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn seen(hr: HRESULT, message: *const c_char, context: *mut c_void) -> bool {
+            // SAFETY: the report passes a NUL-terminated message.
+            assert_eq!(unsafe { CStr::from_ptr(message) }, c"broken");
+            SEEN.store(hr, Ordering::SeqCst);
+            CONTEXT.store(context as usize, Ordering::SeqCst);
+            true
+        }
+        let mut object = std::ptr::null_mut();
+        assert_eq!(QueryApiImpl(&ERROR_AREA, &ERROR_AREA, &mut object), S_OK);
+        let errors = &ERROR_OBJECT;
+        type Set = extern "system" fn(*const Object, Option<ErrorCallback>, *mut c_void);
+        type Report = extern "system" fn(*const Object, HRESULT, *const c_char);
+        type Options = extern "system" fn(*const Object, u32, u32);
+        method::<Set>(errors, 0x20)(errors, Some(seen), 0x5a as *mut c_void);
+        method::<Report>(errors, 0x18)(errors, 0x8000_4005_u32 as i32, c"broken".as_ptr());
+        assert_eq!(SEEN.load(Ordering::SeqCst), 0x8000_4005_u32 as i32);
+        assert_eq!(CONTEXT.load(Ordering::SeqCst), 0x5a);
+        method::<Set>(errors, 0x20)(errors, None, std::ptr::null_mut());
+        method::<Report>(errors, 0x18)(errors, 1, c"broken".as_ptr());
+        assert_eq!(SEEN.load(Ordering::SeqCst), 0x8000_4005_u32 as i32);
+        method::<Options>(errors, 0x28)(errors, 1, 4);
+    }
+
+    /// Activation and protocol activation take registrations that never
+    /// fire; no pending invite can be accepted offline.
+    #[test]
+    fn activation_areas_register_and_refuse_invites() {
+        type Register = extern "system" fn(
+            *const Object,
+            *const c_void,
+            *mut c_void,
+            *const c_void,
+            *mut u64,
+        ) -> HRESULT;
+        type Unregister = extern "system" fn(*const Object, u64, bool) -> bool;
+        type Accept = extern "system" fn(*const Object, *const c_char) -> HRESULT;
+        let null = std::ptr::null();
+        for (object, accept) in [
+            (&xgame::ACTIVATION_OBJECT, Some(0x28)),
+            (&xgame::PROTOCOL_OBJECT, None),
+            (&xgame::INVITES_OBJECT, Some(0x38)),
+        ] {
+            let mut token = 0;
+            let register = method::<Register>(object, 0x18);
+            assert_eq!(
+                register(object, null, null.cast_mut(), null, &mut token),
+                S_OK
+            );
+            assert_ne!(token, 0);
+            assert!(method::<Unregister>(object, 0x20)(object, token, true));
+            if let Some(at) = accept {
+                let refused = method::<Accept>(object, at)(object, c"ms-xbl-invite://x".as_ptr());
+                assert_eq!(refused, xasync::E_INVALIDARG);
+            }
         }
     }
 
