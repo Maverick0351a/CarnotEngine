@@ -181,6 +181,15 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
+    /// Whether its vertices carry bone indices or weights: a skinned mesh,
+    /// in the title a person's skin, hair, clothes, or body.
+    pub(crate) fn skinned(&self) -> bool {
+        self.names.iter().any(|n| {
+            let n = n.to_bytes();
+            n.eq_ignore_ascii_case(b"BLENDINDICES") || n.eq_ignore_ascii_case(b"BLENDWEIGHT")
+        })
+    }
+
     /// Whether the draws are a pass over the screen: no vertex input, no
     /// depth or stencil, a target. Such passes fill tables once; their shaders
     /// are few. (After Belobug/VIctory-Belobug-AMD 18e57db8.)

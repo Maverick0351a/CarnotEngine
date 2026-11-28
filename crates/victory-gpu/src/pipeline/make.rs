@@ -45,6 +45,9 @@ pub(crate) struct Pending {
     /// A pass over the screen ([`GraphicsState::screen_pass`]) or a confirmed
     /// opening-scene / bake producer that must never sit behind cold RT shaders.
     screen: bool,
+    /// A skinned mesh ([`GraphicsState::skinned`]): a person's skin, hair,
+    /// or body, waited for like a pass over the screen ([`character_wait`]).
+    character: bool,
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
@@ -306,9 +309,17 @@ impl Pending {
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
+        let character = character_wait() && graphics.as_ref().is_some_and(|g| g.skinned());
+        if character {
+            let n = CHARACTERS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(n, "skinned pipelines, waited for as passes over the screen (VICTORY_CHARACTER_WAIT)");
+            }
+        }
         let left_out = left_out(&shaders, dead_rt);
         Pending {
             screen,
+            character,
             scene_input,
             left_out,
             shaders,
@@ -324,6 +335,12 @@ impl Pending {
 
     pub(super) fn key(&self) -> &str {
         &self.key
+    }
+
+    /// Whether it goes to the screen list and waits up to the screen's
+    /// budget.
+    fn waits_as_screen(&self) -> bool {
+        (self.screen || self.character) && screens_first()
     }
 
     fn make(&self) {
@@ -418,6 +435,19 @@ fn screen_budget() -> Duration {
 fn screens_first() -> bool {
     !screen_budget().is_zero()
 }
+
+/// `VICTORY_CHARACTER_WAIT=1`: draws of skinned meshes wait for their
+/// pipeline as passes over the screen do, instead of being dropped past the
+/// frame's budget. On a cold library a character's body was missing for
+/// seconds while its pipeline was made. Off: they wait as other draws, as
+/// before.
+fn character_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CHARACTER_WAIT").is_some_and(|v| v == "1"))
+}
+
+/// Skinned pipelines seen ([`character_wait`]).
+static CHARACTERS: AtomicU64 = AtomicU64::new(0);
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
@@ -581,7 +611,7 @@ fn shared_budget() -> bool {
 
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
-    let screen = p.screen && screens_first();
+    let screen = p.waits_as_screen();
     let budget = if screen { screen_budget() } else { wait_budget() };
     if budget.is_zero() {
         return;
@@ -621,6 +651,7 @@ fn wait(p: &Pending, frame: u64) {
         tracing::info!(
             ms = waited.as_millis() as u64,
             made = p.made.get().is_some(),
+            character = p.character,
             shaders = ?p.shaders,
             "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
         );
@@ -702,7 +733,7 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED && p.screen && screens_first() {
+        if priority == REQUESTED && p.waits_as_screen() {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
