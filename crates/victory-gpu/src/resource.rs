@@ -2613,6 +2613,39 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
     }
 }
 
+/// `VICTORY_TEXTURE_SOFT_MB`: past this many bytes of host copies of
+/// textures the title fills, the sweep lets go of those idle
+/// [`SOFT_IDLE_MS`] and more down to it ([`soft_keep`]). Unset: none.
+/// Unlike `VICTORY_TEXTURE_BUDGET_MB` it never refuses a new copy: at 5,000
+/// that limit turned the cafe black (run f-l12: 4,731 passes made none for
+/// lack of room) while copies idle for seconds stayed.
+pub(crate) fn soft_budget() -> Option<u64> {
+    static SOFT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *SOFT.get_or_init(|| {
+        let mb = std::env::var("VICTORY_TEXTURE_SOFT_MB").ok()?.trim().parse::<u64>().ok()?;
+        (mb > 0).then_some(mb << 20)
+    })
+}
+
+/// Idle time of a copy that may go past the soft budget.
+const SOFT_IDLE_MS: u64 = 5_000;
+
+/// Sweeps that went past the soft budget ([`soft_budget`]), since the start.
+pub(crate) static SOFT_SWEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The sweep's idle time and bytes at most (`kept`) with `filled` bytes of
+/// copies against a soft budget of `soft`: under it as they are; over it,
+/// the copies idle [`SOFT_IDLE_MS`] go down to it at least, and what the
+/// card's own rule lets go as well.
+fn soft_keep(filled: u64, soft: u64, kept: (u64, u64)) -> (u64, u64) {
+    let (idle_ms, most) = kept;
+    if filled <= soft {
+        return kept;
+    }
+    let over = filled - soft;
+    if idle_ms > SOFT_IDLE_MS { (SOFT_IDLE_MS, over) } else { (idle_ms, most.max(over)) }
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -2675,6 +2708,19 @@ pub(crate) fn let_go_idle() {
             }
             _ => (crate::host::vram_idle_ms(memory), u64::MAX),
         },
+    };
+    // Past the soft budget the copies idle for a while go down to it, as on
+    // a full card; nothing is refused for it ([`room`] stands).
+    let (idle_ms, most) = match soft_budget() {
+        Some(soft) => {
+            let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+            let kept = soft_keep(filled, soft, (idle_ms, most));
+            if kept != (idle_ms, most) {
+                SOFT_SWEEPS.fetch_add(1, Relaxed);
+            }
+            kept
+        }
+        None => (idle_ms, most),
     };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
@@ -5812,6 +5858,17 @@ float4 lit() : SV_Target { return 1.0; }
     /// The first part of the sweep looks only at copies of placed textures
     /// the title fills, asked for once and not lately, and not written by the
     /// host; whether their memory went is asked of those alone.
+    /// Under the soft budget the sweep is the card's; over it, copies idle
+    /// five seconds go down to it, and never fewer than the card's rule lets go.
+    #[test]
+    fn past_the_soft_budget_idle_copies_go_down_to_it() {
+        let gb = 1u64 << 30;
+        assert_eq!(soft_keep(6 * gb, 7 * gb, (600_000, u64::MAX)), (600_000, u64::MAX));
+        assert_eq!(soft_keep(9 * gb, 7 * gb, (600_000, u64::MAX)), (SOFT_IDLE_MS, 2 * gb));
+        assert_eq!(soft_keep(9 * gb, 7 * gb, (1_500, 3 * gb)), (1_500, 3 * gb));
+        assert_eq!(soft_keep(9 * gb, 7 * gb, (5_000, gb)), (5_000, 2 * gb));
+    }
+
     #[test]
     fn streamed_out_candidates_are_idle_placed_filled_copies() {
         assert!(streamed_out_candidate(true, true, 7, true, false));

@@ -84,7 +84,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => spare_kept(),
         _ => SPARE,
     }
 }
@@ -97,6 +97,25 @@ pub(crate) fn let_go() -> [u64; 2] {
     [LET_GO[0].load(Ordering::Relaxed), LET_GO[1].load(Ordering::Relaxed)]
 }
 
+/// [`SPARE_KEPT`], or `VICTORY_SPARE_BLOCKS` (from [`SPARE`] to it): the
+/// empty blocks of textures kept while the card has room. They are the
+/// card's memory, which the system counts against the PC's commit: 64 of
+/// them are 4 GiB.
+fn spare_kept() -> usize {
+    static KEPT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| {
+        std::env::var("VICTORY_SPARE_BLOCKS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(SPARE_KEPT, |n| n.clamp(SPARE, SPARE_KEPT))
+    })
+}
+
+/// How many empty blocks of textures are kept now, for the log.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn spares_now() -> usize {
+    SPARES.load(Ordering::Relaxed)
+}
 
 /// Milliseconds until a piece given back is used again. (It was three
 /// frames, a tenth of a second while the title shows a loading screen at 30

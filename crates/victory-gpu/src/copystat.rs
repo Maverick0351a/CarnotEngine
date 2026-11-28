@@ -842,6 +842,12 @@ fn log_memory() {
             gone[0],
             gone[1],
         );
+        tracing::info!(
+            "texture memory kept: soft budget {} (VICTORY_TEXTURE_SOFT_MB), sweeps past it {}; empty texture blocks kept now at most {} (VICTORY_SPARE_BLOCKS)",
+            crate::resource::soft_budget().map_or("off".to_owned(), |b| format!("{} MB", b >> 20)),
+            crate::resource::SOFT_SWEEPS.load(Relaxed),
+            crate::pool::spares_now(),
+        );
         let h = crate::resource::unmapped_holders();
         tracing::info!(
             "what holds host copies of placed textures whose memory is not mapped now (every 4th): all {} {:.0} MB; \
