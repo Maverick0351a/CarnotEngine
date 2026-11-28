@@ -10,7 +10,7 @@
 //! are ignored anyway).
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, Converter};
@@ -161,6 +161,64 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     Ok(MISSES.load(Ordering::Relaxed) == misses)
 }
 
+/// Translations the pipeline workers run at once, when
+/// `VICTORY_TRANSLATE_JOBS` is set: `n`, or `auto` for the host's
+/// processors less the title's (an Xbox Series title has 7 cores, 14
+/// threads), at least one. Unset, the workers translate as many as they
+/// are. The title's own threads never wait here: a draw that asks for a
+/// shader first translates it at once.
+const TITLE_THREADS: usize = 14;
+
+struct Turns {
+    limit: usize,
+    busy: Mutex<usize>,
+    free: Condvar,
+}
+
+struct Turn<'a>(&'a Turns);
+
+impl Turns {
+    fn new(limit: usize) -> Self {
+        Self { limit: limit.max(1), busy: Mutex::new(0), free: Condvar::new() }
+    }
+
+    fn take(&self) -> Turn<'_> {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        while *busy >= self.limit {
+            busy = self.free.wait(busy).unwrap_or_else(|e| e.into_inner());
+        }
+        *busy += 1;
+        Turn(self)
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        self.0.free.notify_one();
+    }
+}
+
+/// A turn to translate when this is a pipeline worker (`pipeline::make`)
+/// and `VICTORY_TRANSLATE_JOBS` asks for a limit.
+fn worker_turn() -> Option<Turn<'static>> {
+    static TURNS: OnceLock<Option<Turns>> = OnceLock::new();
+    if !std::thread::current().name().is_some_and(|n| n.starts_with("victory-pipelines-")) {
+        return None;
+    }
+    let turns = TURNS.get_or_init(|| {
+        let asked = std::env::var("VICTORY_TRANSLATE_JOBS").ok()?;
+        let processors = std::thread::available_parallelism().map_or(2, |n| n.get());
+        let limit = match asked.trim() {
+            "auto" => processors.saturating_sub(TITLE_THREADS),
+            n => n.parse().ok()?,
+        };
+        tracing::info!(limit = limit.max(1), "translations at once on the pipeline workers");
+        Some(Turns::new(limit))
+    });
+    turns.as_ref().map(Turns::take)
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
@@ -192,6 +250,7 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
     use victory_shader::emit;
     // (The container's name as run logs give it, for the settings that name programs.)
     let translate = |c: &[u8]| {
+        let _turn = worker_turn();
         let hash = blake3::hash(c).to_hex();
         let run = || match &link {
             None => emit::translate(c),
@@ -525,6 +584,29 @@ mod tests {
         // Failures are not stored.
         let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
         assert!(cached(&cache, &build, b"other", fail).is_err());
+    }
+
+    /// No more than the limit translate at once, and every one gets a turn.
+    #[test]
+    fn turns_hold_the_limit() {
+        use std::sync::atomic::AtomicU32;
+        let turns = &Turns::new(3);
+        let (now, most) = (&AtomicU32::new(0), &AtomicU32::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..12 {
+                s.spawn(move || {
+                    for _ in 0..20 {
+                        let _turn = turns.take();
+                        most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                        std::thread::yield_now();
+                        now.fetch_sub(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert!((1..=3).contains(&most.load(Ordering::SeqCst)));
+        assert_eq!(*turns.busy.lock().unwrap(), 0);
+        assert_eq!(Turns::new(0).limit, 1);
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
