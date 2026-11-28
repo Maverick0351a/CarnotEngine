@@ -502,9 +502,8 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
 /// unless a shader does declare a write to it one day.
 ///
 /// A window goes to the card while there is room under this number and
-/// while a fifth of the card's budget is free, as title buffers do
-/// (`card_for`): textures keep their room, and once they have filled the
-/// card later windows stay where they are. The CPU's side stays in the PC's
+/// while the card has room ([`crate::resource::card_copy_fits`]): textures keep their room,
+/// and once they have filled the card later windows stay where they are. The CPU's side stays in the PC's
 /// memory, so the memory shared with the card does not shrink by this
 /// alone; what moves is what shaders read.
 ///
@@ -540,6 +539,23 @@ static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 /// ([`by_address`]), held to their own most, not to [`window_card_most`]: they once were added to
 /// [`WINDOW_CARD_BYTES`] and took the windows' room.
 static ARENA_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes alive of arenas whose card side is in the PC's memory instead.
+static ARENA_SPILLED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The most [`ARENA_CARD_BYTES`] may come to: 4 GiB unless `VICTORY_MEMORY_CARD_MB` says otherwise.
+fn arena_card_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        mb.unwrap_or(4096) << 20
+    })
+}
+
+/// `(on the card, in the PC's memory, at most on the card)`, in bytes, of the arenas alive.
+pub(crate) fn arena_bytes() -> (u64, u64, u64) {
+    (ARENA_CARD_BYTES.load(Ordering::Relaxed), ARENA_SPILLED_BYTES.load(Ordering::Relaxed), arena_card_most())
+}
 
 /// Adds `len` to `counter` if the sum stays within `most`; otherwise leaves it as it was.
 fn take_under(counter: &AtomicU64, len: u64, most: u64) -> bool {
@@ -633,7 +649,7 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && !crate::resource::card_copy_fits(budget, used, size)
     {
         return None;
     }
@@ -2959,7 +2975,7 @@ impl Drop for Shadow {
             if card.arena == Arena::OnCard {
                 ARENA_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else if card.arena == Arena::Spilled {
-                // (Nothing of the card's was counted.)
+                ARENA_SPILLED_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
@@ -5728,17 +5744,11 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     if !cards() || !host.card_ready() {
         return None;
     }
-    // At most so much on the card's own memory (4 GiB unless
-    // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
-    // that the side shaders see is in the PC's memory.
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
-        let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        mb.unwrap_or(4096) << 20
-    });
-    let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+    // At most `arena_card_most` on the card's own memory, and while the card has room for it
+    // ([`crate::resource::card_copy_fits`]); past that the side shaders see is in the PC's memory.
+    let room = host.video_memory().is_none_or(|[budget, used, ..]| crate::resource::card_copy_fits(budget, used, len));
     let (staging, data) = host.shared_buffer(len)?;
-    let on_card = if room && take_under(&ARENA_CARD_BYTES, len, most) {
+    let on_card = if room && take_under(&ARENA_CARD_BYTES, len, arena_card_most()) {
         let made = host.uav_buffer(len);
         if made.is_none() {
             ARENA_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
@@ -5748,6 +5758,9 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         None
     };
     let arena = if on_card.is_some() { Arena::OnCard } else { Arena::Spilled };
+    if on_card.is_none() {
+        ARENA_SPILLED_BYTES.fetch_add(len, Ordering::Relaxed);
+    }
     let buffer = match on_card {
         Some(buffer) => buffer,
         None => host.shared_buffer(len)?.0,
