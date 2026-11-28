@@ -12962,15 +12962,11 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
     dst.fill(0);
     let (start, len) = (src as usize, dst.len());
     let mut got = 0;
-    let mut runs = crate::inplace::shown_runs(start, len);
-    if runs.is_empty() {
-        runs.push((start, len));
-    }
-    for (at, n) in runs {
+    let mut read_part = |at: usize, n: usize| {
         let piece = &mut dst[at - start..at - start + n];
         if read_into(at as *const u8, piece) {
             got += n;
-            continue;
+            return;
         }
         // (What failed may have written its first pages.)
         piece.fill(0);
@@ -12990,6 +12986,20 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
                 }
             });
         });
+    };
+    let mut next = start;
+    let runs = crate::inplace::shown_runs(start, len);
+    for (at, n) in runs {
+        // The view map only covers physical views. Ordinary committed
+        // memory may occupy any gap, including before the first view.
+        if at > next {
+            read_part(next, at - next);
+        }
+        read_part(at, n);
+        next = at + n;
+    }
+    if next - start < len {
+        read_part(next, len - (next - start));
     }
     got
 }
