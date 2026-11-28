@@ -1423,6 +1423,16 @@ fn run_pixel_quad_edge(divergent_op: Option<[u32; 2]>) {
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
     let io = io::raise(&p, &native).unwrap();
     let emitted = emit(&c, &native, &p, &st, &io, &res);
+    if divergent_op.is_some() && super::lower::quad_divergent_on() {
+        // Translated where it stands (VICTORY_QUAD_DIVERGENT); the host's quad reads from
+        // lanes off the branch are not the console's, so only the translation is checked.
+        let ps = emitted.expect("a quad read inside divergent control flow translates");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut ps.dxil.clone())
+                .expect("divergent quad read DXIL validation failed");
+        }
+        return;
+    }
     if divergent_op.is_some() {
         assert!(
             matches!(
