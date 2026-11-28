@@ -37,6 +37,9 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
+    /// A compute one taken by a worker from [`Queue::early`] or
+    /// [`Queue::slow`] while [`compute_kept`] is on.
+    was_early_compute: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
@@ -315,6 +318,7 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
+            was_early_compute: AtomicBool::new(false),
             asked_frame: AtomicU64::new(0),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
@@ -677,6 +681,10 @@ struct Queue {
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
     requested: VecDeque<Arc<Pending>>,
+    /// Compute ones being made that no draw asked for, and how many may be
+    /// ([`compute_kept`]).
+    early_compute_now: usize,
+    early_compute_cap: usize,
 }
 
 impl Queue {
@@ -687,6 +695,8 @@ impl Queue {
             slow: VecDeque::new(),
             slow_now: 0,
             requested: VecDeque::new(),
+            early_compute_now: 0,
+            early_compute_cap: usize::MAX,
         }
     }
 
@@ -716,18 +726,33 @@ impl Queue {
 
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
         // An early entry can have been promoted and claimed already.
+        // While early compute ones hold all they may, a graphics one only.
+        let compute_free = self.early_compute_now < self.early_compute_cap;
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
-            std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
+            if compute_free {
+                return std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY);
+            }
+            let at = list.iter().position(|p| p.graphics.is_some() && p.queue_state.load(Ordering::Relaxed) == EARLY)?;
+            list.remove(at)
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = newest(&mut self.requested).or_else(|| unclaimed(&mut self.early));
+            p = newest(&mut self.requested);
+            let mut early = p.is_none();
+            if early {
+                p = unclaimed(&mut self.early);
+            }
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
                     p.was_slow.store(true, Ordering::Relaxed);
                     self.slow_now += 1;
                 }
+            }
+            early &= p.is_some();
+            if let Some(p) = p.as_ref().filter(|p| early && p.graphics.is_none() && self.early_compute_cap != usize::MAX) {
+                p.was_early_compute.store(true, Ordering::Relaxed);
+                self.early_compute_now += 1;
             }
         }
         let p = p?;
@@ -785,6 +810,17 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
+/// `VICTORY_COMPUTE_KEEP=N`: compute pipelines no draw has asked for (early
+/// and slow ones) take all workers but N, so that a compute one a dispatch
+/// waits for finds a worker free; at least one stays open to them. In a cold
+/// run the world stayed black for 245 s: early compute creates of 7 to 25 s
+/// held every worker while CS_DepthCopy, a 1 ms create its dispatch asked
+/// for, waited behind them. Off (0) by default.
+fn compute_kept() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_COMPUTE_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
@@ -826,6 +862,11 @@ fn workers() -> bool {
             crate::residency::limited_host_ram(),
         );
         tracing::info!(workers, "pipeline workers");
+        if compute_kept() > 0 {
+            let cap = workers.saturating_sub(compute_kept()).max(1);
+            tracing::info!(cap, "workers for compute pipelines no draw asked for (VICTORY_COMPUTE_KEEP)");
+            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).early_compute_cap = cap;
+        }
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + screens {
             let screens_only = i >= workers;
@@ -848,9 +889,12 @@ fn workers() -> bool {
                     loop {
                         let p = next(screens_only);
                         p.make();
-                        if p.was_slow.load(Ordering::Relaxed) {
+                        let slow = p.was_slow.load(Ordering::Relaxed);
+                        let early_compute = p.was_early_compute.load(Ordering::Relaxed);
+                        if slow || early_compute {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            queue.slow_now -= 1;
+                            queue.slow_now -= usize::from(slow);
+                            queue.early_compute_now -= usize::from(early_compute);
                             AVAILABLE.notify_all();
                         }
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
@@ -1008,6 +1052,25 @@ mod tests {
         assert!(r.is_none());
         assert!(p.made.get().is_none());
         assert!(super::super::library::wanted_early(&p.key));
+    }
+
+    /// Kept workers go to compute ones a dispatch asked for, or to graphics.
+    #[test]
+    fn kept_workers_are_not_for_early_compute_ones() {
+        let compute = || Arc::new(Pending::new(Vec::new(), None));
+        let (early_a, early_b, long_c, asked) = (compute(), compute(), compute(), compute());
+        let mut queue = Queue::new();
+        queue.early_compute_cap = 1;
+        queue.push_as(&early_a, EARLY, false);
+        queue.push_as(&early_b, EARLY, false);
+        queue.push_as(&long_c, EARLY, true);
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &early_a));
+        assert!(queue.pop(false, 1).is_none(), "the kept worker is not for early or slow ones");
+        queue.push_as(&asked, REQUESTED, false);
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &asked));
+        assert_eq!(queue.early_compute_now, 1, "an asked-for one is not counted");
+        queue.early_compute_now -= 1;
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &early_b));
     }
 
     #[test]
