@@ -1578,6 +1578,8 @@ mod tests {
         }
         let at = |offset: usize| NEWER_FUNCTIONS.0[offset / 8];
         for (offset, method, name) in [
+            (0x08, object::add_ref as *const (), "AddRef"),
+            (0x10, release as *const (), "Release"),
             (0x50, execute as *const (), "ExecuteCommandLists"),
             (0x80, signal as *const (), "Signal"),
             (0x88, wait as *const (), "Wait"),

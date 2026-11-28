@@ -34,6 +34,8 @@ pub type HRESULT = i32;
 pub const S_OK: HRESULT = 0;
 /// `HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)`.
 pub const NOT_SUPPORTED: HRESULT = 0x8007_0032_u32 as i32;
+/// A null out pointer, as `IUnknown::QueryInterface` reports it.
+pub const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,13 +224,19 @@ pub extern "system" fn UninitializeApiImpl() {
 }
 
 /// The object for an implemented (provider, interface id); others fail,
-/// each pair logged once.
+/// each pair logged once. A null `out` fails with `E_POINTER`, as
+/// `QueryInterface` does (the runtime's own answer is not documented; the
+/// title stubs always pass room for the object), and is not logged as an
+/// area we lack.
 pub extern "system" fn QueryApiImpl(
     provider: *const Guid,
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> HRESULT {
     static QUERIED: Mutex<Vec<(Guid, Guid)>> = Mutex::new(Vec::new());
+    if out.is_null() {
+        return E_POINTER;
+    }
     // SAFETY: the title passes pointers to GUIDs (null is tolerated).
     let (Some(&provider), Some(&iid)) = (unsafe { provider.as_ref() }, unsafe { iid.as_ref() })
     else {
@@ -249,9 +257,7 @@ pub extern "system" fn QueryApiImpl(
         .iter()
         .flat_map(|area| area.iter())
         .find(|(p, i, _)| (*p, *i) == (provider, iid));
-    if let Some(&(_, _, object)) = found
-        && !out.is_null()
-    {
+    if let Some(&(_, _, object)) = found {
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write((object as *const Object).cast_mut().cast()) };
         return S_OK;
@@ -341,6 +347,22 @@ mod tests {
                 object.slots * 8 - 8,
             );
         }
+    }
+
+    /// A null out pointer fails with `E_POINTER`, even for an area we
+    /// answer; with room for the object the same query hands it out.
+    #[test]
+    fn a_query_without_room_for_the_object_fails_with_e_pointer() {
+        let (provider, iid) = (&xuser::PROVIDER, &xuser::IID);
+        assert_eq!(QueryApiImpl(provider, iid, std::ptr::null_mut()), E_POINTER);
+        let unknown = Guid::new(1, 2, 3, [4; 8]);
+        assert_eq!(
+            QueryApiImpl(&unknown, &unknown, std::ptr::null_mut()),
+            E_POINTER
+        );
+        let mut out = std::ptr::null_mut();
+        assert_eq!(QueryApiImpl(provider, iid, &mut out), S_OK);
+        assert_eq!(out.cast_const(), (&xuser::OBJECT as *const Object).cast());
     }
 
     #[test]
