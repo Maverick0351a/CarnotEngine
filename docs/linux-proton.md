@@ -98,3 +98,103 @@ This got past the first shader only to stop at the second.
 DLSS, frame generation (DLSS or FSR 3), HDR, other cards and drivers, and long
 play sessions. `Get-NVIDIA-DLSS.cmd` and the built-in download need Windows
 PowerShell, which was not set up in these runs.
+
+## Longer runs on an RTX 4090 (2026-11-28)
+
+A second PC, played for hours over two days, with runs of 9 to 16 minutes
+measured headless. What helped, what did not, and what is still open.
+
+| | |
+|---|---|
+| System | Arch, kernel 7.3.6-zen, i9-14900KF, 62 GB |
+| Card and driver | GeForce RTX 4090, NVIDIA 620.73.04 |
+| Proton | Proton Experimental 11 (`proton runinprefix`, no Steam), inside `gamescope` 3.17 |
+| Settings | Series X profile, DLSS quality (1706x960 to 2560x1440), DLSS frame generation 2X |
+
+### Heads, textures and light missing: vkd3d-proton 3.2.0
+
+With the vkd3d-proton of Proton Experimental (3.2.0), seven compute shaders
+never became pipelines. stderr had
+`thread 'victory-pipelines-N' has overflowed its stack` (in dxil-spirv), the
+thread then sat without using the CPU, and the layer's log stayed at
+`(7 being made)`. In the game, people had no heads, many surfaces no texture,
+and the light was wrong. The shaders:
+
+`17829ac71aab4e8d`, `32ed072b9f845048`, `559d9f0184e15fe3`, `a1b20bc47e3c9597`,
+`afeea48bbb9913ad`, `e8c962358d862e3f`, `fdd56d97a806bcca`
+
+A 64 MB thread stack did not help. vkd3d-proton master (`71cae091b`, the
+`d3d12.dll` and `d3d12core.dll` of its CI build) made all of them, about 1930
+pipelines, and the picture was right. The two files go beside `victory.exe`:
+with Proton's `d3d12=n` override, the program's own folder is searched first.
+
+### GPU hangs: Xid 13, Xid 109, then the game's watchdog
+
+Runs ended after 2 to 14 minutes: the kernel log had `Xid 13` (MMU fault) or
+`Xid 109` (CTX SWITCH TIMEOUT), and 30 s later the title crashed itself at
+`+0x23cf683` (its watchdog for a card that stopped answering, #628).
+`VKD3D_CONFIG=breadcrumbs` and `descriptor_heap_robustness` each held in some
+runs and not in others.
+
+```sh
+VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains
+```
+
+stopped them here. Marvisak/VIctory#542 found that with this extension NVIDIA
+and vkd3d-proton wrap a 32-bit buffer offset and read 4 GiB past a buffer
+(9 of 9 runs there). Since setting it: two runs of 16 minutes, six of
+9 to 10 minutes and some hours of play, without one Xid 13 or 109. (`Xid 31`
+at the end of every run is the process being torn down.) The cost in frame
+rate was not measurable here; the title's CPU side limits it.
+
+Before that was known, `VICTORY_VRAM_BUDGET_MB=12000` made runs last
+longer. NVIDIA's Linux driver does not move memory out to system RAM the
+way Windows does, so a budget above what is free on the card is worse here
+than on Windows. With the extension off, 19000 on the 24 GB card held.
+
+### Frames only when the window changes (nested gamescope)
+
+In a nested `gamescope` (SDL backend, on Hyprland) a new frame showed only
+when the workspace changed. Presenting through gamescope's WSI layer fixed it:
+
+```sh
+ENABLE_GAMESCOPE_WSI=1 VK_LOADER_LAYERS_ENABLE=VK_LAYER_FROG_gamescope_wsi_x86_64
+```
+
+### Things not to change
+
+- `VICTORY_SCREEN_WAIT_MS=0`: full-screen passes then go out without their
+  pipelines; the picture was dark brown and the light gone.
+- `VICTORY_FAULT_UNLOCKED=1` with `VICTORY_GUARD_HOT=50`: tried because
+  slow frames are mostly the write watch and the guards (below); in play the
+  title died twice within a minute, writing to a guarded page.
+- The textures switches of #168 (`VICTORY_TEXTURE_CATCHUP` and the three
+  `*_MS`): a crash after one minute in the run they were tried in.
+
+### Restart after warm-up
+
+After the first start of a new build the layer restarts the game once. The
+restart is a PowerShell command (`Start-Sleep 3; & victory.exe play ...`); here
+it never started the game again (Wine's `powershell.exe` is likely the reason,
+not checked), so to the player the game just ended. `--set
+VICTORY_WARMUP_RESTART=0` starts it without the restart; the frame rate after
+that was the same as after one.
+
+### Frame rate
+
+25 to 28 fps headless (1080p window, 1440p output) in the prologue, the 10
+minutes after loading a save; about 20 in play at 1440p, with DLSS frame
+generation doubling what is shown. The card is
+idle most of the time. In the slow scenes (outdoors, the chase) single
+frames take 100 to 400 ms: per the layer's own breakdown, nearly all of it on
+the submitting thread asking the write watch and the guards what the title
+wrote (`GetWriteWatch`, `VirtualQuery`, `VirtualProtect` and faults all go
+through Wine's emulation and one lock). In one of four runs from the same save
+this did not recover and fell to 0.2 fps for minutes, which looks like a hang.
+`VICTORY_CARD_AWAKE=0` and `VICTORY_WIDE_THREADS=4` were on in a session that
+did not do that; one session, so not shown to help.
+
+Also: #207's placeholder fix took the frame rate from 18.6 to 20.5 here;
+DLSS super resolution and frame generation work under Proton (Streamline's
+`setDynamicMFGParams failed` errors in the log changed nothing visible); and
+the PlayStation prompts of #937 built and applied under Wine (2.5 s).
