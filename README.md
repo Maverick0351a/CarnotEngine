@@ -310,8 +310,9 @@ title's Xbox Series build v1.0.2.1 (the folder with
 `game_scarlett_master.exe`).
 
 The translated shaders need a D3D12 runtime and GPU driver that support Shader
-Model 6.6 with directly indexed descriptor heaps. Drawing world geometry also
-requires the GPU to report mesh shader support (D3D12_OPTIONS7), even with the
+Model 6.6 with directly indexed descriptor heaps. Parts of the world drawn with
+mesh shaders also require GPU support (`D3D12_OPTIONS7`). GeForce RTX 20 series
+and later have this feature. GeForce GTX 10 series cards lack it even with the
 Agility SDK installed.
 
 ```powershell
