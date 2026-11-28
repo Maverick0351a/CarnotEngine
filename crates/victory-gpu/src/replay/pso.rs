@@ -180,7 +180,8 @@ pub(super) unsafe fn graphics(
     }
 }
 
-/// Returns the payload offset and the aligned next subobject, if both fit.
+/// Returns the payload offset and aligned advance, if the payload fits.
+/// The aligned advance may exceed `stream_size` after a final unpadded value.
 fn subobject_bounds(
     at: usize,
     from: usize,
@@ -190,7 +191,7 @@ fn subobject_bounds(
     let value = at.checked_add(from)?;
     let end = value.checked_add(size)?;
     let next = end.checked_add(7)? & !7;
-    (next <= stream_size).then_some((value, next))
+    (end <= stream_size).then_some((value, next))
 }
 
 /// # Safety
@@ -462,8 +463,38 @@ mod tests {
     }
 
     #[test]
+    fn a_complete_unpadded_final_subobject_is_taken() {
+        #[repr(C, align(8))]
+        struct Sub<T>(i32, T);
+        let mut s = Sub(
+            17,
+            DXGI_SAMPLE_DESC {
+                Count: 4,
+                Quality: 7,
+            },
+        );
+        let d = D3D12_PIPELINE_STATE_STREAM_DESC {
+            SizeInBytes: 12,
+            pPipelineStateSubobjectStream: (&raw mut s).cast(),
+        };
+        let mut kept = Kept::default();
+        // SAFETY: the declared stream covers the kind and complete payload,
+        // but not the allocation's trailing alignment padding.
+        let parts = unsafe { stream(&d, &mut kept) };
+        assert_eq!(
+            parts,
+            [Part::Plain {
+                kind: 17,
+                data: Blob([4u32.to_le_bytes(), 7u32.to_le_bytes()].concat()),
+            }]
+        );
+        assert!(kept.lost.is_empty());
+    }
+
+    #[test]
     fn stream_subobject_bounds_reject_truncation_and_overflow() {
         assert_eq!(subobject_bounds(0, 4, 4, 8), Some((4, 8)));
+        assert_eq!(subobject_bounds(0, 4, 8, 12), Some((4, 16)));
         assert_eq!(subobject_bounds(0, 4, 4, 7), None);
         assert_eq!(
             subobject_bounds(usize::MAX - 3, 8, 16, usize::MAX),
