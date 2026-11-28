@@ -276,8 +276,25 @@ fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
     let len = host::get_module_file_name_w(module, path.as_mut_ptr(), path.len() as u32) as usize;
     let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
     let file = path.rsplit('\\').next()?;
-    crate::registry::lookup(file, &symbol).map(|address| address as *mut c_void)
+    let api_sets = HOST_API_SETS
+        .iter()
+        .filter(|(host, _)| host.eq_ignore_ascii_case(file))
+        .flat_map(|(_, sets)| sets.iter().copied());
+    std::iter::once(file)
+        .chain(api_sets)
+        .find_map(|dll| crate::registry::lookup(dll, &symbol))
+        .map(|address| address as *mut c_void)
 }
+
+/// API sets the host implements in a DLL whose own name we do not serve,
+/// for [`host_override`]: a title that loads the API set by name gets the
+/// host DLL's handle. `user32.dll` is not in our modules' lists, since that
+/// would also make it a pseudo module the title could load, where it is
+/// refused now (the console has no `user32.dll`).
+const HOST_API_SETS: &[(&str, &[&str])] = &[(
+    "user32.dll",
+    &["ext-ms-win-rtcore-ntuser-window-l1-1-0.dll"],
+)];
 
 /// Our pseudo modules and the title's images stay loaded: `LoadLibrary`
 /// took no reference on them, so the host's count must not drop.
@@ -1065,6 +1082,38 @@ mod tests {
             GetProcAddress(ws2, 4 as *const u8) as usize,
             crate::registry::lookup("ws2_32.dll", "connect").unwrap()
         );
+    }
+
+    /// Overrides served under an API set are found through the host DLL
+    /// the API set loads as: the window ones in user32, the registry ones
+    /// in kernelbase. `user32.dll` itself stays refused.
+    #[cfg(windows)]
+    #[test]
+    fn host_lookups_by_name_get_overrides_served_under_api_sets() {
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryW as HostLoadLibraryW;
+        let lookup = |dll, name| crate::registry::lookup(dll, name).unwrap();
+        let window_set = "ext-ms-win-rtcore-ntuser-window-l1-1-0.dll";
+        let window = lookup(window_set, "CreateWindowExW");
+        let registry = lookup("api-ms-win-core-registry-l1-1-0.dll", "RegOpenKeyExW");
+        // SAFETY: loads a system DLL.
+        let user32 = unsafe { HostLoadLibraryW(w("user32.dll").as_ptr()) };
+        assert!(!user32.is_null());
+        let proc = |module, name: &CStr| GetProcAddress(module, name.as_ptr().cast()) as usize;
+        assert_eq!(proc(user32, c"CreateWindowExW"), window);
+        // What a title gets when it loads the API sets by name.
+        let api_set = LoadLibraryW(w(window_set).as_ptr());
+        assert_eq!(api_set, user32);
+        let kernelbase = LoadLibraryW(w("api-ms-win-core-registry-l1-1-0.dll").as_ptr());
+        assert_eq!(kernelbase, GetModuleHandleW(w("kernelbase.dll").as_ptr()));
+        assert_eq!(proc(kernelbase, c"RegOpenKeyExW"), registry);
+        let advapi32 = LoadLibraryW(w("advapi32.dll").as_ptr());
+        assert_eq!(proc(advapi32, c"RegOpenKeyExW"), registry);
+        // Names we do not override stay the host's.
+        let host = host::get_proc_address(user32, c"GetSystemMetrics".as_ptr().cast());
+        assert!(!host.is_null());
+        assert_eq!(proc(user32, c"GetSystemMetrics"), host as usize);
+        // Refused by name.
+        assert!(LoadLibraryW(w("user32.dll").as_ptr()).is_null());
     }
 
     #[test]
