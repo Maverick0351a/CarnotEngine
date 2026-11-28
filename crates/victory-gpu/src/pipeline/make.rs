@@ -419,6 +419,17 @@ fn screens_first() -> bool {
     !screen_budget().is_zero()
 }
 
+/// `VICTORY_SCREEN_EARLY=1`: a pass over the screen goes in the screen list
+/// when the title creates it, not only once a draw asks for it, so it is not
+/// queued behind the slow list or behind the requests of other draws. Screen
+/// passes had sat 104 s in the queue behind about 2,100 slow-list creates,
+/// their waits ran out 10 s at a time, and the title's 30 s watchdog killed
+/// it. Off by default.
+fn screen_early() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_EARLY").is_some_and(|v| v == "1"))
+}
+
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
@@ -560,7 +571,8 @@ pub(crate) fn early(p: &Arc<Pending>) {
     if p.left_out.is_some() {
         return;
     }
-    if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
+    let screen = p.screen && screens_first() && screen_early();
+    if !p.shaders.is_empty() && (p.scene_input || screen || super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }
@@ -693,7 +705,10 @@ impl Queue {
     /// Queues an unrequested pipeline or promotes one queued at creation.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
-        self.push_as(p, priority, slow_limit() != usize::MAX && super::library::slow(&p.key))
+        let slow = slow_limit() != usize::MAX
+            && super::library::slow(&p.key)
+            && !(p.screen && screen_early());
+        self.push_as(p, priority, slow)
     }
 
     fn push_as(&mut self, p: &Arc<Pending>, priority: u8, slow: bool) -> Option<bool> {
@@ -702,7 +717,12 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED && p.screen && screens_first() {
+        if p.screen && screens_first() && screen_early() {
+            // In the screen list since its creation.
+            if prev == NOT_QUEUED {
+                self.screen.push_back(p.clone());
+            }
+        } else if priority == REQUESTED && p.screen && screens_first() {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
