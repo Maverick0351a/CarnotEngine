@@ -50,7 +50,7 @@ fn is_theme_setting(text: &[u16]) -> bool {
 }
 
 #[cfg(windows)]
-pub use imp::{apply, apply_for_setting};
+pub(crate) use imp::{apply, apply_for_setting};
 
 #[cfg(windows)]
 mod imp {
@@ -80,7 +80,7 @@ mod imp {
     }
 
     /// Sets the window's caption to the theme the switch asks for. Failures are only logged.
-    pub fn apply(hwnd: HWND) {
+    pub(crate) fn apply(hwnd: HWND) {
         let setting = std::env::var("VICTORY_DARK_TITLE").ok();
         let Some(dark) = wants_dark(Mode::parse(setting.as_deref()), apps_use_light_theme()) else {
             return;
@@ -115,7 +115,7 @@ mod imp {
     }
 
     /// For `WM_SETTINGCHANGE`: applies again if `lparam` names a theme switch.
-    pub fn apply_for_setting(hwnd: HWND, lparam: LPARAM) {
+    pub(crate) fn apply_for_setting(hwnd: HWND, lparam: LPARAM) {
         if lparam == 0 {
             return;
         }
