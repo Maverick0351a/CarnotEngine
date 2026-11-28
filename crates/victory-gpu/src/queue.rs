@@ -1271,11 +1271,17 @@ extern "system" fn copy_page_mappings(
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's CopyPageMappings");
+    // Keep the trace useful in a release build without logging fast calls.
+    static TRACE_REMAP: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("VICTORY_REMAP_TIMING").is_some_and(|v| v == "1")
+    });
+    let started = TRACE_REMAP.then(std::time::Instant::now);
     // With the switch: what the title sent before runs first (see above).
     #[cfg(windows)]
     if remap_sync() {
         before_sync();
     }
+    let synced = started.map(|_| std::time::Instant::now());
     let batches = (count > 0).then(|| {
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
@@ -1293,6 +1299,7 @@ extern "system" fn copy_page_mappings(
         let len: u64 = ranges.iter().map(|r| u64::from(r.count) * PAGE).sum();
         crate::host::land_before_remap(b.destination, len);
     }
+    let landed = started.map(|_| std::time::Instant::now());
     let mut ok = true;
     let many = crate::resource::many_page_mapper();
     let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
@@ -1326,6 +1333,21 @@ extern "system" fn copy_page_mappings(
     }
     if let Some(many) = many {
         ok &= many(&gathered);
+    }
+    if let (Some(started), Some(synced), Some(landed)) = (started, synced, landed) {
+        let finished = std::time::Instant::now();
+        let total = finished.duration_since(started);
+        if total >= std::time::Duration::from_millis(5) {
+            tracing::info!(
+                batches = count,
+                ok,
+                total_us = total.as_micros() as u64,
+                queue_sync_us = synced.duration_since(started).as_micros() as u64,
+                land_us = landed.duration_since(synced).as_micros() as u64,
+                map_us = finished.duration_since(landed).as_micros() as u64,
+                "slow page-mapping copy"
+            );
+        }
     }
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
