@@ -2239,12 +2239,35 @@ fn composer_aside_on() -> bool {
 impl PlanePass {
     /// The root signature and pipeline for a twin of 16-bit steps (`steps`)
     /// or of floats and the depth format `format`.
+    /// `VICTORY_PLANE_ASIDE=1` (off without it): made on a thread of ours at
+    /// the first ask, such planes stay as they are until it is made, and the
+    /// list thread asking never waits in the driver.
     fn pipeline(&self, steps: bool, format: DXGI_FORMAT) -> Option<PlanePipeline> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (steps, format.0)) {
             return pipeline.clone();
         }
-        let pipeline = match Self::make(steps, format) {
+        if !cfg!(test) && std::env::var_os("VICTORY_PLANE_ASIDE").is_some_and(|v| v == "1") {
+            made.push((steps, format.0, None));
+            drop(made);
+            let _ = std::thread::Builder::new().name("victory-plane-pipeline".into()).spawn(move || {
+                let pipeline = Self::made_now(steps, format);
+                if let Some(pass) = plane_pass() {
+                    let mut made = pass.made.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(kept) = made.iter_mut().find(|m| (m.0, m.1) == (steps, format.0)) {
+                        kept.2 = pipeline;
+                    }
+                }
+            });
+            return None;
+        }
+        let pipeline = Self::made_now(steps, format);
+        made.push((steps, format.0, pipeline.clone()));
+        pipeline
+    }
+
+    fn made_now(steps: bool, format: DXGI_FORMAT) -> Option<PlanePipeline> {
+        match Self::make(steps, format) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
                 tracing::warn!(
@@ -2255,9 +2278,7 @@ impl PlanePass {
                 );
                 None
             }
-        };
-        made.push((steps, format.0, pipeline.clone()));
-        pipeline
+        }
     }
 
     fn make(steps: bool, format: DXGI_FORMAT) -> windows::core::Result<PlanePipeline> {
