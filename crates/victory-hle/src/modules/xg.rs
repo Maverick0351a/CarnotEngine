@@ -579,32 +579,65 @@ extern "system" fn element_offset(
     }
 }
 
-/// Slots the title does not call: size, alignment, offsets, coordinates,
-/// view descriptor, tiled-resource query.
+/// Slots that return an HRESULT and are not implemented: texel coordinate,
+/// view descriptor, swizzle pattern.
 extern "system" fn unused(this: This) -> HRESULT {
     tracing::warn!(desc = ?computer(this).desc, "unimplemented texture computer method");
     E_NOTIMPL
 }
 
+/// `GetResourceSizeBytes`: as `GetResourceLayout`'s size.
+extern "system" fn size_bytes(this: This) -> u64 {
+    computer(this).texture.size
+}
+
+/// `GetResourceBaseAlignmentBytes`: as `GetResourceLayout`'s alignment.
+extern "system" fn alignment_bytes(this: This) -> u64 {
+    computer(this).texture.alignment
+}
+
+/// `GetMipLevelOffsetBytes(plane, mip)`: where the mip's first element is,
+/// from the texture's start, as [`element_offset`] places it. 0 if there is
+/// no such mip.
+extern "system" fn mip_offset(this: This, plane: u32, mip: u32) -> u64 {
+    let Some(p) = computer(this).texture.planes.get(plane as usize) else {
+        return 0;
+    };
+    match p.layout.offset(mip, 0, 0, 0) {
+        Ok(at) => p.offset + at,
+        Err(e) => {
+            tracing::warn!(?e, plane, mip, "mip outside its texture");
+            0
+        }
+    }
+}
+
+/// `IsTiledResource`: the D3D12-style description has no tiled flag
+/// (`XG12_RESOURCE_MISC_FLAG`), so these are never tiled resources.
+extern "system" fn is_tiled(_: This) -> bool {
+    false
+}
+
 #[repr(C)]
-struct Vtable([*const (); 13]);
+struct Vtable([*const (); 14]);
 // SAFETY: function addresses only.
 unsafe impl Sync for Vtable {}
 
 static VTABLE: Vtable = Vtable([
     add_ref as *const (),   // 0x00
     release as *const (),   // 0x08
-    layout as *const (),    // 0x10
-    unused as *const (),    // 0x18 size
-    unused as *const (),    // 0x20 alignment
-    unused as *const (),    // 0x28 mip offset
-    element_offset as *const (), // 0x30
-    unused as *const (),    // 0x38 element coordinate
-    copy_into as *const (), // 0x40
-    copy_from as *const (), // 0x48
-    tiling as *const (),    // 0x50
-    unused as *const (),    // 0x58 view descriptor
-    unused as *const (),    // 0x60 tiled resource?
+    layout as *const (),          // 0x10
+    size_bytes as *const (),      // 0x18
+    alignment_bytes as *const (), // 0x20
+    mip_offset as *const (),      // 0x28
+    element_offset as *const (),  // 0x30
+    unused as *const (),          // 0x38 texel coordinate
+    copy_into as *const (),       // 0x40
+    copy_from as *const (),       // 0x48
+    tiling as *const (),          // 0x50
+    unused as *const (),          // 0x58 view descriptor
+    is_tiled as *const (),        // 0x60 IsTiledResource
+    unused as *const (),          // 0x68 swizzle pattern info
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -675,6 +708,31 @@ mod tests {
         assert_eq!([at(0, 0), at(1, 0), at(2, 0), at(0, 1)], [0, 4, 8, 16]);
         // x bit 7 also flips a pipe bit inside the block.
         assert_eq!(at(128, 0), 65536 + 0x8100);
+        slot::<extern "system" fn(This) -> u32>(c, 1)(c);
+    }
+
+    /// Size, alignment and mip offsets agree with the layout; the table
+    /// reaches the console's last slot.
+    #[test]
+    fn size_alignment_and_mip_offsets_agree_with_the_layout() {
+        assert_eq!(VTABLE.0.len() * 8, 0x70, "through GetSwizzlePatternInfo at 0x68");
+        let c = create(&desc(256, 256, 0, 98, 0x10a));
+        // SAFETY: plain data, filled by the call.
+        let mut l: Box<LayoutOut> = Box::new(unsafe { std::mem::zeroed() });
+        let get: extern "system" fn(This, *mut LayoutOut) -> HRESULT = slot(c, 2);
+        assert_eq!(get(c, &mut *l), S_OK);
+        assert_eq!(slot::<extern "system" fn(This) -> u64>(c, 3)(c), l.size);
+        assert_eq!(slot::<extern "system" fn(This) -> u64>(c, 4)(c), l.alignment);
+        let mip: extern "system" fn(This, u32, u32) -> u64 = slot(c, 5);
+        let element: extern "system" fn(This, u32, u32, u64, u32, u32, u32, *mut u32) -> u64 =
+            slot(c, 6);
+        for m in 0..l.mips {
+            let at = element(c, 0, m, 0, 0, 0, 0, std::ptr::null_mut());
+            assert_eq!(mip(c, 0, m), at, "mip {m}");
+        }
+        assert_eq!(mip(c, 0, 0), l.plane[0].mips[0].offset);
+        assert_eq!(mip(c, 1, 0), 0, "no second plane");
+        assert!(!slot::<extern "system" fn(This) -> bool>(c, 12)(c), "not a tiled resource");
         slot::<extern "system" fn(This) -> u32>(c, 1)(c);
     }
 
