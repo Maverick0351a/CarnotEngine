@@ -7243,6 +7243,10 @@ mod wide_chunk_tests {
             });
             assert!(worked.iter().all(|w| w.load(Ordering::Relaxed) == 1), "n {n}, single {single}, chunk {chunk}");
         }
+    }
+}
+
+#[cfg(test)]
 mod arena_card_tests {
     use super::take_under;
     use std::sync::atomic::{AtomicU64, Ordering};
