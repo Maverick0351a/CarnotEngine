@@ -109,6 +109,9 @@ fn pass(host: &Host) -> Option<&'static Pass> {
 pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
+    // Kept with the range: the address its sends go to, for a log that names
+    // the buffer it reused. Nothing reads it yet.
+    #[allow(dead_code)]
     gpu: u64,
     size: u64,
 }

@@ -2055,6 +2055,9 @@ pub(crate) static FIRST_UPLOAD_REASONS: [std::sync::atomic::AtomicU64; 6] =
 /// The decision [`room_for_first_upload`] makes, with every input passed in
 /// so it can be replayed against a log line in a test.
 #[cfg(any(windows, test))]
+// Every input is a parameter on purpose: a decision is replayed against a log
+// line in a test, so nothing is read back from a struct.
+#[allow(clippy::too_many_arguments)]
 fn first_upload_decision(
     memory: Option<[u64; 4]>,
     reserve: u64,
@@ -3059,6 +3062,7 @@ pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sy
 static HOST_PRESSURE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 #[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn host_pressure_reclaimed() -> [u64; 2] {
     [
         HOST_PRESSURE[0].load(std::sync::atomic::Ordering::Relaxed),
@@ -5802,7 +5806,7 @@ float4 lit() : SV_Target { return 1.0; }
         let blocks = 468 * MIB;
         let buffers = 158 * MIB;
         let filled = 1707 * MIB;
-        let reserve = 1 * MIB;
+        let reserve = MIB;
         let old_targets = 1532 * MIB;
         let counted_old = used - blocks + buffers + old_targets;
         let counted_new = used - blocks + buffers + super::targets_kept(
@@ -5871,7 +5875,7 @@ float4 lit() : SV_Target { return 1.0; }
         let buffers = 59 * MIB;
         let targets = 407 * MIB;
         let filled = 1922 * MIB;
-        let reserve = 1 * MIB;
+        let reserve = MIB;
         let counted = used - free_blocks + buffers + targets;
         assert!(used >= budget && free_blocks >= reserve);
         assert_eq!(
@@ -5910,13 +5914,14 @@ float4 lit() : SV_Target { return 1.0; }
         let budget = 7029 * MIB;
         let used = 6072 * MIB;
         let filled = 1831 * MIB;
-        let reserve = 1 * MIB;
+        let reserve = MIB;
         assert_eq!(
             super::first_upload_headroom_from(Some([budget, used, 0, 0]), reserve, 128, filled, used, 0),
             957 * MIB - reserve
         );
         // The old flat cap would have let only 128 MiB through, 87% less.
-        assert!(128 * MIB * 7 < 957 * MIB);
+        // The old flat cap would have let 128 MiB through instead.
+        const { assert!(128 * MIB * 7 < 957 * MIB) };
     }
 
     /// Each guard that can refuse a never-uploaded slot is named, so a log
