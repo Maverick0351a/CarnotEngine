@@ -134,6 +134,9 @@ pub(crate) enum C {
     GroupsEndWrites,
     GroupsBeginWrites,
     GroupsOther,
+    /// Constant views that found a copy of their bytes made for another
+    /// (`VICTORY_CBV_ONCE`).
+    CbvShared,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
