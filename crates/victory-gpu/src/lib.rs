@@ -56,6 +56,7 @@ pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomi
 mod indirect;
 #[cfg(windows)]
 mod hlsl;
+mod mesh_rest;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
