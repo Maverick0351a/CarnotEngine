@@ -2531,6 +2531,11 @@ fn keeps_under_pressure() -> bool {
     crate::residency::physical_free() >= 8 << 30
 }
 
+/// [`trim_spare_chunks`] for a hard flush (F7).
+pub(crate) fn drop_spare_chunks() {
+    trim_spare_chunks();
+}
+
 /// Drops spare scratch chunks kept idle when host memory is pressured (down
 /// to [`SPARE_MOST`] with [`keeps_under_pressure`]).
 fn trim_spare_chunks() {

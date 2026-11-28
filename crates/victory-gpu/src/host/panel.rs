@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, VK_F7, VK_F8};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::font::{colours, glyph};
@@ -60,6 +60,29 @@ fn pressed() -> bool {
     // SAFETY: plain queries; room for the answer.
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
     process == std::process::id()
+}
+
+/// F8 or F7 was pressed since the last call, with one of our windows in
+/// front: the flush it asks for (`crate::resource::ask_flush`).
+fn flush_pressed() -> Option<u8> {
+    static DOWN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+    let mut asked = None;
+    let keys = [
+        (VK_F8, crate::resource::FLUSH_SOFT),
+        (VK_F7, crate::resource::FLUSH_HARD),
+    ];
+    for (was, (key, kind)) in DOWN.iter().zip(keys) {
+        // SAFETY: a plain query.
+        let down = unsafe { GetAsyncKeyState(i32::from(key)) } < 0;
+        if !was.swap(down, Ordering::Relaxed) && down {
+            asked = Some(kind);
+        }
+    }
+    let kind = asked?;
+    let mut process = 0;
+    // SAFETY: plain queries; room for the answer.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+    (process == std::process::id()).then_some(kind)
 }
 
 /// A box's characters in a line, and lines.
@@ -338,6 +361,9 @@ impl Panel {
     /// A frame was presented; `line`: the counters go back to 0 right behind
     /// this call. (Not shown it asks for the key's state and no more.)
     pub(super) fn frame(&mut self, line: bool) {
+        if let Some(kind) = flush_pressed() {
+            crate::resource::ask_flush(kind);
+        }
         if pressed() {
             shown().fetch_xor(true, Ordering::Relaxed);
         }

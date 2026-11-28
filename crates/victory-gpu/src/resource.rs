@@ -2613,6 +2613,49 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
     }
 }
 
+/// What the player asked for with a key, done by the next look of
+/// [`let_go_idle`]: [`FLUSH_SOFT`] (F8) lets idle texture copies go now, to
+/// make room; [`FLUSH_HARD`] (F7) takes those idle for less too, also ones
+/// that just came back, and gives back what else the host only keeps:
+/// texture staging buffers, spare scratch chunks, and the process's working
+/// set (its pages come back as they are touched). A long hitch.
+#[cfg(windows)]
+static FLUSH_ASKED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+#[cfg(windows)]
+pub(crate) const FLUSH_SOFT: u8 = 1;
+#[cfg(windows)]
+pub(crate) const FLUSH_HARD: u8 = 2;
+
+#[cfg(windows)]
+pub(crate) fn ask_flush(kind: u8) {
+    FLUSH_ASKED.fetch_max(kind, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What a copy must have been idle for to go at a flush of `kind`: one only
+/// its texture holds, and one that slots show (by their tables' stamps;
+/// longer, as for those a copy in use does not say so itself). Never nothing:
+/// a slot the card is reading at this moment must not be written.
+#[cfg(windows)]
+fn flush_idle_ms(kind: u8) -> (u64, u64) {
+    if kind == FLUSH_HARD {
+        (1_000, 3_000)
+    } else {
+        (3_000, 10_000)
+    }
+}
+
+/// Gives the process's working set back to the system: what is touched again
+/// comes back from memory (or the page file) by a fault each.
+#[cfg(windows)]
+fn empty_working_set() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn K32EmptyWorkingSet(process: windows_sys::Win32::Foundation::HANDLE) -> i32;
+    }
+    // SAFETY: this process's pseudo handle.
+    unsafe { K32EmptyWorkingSet(windows_sys::Win32::System::Threading::GetCurrentProcess()) != 0 }
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -2640,6 +2683,7 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
+    let flush = FLUSH_ASKED.swap(0, Relaxed);
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -2663,10 +2707,13 @@ pub(crate) fn let_go_idle() {
     // room. When the PC's own commit is the limit, only copies for title
     // memory that is no longer mapped are taken, after 5 s (1 s under
     // 8 GiB): a mapped, hot texture keeps the full cache.
-    let host_idle = crate::residency::host_texture_idle_ms();
+    // (A flush also takes copies whose title memory is still mapped.)
+    let host_idle = if flush != 0 { None } else { crate::residency::host_texture_idle_ms() };
     let (idle_ms, most) = match host_idle {
         Some(ms) => (ms, u64::MAX),
         None => match memory {
+            // A flush takes every copy idle that long, whatever the line says.
+            _ if flush != 0 => (flush_idle_ms(flush).0, u64::MAX),
             Some([budget, used, ..]) if keep => {
                 let used = used.saturating_sub(crate::pool::texture_room())
                     + crate::shadow::card_room_kept()
@@ -2702,7 +2749,7 @@ pub(crate) fn let_go_idle() {
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
     let part = if most != u64::MAX {
         0
-    } else if whole || (idle_ms < 60_000 && host_idle.is_none()) {
+    } else if flush != 0 || whole || (idle_ms < 60_000 && host_idle.is_none()) {
         usize::MAX
     } else {
         PART
@@ -2790,7 +2837,32 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
     // Memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0): `VICTORY_SLOT_EVICT=1`; without it, nothing.
-    slot_evict(memory, idle_ms, IDLE_FRAMES);
+    let slot_idle_ms = if flush != 0 { flush_idle_ms(flush).1 } else { idle_ms };
+    let (slot_went, slot_bytes) = slot_evict(memory, slot_idle_ms, IDLE_FRAMES, flush);
+    if flush == FLUSH_HARD {
+        let (staged, staged_bytes) = crate::texture::let_go_staging(flush_idle_ms(flush).0);
+        crate::host::drop_spare_chunks();
+        let emptied = empty_working_set();
+        tracing::info!(
+            "hard flush (F7): also {staged} texture staging buffers ({} MB) let go and spare scratch chunks trimmed; \
+             working set given back: {emptied}",
+            staged_bytes >> 20
+        );
+    }
+    if flush != 0 {
+        let [budget, used] = memory.map_or([0, 0], |[budget, used, ..]| [budget, used]);
+        tracing::info!(
+            "texture flush ({}): {} host copies let go, {} MB: {went} held by their texture alone ({} MB), {slot_went} shown by \
+             slots ({} MB); the card used {} MB of a budget of {} MB before it",
+            if flush == FLUSH_HARD { "F7" } else { "F8" },
+            went + slot_went,
+            (bytes + slot_bytes) >> 20,
+            bytes >> 20,
+            slot_bytes >> 20,
+            used >> 20,
+            budget >> 20
+        );
+    }
     if went > 0 {
         crate::host::trail(|| {
             format!(
@@ -2925,11 +2997,9 @@ fn oldest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> 
 /// not yet recorded its use is protected by the idle time alone.
 /// Called by the sweep with the table of textures let go; holds it itself.
 #[cfg(windows)]
-fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
+fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    let (Some((high, low, cap)), Some([budget, used, ..])) = (slot_evict_settings(), video) else {
-        return;
-    };
+    let forced = flush != 0;
     static RING: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>> =
         std::sync::Mutex::new(std::collections::VecDeque::new());
     let now_ms = crate::host::now_ms();
@@ -2945,20 +3015,33 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
         }
         frame_at(&ring, now_ms.saturating_sub(idle_ms))
     };
+    // (After the ring above, which a flush reads with the switch off too.)
+    // A flush needs neither the switch nor the card's numbers.
+    let settings = slot_evict_settings().zip(video);
+    if settings.is_none() && !forced {
+        return (0, 0);
+    }
     static EVICTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let line_pct = (room_line(budget) * 100 / budget.max(1)).clamp(50, 97);
-    let high = high.min(line_pct);
-    let low = low.min(high.saturating_sub(5).max(40));
-    let used = used.saturating_sub(crate::pool::texture_room());
-    let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
-    EVICTING.store(on, Relaxed);
-    SLOT_STATE[0].store(u64::from(on), Relaxed);
+    let need = match settings {
+        _ if forced => u64::MAX,
+        Some(((high, low, cap), [budget, used, ..])) => {
+            let line_pct = (room_line(budget) * 100 / budget.max(1)).clamp(50, 97);
+            let high = high.min(line_pct);
+            let low = low.min(high.saturating_sub(5).max(40));
+            let used = used.saturating_sub(crate::pool::texture_room());
+            let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
+            EVICTING.store(on, Relaxed);
+            SLOT_STATE[0].store(u64::from(on), Relaxed);
+            need
+        }
+        None => 0,
+    };
     if need == 0 {
-        return;
+        return (0, 0);
     }
     // Not yet a frame `idle_ms` back: nothing is known idle by its slots.
     let Some(cutoff) = cutoff else {
-        return;
+        return (0, 0);
     };
     // Held to the end: a texture leaves the table before it is freed, under
     // this lock (`Drop for Resource`).
@@ -2972,7 +3055,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
             continue;
         }
         let back = r.host.slot_returned.load(Relaxed);
-        if back != 0 && !crate::host::long_ago(back, PROTECT_MS, 0) {
+        if flush != FLUSH_HARD && back != 0 && !crate::host::long_ago(back, PROTECT_MS, 0) {
             continue;
         }
         let stamp = r.host.used.load(Relaxed);
@@ -2988,7 +3071,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
         }
     }
     if copies.is_empty() {
-        return;
+        return (0, 0);
     }
     let (slots, kept, blocked, cold) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
     SLOT_STATE[3].store(raws.len() as u64, Relaxed);
@@ -3047,6 +3130,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     if n > 0 {
         crate::host::trail(|| format!("sweep: {n} host copies let go with their slots under pressure ({} KiB)", bytes >> 10));
     }
+    (n, bytes)
 }
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
