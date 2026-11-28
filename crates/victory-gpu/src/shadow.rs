@@ -768,21 +768,6 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     done
 }
 
-/// Copies of memory (from, to, bytes: apart), on several threads if they are
-/// many.
-#[allow(dead_code)]
-pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
-    let bytes: usize = copies.iter().map(|c| c.2).sum();
-    if bytes > 4 << 20 {
-        wide(copy_jobs(copies));
-        return;
-    }
-    for (src, dst, len) in copies {
-        // SAFETY: the caller's ranges.
-        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
-    }
-}
-
 /// A title buffer copy was done on the CPU into `[dst, dst + len)`: all of it
 /// goes up to the copies in the card's memory that hold it, whether their
 /// CPU side held the same before or not. Left out is what shaders in the air
@@ -3320,9 +3305,11 @@ impl Shadow {
         self.gpu + (address - self.start)
     }
 
-    /// Cached GPU virtual address of `self.buffer`.
+    /// Cached GPU virtual address shaders bind for host and card copies
+    /// (`self.buffer`'s own VA; in-place copies include their window offset).
     #[inline]
     pub(crate) fn buffer_gpu(&self) -> u64 {
+        debug_assert!(self.place.is_none(), "buffer_gpu on an in-place copy");
         self.gpu
     }
 
@@ -4697,6 +4684,8 @@ impl Shadow {
         if card.before.get().is_some() {
             return false;
         }
+        // Defensive double-check lock (the sole current caller already holds `CARD_WORK`;
+        // does not add reader-side ordering beyond `OnceLock`'s acquire/release).
         let _lock = card.before_lock.lock().unwrap_or_else(|e| e.into_inner());
         if card.before.get().is_some() {
             return false;
@@ -4706,7 +4695,8 @@ impl Shadow {
         };
         // SAFETY: `buf` is a live D3D12 buffer created by `make`.
         let gpu = unsafe { buf.GetGPUVirtualAddress() };
-        let _ = card.before.set((buf, gpu));
+        let set = card.before.set((buf, gpu));
+        debug_assert!(set.is_ok());
         CARD_BYTES[1].fetch_add(card_hash_bytes(card.size), Ordering::Relaxed);
         true
     }

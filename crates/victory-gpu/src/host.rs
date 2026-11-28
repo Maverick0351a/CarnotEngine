@@ -2207,12 +2207,13 @@ impl Drop for Counted {
     }
 }
 
-/// A chunk of upload memory for lists' scratch data: the buffer, its
-/// mapping, and its cached GPU virtual address.
+/// A chunk of scratch/upload memory for lists: the buffer, its mapping, its
+/// cached GPU virtual address, and whether it uses CPU write-back (`L0`) memory.
 struct Chunk {
     buffer: ID3D12Resource,
     data: usize,
     gpu: u64,
+    wb: bool,
 }
 
 // SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
@@ -2277,8 +2278,14 @@ impl<T> Spare<T> {
     }
 
     /// A kept thing of `size` bytes, the one given last.
+    #[cfg(test)]
     fn take(&mut self, size: u64) -> Option<T> {
-        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
+        self.take_if(size, |_| true)
+    }
+
+    /// A kept thing of `size` bytes matching `pred`, the one given last.
+    fn take_if(&mut self, size: u64, pred: impl Fn(&T) -> bool) -> Option<T> {
+        let at = self.kept.iter().rposition(|(t, s)| *s == size && pred(t))?;
         self.bytes -= size;
         self.low = self.low.min(self.bytes);
         Some(self.kept.remove(at).0)
@@ -2316,32 +2323,32 @@ impl<T> Spare<T> {
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
-/// Whether [`HostList`] scratch chunks use CPU write-back (`L0`) memory
-/// instead of write-combined upload memory (on by default;
-/// `VICTORY_SCRATCH_WB=0`: write-combined upload heap, as before).
-/// Scratch chunks hold a small hot working set (~4–12 MiB of constant buffers,
-/// draw arguments and uniforms) that fits in L3/3D V-Cache, cutting batch fill
-/// and command translation latency while staying coherent for GPU reads.
+/// Whether pooled [`HostList`] scratch chunks (`<= SCRATCH_CHUNK`) use CPU
+/// write-back (`L0`) memory instead of write-combined upload memory
+/// (`VICTORY_SCRATCH_WB=1`; opt-in by default until discrete AMD/Intel PCIe
+/// snoop behavior is measured). Scratch chunks hold a small hot working set
+/// (~4–12 MiB of constant buffers, draw arguments, and uniforms) that fits in
+/// L3/3D V-Cache, cutting batch fill and command translation latency while
+/// staying coherent for GPU reads.
 fn scratch_wb() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_WB").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_WB").is_some_and(|v| v == "1"))
 }
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
-fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
+/// `wb` requests CPU write-back (`L0`) memory for hot pooled scratch chunks;
+/// streaming callers (`plane_upload`) pass `false` so they stay write-combined
+/// and never swap with write-back scratch chunks.
+fn take_chunk(host: &Host, size: u64, wb: bool) -> Option<Chunk> {
     if scratch_pool()
-        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
+        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take_if(size, |c| c.wb == wb)
     {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
         ALIVE[4].fetch_sub(size, Ordering::Relaxed);
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = if scratch_wb() {
-        host.writeback_upload_buffer(size).or_else(|| host.upload_buffer(size))?
-    } else {
-        host.upload_buffer(size)?
-    };
+    let (buffer, data, actual_wb) = host.upload_buffer_maybe_wb(size, wb)?;
     name(&buffer, || "list scratch".into());
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2351,6 +2358,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         buffer,
         data: data as usize,
         gpu,
+        wb: actual_wb,
     })
 }
 
@@ -7736,8 +7744,9 @@ impl HostList {
         Some((buffer, data))
     }
 
-    /// `len` bytes of upload memory (256-byte aligned) until the list is
-    /// reset: the host GPU address and the CPU pointer.
+    /// `len` bytes of scratch memory (256-byte aligned; CPU write-back `L0`
+    /// when `VICTORY_SCRATCH_WB=1`, otherwise write-combined upload memory)
+    /// alive until the list is reset: the host GPU address and the CPU pointer.
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
         let (_, gpu, _, data) = self.scratch_alloc(len, false)?;
         Some((gpu, data))
@@ -7747,14 +7756,14 @@ impl HostList {
     /// slot to hold: the slot outlives the list's use of it.
     pub(crate) fn scratch_held(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
         let (buffer, gpu, _, data) = self.scratch_alloc(len, true)?;
-        Some((buffer?, gpu, data))
+        Some((buffer.expect("need_buffer"), gpu, data))
     }
 
     /// [`HostList::scratch`]: the buffer, the offset in it and the CPU
     /// pointer.
     fn scratch_at(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
         let (buffer, _, at, data) = self.scratch_alloc(len, true)?;
-        Some((buffer?, at, data))
+        Some((buffer.expect("need_buffer"), at, data))
     }
 
     /// [`HostList::scratch`]: optional cloned buffer (only when `need_buffer`),
@@ -7764,11 +7773,8 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
-            let (buffer, data) = if scratch_wb() {
-                host.writeback_upload_buffer(len).or_else(|| host.upload_buffer(len))?
-            } else {
-                host.upload_buffer(len)?
-            };
+            // One-shot streaming allocation (>4 MiB): stay write-combined to avoid L3 eviction.
+            let (buffer, data) = host.upload_buffer(len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -7787,7 +7793,7 @@ impl HostList {
             } else {
                 SCRATCH_CHUNK
             };
-            let chunk = take_chunk(host, size)?;
+            let chunk = take_chunk(host, size, scratch_wb())?;
             s.chunks.push((chunk, size));
             s.used = 0;
         }
@@ -8106,10 +8112,10 @@ impl HostList {
     /// prelude records if the check finds it due
     /// (`crate::texture::prelude_uploads`; [`HostList::prelude_uploads`]).
     pub(crate) fn defer_prelude_upload(&self, upload: crate::texture::PreludeUpload) {
-        self.has_prelude_uploads.store(true, Ordering::Relaxed);
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Texture(upload.staging()));
         deferred.prelude_uploads.push(upload);
+        self.has_prelude_uploads.store(true, Ordering::Relaxed);
     }
 
     /// At submission, after the list's steps: the textures whose upload its
@@ -8140,7 +8146,7 @@ impl HostList {
         read: (usize, usize),
         fill: impl Fn(usize) + Send + 'static,
     ) -> Option<ID3D12Resource> {
-        let chunk = take_chunk(host()?, size)?;
+        let chunk = take_chunk(host()?, size, false)?;
         let source = chunk.buffer.clone();
         let destination = chunk.data;
         let mut deferred = self.deferred();
@@ -9654,13 +9660,16 @@ impl Host {
         }
     }
 
-    /// CPU-cached (`WRITE_BACK`, `L0`) read-only GPU buffer in `COMMON` state
-    /// (implicitly promotable to `COPY_SOURCE` / `SRV` / `CBV` and decaying
-    /// back to `COMMON` after each submission). Lets CPU upload fills hit L3
-    /// cache instead of bypassing it through write-combined `UPLOAD` memory.
-    pub(crate) fn writeback_upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        MADE[0].fetch_add(1, Ordering::Relaxed);
-        MADE[1].fetch_add(size, Ordering::Relaxed);
+    /// CPU-cached (`WRITE_BACK`, `L0`) GPU buffer in `COMMON` state (implicitly
+    /// promotable to read states such as `COPY_SOURCE` / `SRV` / `CBV` and
+    /// decaying back to `COMMON` after each submission). Lets hot CPU scratch
+    /// fills hit L3 cache instead of bypassing it through write-combined
+    /// `UPLOAD` memory.
+    ///
+    /// Does not trigger [`crate::residency::allocation_error`] on failure so
+    /// callers can cleanly fall back to [`Host::upload_buffer`] without pausing
+    /// staging uploads globally.
+    pub(crate) fn writeback_upload_buffer(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -9696,6 +9705,7 @@ impl Host {
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     resident(&self.device, b)?;
+                    mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -9706,13 +9716,36 @@ impl Host {
             crate::book::made(b, || "a write-back upload buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                MADE[0].fetch_add(1, Ordering::Relaxed);
+                MADE[1].fetch_add(size, Ordering::Relaxed);
+                Ok((buffer.ok_or_else(windows::core::Error::empty)?, data.cast()))
+            }
             Err(e) => {
-                crate::residency::allocation_error(&e);
-                tracing::warn!(error = %e, size, "no write-back upload buffer");
-                None
+                tracing::debug!(error = %e, size, "write-back upload buffer failed; falling back to upload heap");
+                Err(e)
             }
         }
+    }
+
+    /// Allocates a CPU write-back `L0` buffer when `wb` is requested and the
+    /// driver supports it, otherwise falls back cleanly to [`Host::upload_buffer`].
+    /// Latches write-back off after a non-OOM driver error so unsupported
+    /// adapters do not retry on every chunk. Returns `(buffer, ptr, is_wb)`.
+    pub(crate) fn upload_buffer_maybe_wb(&self, size: u64, wb: bool) -> Option<(ID3D12Resource, *mut u8, bool)> {
+        static WB_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        if wb && WB_OK.load(Ordering::Relaxed) {
+            match self.writeback_upload_buffer(size) {
+                Ok((buffer, data)) => return Some((buffer, data, true)),
+                Err(e) if e.code() != windows::Win32::Foundation::E_OUTOFMEMORY => {
+                    tracing::warn!(error = %e, "write-back upload memory refused; using upload heap from now on");
+                    WB_OK.store(false, Ordering::Relaxed);
+                }
+                Err(_) => {}
+            }
+        }
+        let (buffer, data) = self.upload_buffer(size)?;
+        Some((buffer, data, false))
     }
 }
 
