@@ -3338,9 +3338,6 @@ static SENDS: Mutex<(std::collections::VecDeque<Box<Handoff>>, u64, u64)> =
     Mutex::new((std::collections::VecDeque::new(), 0, 0));
 static SENDS_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
-/// The fence value of the last submission [`sender`] sent.
-static SENT_FENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// Since the last frame-rate line, of [`sender`]: submissions sent,
 /// microseconds it worked, of them waiting for landings; microseconds other
 /// submissions waited for it ([`wait_sent`]).
@@ -6238,13 +6235,20 @@ impl Host {
         let split = Split::begin();
         let mut stage = crate::timeline::span("sending: copies in the card's memory");
         // The compare's results start from the beginning only when no plan
-        // is out: until the flights sent so far have landed (those published
-        // behind them have none yet, and only this thread sends them).
+        // is out: until every flight ahead of this one has landed (those
+        // published behind it have no plan yet, and only this thread sends
+        // them). Ahead of it is every flight with a lower fence value, and
+        // each has been sent by now, so the wait ends: the values are given
+        // under the submission lock in the order of publishing, this thread
+        // sends the published ones in that order, and one sent under the
+        // lock (the present's copy, a submission from before the split was
+        // switched on) was on the queue before the lock was let go, which is
+        // before this one was published. Those hold plans too: left out,
+        // their plans stayed out and the results never started again.
         if h.flown && self.card_results_low() {
-            let sent = SENT_FENCE.load(Ordering::Relaxed);
             let waiting = std::time::Instant::now();
             relay_wait(WHY_MOST, |line| {
-                !line.settling && !line.line.iter().any(|l| matches!(l, Late::Run(f) if f.fence <= sent))
+                !line.settling && !line.line.iter().any(|l| matches!(l, Late::Run(f) if f.fence < h.fence))
             });
             SEND_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
@@ -6315,7 +6319,6 @@ impl Host {
         if let Err(e) = signalled {
             fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
         }
-        SENT_FENCE.store(h.fence, Ordering::Relaxed);
         split.part(5);
         SEND_STATS[0].fetch_add(1, Ordering::Relaxed);
         SEND_STATS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
