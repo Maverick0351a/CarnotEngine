@@ -481,6 +481,7 @@ fn sweep() {
     if crate::residency::pressured() {
         trim_spare_uploads();
         trim_spare_chunks();
+        send::trim();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
@@ -2293,6 +2294,9 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
+/// The few bytes of chunks kept even when the PC's memory is short
+/// ([`spare_trim_to`]).
+const SPARE_FLOOR: u64 = 16 << 20;
 /// The same with [`keep_freed`].
 const SPARE_KEPT: u64 = 1 << 30;
 
@@ -2469,14 +2473,20 @@ pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomi
 static UPLOAD_SPARE: [Mutex<Spare<Chunk>>; 2] = [const { Mutex::new(Spare::new()) }; 2];
 
 /// The most bytes [`UPLOAD_SPARE`] keeps of each kind
-/// (`VICTORY_UPLOAD_POOL_MB`, 1024; 0: no pool, a buffer per copy as
-/// before). Every copy a list recorded made a buffer of its own and waited
-/// for it to be resident: 19,324 shared buffers and 9.3 s of waits in a
-/// 5-minute session (RTX 4090).
+/// (`VICTORY_UPLOAD_POOL_MB`, 1024, 128 on a small host; 0: no pool, a
+/// buffer per copy as before). Every copy a list recorded made a buffer of
+/// its own and waited for it to be resident: 19,324 shared buffers and 9.3 s
+/// of waits in a 5-minute session (RTX 4090). Two kinds of it sit in L0:
+/// with under 24 GiB of RAM they add up past the 8 GiB Windows gives the
+/// card (issue #1520).
 fn upload_pool_most() -> u64 {
     static MB: OnceLock<u64> = OnceLock::new();
     *MB.get_or_init(|| {
-        std::env::var("VICTORY_UPLOAD_POOL_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024)
+        crate::residency::scaled_default(
+            std::env::var("VICTORY_UPLOAD_POOL_MB").ok().and_then(|v| v.trim().parse().ok()),
+            128,
+            1024,
+        )
     }) << 20
 }
 
@@ -2502,9 +2512,10 @@ fn give_uploads(pooled: Vec<(Chunk, u64, bool)>) {
 
 /// Under memory pressure: the kept copy sources down to [`SPARE_MOST`] of
 /// each kind, the ones given last kept, while plenty of the PC's memory is
-/// free ([`keeps_under_pressure`]); else all of them.
+/// free ([`keeps_under_pressure`]); else down to a hot floor, all of them
+/// gone only when commit is critical ([`spare_trim_to`]).
 fn trim_spare_uploads() {
-    let most = if keeps_under_pressure() { SPARE_MOST } else { 0 };
+    let most = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
     let mut freed = Vec::new();
     for spare in &UPLOAD_SPARE {
         let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
@@ -2516,6 +2527,23 @@ fn trim_spare_uploads() {
         spare.low = spare.low.min(spare.bytes);
     }
     drop(freed);
+}
+
+/// The bytes spares of copy sources are trimmed to. With plenty of the PC's
+/// memory free ([`keeps_under_pressure`]) the usual [`SPARE_MOST`]; with
+/// memory short a hot floor, all gone only when commit is critical: on a
+/// 16 GB PC the host's memory pressure never clears (recovering needs 5 GiB
+/// free), and wiping the spares whole at 1 Hz made each second's first
+/// copies wait for fresh allocations (#1520). Every input is a parameter,
+/// so a test can replay it.
+fn spare_trim_to(keeps: bool, critical: bool) -> u64 {
+    if keeps {
+        SPARE_MOST
+    } else if critical {
+        0
+    } else {
+        SPARE_FLOOR
+    }
 }
 
 /// Whether spares are kept, down to [`SPARE_MOST`], under memory pressure:
@@ -2532,21 +2560,18 @@ fn keeps_under_pressure() -> bool {
 }
 
 /// Drops spare scratch chunks kept idle when host memory is pressured (down
-/// to [`SPARE_MOST`] with [`keeps_under_pressure`]).
+/// to [`spare_trim_to`]'s line).
 fn trim_spare_chunks() {
+    let most = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.kept.is_empty() {
             return;
         }
-        if !keeps_under_pressure() {
-            spare.bytes = 0;
-            spare.low = 0;
-            std::mem::take(&mut spare.kept)
-        } else {
+        {
             // The chunks given last are kept.
             let mut freed = Vec::new();
-            while spare.bytes > SPARE_MOST && !spare.kept.is_empty() {
+            while spare.bytes > most && !spare.kept.is_empty() {
                 let (chunk, size) = spare.kept.remove(0);
                 spare.bytes -= size;
                 freed.push((chunk, size));
@@ -13035,6 +13060,21 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    #[test]
+    fn spares_are_trimmed_to_a_hot_floor_while_memory_is_short() {
+        use crate::host::{SPARE_FLOOR, SPARE_MOST, spare_trim_to};
+        // Plenty free: the usual line.
+        assert_eq!(spare_trim_to(true, false), SPARE_MOST);
+        // Memory short, commit fine: the hot floor stays, so each second's
+        // first copies reuse a chunk instead of allocating anew (on a 16 GB
+        // PC the memory pressure never clears; wiping whole at 1 Hz, #1520).
+        assert_eq!(spare_trim_to(false, false), SPARE_FLOOR);
+        // Memory short and commit critical: everything goes, as before.
+        assert_eq!(spare_trim_to(false, true), 0);
+        // Commit critical wins over plenty free: it is the harder state.
+        assert_eq!(spare_trim_to(true, true), SPARE_MOST);
     }
 }
 
