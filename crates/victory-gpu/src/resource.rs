@@ -162,28 +162,19 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
 
 /// A texture's layout in console memory, as the console's layout library
 /// gives it (`victory-hle`'s `xg` serves the same): the description's
-/// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
+/// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick,
+/// 2 and 3 the 64 KiB standard mode (`texture::layout_swizzle`).
 pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
-    use texture::{Dimension, Swizzle, TextureDesc};
+    use texture::{Dimension, TextureDesc};
     const TEXTURE_1D: u32 = 2;
     const TEXTURE_2D: u32 = 3;
-    const RENDER_TARGET: u32 = 1;
-    const DEPTH: u32 = 2;
     let dimension = match desc.dimension {
         TEXTURE_1D => Dimension::Tex1d,
         TEXTURE_2D => Dimension::Tex2d,
         TEXTURE_3D => Dimension::Tex3d,
         _ => return None,
     };
-    let swizzle = match desc.layout {
-        0 if dimension == Dimension::Tex1d => Swizzle::LINEAR,
-        0 if desc.flags & DEPTH != 0 => Swizzle::SW_64KB_Z_X,
-        0 if desc.flags & RENDER_TARGET != 0 => Swizzle::SW_64KB_R_X,
-        0 => Swizzle::SW_4KB_S,
-        1 => Swizzle::LINEAR,
-        l if l & !0xff == 0x100 => Swizzle(l & 0xff),
-        _ => return None,
-    };
+    let swizzle = texture::layout_swizzle(dimension, desc.layout, desc.flags)?;
     texture::Texture::new(&TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,

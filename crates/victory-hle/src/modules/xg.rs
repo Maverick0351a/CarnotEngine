@@ -7,19 +7,32 @@
 //! `XGSuggestSwizzleMode` and calls these computer methods: Release (0x08),
 //! the layout (0x10), copies into (0x40) and out of (0x48) a subresource,
 //! and the 64 KiB tiling (0x50). The other slots log and fail.
+//!
+//! Also served: the D3D11-style creators and layout functions (1D, 2D, 3D
+//! descriptions), the tile shape, the library's initialization, hardware
+//! version and exclusive lock, and the deprecated optimal-mode function.
+//! Not served (no documented behaviour to follow, or a console format we
+//! do not model): descriptor-based computers and validation, buffer
+//! layouts, depth-stencil mode validation and choice, DCC, BVH and the
+//! DirectStorage shuffle.
 #![allow(non_snake_case)]
 // Title code passes pointers the real library would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::thread::ThreadId;
 
-use victory_formats::texture::{Dimension, Error, Layout, Swizzle, Texture, TextureDesc};
+use victory_formats::texture::{
+    self, Dimension, Error, Layout, Swizzle, Texture, TextureDesc, layout_swizzle,
+};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
+const S_FALSE: HRESULT = 1;
 
 /// `D3D12_RESOURCE_DESC`, whose layout field carries `0x100 | swizzle
 /// mode` on the console (1 row major, 0 "pick one").
@@ -41,47 +54,62 @@ pub struct ResourceDesc {
 const _: () = assert!(size_of::<ResourceDesc>() == 0x38);
 
 const SWIZZLED: u32 = 0x100;
-const ROW_MAJOR: u32 = 1;
-const ALLOW_RENDER_TARGET: u32 = 1;
-const ALLOW_DEPTH_STENCIL: u32 = 2;
 const TEXTURE_1D: u32 = 2;
+const TEXTURE_2D: u32 = 3;
 const TEXTURE_3D: u32 = 4;
+/// `XG_SWIZZLE_MODE_INVALID`.
+const NO_MODE: u32 = 0xffff_ffff;
 
-/// The mode the console's library picks for a description: linear for 1D,
-/// the XOR render and depth modes for targets, else 4 KiB standard
-/// (`.ttpf` textures without a mode of their own use it).
-///
-/// shortcut: the rule of the library's older optimal-mode function (any
-/// size, 2D, 3D and cubes alike); `XGSuggestSwizzleMode` itself is newer
-/// than every copy we could check. Revisit if streamed textures come out
-/// scrambled.
-fn suggested(desc: &ResourceDesc) -> Swizzle {
-    if desc.dimension == TEXTURE_1D {
-        Swizzle::LINEAR
-    } else if desc.flags & ALLOW_DEPTH_STENCIL != 0 {
-        Swizzle::SW_64KB_Z_X
-    } else if desc.flags & ALLOW_RENDER_TARGET != 0 {
-        Swizzle::SW_64KB_R_X
-    } else {
-        Swizzle::SW_4KB_S
+fn dimension(kind: u32) -> Option<Dimension> {
+    match kind {
+        TEXTURE_1D => Some(Dimension::Tex1d),
+        TEXTURE_2D => Some(Dimension::Tex2d),
+        TEXTURE_3D => Some(Dimension::Tex3d),
+        _ => None,
     }
 }
 
-/// `(desc, flags, out layout)`; the title passes flags 0 and puts the
-/// result in the description's layout field.
+/// `XGSuggestSwizzleMode(desc, flags, out layout)`; the title passes flags
+/// 0 and puts the result in the description's layout field.
+///
+/// A layout field holding a swizzle mode (`0x100 | mode`) is
+/// ignored, and `64KB_UNDEFINED_SWIZZLE` marks a reserved (tiled) resource,
+/// which gets the mode the device and computers give such textures
+/// ([`layout_swizzle`]); otherwise the library's pick for the dimension and
+/// flags. The answer is in layout encoding.
+///
+/// shortcut: the flags (optimize for performance, the default, or for
+/// memory footprint) are not looked at: what the driver picks for a small
+/// footprint is not documented.
 pub extern "system" fn XGSuggestSwizzleMode(
     desc: *const ResourceDesc,
-    _flags: u32,
+    flags: u32,
     out: *mut u32,
 ) -> HRESULT {
     // SAFETY: the title passes a description and room for the layout
     // (either may be null).
-    match unsafe { (desc.as_ref(), out.as_mut()) } {
-        (Some(desc), Some(out)) => {
-            *out = SWIZZLED | suggested(desc).0;
+    let (Some(desc), Some(out)) = (unsafe { (desc.as_ref(), out.as_mut()) }) else {
+        return E_INVALIDARG;
+    };
+    let Some(dim) = dimension(desc.dimension) else {
+        return E_INVALIDARG;
+    };
+    let layout = match desc.layout {
+        l @ (texture::LAYOUT_64KB_UNDEFINED | texture::LAYOUT_64KB_STANDARD) => l,
+        _ => 0,
+    };
+    if flags != 0 {
+        tracing::debug!(flags, "swizzle mode suggestion flags not looked at");
+    }
+    match layout_swizzle(dim, layout, desc.flags) {
+        Some(mode) => {
+            *out = SWIZZLED | mode.0;
             S_OK
         }
-        _ => E_INVALIDARG,
+        None => {
+            tracing::warn!(?desc, "no 64 KiB tiled mode for this description");
+            E_NOTIMPL
+        }
     }
 }
 
@@ -92,6 +120,9 @@ pub struct Computer {
     desc: ResourceDesc,
     mips: u32,
     texture: Texture,
+    /// Made for a tiled (reserved) resource: `64KB_UNDEFINED_SWIZZLE`, or a
+    /// D3D11-style description with `XG_RESOURCE_MISC_TILED`.
+    tiled: bool,
 }
 
 type This = *mut Computer;
@@ -109,6 +140,14 @@ pub extern "system" fn XGCreateTextureComputer(
     let (Some(&desc), false) = (unsafe { desc.as_ref() }, out.is_null()) else {
         return E_INVALIDARG;
     };
+    let tiled = desc.layout == texture::LAYOUT_64KB_UNDEFINED;
+    create(desc, tiled, out)
+}
+
+/// A computer for `desc`, through `out` (non-null).
+fn create(desc: ResourceDesc, tiled: bool, out: *mut This) -> HRESULT {
+    let _lock = Exclusive::hold();
+    initialize();
     let Some(texture) = texture(&desc) else {
         tracing::warn!(?desc, "no texture layout");
         return E_INVALIDARG;
@@ -128,25 +167,16 @@ pub extern "system" fn XGCreateTextureComputer(
         desc,
         mips,
         texture,
+        tiled,
     });
-    // SAFETY: checked non-null.
+    // SAFETY: the caller checked it is non-null.
     unsafe { out.write(Box::into_raw(computer)) };
     S_OK
 }
 
 fn texture(desc: &ResourceDesc) -> Option<Texture> {
-    let dimension = match desc.dimension {
-        TEXTURE_1D => Dimension::Tex1d,
-        3 => Dimension::Tex2d,
-        TEXTURE_3D => Dimension::Tex3d,
-        _ => return None,
-    };
-    let swizzle = match desc.layout {
-        0 => suggested(desc),
-        ROW_MAJOR => Swizzle::LINEAR,
-        l if l & !0xff == SWIZZLED => Swizzle(l & 0xff),
-        _ => return None,
-    };
+    let dimension = dimension(desc.dimension)?;
+    let swizzle = layout_swizzle(dimension, desc.layout, desc.flags)?;
     if !mode_allowed(desc, dimension, swizzle) {
         return None;
     }
@@ -177,7 +207,7 @@ const MIPS: usize = 15;
 /// neither elements wider than 64 bits nor block-compressed formats, and
 /// there is no 4 KiB render mode.
 fn mode_allowed(desc: &ResourceDesc, dimension: Dimension, swizzle: Swizzle) -> bool {
-    let depth = desc.flags & ALLOW_DEPTH_STENCIL != 0 && dimension == Dimension::Tex2d;
+    let depth = desc.flags & texture::ALLOW_DEPTH_STENCIL != 0 && dimension == Dimension::Tex2d;
     let wide =
         victory_formats::texture::format(desc.format).is_some_and(|f| f.bytes > 8 || f.block != 1);
     let z = swizzle == Swizzle::SW_64KB_Z_X;
@@ -318,7 +348,7 @@ extern "system" fn layout(this: This, out: *mut LayoutOut) -> HRESULT {
     // The library calls a depth plane "depth" only beside stencil or
     // without mips.
     let depth =
-        c.desc.flags & ALLOW_DEPTH_STENCIL != 0 && (c.texture.planes.len() > 1 || c.mips == 1);
+        c.desc.flags & texture::ALLOW_DEPTH_STENCIL != 0 && (c.texture.planes.len() > 1 || c.mips == 1);
     for (plane, p) in out.plane.iter_mut().zip(&c.texture.planes) {
         let l = &p.layout;
         plane.usage = match (p.stencil, depth) {
@@ -612,10 +642,476 @@ extern "system" fn mip_offset(this: This, plane: u32, mip: u32) -> u64 {
     }
 }
 
-/// `IsTiledResource`: the D3D12-style description has no tiled flag
-/// (`XG12_RESOURCE_MISC_FLAG`), so these are never tiled resources.
-extern "system" fn is_tiled(_: This) -> bool {
-    false
+/// `IsTiledResource`: made for a reserved resource (a D3D12-style
+/// description says so with `64KB_UNDEFINED_SWIZZLE`, a D3D11-style one
+/// with `XG_RESOURCE_MISC_TILED`).
+extern "system" fn is_tiled(this: This) -> bool {
+    computer(this).tiled
+}
+
+// The library's state (`XGInitializeLibrary` and below).
+
+static INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+/// The implicit initialization of creation functions: whether this call
+/// did it.
+fn initialize() -> bool {
+    !INITIALIZED.swap(true, Ordering::AcqRel)
+}
+
+/// `XGInitializeLibrary()`: S_OK the first time, S_FALSE when already
+/// initialized. There is no global state to allocate.
+pub extern "system" fn XGInitializeLibrary() -> HRESULT {
+    if initialize() { S_OK } else { S_FALSE }
+}
+
+/// `XGTerminateLibrary()`: S_OK if initialized, S_FALSE if not; creation
+/// functions initialize it again.
+pub extern "system" fn XGTerminateLibrary() -> HRESULT {
+    if INITIALIZED.swap(false, Ordering::AcqRel) { S_OK } else { S_FALSE }
+}
+
+/// `XG_HARDWARE_VERSION_XBOX_SCARLETT_LOCKHART`, the first of the Series
+/// versions; the ones below it are Xbox One GPUs.
+const SCARLETT: u32 = 4;
+static HARDWARE_VERSION: AtomicU32 = AtomicU32::new(SCARLETT);
+
+/// `XGSetHardwareVersion(version)`: kept, with the implicit initialization.
+/// Layouts are always the Series GPU's (RDNA 2): an Xbox One version is
+/// logged as not modelled.
+pub extern "system" fn XGSetHardwareVersion(version: u32) {
+    initialize();
+    HARDWARE_VERSION.store(version, Ordering::Relaxed);
+    if version < SCARLETT {
+        tracing::error!(version, "XG: Xbox One layouts are not modelled; Series layouts are computed");
+    }
+}
+
+/// The library's critical section (`XGEnableExclusiveLocking`): off by
+/// default; when on, creation functions hold it, and `XGEnterExclusiveLock`
+/// takes it (recursively, as a critical section) for the caller.
+struct Exclusive {
+    owner: Mutex<(Option<ThreadId>, u32)>,
+    free: Condvar,
+}
+
+static LOCKING: AtomicBool = AtomicBool::new(false);
+static EXCLUSIVE: Exclusive = Exclusive {
+    owner: Mutex::new((None, 0)),
+    free: Condvar::new(),
+};
+
+impl Exclusive {
+    fn enter(&self) {
+        let me = std::thread::current().id();
+        let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match owner.0 {
+                None => {
+                    *owner = (Some(me), 1);
+                    return;
+                }
+                Some(o) if o == me => {
+                    owner.1 += 1;
+                    return;
+                }
+                Some(_) => owner = self.free.wait(owner).unwrap_or_else(|e| e.into_inner()),
+            }
+        }
+    }
+
+    fn leave(&self) {
+        let me = std::thread::current().id();
+        let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        if owner.0 == Some(me) {
+            owner.1 -= 1;
+            if owner.1 == 0 {
+                owner.0 = None;
+                self.free.notify_one();
+            }
+        }
+    }
+
+    /// Held until the guard drops, if locking is on.
+    fn hold() -> Option<ExclusiveGuard> {
+        LOCKING.load(Ordering::Acquire).then(|| {
+            EXCLUSIVE.enter();
+            ExclusiveGuard
+        })
+    }
+}
+
+struct ExclusiveGuard;
+impl Drop for ExclusiveGuard {
+    fn drop(&mut self) {
+        EXCLUSIVE.leave();
+    }
+}
+
+/// `XGEnableExclusiveLocking(enabled)`.
+pub extern "system" fn XGEnableExclusiveLocking(enabled: i32) {
+    LOCKING.store(enabled != 0, Ordering::Release);
+}
+
+/// `XGEnterExclusiveLock()`: FALSE and nothing done while locking is off.
+pub extern "system" fn XGEnterExclusiveLock() -> i32 {
+    if !LOCKING.load(Ordering::Acquire) {
+        return 0;
+    }
+    EXCLUSIVE.enter();
+    1
+}
+
+/// `XGLeaveExclusiveLock()`: nothing while locking is off.
+pub extern "system" fn XGLeaveExclusiveLock() {
+    if LOCKING.load(Ordering::Acquire) {
+        EXCLUSIVE.leave();
+    }
+}
+
+// D3D11-style descriptions (`XG_TEXTURE1D_DESC` and the others).
+
+const BIND_RENDER_TARGET: u32 = 0x20;
+const BIND_DEPTH_STENCIL: u32 = 0x40;
+const BIND_UNORDERED_ACCESS: u32 = 0x80;
+/// `XG_RESOURCE_MISC_TILED`.
+const MISC_TILED: u32 = 0x0800_0000;
+/// `XG12_RESOURCE_MISC_ALLOW_UNORDERED_ACCESS`.
+const ALLOW_UNORDERED_ACCESS: u32 = 4;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Texture1dDesc {
+    pub width: u32,
+    pub mips: u32,
+    pub array: u32,
+    pub format: u32,
+    pub usage: u32,
+    pub bind: u32,
+    pub cpu_access: u32,
+    pub misc: u32,
+    pub swizzle: u32,
+    pub pitch: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Texture2dDesc {
+    pub width: u32,
+    pub height: u32,
+    pub mips: u32,
+    pub array: u32,
+    pub format: u32,
+    pub samples: u32,
+    pub quality: u32,
+    pub usage: u32,
+    pub bind: u32,
+    pub cpu_access: u32,
+    pub misc: u32,
+    pub swizzle: u32,
+    pub pitch: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Texture3dDesc {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub mips: u32,
+    pub format: u32,
+    pub usage: u32,
+    pub bind: u32,
+    pub cpu_access: u32,
+    pub misc: u32,
+    pub swizzle: u32,
+    pub pitch: u32,
+}
+
+/// The parts of a D3D11-style description the layout depends on.
+struct Classic {
+    dimension: u32,
+    width: u32,
+    height: u32,
+    depth_or_array: u32,
+    mips: u32,
+    format: u32,
+    samples: u32,
+    quality: u32,
+    bind: u32,
+    misc: u32,
+    swizzle: u32,
+    pitch: u32,
+}
+
+impl From<&Texture1dDesc> for Classic {
+    fn from(d: &Texture1dDesc) -> Classic {
+        Classic {
+            dimension: TEXTURE_1D,
+            width: d.width,
+            height: 1,
+            depth_or_array: d.array,
+            mips: d.mips,
+            format: d.format,
+            samples: 1,
+            quality: 0,
+            bind: d.bind,
+            misc: d.misc,
+            swizzle: d.swizzle,
+            pitch: d.pitch,
+        }
+    }
+}
+
+impl From<&Texture2dDesc> for Classic {
+    fn from(d: &Texture2dDesc) -> Classic {
+        Classic {
+            dimension: TEXTURE_2D,
+            width: d.width,
+            height: d.height,
+            depth_or_array: d.array,
+            mips: d.mips,
+            format: d.format,
+            samples: d.samples,
+            quality: d.quality,
+            bind: d.bind,
+            misc: d.misc,
+            swizzle: d.swizzle,
+            pitch: d.pitch,
+        }
+    }
+}
+
+impl From<&Texture3dDesc> for Classic {
+    fn from(d: &Texture3dDesc) -> Classic {
+        Classic {
+            dimension: TEXTURE_3D,
+            width: d.width,
+            height: d.height,
+            depth_or_array: d.depth,
+            mips: d.mips,
+            format: d.format,
+            samples: 1,
+            quality: 0,
+            bind: d.bind,
+            misc: d.misc,
+            swizzle: d.swizzle,
+            pitch: d.pitch,
+        }
+    }
+}
+
+impl Classic {
+    /// The D3D12-style description of the same texture in the swizzle mode
+    /// it names, and whether it is tiled; `None` if it does not fit one
+    /// (no mode, sizes past the D3D12 fields).
+    fn resource(&self) -> Option<(ResourceDesc, bool)> {
+        if self.swizzle == NO_MODE || self.swizzle > 0xff {
+            return None;
+        }
+        let mut flags = 0;
+        if self.bind & BIND_RENDER_TARGET != 0 {
+            flags |= texture::ALLOW_RENDER_TARGET;
+        }
+        if self.bind & BIND_DEPTH_STENCIL != 0 {
+            flags |= texture::ALLOW_DEPTH_STENCIL;
+        }
+        if self.bind & BIND_UNORDERED_ACCESS != 0 {
+            flags |= ALLOW_UNORDERED_ACCESS;
+        }
+        Some((
+            ResourceDesc {
+                dimension: self.dimension,
+                alignment: 0,
+                width: u64::from(self.width),
+                height: self.height,
+                depth_or_array: u16::try_from(self.depth_or_array.max(1)).ok()?,
+                mips: u16::try_from(self.mips).ok()?,
+                format: self.format,
+                samples: self.samples.max(1),
+                quality: self.quality,
+                layout: SWIZZLED | self.swizzle,
+                flags,
+            },
+            self.misc & MISC_TILED != 0,
+        ))
+    }
+}
+
+/// A computer for a D3D11-style description. A `Pitch` other than 0 or the
+/// layout's own row pitch (in texels) cannot be laid out here: refused.
+fn create_classic(desc: Option<Classic>, out: *mut This) -> HRESULT {
+    let (Some(desc), false) = (desc, out.is_null()) else {
+        return E_INVALIDARG;
+    };
+    let Some((resource, tiled)) = desc.resource() else {
+        tracing::warn!(swizzle = desc.swizzle, "XG description without a usable swizzle mode");
+        return E_INVALIDARG;
+    };
+    let hr = create(resource, tiled, out);
+    if hr != S_OK || desc.pitch == 0 {
+        return hr;
+    }
+    // SAFETY: made just now through the caller's pointer.
+    let made = unsafe { out.read() };
+    let l = &computer(made).texture.planes[0].layout;
+    let own = l.mips[0].pitch * l.desc.block;
+    if desc.pitch != own {
+        tracing::warn!(asked = desc.pitch, own, "XG: a row pitch of the caller's is not laid out here");
+        release(made);
+        // SAFETY: the caller's out pointer.
+        unsafe { out.write(std::ptr::null_mut()) };
+        return E_NOTIMPL;
+    }
+    S_OK
+}
+
+pub extern "system" fn XGCreateTexture1DComputer(desc: *const Texture1dDesc, out: *mut This) -> HRESULT {
+    // SAFETY: the title passes a description (null tolerated).
+    create_classic(unsafe { desc.as_ref() }.map(Classic::from), out)
+}
+
+pub extern "system" fn XGCreateTexture2DComputer(desc: *const Texture2dDesc, out: *mut This) -> HRESULT {
+    // SAFETY: as above.
+    create_classic(unsafe { desc.as_ref() }.map(Classic::from), out)
+}
+
+pub extern "system" fn XGCreateTexture3DComputer(desc: *const Texture3dDesc, out: *mut This) -> HRESULT {
+    // SAFETY: as above.
+    create_classic(unsafe { desc.as_ref() }.map(Classic::from), out)
+}
+
+/// `XGComputeTexture*Layout`: a computer's `GetResourceLayout`.
+fn compute_layout(desc: Option<Classic>, out: *mut LayoutOut) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let mut c = std::ptr::null_mut();
+    let hr = create_classic(desc, &mut c);
+    if hr != S_OK {
+        return hr;
+    }
+    let hr = layout(c, out);
+    release(c);
+    hr
+}
+
+pub extern "system" fn XGComputeTexture1DLayout(desc: *const Texture1dDesc, out: *mut LayoutOut) -> HRESULT {
+    // SAFETY: the title passes a description (null tolerated).
+    compute_layout(unsafe { desc.as_ref() }.map(Classic::from), out)
+}
+
+pub extern "system" fn XGComputeTexture2DLayout(desc: *const Texture2dDesc, out: *mut LayoutOut) -> HRESULT {
+    // SAFETY: as above.
+    compute_layout(unsafe { desc.as_ref() }.map(Classic::from), out)
+}
+
+pub extern "system" fn XGComputeTexture3DLayout(desc: *const Texture3dDesc, out: *mut LayoutOut) -> HRESULT {
+    // SAFETY: as above.
+    compute_layout(unsafe { desc.as_ref() }.map(Classic::from), out)
+}
+
+/// `XGComputeOptimalSwizzleMode(dimension, format, width, height, depth or
+/// array, samples, bind flags, misc flags)`, deprecated for
+/// `XGSuggestSwizzleMode`: the same pick ([`layout_swizzle`]), the 64 KiB
+/// tiled mode for `XG_RESOURCE_MISC_TILED`. `XG_SWIZZLE_MODE_INVALID` where
+/// there is none (a dimension that is not a texture, a tiled depth buffer).
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn XGComputeOptimalSwizzleMode(
+    kind: u32,
+    _format: u32,
+    _width: u32,
+    _height: u32,
+    _depth_or_array: u32,
+    _samples: u32,
+    bind: u32,
+    misc: u32,
+) -> u32 {
+    let Some(dim) = dimension(kind) else {
+        return NO_MODE;
+    };
+    let mut flags = 0;
+    if bind & BIND_RENDER_TARGET != 0 {
+        flags |= texture::ALLOW_RENDER_TARGET;
+    }
+    if bind & BIND_DEPTH_STENCIL != 0 {
+        flags |= texture::ALLOW_DEPTH_STENCIL;
+    }
+    let layout = if misc & MISC_TILED != 0 { texture::LAYOUT_64KB_UNDEFINED } else { 0 };
+    layout_swizzle(dim, layout, flags).map_or(NO_MODE, |s| s.0)
+}
+
+/// `XGComputeTileShape(dimension, format, bytes per element, samples,
+/// texels out, elements out)`: the shape of one 64 KiB tile, as the tiled
+/// layout ([`layout_swizzle`]: `SW_64KB_S`) blocks it; 1D tiles are 64 KiB
+/// of elements in a row. With `XG_FORMAT_UNKNOWN` the element size is the
+/// caller's (1, 2, 4, 8 or 16) and the texel shape zeros. Samples: 1, or 1,
+/// 2, 4 or 8 for 2D.
+pub extern "system" fn XGComputeTileShape(
+    kind: u32,
+    format: u32,
+    bytes_per_element: u32,
+    samples: u32,
+    texels: *mut [u32; 3],
+    elements: *mut [u32; 3],
+) -> HRESULT {
+    let Some(dim) = dimension(kind) else {
+        return E_INVALIDARG;
+    };
+    let samples_ok = match dim {
+        Dimension::Tex2d => matches!(samples, 1 | 2 | 4 | 8),
+        _ => samples == 1,
+    };
+    if !samples_ok {
+        return E_INVALIDARG;
+    }
+    let (element_bytes, block) = if format == 0 {
+        if !matches!(bytes_per_element, 1 | 2 | 4 | 8 | 16) {
+            return E_INVALIDARG;
+        }
+        (bytes_per_element, 1)
+    } else {
+        match texture::format(format) {
+            Some(f) if !f.stencil => (f.bytes, f.block),
+            _ => return E_INVALIDARG,
+        }
+    };
+    let shape = if dim == Dimension::Tex1d {
+        [(TILE as u32) / element_bytes, 1, 1]
+    } else {
+        let layout = Layout::new(&texture::Desc {
+            dimension: dim,
+            width: 1024 * block,
+            height: 1024 * block,
+            depth: if dim == Dimension::Tex3d { 256 } else { 1 },
+            mips: 1,
+            element_bytes,
+            block,
+            samples,
+            swizzle: Swizzle::SW_64KB_S,
+        });
+        match layout {
+            Ok(l) => l.block,
+            Err(e) => {
+                tracing::warn!(?e, kind, format, samples, "no tile shape");
+                return E_INVALIDARG;
+            }
+        }
+    };
+    // SAFETY: each output is null or room for three values.
+    unsafe {
+        if let Some(e) = elements.as_mut() {
+            *e = shape;
+        }
+        if let Some(t) = texels.as_mut() {
+            *t = if format == 0 {
+                [0; 3]
+            } else {
+                [shape[0] * block, shape[1] * block, shape[2]]
+            };
+        }
+    }
+    S_OK
 }
 
 #[repr(C)]
@@ -647,6 +1143,20 @@ pub(crate) fn module() -> HleModule {
         exports: vec![
             hle_export!(XGCreateTextureComputer),
             hle_export!(XGSuggestSwizzleMode),
+            hle_export!(XGCreateTexture1DComputer),
+            hle_export!(XGCreateTexture2DComputer),
+            hle_export!(XGCreateTexture3DComputer),
+            hle_export!(XGComputeTexture1DLayout),
+            hle_export!(XGComputeTexture2DLayout),
+            hle_export!(XGComputeTexture3DLayout),
+            hle_export!(XGComputeOptimalSwizzleMode),
+            hle_export!(XGComputeTileShape),
+            hle_export!(XGInitializeLibrary),
+            hle_export!(XGTerminateLibrary),
+            hle_export!(XGSetHardwareVersion),
+            hle_export!(XGEnableExclusiveLocking),
+            hle_export!(XGEnterExclusiveLock),
+            hle_export!(XGLeaveExclusiveLock),
         ],
     }
 }
@@ -742,16 +1252,202 @@ mod tests {
         let mut d = desc(256, 256, 1, 98, 0);
         assert_eq!(XGSuggestSwizzleMode(&d, 0, &mut out), S_OK);
         assert_eq!(out, 0x105);
-        d.flags = ALLOW_RENDER_TARGET;
+        d.flags = texture::ALLOW_RENDER_TARGET;
         XGSuggestSwizzleMode(&d, 0, &mut out);
         assert_eq!(out, 0x11b);
-        d.flags = ALLOW_DEPTH_STENCIL;
+        d.flags = texture::ALLOW_DEPTH_STENCIL;
         XGSuggestSwizzleMode(&d, 0, &mut out);
         assert_eq!(out, 0x118);
         // A 1D texture has no tiled layout, whatever its use.
         d.dimension = TEXTURE_1D;
         XGSuggestSwizzleMode(&d, 0, &mut out);
         assert_eq!(out, 0x100);
+    }
+
+    /// 64 KiB layouts (`XG_TEXTURE_LAYOUT` 2 and 3) are laid out in
+    /// the standard 64 KiB mode, exactly as `0x100 | SW_64KB_S`; 2 marks a
+    /// tiled resource, which the suggestion keeps 64 KiB.
+    #[test]
+    fn sixty_four_kib_layouts() {
+        let size = |c: This| slot::<extern "system" fn(This) -> u64>(c, 3)(c);
+        let tiled = |c: This| slot::<extern "system" fn(This) -> bool>(c, 12)(c);
+        let release = |c: This| slot::<extern "system" fn(This) -> u32>(c, 1)(c);
+        let standard = create(&desc(512, 512, 0, 28, 0x109));
+        for (layout, is_tiled) in [(2, true), (3, false)] {
+            let c = create(&desc(512, 512, 0, 28, layout));
+            assert_eq!(size(c), size(standard), "layout {layout}");
+            assert_eq!(tiled(c), is_tiled, "layout {layout}");
+            // The tile layout of a 64 KiB mode answers.
+            let mut tiles = 0;
+            let tiling: extern "system" fn(
+                This,
+                *mut u32,
+                *mut PackedMips,
+                *mut [u32; 3],
+                *mut u32,
+                u32,
+                *mut SubresourceTiling,
+            ) -> HRESULT = slot(c, 10);
+            use std::ptr::null_mut as n;
+            assert_eq!(tiling(c, &mut tiles, n(), n(), n(), 0, n()), S_OK);
+            assert_eq!(u64::from(tiles) * TILE, size(c));
+            release(c);
+        }
+        release(standard);
+
+        let mut out = 0;
+        let mut d = desc(512, 512, 1, 28, 2);
+        assert_eq!(XGSuggestSwizzleMode(&d, 0, &mut out), S_OK);
+        assert_eq!(out, 0x109);
+        d.flags = texture::ALLOW_RENDER_TARGET;
+        assert_eq!(XGSuggestSwizzleMode(&d, 0, &mut out), S_OK);
+        assert_eq!(out, 0x109, "tiled render targets too");
+        // No 64 KiB mode without XOR for depth: refused, not guessed.
+        d.flags = texture::ALLOW_DEPTH_STENCIL;
+        assert_eq!(XGSuggestSwizzleMode(&d, 0, &mut out), E_NOTIMPL);
+        let mut c = std::ptr::null_mut();
+        assert_eq!(XGCreateTextureComputer(&d, &mut c), E_INVALIDARG);
+        // A layout field holding a mode is ignored.
+        let mut d = desc(512, 512, 1, 28, 0x118);
+        assert_eq!(XGSuggestSwizzleMode(&d, 0, &mut out), S_OK);
+        assert_eq!(out, 0x105);
+        d.dimension = 1;
+        assert_eq!(XGSuggestSwizzleMode(&d, 0, &mut out), E_INVALIDARG, "a buffer");
+    }
+
+    /// A D3D11-style 2D description lays out as the D3D12-style one of the
+    /// same texture; its layout function gives the computer's layout.
+    #[test]
+    fn d3d11_style_descriptions() {
+        let d2 = Texture2dDesc {
+            width: 300,
+            height: 200,
+            mips: 0,
+            array: 3,
+            format: 71,
+            samples: 1,
+            quality: 0,
+            usage: 0,
+            bind: 8,
+            cpu_access: 0,
+            misc: 0,
+            swizzle: 5,
+            pitch: 0,
+        };
+        let mut c = std::ptr::null_mut();
+        assert_eq!(XGCreateTexture2DComputer(&d2, &mut c), S_OK);
+        let mut same = desc(300, 200, 0, 71, 0x105);
+        same.depth_or_array = 3;
+        let other = create(&same);
+        // SAFETY: plain data, filled by the calls.
+        let (mut a, mut b): (Box<LayoutOut>, Box<LayoutOut>) =
+            unsafe { (Box::new(std::mem::zeroed()), Box::new(std::mem::zeroed())) };
+        let get: extern "system" fn(This, *mut LayoutOut) -> HRESULT = slot(c, 2);
+        assert_eq!(get(c, &mut *a), S_OK);
+        assert_eq!(get(other, &mut *b), S_OK);
+        assert_eq!((a.size, a.alignment, a.mips), (b.size, b.alignment, b.mips));
+        assert_eq!(a.plane[0].mips[2].offset, b.plane[0].mips[2].offset);
+        assert!(!slot::<extern "system" fn(This) -> bool>(c, 12)(c));
+        slot::<extern "system" fn(This) -> u32>(c, 1)(c);
+        slot::<extern "system" fn(This) -> u32>(other, 1)(other);
+
+        // SAFETY: as above.
+        let mut l: Box<LayoutOut> = Box::new(unsafe { std::mem::zeroed() });
+        assert_eq!(XGComputeTexture2DLayout(&d2, &mut *l), S_OK);
+        assert_eq!(l.size, b.size);
+
+        // Tiled: the flag says so.
+        let tiled = Texture2dDesc { misc: MISC_TILED, swizzle: 9, ..d2 };
+        assert_eq!(XGCreateTexture2DComputer(&tiled, &mut c), S_OK);
+        assert!(slot::<extern "system" fn(This) -> bool>(c, 12)(c));
+        slot::<extern "system" fn(This) -> u32>(c, 1)(c);
+
+        // No mode, or a row pitch we cannot lay out: refused.
+        let none = Texture2dDesc { swizzle: NO_MODE, ..d2 };
+        assert_eq!(XGComputeTexture2DLayout(&none, &mut *l), E_INVALIDARG);
+        let linear = Texture2dDesc { swizzle: 0, format: 28, mips: 1, array: 1, ..d2 };
+        assert_eq!(XGCreateTexture2DComputer(&linear, &mut c), S_OK);
+        let own = c_pitch(c);
+        slot::<extern "system" fn(This) -> u32>(c, 1)(c);
+        let padded = Texture2dDesc { pitch: own + 64, ..linear };
+        assert_eq!(XGCreateTexture2DComputer(&padded, &mut c), E_NOTIMPL);
+        assert!(c.is_null());
+        assert_eq!(XGCreateTexture2DComputer(&Texture2dDesc { pitch: own, ..linear }, &mut c), S_OK);
+        slot::<extern "system" fn(This) -> u32>(c, 1)(c);
+
+        let d1 = Texture1dDesc {
+            width: 64, mips: 1, array: 1, format: 28, usage: 0, bind: 8, cpu_access: 0, misc: 0,
+            swizzle: 0, pitch: 0,
+        };
+        assert_eq!(XGComputeTexture1DLayout(&d1, &mut *l), S_OK);
+        assert_eq!(l.size, 64 * 4);
+        let d3 = Texture3dDesc {
+            width: 64, height: 64, depth: 16, mips: 1, format: 28, usage: 0, bind: 8,
+            cpu_access: 0, misc: 0, swizzle: 9, pitch: 0,
+        };
+        assert_eq!(XGComputeTexture3DLayout(&d3, &mut *l), S_OK);
+        assert_eq!(l.dimension, TEXTURE_3D);
+    }
+
+    fn c_pitch(c: This) -> u32 {
+        let l = &computer(c).texture.planes[0].layout;
+        l.mips[0].pitch * l.desc.block
+    }
+
+    /// Tile shapes are those of D3D's standard 64 KiB tiles.
+    #[test]
+    fn tile_shapes() {
+        let shape = |kind, format, bytes, samples| {
+            let (mut t, mut e) = ([9; 3], [9; 3]);
+            let hr = XGComputeTileShape(kind, format, bytes, samples, &mut t, &mut e);
+            (hr, t, e)
+        };
+        assert_eq!(shape(3, 28, 0, 1), (S_OK, [128, 128, 1], [128, 128, 1]));
+        assert_eq!(shape(3, 0, 1, 1), (S_OK, [0; 3], [256, 256, 1]));
+        assert_eq!(shape(3, 0, 16, 1), (S_OK, [0; 3], [64, 64, 1]));
+        assert_eq!(shape(3, 71, 0, 1), (S_OK, [512, 256, 1], [128, 64, 1]));
+        assert_eq!(shape(4, 28, 0, 1), (S_OK, [32, 32, 16], [32, 32, 16]));
+        assert_eq!(shape(2, 28, 0, 1), (S_OK, [16384, 1, 1], [16384, 1, 1]));
+        assert_eq!(shape(3, 0, 3, 1).0, E_INVALIDARG);
+        assert_eq!(shape(4, 28, 0, 2).0, E_INVALIDARG);
+        assert_eq!(shape(1, 28, 0, 1).0, E_INVALIDARG);
+    }
+
+    /// Initialization answers S_OK then S_FALSE; the lock is off by default
+    /// and recursive when on; the deprecated pick agrees with the
+    /// suggestion.
+    #[test]
+    fn library_state_and_lock() {
+        XGTerminateLibrary();
+        assert_eq!(XGInitializeLibrary(), S_OK);
+        assert_eq!(XGInitializeLibrary(), S_FALSE);
+        assert_eq!(XGTerminateLibrary(), S_OK);
+        assert_eq!(XGTerminateLibrary(), S_FALSE);
+        XGSetHardwareVersion(5);
+        assert_eq!(XGInitializeLibrary(), S_FALSE, "implicitly initialized");
+
+        assert_eq!(XGEnterExclusiveLock(), 0);
+        XGLeaveExclusiveLock();
+        XGEnableExclusiveLocking(1);
+        assert_eq!(XGEnterExclusiveLock(), 1);
+        assert_eq!(XGEnterExclusiveLock(), 1, "recursive");
+        let other = std::thread::spawn(|| {
+            let started = std::time::Instant::now();
+            assert_eq!(XGEnterExclusiveLock(), 1);
+            XGLeaveExclusiveLock();
+            started.elapsed()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        XGLeaveExclusiveLock();
+        XGLeaveExclusiveLock();
+        assert!(other.join().unwrap() >= std::time::Duration::from_millis(40));
+        XGEnableExclusiveLocking(0);
+
+        assert_eq!(XGComputeOptimalSwizzleMode(3, 28, 64, 64, 1, 1, 8, 0), 5);
+        assert_eq!(XGComputeOptimalSwizzleMode(3, 28, 64, 64, 1, 1, 0x20, 0), 27);
+        assert_eq!(XGComputeOptimalSwizzleMode(3, 28, 64, 64, 1, 1, 8, MISC_TILED), 9);
+        assert_eq!(XGComputeOptimalSwizzleMode(3, 40, 64, 64, 1, 1, 0x40, MISC_TILED), NO_MODE);
+        assert_eq!(XGComputeOptimalSwizzleMode(1, 28, 64, 1, 1, 1, 0, 0), NO_MODE);
     }
 
     /// The title's calls: layout, then a copy in and out of each mip.
@@ -863,8 +1559,8 @@ mod tests {
     fn refused_modes_fail() {
         let mut c = std::ptr::null_mut();
         let mut d = desc(64, 64, 1, 40, 0x105);
-        d.flags = ALLOW_DEPTH_STENCIL;
-        for layout in [ROW_MAJOR, 0x105, 0x109, 0x119, 0x11b] {
+        d.flags = texture::ALLOW_DEPTH_STENCIL;
+        for layout in [1 /* row major */, 0x105, 0x109, 0x119, 0x11b] {
             d.layout = layout;
             assert_eq!(
                 XGCreateTextureComputer(&d, &mut c),
@@ -889,7 +1585,7 @@ mod tests {
         assert_eq!(XGCreateTextureComputer(&d, &mut c), E_INVALIDARG);
         // A 3D texture flagged for depth keeps its modes.
         let mut d = desc(64, 64, 1, 40, 0x105);
-        (d.dimension, d.flags) = (TEXTURE_3D, ALLOW_DEPTH_STENCIL);
+        (d.dimension, d.flags) = (TEXTURE_3D, texture::ALLOW_DEPTH_STENCIL);
         let c = create(&d);
         slot::<extern "system" fn(This) -> u32>(c, 1)(c);
     }
@@ -901,6 +1597,6 @@ mod tests {
         assert_eq!(XGCreateTextureComputer(&bad, &mut c), E_INVALIDARG);
         let bad = desc(256, 256, 1, 28, 0x103);
         assert_eq!(XGCreateTextureComputer(&bad, &mut c), E_INVALIDARG);
-        assert!(module().exports.len() == 2);
+        assert_eq!(module().exports.len(), 16);
     }
 }
