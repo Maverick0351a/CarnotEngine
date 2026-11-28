@@ -41,9 +41,16 @@ that.
   `appdata0.rpf` (Marvisak/VIctory#12). In #1102, an `appdata0.rpf` of the right
   size but other contents stopped here, and a copy from another source got
   past it.
-- **What to do:** use the `appdata0.rpf` of the same package as
-  `game_scarlett_master.exe`. #1217 checks the file before the start.
-- **Reports:** #1102, #1190.
+  At `+0x2237178`, the registers `rax = rbx = rcx = 0`, `rdx = 0x66` are the ones a missing
+  `appdata0.rpf` gives.
+- **What to do:**
+  - Keep `game_scarlett_master.exe` in the folder that holds the package's
+    archives. VIctory maps the game's `G:` drive to the executable's folder. In
+    #1255 the executables were at the root and the package one folder deeper,
+    so the game's lookup of `G:\appdata0.rpf` missed.
+  - Use the `appdata0.rpf` of the same package as the executable (#1102).
+  - #1217 checks both before the start.
+- **Reports:** #1102, #1190, #1255.
 
 ## `+0x1ce6e13`: the game's check of its data
 
