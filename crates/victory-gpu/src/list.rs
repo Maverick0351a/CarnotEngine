@@ -150,7 +150,7 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 /// is a host GPU.
 #[cfg(windows)]
 fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    with_state_on(host_list(this), this, f);
+    with_state_on(host_list(this), this, std::any::type_name_of_val(&f), f);
 }
 
 /// As [`with_state`], for a call that only changes what the next draw or
@@ -160,14 +160,17 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
 /// ([`crate::indirect::merge`]).
 #[cfg(windows)]
 fn with_binding(this: This, f: impl FnOnce(&mut crate::draw::State)) {
-    with_state_on(host_list_held(this), this, |_, s| f(s));
+    with_state_on(host_list_held(this), this, std::any::type_name_of_val(&f), |_, s| f(s));
 }
 
 /// As [`with_state`], with `list`, the host list of `this` as it was taken.
+/// `method`: the type name of the call's closure, which names the method
+/// (`VICTORY_CALL_STATS=1`, [`crate::copystat::by_method`]).
 #[cfg(windows)]
 fn with_state_on(
     list: Option<&crate::host::HostList>,
     this: This,
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))] method: &'static str,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
 ) {
     let Some(list) = list else { return };
@@ -177,7 +180,10 @@ fn with_state_on(
     let state = unsafe { &(*this.cast::<List>()).state };
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
     #[cfg(feature = "diagnostics")]
-    crate::copystat::recorded(started);
+    {
+        crate::copystat::recorded(started);
+        crate::copystat::by_method(method, started);
+    }
 }
 
 /// Work of ours at a place in a title list (DLSS in place of the title's
@@ -2032,7 +2038,7 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        with_state_on(host_list_held(this), this, |list, s| {
+        with_state_on(host_list_held(this), this, "execute_indirect", |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
     } else {
