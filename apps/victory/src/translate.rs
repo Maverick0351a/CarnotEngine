@@ -183,7 +183,12 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
     let counts = [const { AtomicUsize::new(0) }; 5];
     for root in &paths {
         for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+            // Avoid reading common texture, media, audio, and metadata packs.
+            // They cannot contain shader containers and are frequent in title dumps.
+            if !entry.file_type().is_file()
+                || !may_hold_shaders(entry.path())
+                || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE
+            {
                 continue;
             }
             let Ok(data) = std::fs::read(entry.path()) else {
@@ -287,7 +292,10 @@ pub fn run(
             .into_iter()
             .filter_map(Result::ok)
         {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+            if !entry.file_type().is_file()
+                || !may_hold_shaders(entry.path())
+                || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE
+            {
                 continue;
             }
             let Ok(data) = std::fs::read(entry.path()) else {
@@ -420,6 +428,38 @@ fn may_hold_shaders(path: &std::path::Path) -> bool {
                 | "config"
                 | "alignmentchunk"
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::may_hold_shaders;
+    use std::path::Path;
+
+    #[test]
+    fn skips_known_non_shader_assets_case_insensitively() {
+        for extension in [
+            "ttpf", "png", "jpg", "jpeg", "dds", "bik", "bk2", "wem", "bnk", "xml", "pri",
+            "config", "alignmentchunk",
+        ] {
+            assert!(!may_hold_shaders(Path::new(&format!("asset.{extension}"))));
+            assert!(!may_hold_shaders(Path::new(&format!(
+                "asset.{}",
+                extension.to_ascii_uppercase()
+            ))));
+        }
+    }
+
+    #[test]
+    fn keeps_unknown_and_extensionless_files() {
+        for path in [
+            "game_scarlett_master.exe",
+            "chunk.bin",
+            "shader.pack",
+            "no-extension",
+        ] {
+            assert!(may_hold_shaders(Path::new(path)));
+        }
     }
 }
 
