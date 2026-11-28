@@ -141,7 +141,8 @@ fn read_memory(at: usize, to: &mut [u8]) -> bool {
 
 /// The declared code length, rather than a search for a plausible instruction
 /// prefix, defines the body. Graphics parts have a 32-byte header and
-/// zero padding to their 64-byte allocation size. Compute parts are exact.
+/// a 64-byte-aligned allocation size. Bytes outside the body are ignored.
+/// Compute parts are exact.
 fn native_part(
     code: Part,
     metadata: Part,
@@ -184,12 +185,6 @@ fn native_part(
         return Err("declared code length disagrees with part size");
     }
     let mut scratch = [0; 4096];
-    let padding = &mut scratch[..padded - end];
-    if !padding.is_empty()
-        && (!read(code.address + end, padding) || padding.iter().any(|&byte| byte != 0))
-    {
-        return Err("code padding is unreadable or nonzero");
-    }
     let mut hasher = blake3::Hasher::new();
     for offset in (0..bytes).step_by(scratch.len()) {
         let chunk = (bytes - offset).min(scratch.len());
@@ -216,7 +211,9 @@ pub(crate) fn rejected(slot: usize, desc: *const u8) -> bool {
         Operation::LooseCompute
     };
     let Some(event) = begin(op) else { return true };
-    let count = if graphics { 6 } else { 5 };
+    // After the packet and pipeline metadata, read only the PS/VS prefix
+    // for graphics, or the single CS for compute.
+    let count = if graphics { 6 } else { 4 };
     let mut desc_bytes = [0; 8 + 6 * 16];
     if !read_memory(desc as usize, &mut desc_bytes[..8 + count * 16]) {
         tracing::info!(
@@ -372,9 +369,11 @@ mod tests {
             }
         );
         memory[104] = 1;
+        assert_eq!(parse(&memory, code).unwrap().unwrap(), got);
+        memory[24..28].copy_from_slice(&9u32.to_le_bytes());
         assert_eq!(
             parse(&memory, code),
-            Err("code padding is unreadable or nonzero")
+            Err("declared code length disagrees with part size")
         );
         assert_eq!(
             parse(&memory, Part { size: 32, ..code }),
