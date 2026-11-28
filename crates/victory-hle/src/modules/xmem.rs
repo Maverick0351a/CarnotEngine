@@ -68,6 +68,7 @@ const HOST_PROTECTION: u32 = 0x1ff;
 /// hardware. (`PAGE_GRAPHICS_NOACCESS`, 0x800, is intentionally excluded
 /// because titles pass `PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS` on empty
 /// `MEM_RESERVE_PLACEHOLDER` reservations before replacing sub-ranges.)
+const PAGE_GRAPHICS_NOACCESS: u32 = 0x0000_0800;
 const PAGE_GRAPHICS_READONLY: u32 = 0x0000_1000;
 const PAGE_GRAPHICS_READWRITE: u32 = 0x0000_2000;
 const PAGE_GRAPHICS_EXECUTE: u32 = 0x0000_4000;
@@ -90,14 +91,36 @@ fn page_aligned_range(at: usize, size: usize) -> Option<(usize, usize)> {
     Some((start, end - start))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GpuProtection {
+    ReadOnly,
+    Clear,
+    Keep,
+}
+
+fn classify_gpu_protection(asked: u32) -> GpuProtection {
+    if asked & PAGE_GRAPHICS_RO_MASK != 0 && asked & PAGE_GRAPHICS_RW_MASK == 0 {
+        GpuProtection::ReadOnly
+    } else if asked & PAGE_GRAPHICS_RW_MASK != 0
+        || asked & (PAGE_GRAPHICS_NOACCESS | PAGE_GRAPHICS_RO_MASK) == 0
+    {
+        // Either explicitly GPU-writable or no GPU protection bits (e.g.
+        // plain `PAGE_READWRITE` on re-commit/re-protect): conservatively
+        // clear any prior read-only tracking so it cannot stay stale.
+        GpuProtection::Clear
+    } else {
+        GpuProtection::Keep
+    }
+}
+
 fn note_gpu_protection(at: usize, size: usize, asked: u32) {
     let Some((at, size)) = page_aligned_range(at, size) else {
         return;
     };
-    if asked & PAGE_GRAPHICS_RO_MASK != 0 && asked & PAGE_GRAPHICS_RW_MASK == 0 {
-        victory_gpu::title_memory_gpu_readonly(at, size);
-    } else if asked & PAGE_GRAPHICS_RW_MASK != 0 {
-        victory_gpu::title_memory_gpu_writable(at, size);
+    match classify_gpu_protection(asked) {
+        GpuProtection::ReadOnly => victory_gpu::title_memory_gpu_readonly(at, size),
+        GpuProtection::Clear => victory_gpu::title_memory_gpu_writable(at, size),
+        GpuProtection::Keep => {}
     }
 }
 /// XMem flags of memory both processors reach: all of ours.
@@ -3916,5 +3939,22 @@ mod tests {
         assert_eq!(page_aligned_range(0x1_0f00, 0x200), Some((0x1_0000, 0x2000)));
         // Overflow returns None instead of wrapping.
         assert_eq!(page_aligned_range(usize::MAX - 0x10, 0x100), None);
+    }
+
+    #[test]
+    fn gpu_protection_clears_ro_on_rw_or_plain_protect() {
+        assert_eq!(classify_gpu_protection(PAGE_READWRITE | PAGE_GRAPHICS_READONLY), GpuProtection::ReadOnly);
+        assert_eq!(classify_gpu_protection(PAGE_READWRITE | PAGE_GRAPHICS_EXECUTE_READ), GpuProtection::ReadOnly);
+        assert_eq!(classify_gpu_protection(PAGE_READWRITE | PAGE_GRAPHICS_READWRITE), GpuProtection::Clear);
+        assert_eq!(classify_gpu_protection(PAGE_READWRITE | PAGE_GRAPHICS_EXECUTE_READWRITE), GpuProtection::Clear);
+        // Mixed RO + RW bits must conservatively clear RO.
+        assert_eq!(
+            classify_gpu_protection(PAGE_READWRITE | PAGE_GRAPHICS_READONLY | PAGE_GRAPHICS_READWRITE),
+            GpuProtection::Clear
+        );
+        // Plain CPU protection (no PAGE_GRAPHICS_* bits) conservatively clears RO.
+        assert_eq!(classify_gpu_protection(PAGE_READWRITE), GpuProtection::Clear);
+        // Placeholder reservation (PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS) neither marks RO nor clears.
+        assert_eq!(classify_gpu_protection(PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS), GpuProtection::Keep);
     }
 }
