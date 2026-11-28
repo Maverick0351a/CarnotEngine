@@ -4133,6 +4133,13 @@ struct RelayFetch {
     had: crate::land::Had,
 }
 
+fn relay_timing() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("VICTORY_RELAY_TIMING").is_some_and(|v| v == "1")
+    });
+    *ON
+}
+
 /// The thread that lands flights ([`relay`]): as soon as the card has run
 /// the first flights of the line it takes them, with what follows them,
 /// and does what they left to do ([`Host::relay_land`]); else it waits for
@@ -4195,7 +4202,11 @@ fn relay_worker() {
                 let _card = crate::timeline::card_wait(Some(target));
                 // SAFETY: the host's fence and this thread's event.
                 unsafe { wait_host_fence(&host.fence, target, event, "relay") };
-                RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let fence_us = waiting.elapsed().as_micros() as u64;
+                RELAY_STATS[2].fetch_add(fence_us, Ordering::Relaxed);
+                if fence_us >= 5_000 && relay_timing() {
+                    tracing::info!(target, fence_us, "slow relay fence wait");
+                }
             }
         }
     }
@@ -5365,7 +5376,13 @@ impl Host {
     /// nothing is sent back up. `plans` come with the value signalled behind
     /// their flight. `meanwhile` is called while the fetch is on its way, if
     /// there is one.
-    fn relay_card_back(&self, plans: &[(&CardPlan, u64)], fetch: &mut Option<RelayFetch>, meanwhile: &mut dyn FnMut()) {
+    fn relay_card_back(
+        &self,
+        plans: &[(&CardPlan, u64)],
+        fetch: &mut Option<RelayFetch>,
+        meanwhile: &mut dyn FnMut(),
+        fetch_fence_time: Option<&mut Duration>,
+    ) {
         use crate::land;
         let gathering = std::time::Instant::now();
         let differs = {
@@ -5495,6 +5512,14 @@ impl Host {
             Some(_) => 0,
             None => line().target,
         };
+        let wait_for_fetch = || {
+            let waiting = fetch_fence_time.is_some().then(Instant::now);
+            // SAFETY: this thread owns the event and armed it for this fetch.
+            unsafe { WaitForSingleObject(event, INFINITE) };
+            if let (Some(waiting), Some(elapsed)) = (waiting, fetch_fence_time) {
+                *elapsed = waiting.elapsed();
+            }
+        };
         // SAFETY: the list's last run was waited for by this thread; live
         // buffers (the copies are held by the plans); the fence and the
         // event are this thread's.
@@ -5515,7 +5540,7 @@ impl Host {
                     fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
-                    WaitForSingleObject(event, INFINITE);
+                    wait_for_fetch();
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -5530,7 +5555,7 @@ impl Host {
                 fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
-                WaitForSingleObject(event, INFINITE);
+                wait_for_fetch();
                 Ok(after)
             })()
         };
@@ -5617,6 +5642,9 @@ impl Host {
     /// is complete before the title is told anything.
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let landing = std::time::Instant::now();
+        let trace = relay_timing();
+        let mut fetch_fence_time = Duration::ZERO;
+        let item_count = items.len();
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         {
             let flights: Vec<&Flight> = items
@@ -5651,12 +5679,17 @@ impl Host {
                 }
                 let mut hand_back = relay_hand_back(&back);
                 stage.next("landing: copies in the card's memory");
-                self.relay_card_back(&plans, fetch, &mut || {
-                    if crate::land::on() {
-                        let _looking = crate::timeline::span("landing: looking through copies, beside the fetch");
-                        hand_back.look(crate::land::stat::SCAN_BESIDE);
-                    }
-                });
+                self.relay_card_back(
+                    &plans,
+                    fetch,
+                    &mut || {
+                        if crate::land::on() {
+                            let _looking = crate::timeline::span("landing: looking through copies, beside the fetch");
+                            hand_back.look(crate::land::stat::SCAN_BESIDE);
+                        }
+                    },
+                    trace.then_some(&mut fetch_fence_time),
+                );
                 stage.next("landing: copies in the PC's memory");
                 hand_back.merge();
                 stage.next("landing: ranges done with");
@@ -5679,6 +5712,7 @@ impl Host {
         let mut last = 0;
         let mut landed = Vec::new();
         let mut telling = std::time::Instant::now();
+        let copy_back_time = trace.then(|| telling.duration_since(landing));
         for item in items {
             telling = match item {
                 Late::Run(mut flight) => {
@@ -5751,6 +5785,20 @@ impl Host {
         }
         LINE_MOVED.notify_all();
         LINE_LANDED.notify_all();
+        if let Some(copy_back_time) = copy_back_time {
+            let total = landing.elapsed();
+            if total >= Duration::from_millis(5) {
+                tracing::info!(
+                    items = item_count,
+                    last_flight = last,
+                    total_us = total.as_micros() as u64,
+                    copy_back_cpu_us = copy_back_time.saturating_sub(fetch_fence_time).as_micros() as u64,
+                    fetch_fence_us = fetch_fence_time.as_micros() as u64,
+                    publish_us = total.saturating_sub(copy_back_time).as_micros() as u64,
+                    "slow relay landing"
+                );
+            }
+        }
     }
 
     /// After a submission ran, for copies in the card's memory: the pieces
@@ -10244,6 +10292,21 @@ impl Meter {
             return;
         }
         frame_times_line(&mut self.intervals);
+        static TRACE_MEMORY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var_os("VICTORY_MEMORY_TRACE").is_some_and(|v| v == "1")
+        });
+        if *TRACE_MEMORY {
+            let (resident, committed) = panel::process_memory();
+            tracing::info!(
+                process_resident_mib = resident >> 20,
+                process_commit_mib = committed >> 20,
+                physical_free_mib = crate::residency::physical_free() >> 20,
+                "frame memory sample"
+            );
+            if let Some(host) = host() {
+                host.log_video_memory("with the frame memory sample");
+            }
+        }
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
