@@ -280,10 +280,10 @@ impl Detached {
     }
 }
 
-/// A host list that has run and waits to be used again, and the bytes of
-/// upload memory it keeps.
+/// A host list that has run and waits to be used again, the bytes of
+/// upload memory it keeps, and when it was put there ([`idle_trim`]).
 #[cfg(windows)]
-struct Idle(crate::host::HostList, u64);
+struct Idle(crate::host::HostList, u64, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -309,6 +309,37 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+// Idle-list trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
+// patch 13 (and the idle trim of its base).
+
+/// Idle lists destroyed by [`idle_trim`] since the start.
+#[cfg(windows)]
+pub(crate) static TRIMMED_LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// After how many seconds an idle list nobody took is destroyed, with its
+/// command allocators: `VICTORY_LIST_POOL_IDLE_S=<seconds>`, or with
+/// `VICTORY_ALLOCATOR_TRIM=1` its time (`crate::host::allocator_trim`);
+/// neither: never, as before. The pool is last in, first out, so the
+/// oldest entries are the surplus of a spike.
+#[cfg(windows)]
+fn idle_trim() -> Option<u64> {
+    static S: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("VICTORY_LIST_POOL_IDLE_S")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&s| s > 0)
+            .or_else(crate::host::allocator_trim)
+    })
+}
+
+/// How many of the first of `pushed_at` (oldest first) are older than
+/// `max_age` at `now`.
+#[cfg(windows)]
+fn stale(pushed_at: impl Iterator<Item = u64>, now: u64, max_age: u64) -> usize {
+    pushed_at.take_while(|&t| now.saturating_sub(t) > max_age).count()
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -324,13 +355,13 @@ fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
-        if let Some(Idle(_, bytes)) = &taken {
+        if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
         }
         taken
     };
     match idle {
-        Some(Idle(list, _)) => Some(list),
+        Some(Idle(list, _, _)) => Some(list),
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
 }
@@ -348,7 +379,12 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !ran.contains(&i) {
+            continue;
+        }
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+            // Its submission has run: its prelude serves another list.
+            host.give_prelude();
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -357,8 +393,21 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+            let now = crate::host::now_ms();
+            idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;
+            // With `VICTORY_ALLOCATOR_TRIM=1` (memory stack by skornuta,
+            // skornuta/victory-memory-stack 57fb136, GPL-3.0): lists the
+            // frames did not need for that long are destroyed, with their
+            // allocators. Their submissions have run, as every idle list's.
+            if let Some(secs) = idle_trim() {
+                let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
+                let gone: Vec<Idle> = idle.0.drain(..n).collect();
+                idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+                TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                drop(idle);
+                drop(gone);
+            }
         }
     }
 }
@@ -1932,6 +1981,15 @@ mod state {
 
 fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    DRAWS_EVER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Every draw recorded since the start (the warm-up start watches it).
+static DRAWS_EVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Draws recorded since the start, any kind ([`take_counts`] empties its own count).
+pub(crate) fn draws_ever() -> u64 {
+    DRAWS_EVER.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Draws of the kinds the host does not run yet (indirect, mesh), and
@@ -2202,16 +2260,139 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
     wait_for(this, address, comparison, reference, true);
 }
 
+/// One of the title's barrier groups, laid out as the PC's
+/// `D3D12_BARRIER_GROUP`: the kind of its barriers (0 global, 1 texture,
+/// 2 buffer), how many, and where they are.
+#[repr(C)]
+struct Group {
+    kind: u32,
+    count: u32,
+    barriers: *const u8,
+}
+
+/// What the barriers of a call say of unordered access (what shaders write).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum GroupWrites {
+    /// A barrier ends an unordered access: what shaders wrote is used next.
+    /// Also what is not understood (a kind unknown, no groups given).
+    Ended,
+    /// Unordered access only begins.
+    Begun,
+    /// Other accesses and layouts alone.
+    Other,
+}
+
+/// Each barrier of the groups as `(kind, [sync before, sync after, access
+/// before, access after])`: barriers of all kinds begin with those four
+/// (16, 64 and 40 bytes a global, texture and buffer barrier). `false` if
+/// a group is not one of those kinds, and nothing more is read.
+///
+/// # Safety
+/// `groups` holds `count` groups of the title, live for the call.
+unsafe fn group_barriers(groups: *const u8, count: u32, mut each: impl FnMut(u32, [u32; 4])) -> bool {
+    const SIZES: [usize; 3] = [16, 64, 40];
+    if groups.is_null() {
+        return false;
+    }
+    // SAFETY: the caller's.
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    for g in groups {
+        let Some(&size) = SIZES.get(g.kind as usize) else { return false };
+        if g.count > 0 && g.barriers.is_null() {
+            return false;
+        }
+        for i in 0..g.count as usize {
+            // SAFETY: `count` barriers of that size, each beginning with four 32-bit values.
+            each(g.kind, unsafe { g.barriers.add(i * size).cast::<[u32; 4]>().read_unaligned() });
+        }
+    }
+    true
+}
+
+/// What the groups say of unordered access ([`GroupWrites`]).
+///
+/// # Safety
+/// As [`group_barriers`].
+unsafe fn group_writes(groups: *const u8, count: u32) -> GroupWrites {
+    const UNORDERED: u32 = 0x10;
+    let mut found = GroupWrites::Other;
+    // SAFETY: the caller's.
+    let known = unsafe {
+        group_barriers(groups, count, |_, [_, _, before, after]| {
+            if before & UNORDERED != 0 {
+                found = GroupWrites::Ended;
+            } else if after & UNORDERED != 0 && found == GroupWrites::Other {
+                found = GroupWrites::Begun;
+            }
+        })
+    };
+    if known { found } else { GroupWrites::Ended }
+}
+
+/// Which of the title's barrier groups record a wait for every earlier
+/// shader write (`VICTORY_GROUP_WAITS`): `all` of them (unset: as it was),
+/// `named` (the groups that name unordered access, before or after), or
+/// `ended` (only the groups that end one). With `VICTORY_AB` naming the
+/// switch (diagnostics builds): `all` in its phases on, `ended` in the others.
+#[cfg(windows)]
+fn group_waits(writes: GroupWrites) -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_GROUP_WAITS")) {
+            return crate::ab::on(bit) || writes == GroupWrites::Ended;
+        }
+    }
+    match group_waits_set() {
+        0 => true,
+        1 => writes != GroupWrites::Other,
+        _ => writes == GroupWrites::Ended,
+    }
+}
+
+/// `VICTORY_GROUP_WAITS`: 0 unset (`all`), 1 `named`, 2 `ended`.
+#[cfg(windows)]
+fn group_waits_set() -> u8 {
+    static SET: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| match std::env::var("VICTORY_GROUP_WAITS").as_deref() {
+        Ok("named") => 1,
+        Ok("ended") => 2,
+        _ => 0,
+    })
+}
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    // The groups are read only where what they say is used: in diagnostics
+    // builds, or with `VICTORY_GROUP_WAITS` set. Else every call waits, as
+    // before, and nothing of them is looked at.
+    #[cfg(windows)]
+    let writes = if cfg!(feature = "diagnostics") || group_waits_set() != 0 {
+        // SAFETY: the title's groups, for this call.
+        unsafe { group_writes(groups, count) }
+    } else {
+        GroupWrites::Ended
+    };
+    // Diagnostics: counted by what they say, and left out under
+    // `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
-        crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+        use crate::copystat::C;
+        crate::copystat::add(C::WaitsForGroups, 1);
+        crate::copystat::add(
+            match writes {
+                GroupWrites::Ended => C::GroupsEndWrites,
+                GroupWrites::Begun => C::GroupsBeginWrites,
+                GroupWrites::Other => C::GroupsOther,
+            },
+            1,
+        );
+        // SAFETY: as above.
+        unsafe { group_barriers(groups, count, crate::copystat::group_barrier) };
         if crate::copystat::barrier_test() & 1 != 0 {
             return;
         }
@@ -2222,13 +2403,16 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
+        if !group_waits(writes) {
+            return;
+        }
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
     }
     #[cfg(not(windows))]
-    let _ = (this, count);
+    let _ = (this, count, groups);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
@@ -2452,6 +2636,39 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
+    /// Only the oldest idle lists, those past the age, are stale (memory
+    /// stack by skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0).
+    #[cfg(windows)]
+    #[test]
+    fn only_the_oldest_idle_lists_are_stale() {
+        assert_eq!(stale([10, 20, 900, 950].into_iter(), 1000, 100), 2);
+        assert_eq!(stale([950u64].into_iter(), 1000, 100), 0);
+        assert_eq!(stale(std::iter::empty(), 1000, 100), 0);
+        // A clock that reads earlier than a push does not make it stale.
+        assert_eq!(stale([2000u64].into_iter(), 1000, 100), 0);
+    }
+
+    /// What barrier groups say of unordered access, from the access before
+    /// and after of each barrier; groups not understood count as ending one.
+    #[test]
+    fn barrier_groups_are_read_for_unordered_access() {
+        const UNORDERED: u32 = 0x10;
+        // Global barriers: sync before, sync after, access before, access after.
+        let global = |access: [[u32; 2]; 2]| access.map(|[before, after]| [0u32, 0, before, after]);
+        let writes = |kind: u32, barriers: &[[u32; 4]]| {
+            let group = Group { kind, count: barriers.len() as u32, barriers: barriers.as_ptr().cast() };
+            // SAFETY: one group of that many barriers, alive for the call.
+            unsafe { group_writes(std::ptr::from_ref(&group).cast(), 1) }
+        };
+        assert_eq!(writes(0, &global([[1, 2], [UNORDERED, 2]])), GroupWrites::Ended);
+        assert_eq!(writes(0, &global([[1, UNORDERED], [2, 4]])), GroupWrites::Begun);
+        assert_eq!(writes(0, &global([[1, 2], [4, 8]])), GroupWrites::Other);
+        // A kind unknown, and no groups given.
+        assert_eq!(writes(3, &global([[1, 2], [4, 8]])), GroupWrites::Ended);
+        // SAFETY: nothing is read.
+        assert_eq!(unsafe { group_writes(std::ptr::null(), 2) }, GroupWrites::Ended);
+    }
+
     #[test]
     fn every_inline_command_falls_back_to_the_table() {
         let null = std::ptr::null();
@@ -2516,5 +2733,68 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    /// A back-copied texture written, whose memory the title then reuses
+    /// (its ticket goes stale), and written again in the same list: the
+    /// second write re-registers the read-back. The old dedup stopped at the
+    /// stale entry and dropped it, a missed read-back (the title's ocean
+    /// height map read back nothing).
+    #[cfg(windows)]
+    #[test]
+    fn a_rewritten_back_texture_after_reuse_is_read_back() {
+        use crate::object::guid;
+        use crate::resource::{create_committed, readback_test_descriptions};
+        let Some(_) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        // Make 256x256 R32_FLOAT a back-copied kind, deterministically,
+        // independent of the environment.
+        let _test_kinds = ResetTestKinds(crate::texback::TEST_KINDS.replace(Some(&[(256, 256, 41)])));
+        struct ResetTestKinds(Option<&'static [(u64, u32, u32)]>);
+        impl Drop for ResetTestKinds {
+            fn drop(&mut self) {
+                crate::texback::TEST_KINDS.set(self.0);
+            }
+        }
+        let null = std::ptr::null();
+        let (heap, desc) = readback_test_descriptions();
+        let resource = guid(
+            0x696442be,
+            0xa72e,
+            0x4059,
+            [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+        );
+        let mut tex = null;
+        assert_eq!(
+            create_committed(null, &heap, 0, &desc, 0, null.cast(), &resource, &mut tex),
+            S_OK
+        );
+        let (_, at, _) = crate::resource::title_texture(tex).expect("synthetic title texture");
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        let new_list = || {
+            let mut allocator = null;
+            assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+            let mut list = null;
+            assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+            (list, allocator)
+        };
+        let (list, allocator) = new_list();
+        let host = host_list(list).expect("a host list");
+        host.texture_written(tex);
+        assert!(host.back_wanted_fresh(tex), "the write registered a read-back");
+        // The title reuses the texture's memory: the ticket goes stale.
+        crate::texback::replaced(at);
+        assert!(!host.back_wanted_fresh(tex), "the reuse invalidated the read-back");
+        // Written again in the same list: the read-back is re-registered, not
+        // dropped (the old dedup saw an entry for this texture and stopped).
+        host.texture_written(tex);
+        assert!(host.back_wanted_fresh(tex), "the second write re-registered the read-back");
+        host.close();
+        assert_eq!(host.texture_back_count(), 1, "the rewritten texture was read back");
+        eprintln!("texture ticket regression exercised on host device");
+        assert_eq!(release(list), 0);
+        assert_eq!(release(allocator), 0);
+        assert_eq!(release(tex), 0);
     }
 }

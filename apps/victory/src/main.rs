@@ -33,11 +33,14 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// an RTX 5080 and an RTX 3080 Ti on Windows 11): [`match_d3d12_core`] asks
 /// for the version of the file that is there, before Direct3D 12 is loaded.
 ///
-/// Without the folder, it asks for [`OS_RUNTIME`]: Windows' own runtime,
+/// Without the folder, it asks for [`os_runtime`]: Windows' own runtime,
 /// whatever its version. Asking for 614 there made a Windows 11 whose own
 /// runtime is older (22H2, build 22623, 11-27) look for 1.614 in the missing
 /// folder and refuse Direct3D 12 the same way (0x887E0003; releases before
 /// v2026.11.27.2, which asked for nothing, ran there).
+/// Windows reads it when `d3d12.dll` is loaded, so build.rs has that load
+/// wait for the first use: imported the usual way, it was loaded before
+/// `main`, and v2026.11.27.4 and .5 asked for 614 whatever was set here.
 /// (An atomic: the same bytes as a `u32`, in memory that can be written.)
 #[cfg(windows)]
 #[unsafe(no_mangle)]
@@ -55,11 +58,102 @@ fn agility_version(dll: &[u8]) -> Option<u32> {
     (major == 1 && minor >= 600).then_some(minor)
 }
 
+/// The `D3D12SDKVersion` a `D3D12Core.dll` exports: Windows' own in
+/// System32 says which version it is (616 on Windows 11 25H2), as Microsoft's do.
+fn exported_sdk_version(dll: &[u8]) -> Option<u32> {
+    let u16_at = |at: usize| Some(u16::from_le_bytes(dll.get(at..at + 2)?.try_into().ok()?));
+    let u32_at = |at: usize| Some(u32::from_le_bytes(dll.get(at..at + 4)?.try_into().ok()?));
+    let pe = u32_at(0x3c)? as usize;
+    (dll.get(pe..pe + 4)? == b"PE\0\0").then_some(())?;
+    let sections = usize::from(u16_at(pe + 6)?);
+    let optional = pe + 24;
+    let table = optional + usize::from(u16_at(pe + 20)?);
+    // PE32+ only: the export directory is the first data directory, at 112.
+    (u16_at(optional)? == 0x20b).then_some(())?;
+    let offset = |rva: u32| -> Option<usize> {
+        (0..sections).find_map(|i| {
+            let s = table + i * 40;
+            let (size, va, raw_size, raw) = (u32_at(s + 8)?, u32_at(s + 12)?, u32_at(s + 16)?, u32_at(s + 20)?);
+            (va <= rva && rva < va + size.max(raw_size)).then(|| (rva - va + raw) as usize)
+        })
+    };
+    let exports = offset(u32_at(optional + 112)?)?;
+    // NumberOfNames, AddressOfFunctions, AddressOfNames, AddressOfNameOrdinals
+    let count = u32_at(exports + 24)? as usize;
+    let functions_at = offset(u32_at(exports + 28)?)?;
+    let names_at = offset(u32_at(exports + 32)?)?;
+    let ordinals_at = offset(u32_at(exports + 36)?)?;
+    (0..count).find_map(|i| {
+        let name = offset(u32_at(names_at + 4 * i)?)?;
+        if dll.get(name..name + 16)? != b"D3D12SDKVersion\0" {
+            return None;
+        }
+        let ordinal = usize::from(u16_at(ordinals_at + 2 * i)?);
+        u32_at(offset(u32_at(functions_at + 4 * ordinal)?)?)
+    })
+}
+
 /// The version asked for where no `D3D12\D3D12Core.dll` is beside this
-/// program: the first Agility SDK's (1.4), at or below every Windows that
-/// reads `D3D12SDKVersion`, so Windows keeps its own runtime.
+/// program: Windows' own runtime's (from System32's `D3D12Core.dll`), so
+/// Windows keeps it, at most 614, the version the exe is tested with.
+///
+/// It was 4 (the first Agility SDK's) in v2026.11.27.5, but Windows then
+/// turned off what came after it: once Direct3D 12 read the version set
+/// here, frames held at 14 fps with a white window (Windows 11 25H2,
+/// whose own is 616; muted runs, 2026-11-27). Where the file is missing or
+/// unreadable (Windows older than 10 2004 reads no `D3D12SDKVersion`), 4.
 #[cfg(windows)]
-const OS_RUNTIME: u32 = 4;
+fn os_runtime() -> u32 {
+    let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
+    std::fs::read(system.join("System32").join("D3D12Core.dll"))
+        .ok()
+        .and_then(|dll| exported_sdk_version(&dll))
+        .map_or(4, |v| v.min(614))
+}
+
+/// Windows' build number (19045 is Windows 10 22H2, 22000 and up Windows
+/// 11), from `RtlGetVersion`, which no compatibility shim changes.
+/// `VICTORY_WINDOWS_BUILD` stands in for it (to try Windows 10's path).
+#[cfg(windows)]
+pub(crate) fn windows_build() -> Option<u32> {
+    if let Some(build) = std::env::var("VICTORY_WINDOWS_BUILD").ok().and_then(|v| v.trim().parse().ok()) {
+        return Some(build);
+    }
+    #[repr(C)]
+    struct OsVersionInfo {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        service_pack: [u16; 128],
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(info: *mut OsVersionInfo) -> i32;
+    }
+    let mut info = OsVersionInfo { size: size_of::<OsVersionInfo>() as u32, major: 0, minor: 0, build: 0, platform: 0, service_pack: [0; 128] };
+    // SAFETY: `info` is an OSVERSIONINFOW with its size set, as RtlGetVersion takes.
+    (unsafe { RtlGetVersion(&mut info) } == 0).then_some(info.build)
+}
+
+/// Whether this runs under Wine (Proton included): its ntdll exports
+/// `wine_get_version`. Wine reports Windows 10 by default, but its Direct3D
+/// 12 is vkd3d-proton, not Microsoft's.
+#[cfg(windows)]
+pub(crate) fn on_wine() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut core::ffi::c_void;
+        fn GetProcAddress(module: *mut core::ffi::c_void, name: *const u8) -> *const core::ffi::c_void;
+    }
+    let ntdll: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+    // SAFETY: both names end in NUL; ntdll is loaded in every process.
+    unsafe {
+        let module = GetModuleHandleW(ntdll.as_ptr());
+        !module.is_null() && !GetProcAddress(module, c"wine_get_version".as_ptr().cast()).is_null()
+    }
+}
 
 /// Asks Windows for the Agility SDK version of the `D3D12\D3D12Core.dll`
 /// beside this program, or for its own runtime where there is none. First
@@ -73,7 +167,7 @@ pub(crate) fn match_d3d12_core() {
         return;
     };
     let Ok(bytes) = std::fs::read(&core) else {
-        D3D12SDKVersion.store(OS_RUNTIME, Relaxed);
+        D3D12SDKVersion.store(os_runtime(), Relaxed);
         return;
     };
     match agility_version(&bytes) {
@@ -84,7 +178,7 @@ pub(crate) fn match_d3d12_core() {
             D3D12SDKVersion.store(v, Relaxed);
         }
         None => {
-            D3D12SDKVersion.store(OS_RUNTIME, Relaxed);
+            D3D12SDKVersion.store(os_runtime(), Relaxed);
             println!("{} is not a D3D12 Agility SDK runtime Windows can use: Windows' own is used.", core.display());
         }
     }
@@ -116,6 +210,8 @@ struct Cli {
     command: Command,
 }
 
+// Parsed once at start: the size of its largest variant does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Command {
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
@@ -224,6 +320,11 @@ enum Command {
     Preload {
         /// The title's folder (default: the configured game folder).
         paths: Vec<PathBuf>,
+        /// Threads and processes for each of its steps, to leave the rest of
+        /// the PC free (default: `VICTORY_PRELOAD_JOBS`, else each step's
+        /// own: every core to translate, two thirds of them to make).
+        #[arg(long)]
+        jobs: Option<usize>,
     },
     /// Play: the title with this fork's settings, as a start with no
     /// command at all does (a double click on the program beside the
@@ -399,11 +500,18 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
         #[cfg(windows)]
-        Command::Preload { paths } => {
+        Command::Preload { paths, jobs } => {
+            // The launcher and the F1 menu's restart pass it as a switch.
+            let jobs = jobs
+                .or_else(|| std::env::var("VICTORY_PRELOAD_JOBS").ok()?.trim().parse().ok())
+                .filter(|&n| n > 0);
+            if let Some(n) = jobs {
+                println!("Preloading on {n} threads at a time (VICTORY_PRELOAD_JOBS / --jobs).");
+            }
             play::explain_preload();
-            translate::precompile(paths, None)?;
-            warm::run(None, None, false, false, None)?;
-            warm::into_library(None)
+            translate::precompile(paths, jobs)?;
+            warm::run(jobs, None, false, false, None)?;
+            warm::into_library(jobs)
         }
         #[cfg(windows)]
         Command::Play(_) => unreachable!("handled above"),
@@ -487,8 +595,28 @@ fn show_config() -> Result<()> {
     Ok(())
 }
 
+/// Paths given on the command line, or the configured game + test titles.
+pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    if !paths.is_empty() {
+        return Ok(paths);
+    }
+    let cfg = victory_core::Config::load()?;
+    let all: Vec<PathBuf> = cfg.game_dir.into_iter().chain(cfg.test_titles).collect();
+    anyhow::ensure!(
+        !all.is_empty(),
+        "no paths given and none configured (see victory.example.toml)"
+    );
+    Ok(all)
+}
+
 #[cfg(test)]
 mod tests {
+    /// Real Windows is not Wine, so the Direct3D 12 check still runs here.
+    #[test]
+    fn windows_is_not_wine() {
+        assert!(!super::on_wine());
+    }
+
     /// A D3D12Core.dll's VS_FIXEDFILEINFO: signature, structure version, then
     /// the file version's high and low words (1.620.2.0 here).
     fn core_bytes(major: u32, minor: u32) -> Vec<u8> {
@@ -509,18 +637,17 @@ mod tests {
         assert_eq!(super::agility_version(&[0u8; 64]), None);
         assert_eq!(super::agility_version(&core_bytes(1, 620)[..48]), None);
     }
-}
 
-/// Paths given on the command line, or the configured game + test titles.
-pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
-    if !paths.is_empty() {
-        return Ok(paths);
+    #[cfg(windows)]
+    #[test]
+    fn windows_own_runtime_tells_its_version() {
+        let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap();
+        if let Ok(dll) = std::fs::read(system.join("System32").join("D3D12Core.dll")) {
+            let v = super::exported_sdk_version(&dll).expect("System32's D3D12Core.dll exports D3D12SDKVersion");
+            // Older Windows runtimes may export versions below 4.
+            assert_eq!(super::os_runtime(), v.min(614));
+        }
+        assert_eq!(super::exported_sdk_version(&[0u8; 64]), None);
+        assert_eq!(super::exported_sdk_version(b"MZ"), None);
     }
-    let cfg = victory_core::Config::load()?;
-    let all: Vec<PathBuf> = cfg.game_dir.into_iter().chain(cfg.test_titles).collect();
-    anyhow::ensure!(
-        !all.is_empty(),
-        "no paths given and none configured (see victory.example.toml)"
-    );
-    Ok(all)
 }

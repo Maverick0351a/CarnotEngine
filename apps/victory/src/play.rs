@@ -69,6 +69,12 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_UPLOAD_AHEAD", "1"),
     ("VICTORY_SHOW_AFTER", "1"),
     ("VICTORY_MAP_THREADS", "1"),
+    // A frame's texture passes within 8 ms together; helpers woken at each submission's start
+    // (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
+    ("VICTORY_TEXSPK_PASS_MS", "8"),
+    ("VICTORY_PASSES_HOT", "1"),
+    // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
+    ("VICTORY_HELPER_PRIORITY", "1"),
     // Shader writes into big write-combined copies stay on the card
     ("VICTORY_WC_NO_BACK", "1"),
     ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
@@ -78,8 +84,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_POOL", "1"),
     ("VICTORY_RIPE_BLOCKS", "0"),
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
-    ("VICTORY_TEXTURE_CATCHUP", "0"),
-    ("VICTORY_TEXTURE_STAGE_MS", "16"),
+    ("VICTORY_TEXTURE_CATCHUP", "1"),
+    ("VICTORY_TEXTURE_STAGE_MS", "24"),
     ("VICTORY_LEVELS_ON_DEMAND", "0"),
     ("VICTORY_PRELUDE_UPLOADS", "1"),
     ("VICTORY_SHOW_NEW_LATER", "1"),
@@ -96,18 +102,39 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_AMBIENT_AIR", "1.5"),
     ("VICTORY_AMBIENT_SPECULAR", "1"),
+    // Rays miss every node while the structure builder is off (no garbage
+    // light from unbuilt structures: purple/magenta plants)
+    ("VICTORY_BVH_MISS", "1"),
+    // NaN and infinity in written colours become 0 (no black blobs spread
+    // by blur and the temporal upscaler)
+    ("VICTORY_NAN_SCRUB", "1"),
     // Pixel programs keep the console's early depth test
     ("VICTORY_EARLY_DEPTH", "1"),
-    // Left out: the decal heap's defragmentation and the heat-haze pass
+    // 默认跳过人脸重定位和热浪过程；启用人脸修复的启动器会只保留热浪跳过。
+    // Left out: the face-relocation compute and the heat-haze pass
     ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
     // Pipelines the title makes are written down, for `victory warm`
     ("VICTORY_PIPELINE_BOOK", "1"),
+    // Memory stack (skornuta): texture slots left unused are given back, old command allocators
+    // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
+    ("VICTORY_SLOT_EVICT", "1"),
+    ("VICTORY_ALLOCATOR_TRIM", "1"),
+    ("VICTORY_BUDGET_PACK", "1"),
 ];
 
 /// Path settings a start keeps from its surroundings; every other
 /// `VICTORY_...` variable is cleared before the settings are put in (a
 /// restart from the menu inherits the last run's).
+///
+/// `VICTORY_HOME` and `VICTORY_ADAPTER` are read again after the clearing:
+/// the cache and save folders (`Config::load` in `run`), the restart the F1
+/// menu or the warm-up starts (which inherits this environment), and the
+/// card the host device is made on. Cleared, the caches and saves went to
+/// `%LOCALAPPDATA%` with `VICTORY_HOME` set (#472), and a named card was
+/// passed over for the one with the most memory.
 const KEPT: &[&str] = &[
+    "VICTORY_HOME",
+    "VICTORY_ADAPTER",
     "VICTORY_CONFIG",
     "VICTORY_GAME_DIR",
     "VICTORY_CACHE_DIR",
@@ -118,9 +145,19 @@ const KEPT: &[&str] = &[
 ];
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
+/// The default mouse and keyboard bindings, written beside the settings on first use.
+const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
 
 const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
-const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performance"];
+const DLSS_MODES: [&str; 6] = ["off", "dlaa", "quality", "balanced", "performance", "ultraperformance"];
+/// The Series S scene heights the F1 menu offers and the DLSS mode of each: the picture
+/// is 1920x1080, the scene that mode's share of it (720: the game's own size, and what
+/// it stays at without DLSS: the title's own FidelityFX path from 540 stopped it at the
+/// start, 0xc0000094, a division by zero in the title, 2026-11-28).
+/// 360 (ultra performance) is also the one size DLSS takes where a driver-side DLSS override
+/// at ultra performance answers 640x360 for every mode (an RTX 3060, 2026-11-28).
+const S_SIZES: [(&str, &str); 5] =
+    [("1080", "dlaa"), ("720", "quality"), ("626", "balanced"), ("540", "performance"), ("360", "ultraperformance")];
 
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct Play {
@@ -138,10 +175,16 @@ pub(crate) struct Play {
     #[arg(long, default_value = "quality", value_parser = DLSS_MODES)]
     dlss: String,
     /// DLSS frame generation on from the start: frames shown for each one
-    /// rendered, 2 to 6. Without it, it is ready and the F1 menu switches it.
+    /// rendered, 2 to 6. Without it, it is off (see `--framegen-ready`).
     #[arg(long, value_parser = clap::value_parser!(u32).range(2..=6))]
     framegen: Option<u32>,
-    /// Frame generation not made ready at the start.
+    /// Frame generation made ready but off at the start, so that the F1 menu
+    /// switches it while playing. Not by default: ready but off, frames go
+    /// through Streamline's swap chain, which held an RTX 5070 Ti's first
+    /// playable part at 14 a second (20 without).
+    #[arg(long)]
+    framegen_ready: bool,
+    /// (The default now; still taken.)
     #[arg(long)]
     no_framegen_ready: bool,
     /// Which frame generation: auto (DLSS frame generation where the card has
@@ -192,6 +235,19 @@ pub(crate) fn preload(exe: &Path) {
         Ok(s) if s.success() => println!("Shaders preloaded in {minutes:.1} min. Starting the game."),
         Ok(s) => println!("The preload stopped ({s}) after {minutes:.1} min; what it did is kept. Starting the game."),
         Err(e) => println!("The preload did not start ({e}). Starting the game."),
+    }
+}
+
+/// `path` without the verbatim prefix `fs::canonicalize` gives it on Windows:
+/// `\\?\C:\x` becomes `C:\x`, and a network share's `\\?\UNC\server\share\x`
+/// (or a mapped drive's) becomes `\\server\share\x`.
+fn without_verbatim_prefix(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    match text.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => PathBuf::from(format!(r"\\{rest}")),
+        None => PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text)),
     }
 }
 
@@ -260,7 +316,19 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
     let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
-    let dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss);
+    let mut dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss);
+    // Series S picture: the scene's size, which with DLSS on is its mode (the menu keeps the
+    // two matched); not saved yet, it is the DLSS mode's.
+    let s_res = saved("VICTORY_MENU_S_RES")
+        .and_then(|r| S_SIZES.iter().find(|(h, _)| *h == r))
+        .or_else(|| S_SIZES.iter().find(|(_, m)| *m == dlss))
+        .map_or("720", |(h, _)| *h);
+    if series_s
+        && dlss != "off"
+        && let Some((_, mode)) = S_SIZES.iter().find(|(h, _)| *h == s_res)
+    {
+        dlss = *mode;
+    }
     // 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
     let (mut framegen, mut times) = (o.framegen.is_some(), o.framegen.unwrap_or(2));
     if let Some(saved) = saved("VICTORY_MENU_FRAMEGEN") {
@@ -295,7 +363,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         set("VICTORY_STREAMLINE_DIR", &dir.to_string_lossy());
         if framegen {
             framegen_x = Some(times);
-        } else if !o.no_framegen_ready {
+        } else if o.framegen_ready && !o.no_framegen_ready {
             framegen_x = Some(0); // ready, off
         }
         if let Some(x) = framegen_x {
@@ -310,7 +378,10 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // AMD FSR 3 frame generation, made ready as DLSS frame generation is: auto, the layer uses
     // it only where DLSS frame generation does not run; fsr, DLSS frame generation is not asked.
     // The layer checks the files and the card and says at the start what runs and why not.
-    if fg_type != "dlss" && (framegen || !o.no_framegen_ready) {
+    // Only with DLSS on: it never runs without DLSS's upscaling, and made ready without it (the
+    // title's FidelityFX then left with AMD's files) the title stopped during the boot screens
+    // (0x80000003 at +0x2219650, or exit code 3; #331, #459: --no-framegen-ready avoided it).
+    if dlss_on && fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
         set("VICTORY_FSR_FRAMEGEN", "1");
         if fg_type == "fsr" {
             s.remove("VICTORY_FRAMEGEN");
@@ -338,6 +409,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
     set("VICTORY_MENU_RES", res);
+    set("VICTORY_MENU_S_RES", if dlss_on { s_res } else { "720" });
     set("VICTORY_MENU_DLSS", if dlss_on { dlss } else { "off" });
     set("VICTORY_MENU_FRAMEGEN", &framegen_x.unwrap_or(0).to_string());
     set("VICTORY_MENU_FG_TYPE", fg_type);
@@ -414,8 +486,21 @@ pub(crate) fn get_dlss() -> Result<()> {
 }
 
 /// Asks once, at a start without NVIDIA's files, whether to fetch them.
-fn offer_dlss() {
+/// `picked`: DLSS was turned on in the F1 menu, which says they are fetched at
+/// the next start: they are, without asking, also after an earlier "no"
+/// (players who said no and later picked DLSS in F1 saw it turn off again at
+/// every start, #514).
+fn offer_dlss(picked: bool) {
     let Ok(to) = nvidia_home() else { return };
+    if picked {
+        println!("DLSS was picked in the F1 menu: fetching NVIDIA's DLSS and frame generation files from");
+        println!("github.com/NVIDIA-RTX/Streamline (NVIDIA's own, under NVIDIA's licences; about 70 MB, once).");
+        let _ = std::fs::remove_file(to.join("declined"));
+        if let Err(e) = fetch(&to) {
+            println!("{e:#}");
+        }
+        return;
+    }
     let declined = to.join("declined");
     if declined.exists() || !std::io::stdin().is_terminal() {
         println!("No NVIDIA files: running without DLSS and frame generation (`victory get-dlss` fetches them).");
@@ -660,18 +745,41 @@ pub(crate) fn get_d3d12() -> Result<()> {
 /// Microsoft's newer runtime is fetched beside this program, after asking.
 /// Below 6.6 every pipeline is refused and the title closes within seconds,
 /// so a start that still cannot run it stops here, saying why.
+///
+/// On Windows 10 the runtime is fetched even where its own reports 6.6 or
+/// more (an up-to-date driver says 6.8): Windows 10's own Direct3D 12
+/// refuses the root signatures the translated shaders need (descriptor
+/// heaps indexed directly), and the title closed a second after its first
+/// frame (2026-11-27, Windows 10 21H2 LTSC with an RTX 4060, issue #290;
+/// #123 and discussion #186 found the same refusal).
+///
+/// Under Wine and Proton nothing is checked or fetched: Wine says Windows 10,
+/// but its Direct3D 12 is vkd3d-proton, which never loads Microsoft's
+/// D3D12Core.dll and takes those root signatures (and the fetcher needs a
+/// PowerShell that Proton does not have, so it asked at every start).
 fn check_shader_model() -> Result<()> {
-    let needed = victory_hle::streamline::SHADER_MODEL_NEEDED;
-    let Some(found) = shader_model() else { return Ok(()) };
-    if found >= needed {
+    if crate::on_wine() {
         return Ok(());
     }
+    let needed = victory_hle::streamline::SHADER_MODEL_NEEDED;
+    let Some(found) = shader_model() else { return Ok(()) };
     let to = d3d12_dir()?;
     let had = to.join("D3D12Core.dll").is_file();
+    let windows_10 = !had && crate::windows_build().is_some_and(|build| build < 22000);
+    if found >= needed && !windows_10 {
+        return Ok(());
+    }
     if !had {
-        println!("This PC's Direct3D 12 runs shader model {}.{}, and the game's translated shaders need 6.6.", found.0, found.1);
-        println!("Windows 10's own Direct3D 12 stops at 6.5; Microsoft's newer runtime (the D3D12 Agility SDK)");
-        println!("runs 6.6. It is Microsoft's own, under Microsoft's licence, from nuget.org (about 22 MB, once),");
+        if found < needed {
+            println!("This PC's Direct3D 12 runs shader model {}.{}, and the game's translated shaders need 6.6.", found.0, found.1);
+            println!("Windows 10's own Direct3D 12 stops at 6.5; Microsoft's newer runtime (the D3D12 Agility SDK)");
+            println!("runs 6.6.");
+        } else {
+            println!("This is Windows 10: its own Direct3D 12 refuses root signatures the game's translated shaders");
+            println!("need, and the game would close at the start. Microsoft's newer runtime (the D3D12 Agility SDK)");
+            println!("takes them.");
+        }
+        println!("It is Microsoft's own, under Microsoft's licence, from nuget.org (about 22 MB, once),");
         println!("and goes into {}.", to.display());
         let yes = if std::io::stdin().is_terminal() {
             print!("Download it now? [Y/n] ");
@@ -684,23 +792,28 @@ fn check_shader_model() -> Result<()> {
         };
         if yes {
             match fetch_d3d12(&to) {
-                Ok(()) => match {
+                Ok(()) => {
                     // This process is yet to load Direct3D 12: it asks for the file now there.
                     crate::match_d3d12_core();
-                    shader_model()
-                } {
-                    Some(now) if now >= needed => {
-                        println!("Shader model {}.{} with Microsoft's runtime. Starting the game.", now.0, now.1);
-                        return Ok(());
+                    match shader_model() {
+                        Some(now) if now >= needed => {
+                            println!("Shader model {}.{} with Microsoft's runtime. Starting the game.", now.0, now.1);
+                            return Ok(());
+                        }
+                        now => {
+                            let now = now.unwrap_or(found);
+                            println!("With Microsoft's runtime the GPU still runs shader model {}.{}.", now.0, now.1);
+                        }
                     }
-                    now => {
-                        let now = now.unwrap_or(found);
-                        println!("With Microsoft's runtime the GPU still runs shader model {}.{}.", now.0, now.1);
-                    }
-                },
+                }
                 Err(e) => println!("{e:#}"),
             }
         }
+    }
+    if found >= needed {
+        println!("Starting with Windows 10's own Direct3D 12: the game may close at the start.");
+        println!("`victory get-d3d12` fetches Microsoft's newer runtime later.");
+        return Ok(());
     }
     let now = shader_model().unwrap_or(found);
     anyhow::bail!(
@@ -726,8 +839,9 @@ fn mod_dlls(here: &Path) -> Vec<String> {
     NAMES.iter().filter(|n| here.join(n).is_file()).map(|n| (*n).to_owned()).collect()
 }
 
-/// How long the first start of a new victory.exe plays before it restarts.
-const WARMUP_SECONDS: u32 = 20;
+/// How long the first start of a new victory.exe plays before it restarts,
+/// counted from the first frame of the game's world (100 draws or more).
+const WARMUP_SECONDS: u32 = 10;
 
 /// The file that says this victory.exe (its bytes) had its warm-up start:
 /// `%LOCALAPPDATA%\victory\warmed\<hash>`. `None`: the exe could not be read.
@@ -760,9 +874,8 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         })?,
     };
     anyhow::ensure!(exe.is_file(), "no {}", exe.display());
-    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
-    // (Windows' own long form `\\?\C:\...` back to the plain one.)
-    let exe = PathBuf::from(exe.to_string_lossy().trim_start_matches(r"\\?\").to_owned());
+    let exe =
+        std::fs::canonicalize(&exe).map_or(exe, |canonical| without_verbatim_prefix(&canonical));
 
     check_shader_model()?;
 
@@ -770,17 +883,25 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     let menu_file = home.join("victory-settings.txt");
     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
-    let wants_dlss = menu
-        .iter()
-        .rev()
-        .find(|(k, _)| k == "VICTORY_MENU_DLSS")
-        .map_or(o.dlss.as_str(), |(_, v)| v.as_str())
-        != "off";
-    if wants_dlss && streamline_dir(&here).is_none() {
-        offer_dlss();
+    let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
+    if picked.unwrap_or(o.dlss.as_str()) != "off" && streamline_dir(&here).is_none() {
+        offer_dlss(picked.is_some_and(|d| DLSS_MODES.contains(&d)));
     }
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
+    // Mouse and keyboard (F1, MOUSE AND KEYBOARD; ItsMK1/VIctory-MnK-patches, GPL-3.0): the
+    // bindings in `bindings.ini` here, written with the defaults the first time; a
+    // VICTORY_MNK_BINDINGS already set (--set) names another file.
+    if s.get("VICTORY_MNK").is_some_and(|v| v == "1") && !s.contains_key("VICTORY_MNK_BINDINGS") {
+        let file = home.join("bindings.ini");
+        if !file.is_file() {
+            let _ = std::fs::write(&file, MNK_BINDINGS);
+        }
+        if file.is_file() {
+            println!("mouse/keyboard on: keys and sensitivity in {}", file.display());
+            s.insert("VICTORY_MNK_BINDINGS".to_owned(), file.to_string_lossy().into_owned());
+        }
+    }
     // FSR 3 made ready: AMD's files, asked for only where they would be used (FSR 3 chosen,
     // or a card without DLSS Frame Generation).
     if s.contains_key("VICTORY_FSR_FRAMEGEN") {
@@ -815,23 +936,22 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // The first start of this victory.exe (no mark for its bytes yet): the game plays a little
     // and starts again by itself (crates\victory-gpu\src\host\menu.rs, `warmup`), since a new
     // exe's first run stays at about 14 fps. `--set VICTORY_WARMUP_RESTART=0`: not done.
+    // Only with DLSS Frame Generation ready or on: its swap chain (Streamline's) is what held
+    // a first run at 14 fps (#515, #574); without it a first run plays at full speed.
     if !s.contains_key("VICTORY_WARMUP_RESTART")
+        && s.get("VICTORY_FRAMEGEN").is_some_and(|v| v == "1")
         && let Some(mark) = warmup_mark(&home, &program)
         && !mark.exists()
     {
-        println!("First start of this version of victory.exe: the game restarts by itself after {WARMUP_SECONDS} seconds,");
-        println!("once (a new version's first run otherwise stays at about 14 fps).");
+        println!("First start of this version of victory.exe: the game restarts by itself {WARMUP_SECONDS} seconds after it");
+        println!("loads into the game (press A at the title screen), once (a new version's first run otherwise stays at about 14 fps).");
         s.insert("VICTORY_WARMUP_RESTART".to_owned(), WARMUP_SECONDS.to_string());
         s.insert("VICTORY_WARMUP_MARK".to_owned(), mark.to_string_lossy().into_owned());
     }
-    // Where the menu saves, and how it starts the title again (`--set` is not carried over).
-    let quoted = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
+    // Where the menu saves, and how it starts the title again: with this start's options.
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
     s.insert("VICTORY_MENU_PLAY".to_owned(), program.to_string_lossy().into_owned());
-    s.insert(
-        "VICTORY_MENU_ARGS".to_owned(),
-        format!("play {}{}", quoted(&exe), if o.no_framegen_ready { " --no-framegen-ready" } else { "" }),
-    );
+    s.insert("VICTORY_MENU_ARGS".to_owned(), restart_args(o, &exe));
     let log = log_file(&home.join("logs"))?;
     let console = if series_s { "series-s" } else { "series-x" };
     let line: Vec<String> = s.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -862,6 +982,35 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     Ok(Ready { exe, series_s })
 }
 
+/// A PowerShell word holding `text` as it is.
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// The arguments the warm-up and the F1 menu's restarts start the title
+/// again with (`VICTORY_MENU_ARGS`, after `& '<victory.exe>'` in PowerShell):
+/// this start's own options, so those given on the command line (`--series-s`,
+/// `--dlss`, `--framegen`, `--set` ...) are kept. Values saved in the F1 menu
+/// still win over them, as at every start. A preload is not asked again.
+fn restart_args(o: &Play, exe: &Path) -> String {
+    let mut args = vec!["play".to_owned(), quoted(&exe.to_string_lossy())];
+    if o.series_s {
+        args.push("--series-s".to_owned());
+    }
+    args.extend(["--res".to_owned(), quoted(&o.res), "--dlss".to_owned(), quoted(&o.dlss)]);
+    if let Some(x) = o.framegen {
+        args.extend(["--framegen".to_owned(), x.to_string()]);
+    }
+    if o.framegen_ready && !o.no_framegen_ready {
+        args.push("--framegen-ready".to_owned());
+    }
+    args.extend(["--fg-type".to_owned(), quoted(&o.fg_type), "--fps".to_owned(), o.fps.to_string()]);
+    for more in &o.more {
+        args.extend(["--set".to_owned(), quoted(more)]);
+    }
+    args.join(" ")
+}
+
 /// After a start that went wrong in a window of its own (a double click):
 /// the text stays until a key is pressed.
 pub(crate) fn hold_window() {
@@ -883,12 +1032,76 @@ mod tests {
             res: "1440".to_owned(),
             dlss: "quality".to_owned(),
             framegen: None,
+            framegen_ready: false,
             no_framegen_ready: false,
             fg_type: "auto".to_owned(),
             fps: 1000,
             more: Vec::new(),
             preload: false,
         }
+    }
+
+    #[test]
+    fn a_restart_keeps_the_options_of_the_command_line() {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            play: Play,
+        }
+        let exe = Path::new(r"C:\Games\GTA VI's\game_scarlett_master.exe");
+        let first = [
+            "x", "--series-s", "--dlss", "performance", "--framegen", "2", "--fg-type", "dlss", "--set", "VICTORY_MFG_UNLOCKER=1", "--set",
+            "VICTORY_X=a b", "--preload",
+        ];
+        let o = Line::try_parse_from(first).unwrap().play;
+        let args = restart_args(&o, exe);
+        assert_eq!(
+            args,
+            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --series-s --res '1440' --dlss 'performance' --framegen 2 --fg-type 'dlss' --fps 1000 --set 'VICTORY_MFG_UNLOCKER=1' --set 'VICTORY_X=a b'"
+        );
+        // Read back as PowerShell reads it: the same options again, and no preload.
+        let mut words: Vec<String> = Vec::new();
+        let (mut word, mut open, mut chars) = (String::new(), false, args.chars().peekable());
+        while let Some(c) = chars.next() {
+            match c {
+                '\'' if open && chars.peek() == Some(&'\'') => {
+                    word.push('\'');
+                    chars.next();
+                }
+                '\'' => open = !open,
+                ' ' if !open => words.push(std::mem::take(&mut word)),
+                _ => word.push(c),
+            }
+        }
+        words.push(word);
+        assert_eq!(words[1], exe.to_string_lossy());
+        let again = Line::try_parse_from(std::iter::once("x".to_owned()).chain(words.into_iter().skip(2))).unwrap().play;
+        assert_eq!(restart_args(&again, exe), args);
+        assert!(o.preload && !again.preload);
+        let plain = Line::try_parse_from(["x"]).unwrap().play;
+        assert_eq!(
+            restart_args(&plain, exe),
+            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --res '1440' --dlss 'quality' --fg-type 'auto' --fps 1000"
+        );
+    }
+
+    #[test]
+    fn the_verbatim_prefix_goes_and_a_share_keeps_its_server() {
+        let plain = |p: &str| without_verbatim_prefix(Path::new(p));
+        assert_eq!(
+            plain(r"\\?\C:\Games\GTA6\game_scarlett_master.exe"),
+            Path::new(r"C:\Games\GTA6\game_scarlett_master.exe")
+        );
+        // What `canonicalize` gives a title on a network share or mapped drive: still a share.
+        assert_eq!(
+            plain(r"\\?\UNC\nas\games\GTA6\game_scarlett_master.exe"),
+            Path::new(r"\\nas\games\GTA6\game_scarlett_master.exe")
+        );
+        assert_eq!(
+            plain(r"D:\dump\game_scarlett_master.exe"),
+            Path::new(r"D:\dump\game_scarlett_master.exe")
+        );
     }
 
     #[test]
@@ -903,7 +1116,14 @@ mod tests {
         assert_eq!(get("VICTORY_NATIVE_1440P"), Some("1"));
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_DLSS_MODE")), (Some("1"), Some("quality")));
         assert_eq!(get("VICTORY_STREAMLINE_DIR"), Some(r"C:\nvidia"));
-        // frame generation ready, off, with a little memory held back for it
+        // frame generation off and not made ready: no swap chain of Streamline's, no memory held back
+        assert!(!s.contains_key("VICTORY_FRAMEGEN") && !s.contains_key("VICTORY_FRAMEGEN_X"));
+        assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN") && !s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
+        // ready, off, with a little memory held back for it, when asked
+        let mut o = options();
+        o.framegen_ready = true;
+        let (s, _) = settings(&o, &[], Some(dir));
+        let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!((get("VICTORY_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("0")));
         assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("86"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
@@ -917,10 +1137,16 @@ mod tests {
         let get = |k: &str| s.get(k).map(String::as_str);
         assert!(!s.contains_key("VICTORY_DLSS") && !s.contains_key("VICTORY_FRAMEGEN"));
         assert_eq!(get("VICTORY_MENU_DLSS"), Some("off"));
-        // FSR 3 frame generation is made ready instead (the layer says whether it can run)
-        assert_eq!((get("VICTORY_FSR_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("0")));
-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("86"));
+        // nor FSR 3 frame generation, off and not made ready
+        assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN") && !s.contains_key("VICTORY_FRAMEGEN_X"));
+        assert!(!s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
         assert_eq!(get("VICTORY_MENU_FG_TYPE"), Some("auto"));
+        // nor when asked: made ready without DLSS, the title's own FidelityFX check stopped the
+        // game (#331, #459)
+        let mut o = options();
+        o.framegen_ready = true;
+        let (s, _) = settings(&o, &[], None);
+        assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN") && !s.contains_key("VICTORY_FRAMEGEN_X"));
     }
 
     #[test]
@@ -961,6 +1187,43 @@ mod tests {
     }
 
     #[test]
+    fn the_series_s_picture_sets_the_scene() {
+        let get = |s: &BTreeMap<String, String>, k: &str| s.get(k).cloned();
+        let s_menu = |more: &str| parse_menu(&format!("VICTORY_MENU_CONSOLE=series-s\r\n{more}"));
+        // not saved yet: the DLSS mode's size, and the mode as it was
+        let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=balanced\r\n"), Some(Path::new("x")));
+        assert_eq!(get(&s, "VICTORY_MENU_S_RES").as_deref(), Some("626"));
+        assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("balanced"));
+        // 540 with DLSS: its performance mode, whatever the DLSS line held
+        let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=quality\r\nVICTORY_MENU_S_RES=540\r\n"), Some(Path::new("x")));
+        assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("performance"));
+        assert_eq!(get(&s, "VICTORY_MENU_DLSS").as_deref(), Some("performance"));
+        assert_eq!(get(&s, "VICTORY_FSR_PATH"), None);
+        // 360 with DLSS: ultra performance
+        let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=quality
+VICTORY_MENU_S_RES=360
+"), Some(Path::new("x")));
+        assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("ultraperformance"));
+        assert_eq!(get(&s, "VICTORY_MENU_S_RES").as_deref(), Some("360"));
+        // DLAA is 1080
+        let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=dlaa\r\n"), Some(Path::new("x")));
+        assert_eq!((get(&s, "VICTORY_DLSS_MODE").as_deref(), get(&s, "VICTORY_MENU_S_RES").as_deref()), (Some("dlaa"), Some("1080")));
+        // without DLSS (off, or no NVIDIA files): the game's 720, never the title's FidelityFX path
+        for (more, dir) in [("VICTORY_MENU_DLSS=off\r\nVICTORY_MENU_S_RES=540\r\n", Some(Path::new("x"))), ("VICTORY_MENU_S_RES=540\r\n", None)] {
+            let (s, _) = settings(&options(), &s_menu(more), dir);
+            assert_eq!((get(&s, "VICTORY_DLSS"), get(&s, "VICTORY_FSR_PATH"), get(&s, "VICTORY_DLSS_MODE")), (None, None, None));
+            assert_eq!(get(&s, "VICTORY_MENU_S_RES").as_deref(), Some("720"));
+        }
+        // 720 without DLSS: the game as it is
+        let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=off\r\nVICTORY_MENU_S_RES=720\r\n"), None);
+        assert_eq!((get(&s, "VICTORY_FSR_PATH"), get(&s, "VICTORY_DLSS_MODE")), (None, None));
+        // Series X: the Series S size changes nothing
+        let (s, series_s) = settings(&options(), &parse_menu("VICTORY_MENU_S_RES=540\r\n"), Some(Path::new("x")));
+        assert!(!series_s);
+        assert_eq!((get(&s, "VICTORY_DLSS_MODE").as_deref(), get(&s, "VICTORY_FSR_PATH")), (Some("quality"), None));
+    }
+
+    #[test]
     fn options_and_set_are_applied() {
         let mut o = options();
         (o.res, o.dlss, o.framegen, o.fps) = ("1080to1440".to_owned(), "off".to_owned(), Some(4), 30);
@@ -981,6 +1244,9 @@ mod tests {
         assert!(fg("NVIDIA GeForce RTX 5070") && fg("NVIDIA GeForce RTX 4070 SUPER") && fg("NVIDIA GeForce RTX 5090 Laptop GPU"));
         assert!(!fg("NVIDIA GeForce RTX 3080 Ti") && !fg("NVIDIA GeForce RTX 2060") && !fg("NVIDIA GeForce GTX 1080"));
         assert!(!fg("AMD Radeon RX 7900 XTX") && !fg("Intel(R) Arc(TM) A770 Graphics") && !fg(""));
+        // Workstation cards (#312): Ada and Blackwell have it, Turing and Ampere not.
+        assert!(fg("NVIDIA RTX PRO 4000 Blackwell SFF Edition") && fg("NVIDIA RTX 2000 Ada Generation") && fg("NVIDIA RTX 6000 Ada Generation"));
+        assert!(!fg("Quadro RTX 5000") && !fg("NVIDIA Quadro RTX 4000") && !fg("NVIDIA RTX A4500") && !fg("NVIDIA RTX A2000 12GB"));
     }
 
     /// MFG Unlocker is offered only to RTX 20 and 30 cards.
@@ -989,6 +1255,14 @@ mod tests {
         assert!(older_rtx("NVIDIA GeForce RTX 3080 Ti") && older_rtx("NVIDIA GeForce RTX 2060 SUPER") && older_rtx("NVIDIA GeForce RTX 3050 Laptop GPU"));
         assert!(!older_rtx("NVIDIA GeForce RTX 5070") && !older_rtx("NVIDIA GeForce RTX 4090") && !older_rtx("NVIDIA GeForce GTX 1080"));
         assert!(!older_rtx("NVIDIA RTX A2000") && !older_rtx("AMD Radeon RX 7900 XTX") && !older_rtx(""));
+    }
+
+    /// Settings read again after `prepare` clears the others survive it.
+    #[test]
+    fn paths_and_the_named_card_are_kept() {
+        for k in ["VICTORY_HOME", "VICTORY_ADAPTER", "VICTORY_CACHE_DIR", "VICTORY_DATA_DIR"] {
+            assert!(KEPT.contains(&k), "{k}");
+        }
     }
 
     #[test]
