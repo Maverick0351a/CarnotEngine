@@ -8776,6 +8776,12 @@ impl std::hash::Hasher for AddressHash {
     }
 }
 
+/// Since the last frame-rate line, of the flushes among the steps with more
+/// than a few refreshes ([`flush_sift`]): nanoseconds sifting out those
+/// known to copy nothing, asking the write watch ahead, and the threads'
+/// copies; and the ranges asked ahead.
+static AMONG: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// Since the last frame-rate line, nanoseconds of the submitting thread's
 /// preparing: the write-watch asking for a submission; the title's bytes put
 /// in under flights' writes; the lists' steps, the refreshes among them; the
@@ -8956,6 +8962,15 @@ fn split_line(frames: f64) {
         h[1],
         h[2],
         aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
+    );
+    let r: Vec<f64> = AMONG.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "refreshes among the steps per frame, flushes of many: {:.2} ms sifting, {:.2} asking the write watch ahead over {:.0}          ranges, {:.2} copying on the threads (VICTORY_FLUSH_SIFT is {})",
+        r[0] / 1e6,
+        r[1] / 1e6,
+        r[3],
+        r[2] / 1e6,
+        if flush_sift() { "on" } else { "off" },
     );
 }
 
@@ -9611,6 +9626,18 @@ impl Batch {
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
         }
+        let many = light && self.refreshes.len() > FEW;
+        let mut lap = std::time::Instant::now();
+        let sifted = many && flush_sift();
+        if sifted {
+            let started = std::time::Instant::now();
+            self.refreshes = sift_refreshes(std::mem::take(&mut self.refreshes));
+            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        if many {
+            AMONG[0].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            lap = std::time::Instant::now();
+        }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
         let ahead = self.refreshes.len() > 1;
@@ -9622,8 +9649,15 @@ impl Batch {
                 .filter(|r| r.0.asked_ahead())
                 .map(|r| (r.1, r.2))
                 .collect();
+            if many {
+                AMONG[3].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+            }
             crate::watch::ask_ahead(&ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        if many {
+            AMONG[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            lap = std::time::Instant::now();
         }
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
@@ -9637,7 +9671,7 @@ impl Batch {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 crate::shadow::wide_each_from(refreshes.len(), 0, crate::shadow::wide_chunk(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
+                    if refreshes.len() > FEW && !sifted && shadow.nothing_new(*from, *to - *from) {
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                         return;
                     }
@@ -9658,10 +9692,41 @@ impl Batch {
                 Self::update(&shadow, from, to);
             }
         }
+        if many {
+            AMONG[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         if ahead {
             crate::watch::ask_ahead_done();
         }
     }
+}
+
+/// At a flush among the steps with very many refreshes (the heap's buffer
+/// views once a frame), those known to copy nothing are sifted out on all
+/// threads before the write watch is asked ahead, as they are with few: it
+/// is asked for those left only. Without it the asking ahead takes all of
+/// them, and each is sifted beside the others' copies.
+fn flush_sift() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_FLUSH_SIFT"))
+}
+
+/// [`flush_sift`]: the refreshes that may copy something, in their order.
+fn sift_refreshes(refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    use std::sync::atomic::AtomicBool;
+    let refreshes = std::sync::Arc::new(refreshes);
+    let keep: std::sync::Arc<Vec<AtomicBool>> = std::sync::Arc::new((0..refreshes.len()).map(|_| AtomicBool::new(false)).collect());
+    let (r, k) = (refreshes.clone(), keep.clone());
+    crate::shadow::wide_each(refreshes.len(), move |i| {
+        let (shadow, from, to) = &r[i];
+        if !shadow.nothing_new(*from, *to - *from) {
+            k[i].store(true, Ordering::Relaxed);
+        }
+    });
+    let refreshes = std::sync::Arc::try_unwrap(refreshes).unwrap_or_else(|a| (*a).clone());
+    let left: Vec<_> = refreshes.into_iter().zip(keep.iter()).filter(|(_, k)| k.load(Ordering::Relaxed)).map(|(r, _)| r).collect();
+    FLUSHES[2].fetch_add((keep.len() - left.len()) as u64, Ordering::Relaxed);
+    left
 }
 
 /// Copies title memory at submission. The ranges were checked against their
