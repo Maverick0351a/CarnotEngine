@@ -4,7 +4,11 @@
 //! write-combined private memory (committed, and in physical memory), by a walk
 //! of the address space.
 //!
-//!     cargo run --release -p victory-gpu --example list_memory [N] [C]
+//!     cargo run --release -p victory-gpu --example list_memory -- [N] [C]
+//!     cargo run --release -p victory-gpu --example list_memory -- --smoke
+//!
+//! The smoke run fences four lists and caps live upload payloads at 16 MiB.
+//! Positional arguments change only the lists and copies in the full workload.
 //!
 //! Found with it (2026-11-28, RTX 4070 SUPER, 500 lists): an empty allocator and list
 //! about 0.8 MB of private memory; 20,000 recorded copies 1.8 MB more each, kept over
@@ -14,7 +18,7 @@ use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
-use windows::core::Interface;
+use windows::core::{Interface, Owned};
 
 fn private_mb() -> f64 {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
@@ -61,9 +65,39 @@ fn say(step: &str) {
     println!("{step:52} private {:8.0} MB; write-combined {wc:7.0} MB committed ({wc_in:6.0} MB in memory, {regions} regions)", private_mb());
 }
 
+struct Workload {
+    lists: usize,
+    copies: usize,
+    uploads: [(usize, u64); 3],
+}
+
+fn workload(args: &[String]) -> Option<Workload> {
+    if matches!(args, [mode] if mode == "--smoke") {
+        return Some(Workload {
+            lists: 4,
+            copies: 64,
+            uploads: [(16, 1 << 20), (2, 8 << 20), (64, 64 << 10)],
+        });
+    }
+    let (lists, copies) = match args {
+        [] => (500, 20_000),
+        [n] => (n.parse().ok()?, 20_000),
+        [n, c] => (n.parse().ok()?, c.parse().ok()?),
+        _ => return None,
+    };
+    Some(Workload {
+        lists,
+        copies,
+        uploads: [(2000, 1 << 20), (200, 8 << 20), (8000, 64 << 10)],
+    })
+}
+
 fn main() -> windows::core::Result<()> {
-    let args: Vec<usize> = std::env::args().skip(1).filter_map(|a| a.parse().ok()).collect();
-    let (n, copies) = (args.first().copied().unwrap_or(500), args.get(1).copied().unwrap_or(20_000));
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let Some(Workload { lists: n, copies, uploads }) = workload(&args) else {
+        eprintln!("usage: list_memory [N [C] | --smoke]");
+        std::process::exit(2);
+    };
     // SAFETY: plain D3D12 calls with valid out pointers; every list is waited for.
     unsafe {
         let mut device: Option<ID3D12Device> = None;
@@ -72,7 +106,7 @@ fn main() -> windows::core::Result<()> {
         let queue: ID3D12CommandQueue =
             device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let event = CreateEventW(None, false, false, None)?;
+        let event = Owned::new(CreateEventW(None, false, false, None)?);
         let buffer = |size: u64| -> windows::core::Result<ID3D12Resource> {
             let mut r: Option<ID3D12Resource> = None;
             device.CreateCommittedResource(
@@ -115,8 +149,8 @@ fn main() -> windows::core::Result<()> {
             queue.ExecuteCommandLists(&[Some(list.cast()?)]);
             value += 1;
             queue.Signal(&fence, value)?;
-            fence.SetEventOnCompletion(value, event)?;
-            WaitForSingleObject(event, INFINITE);
+            fence.SetEventOnCompletion(value, *event)?;
+            WaitForSingleObject(*event, INFINITE);
         }
         say(&format!("each recorded {copies} copies and ran"));
         for (allocator, list) in &lists {
@@ -149,7 +183,7 @@ fn main() -> windows::core::Result<()> {
             )?;
             Ok(r.unwrap())
         };
-        for (count, size) in [(2000usize, 1u64 << 20), (200, 8 << 20), (8000, 64 << 10)] {
+        for (count, size) in uploads {
             let mut alive = Vec::with_capacity(count);
             for _ in 0..count {
                 let r = upload(size)?;
@@ -159,9 +193,36 @@ fn main() -> windows::core::Result<()> {
                 alive.push(r);
             }
             say(&format!("{count} upload buffers of {} KB alive, written", size >> 10));
+            for r in &alive {
+                r.Unmap(0, None);
+            }
             drop(alive);
             say("  ... released");
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smoke_bounds_each_live_batch() {
+        let run = workload(&["--smoke".into()]).unwrap();
+        assert_eq!((run.lists, run.copies), (4, 64));
+        for (count, size) in run.uploads {
+            assert!(count > 0 && count as u64 * size <= 16 << 20);
+        }
+    }
+
+    #[test]
+    fn full_profile_keeps_positional_controls() {
+        let default = workload(&[]).unwrap();
+        let run = workload(&["1".into(), "2".into()]).unwrap();
+        assert_eq!((run.lists, run.copies, run.uploads), (1, 2, default.uploads));
+        assert_eq!((default.lists, default.copies), (500, 20_000));
+        assert!(workload(&["--smok".into()]).is_none());
+        assert!(workload(&["--smoke".into(), "1".into()]).is_none());
+    }
 }
