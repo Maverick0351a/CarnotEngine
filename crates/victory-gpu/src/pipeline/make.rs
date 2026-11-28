@@ -312,6 +312,25 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
+/// The host pipeline if it is made; otherwise queues it (on first use) and
+/// returns `None` at once, for a draw that has another pipeline to fall back
+/// on meanwhile.
+pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if p.left_out.is_some() {
+        return None;
+    }
+    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+        super::library::note_used(&p.key);
+    }
+    match p.made.get() {
+        Some(made) => made.as_ref(),
+        None => {
+            start(p, REQUESTED);
+            None
+        }
+    }
+}
+
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {

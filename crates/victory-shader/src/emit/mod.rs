@@ -120,11 +120,11 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use lower::{host_settings, set_host_max_wave, set_host_rdna, with_pixel_mask};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -2213,6 +2213,142 @@ mod tests {
                 })
                 .collect();
             assert!(bad.is_empty(), "{label}: {} of {} texels: {:?}", bad.len(), lit.len(), bad[0]);
+        }
+    }
+
+    /// A pixel program translated for the console's sample mask
+    /// ([`with_pixel_mask`]) draws only the pixels of each 2x2 quad whose
+    /// bit the host's dword sets, under a mesh program as the title draws
+    /// its fading levels of detail: with `SV_Position` in its signature and
+    /// without (the translation then adds one). Complementary masks cover
+    /// every pixel once.
+    #[test]
+    #[cfg(windows)]
+    fn a_pixel_mask_draws_only_its_pixels_of_each_quad() {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let out = SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let position = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 3,
+            half: false,
+        };
+        // White: v0..v3 = 1.0, exported to mrt0.
+        let words = [
+            0x7E00_02F2u32, // v_mov_b32 v0, 1.0
+            0x7E02_02F2,    // v_mov_b32 v1, 1.0
+            0x7E04_02F2,    // v_mov_b32 v2, 1.0
+            0x7E06_02F2,    // v_mov_b32 v3, 1.0
+            0xF800_180F,
+            0x0302_0100, // exp mrt0 v0, v1, v2, v3 done vm
+            0xBF81_0000,
+        ];
+        let translate = |inputs: &[SigElement], input_addr: u32, masked: bool| {
+            let native = emit_native(&words, input_addr);
+            let isg1 = container::signature(inputs, true);
+            let osg1 = container::signature(std::slice::from_ref(&out), false);
+            let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+            let c = Container::parse(&bytes).unwrap();
+            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let run = || emit(&c, &native, &p, &st, &io, &res);
+            let ps = if masked { with_pixel_mask(run) } else { run() }.unwrap();
+            if let Some(path) = super::validator::Validator::default_path() {
+                let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+                v.validate(&mut ps.dxil.clone()).unwrap();
+            }
+            ps
+        };
+        let ms = triangle_mesh(TRIANGLE).unwrap();
+        let mut ran = false;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                continue;
+            };
+            for (signature, inputs, input_addr) in [
+                ("with SV_Position", vec![position.clone()], 1 << 1 | 1 << 8 | 1 << 9),
+                ("without SV_Position", vec![], 1 << 1),
+            ] {
+                let mut lit_by_mask = Vec::new();
+                for (mask, masked) in [(0xf, false), (0b0110, true), (0b1001, true), (0b0001, true), (0b1110, true), (0, true)] {
+                    let ps = translate(&inputs, input_addr, masked);
+                    let word = ps
+                        .user_data
+                        .iter()
+                        .find(|u| u.root == RootType::Other(USER_PIXEL_MASK));
+                    assert_eq!(word.is_some(), masked, "{label} {signature}: the mask's dword");
+                    let mut data = vec![0; ps.user_data_dwords().max(1) as usize];
+                    if let Some(u) = word {
+                        data[u.index as usize] = mask;
+                    }
+                    let Ok(root) = host.root_signature_for(&[
+                        (&ms, D3D12_SHADER_VISIBILITY_MESH),
+                        (&ps, D3D12_SHADER_VISIBILITY_PIXEL),
+                    ]) else {
+                        continue;
+                    };
+                    let pso = match host.mesh_pipeline_with(&root, &ms.dxil, &ps.dxil) {
+                        Ok(pso) => pso,
+                        Err(e) => panic!("{label} {signature} mask {mask:#06b}: pipeline: {e}"),
+                    };
+                    let texels = host
+                        .draw(
+                            &root,
+                            &pso,
+                            &Draw {
+                                roots: vec![(0, Root::Constants(vec![0])), (1, Root::Constants(data))],
+                                textures: &[],
+                                samplers: &[],
+                                vertices: &[],
+                                stride: 0,
+                                size: (16, 16),
+                                mesh_groups: 1,
+                            },
+                        )
+                        .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
+                    let lit: Vec<bool> = texels.iter().map(|t| t[0] != 0.0).collect();
+                    for (n, &on) in lit.iter().enumerate() {
+                        let (x, y) = (n % 16, n / 16);
+                        let want = mask >> ((x & 1) | (y & 1) << 1) & 1 == 1;
+                        assert_eq!(on, want, "{label} {signature} mask {mask:#06b}: pixel ({x}, {y})");
+                    }
+                    lit_by_mask.push((mask, lit));
+                    ran = true;
+                }
+                // Complementary pairs cover every pixel exactly once.
+                for pair in [[0b0110, 0b1001], [0b0001, 0b1110]] {
+                    let [a, b] = pair.map(|m| &lit_by_mask.iter().find(|l| l.0 == m).unwrap().1);
+                    assert!(a.iter().zip(b).all(|(a, b)| a != b), "{label} {signature}: {pair:?}");
+                }
+            }
+        }
+        if !ran {
+            eprintln!("no device with mesh shaders; skipped");
         }
     }
 
