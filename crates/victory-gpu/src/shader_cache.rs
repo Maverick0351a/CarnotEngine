@@ -39,6 +39,82 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// Switches of the translator that are in a translation's key by name and
+/// value, set or not ([`build`]). Their order and number are part of every
+/// key there is: a switch added here makes every cache made before it a
+/// stranger. New ones go to [`KEYED_WHEN_SET`].
+const KEYED: [&str; 21] = [
+    "VICTORY_WAVE_WIDE",
+    "VICTORY_WATER_VOLUME_PORTALS",
+    "VICTORY_WAVE_DEEP_SKIPS",
+    "VICTORY_WAVE_OWN_BITS",
+    "VICTORY_WAVE_LOCAL",
+    "VICTORY_LDS_WRITE_ONLY_OK",
+    "VICTORY_F16_NEAREST",
+    "VICTORY_FILTER_3D",
+    "VICTORY_HELPER_OWN",
+    "VICTORY_FIRSTLANE_OWN",
+    "VICTORY_FIRST_HALF",
+    "VICTORY_STRICT_JOINS",
+    "VICTORY_MESH_OUTPUT_STRICT",
+    "VICTORY_BVH_FENCES",
+    "VICTORY_BVH_BOUNDS",
+    "VICTORY_BVH_MISS",
+    "VICTORY_NAN_SCRUB",
+    "VICTORY_THREAD_TICKET",
+    "VICTORY_LDS_LOOP_ATOMICS",
+    "VICTORY_LDS_BOUNDS",
+    "VICTORY_LDS_BOUNDS_EXEMPT",
+];
+
+/// Switches of the translator that are in the key only while they are set.
+const KEYED_WHEN_SET: [&str; 6] = [
+    "VICTORY_LOOPS_WAVE",
+    "VICTORY_LDS_FIRST_INIT",
+    "VICTORY_LDS_INIT_HOIST",
+    "VICTORY_HDR_CLAMP",
+    "VICTORY_DEFRAG",
+    "VICTORY_SAMPLED_MARKS",
+];
+
+/// Switches of the translator that reach the key another way: as a value the
+/// translator works out of them ([`build`], and
+/// `victory_shader::emit::host_settings` for `VICTORY_RDNA_FLOAT`).
+#[cfg(test)]
+const KEYED_BY_VALUE: [&str; 7] = [
+    "VICTORY_SHADER_LOOP_LIMIT",
+    "VICTORY_GROUP_SYNC",
+    "VICTORY_EARLY_DEPTH",
+    "VICTORY_SHADER_OPT",
+    "VICTORY_BVH_NO_HIT",
+    "VICTORY_BVH_BUILDER",
+    "VICTORY_RDNA_FLOAT",
+];
+
+/// Names the translator's source reads that change no translation: what its
+/// tests and its checks against the host's compiler read, what only logs or
+/// counts, and the two names its own build hands it.
+#[cfg(test)]
+const NOT_IN_A_TRANSLATION: [&str; 17] = [
+    "VICTORY_ADAPTER",
+    "VICTORY_CONSOLE_DXC",
+    "VICTORY_D3D12_DEBUG",
+    "VICTORY_DESC_WHY",
+    "VICTORY_DIFF_ONLY",
+    "VICTORY_DXIL",
+    "VICTORY_EMIT_DUMP",
+    "VICTORY_PC_DXC",
+    "VICTORY_PROBE",
+    "VICTORY_REF_PS",
+    "VICTORY_REF_VS",
+    "VICTORY_REQUIRE_HW_GPU",
+    "VICTORY_SHADER_CENSUS",
+    "VICTORY_SHADER_SOURCE_HASH",
+    "VICTORY_SHADER_SWITCHES",
+    "VICTORY_WARP",
+    "VICTORY_WAVE_WHY",
+];
+
 /// What identifies a translation beside its container: the translator
 /// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
 /// what it was told of the host. Not our executable: a rebuild of anything
@@ -64,35 +140,37 @@ fn build() -> [u8; 32] {
         // without them here a run with `VICTORY_WAVE_WIDE=0` was
         // served the translations an earlier run of the same
         // executable had cached with the switch unset.
-        for name in [
-            "VICTORY_WAVE_WIDE",
-            "VICTORY_WATER_VOLUME_PORTALS",
-            "VICTORY_WAVE_DEEP_SKIPS",
-            "VICTORY_WAVE_OWN_BITS",
-            "VICTORY_WAVE_LOCAL",
-            "VICTORY_LDS_WRITE_ONLY_OK",
-            "VICTORY_F16_NEAREST",
-            "VICTORY_FILTER_3D",
-            "VICTORY_HELPER_OWN",
-            "VICTORY_FIRSTLANE_OWN",
-            "VICTORY_FIRST_HALF",
-            "VICTORY_STRICT_JOINS",
-            "VICTORY_MESH_OUTPUT_STRICT",
-            "VICTORY_BVH_FENCES",
-            "VICTORY_BVH_BOUNDS",
-            "VICTORY_BVH_MISS",
-            "VICTORY_NAN_SCRUB",
-            "VICTORY_THREAD_TICKET",
-            "VICTORY_LDS_LOOP_ATOMICS",
-            "VICTORY_LDS_BOUNDS",
-            "VICTORY_LDS_BOUNDS_EXEMPT",
-        ] {
+        for name in KEYED {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
             if let Some(value) = std::env::var_os(name) {
                 bytes.extend_from_slice(value.as_encoded_bytes());
             }
             bytes.push(0);
+        }
+        // `VICTORY_BVH_MISS` is in that list by its value, but whether rays
+        // miss every node is that and the title's builder being off
+        // (`victory_shader::emit::bvh_miss`). `victory play` sets the switch
+        // always and the menu's RAY TRACING sets the builder: under one key
+        // a run with the builder was served the translations of the runs
+        // without it (every ray missing structures that were built), and a
+        // run without it those of a run with (walks of memory nothing
+        // built). Keyed only where the switch is set: the caches of runs
+        // without it are what they were.
+        if std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1") {
+            bytes.extend_from_slice(if victory_shader::emit::bvh_miss() { b"rays miss every node\0".as_slice() } else { b"rays walk: the builder runs\0" });
+        }
+        // Switches the list above did not have: a run with one of them set
+        // was served what a run without it had cached, and left its own for
+        // the runs after it. Only while set, so that the caches made without
+        // them are still served without them.
+        for name in KEYED_WHEN_SET {
+            if let Some(value) = std::env::var_os(name) {
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.push(b'=');
+                bytes.extend_from_slice(value.as_encoded_bytes());
+                bytes.push(0);
+            }
         }
         // So is whether pixel programs keep the console's early depth test
         // (`VICTORY_EARLY_DEPTH=1`): only while it is on, so that the
@@ -525,5 +603,82 @@ mod tests {
         );
         assert_eq!(opt_in_on, opt_in_builder_off, "opt-in no-hit shares one key");
         assert_ne!(default_key, opt_in_on, "VICTORY_BVH_NO_HIT=1 must use a distinct key");
+    }
+
+    /// The key of a run with `vars` set (and the other names of `clear`
+    /// unset), from a process of its own: the key is made once a process.
+    fn key_with(test: &str, clear: &[&str], vars: &[(&str, &str)]) -> String {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([test, "--nocapture", "--test-threads=1"]).env(KEY_CHILD, "1");
+        for name in clear {
+            cmd.env_remove(name);
+        }
+        for (name, value) in vars {
+            cmd.env(name, value);
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.split_once("cache-key-of-child=").map(|(_, k)| k.to_owned()))
+            .expect("child printed its cache key")
+    }
+
+    const KEY_CHILD: &str = "VICTORY_CACHE_KEY_CHILD";
+
+    /// `victory play` sets `VICTORY_BVH_MISS=1` in every run, and the menu's
+    /// RAY TRACING sets `VICTORY_BVH_BUILDER=1` beside it, which turns the
+    /// misses off in the translator. The two runs had one key: each was
+    /// served the other's translations.
+    #[test]
+    fn the_builder_beside_bvh_miss_changes_the_shader_cache_key() {
+        const ME: &str = "the_builder_beside_bvh_miss_changes_the_shader_cache_key";
+        if std::env::var_os(KEY_CHILD).is_some() {
+            println!("\ncache-key-of-child={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let clear = ["VICTORY_BVH_MISS", "VICTORY_BVH_BUILDER", "VICTORY_BVH_NO_HIT"];
+        let miss = key_with(ME, &clear, &[("VICTORY_BVH_MISS", "1")]);
+        let miss_and_builder = key_with(ME, &clear, &[("VICTORY_BVH_MISS", "1"), ("VICTORY_BVH_BUILDER", "1")]);
+        let miss_builder_off = key_with(ME, &clear, &[("VICTORY_BVH_MISS", "1"), ("VICTORY_BVH_BUILDER", "0")]);
+        let neither = key_with(ME, &clear, &[]);
+        let builder_alone = key_with(ME, &clear, &[("VICTORY_BVH_BUILDER", "1")]);
+        assert_ne!(miss, miss_and_builder, "rays that miss every node and rays that walk are two translations");
+        assert_eq!(miss, miss_builder_off, "a builder that is off changes nothing");
+        assert_ne!(miss, neither);
+        assert_eq!(neither, builder_alone, "without the switch the builder changes no translation");
+    }
+
+    /// A switch of [`KEYED_WHEN_SET`] changes the key while it is set, and
+    /// only then.
+    #[test]
+    fn switches_keyed_when_set_change_the_shader_cache_key() {
+        const ME: &str = "switches_keyed_when_set_change_the_shader_cache_key";
+        if std::env::var_os(KEY_CHILD).is_some() {
+            println!("\ncache-key-of-child={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let unset = key_with(ME, &KEYED_WHEN_SET, &[]);
+        for name in KEYED_WHEN_SET {
+            assert_ne!(unset, key_with(ME, &KEYED_WHEN_SET, &[(name, "0")]), "{name}=0");
+        }
+        assert_eq!(unset, key_with(ME, &KEYED_WHEN_SET, &[]));
+    }
+
+    /// Every switch the translator reads is in the key, or is known not to
+    /// change a translation. A new one that is in neither list fails here:
+    /// put it in [`KEYED_WHEN_SET`], or in [`NOT_IN_A_TRANSLATION`] if it
+    /// only logs, counts or belongs to a test.
+    #[test]
+    fn every_switch_of_the_translator_is_keyed_or_known_not_to_matter() {
+        let known: Vec<&str> =
+            KEYED.iter().chain(&KEYED_WHEN_SET).chain(&KEYED_BY_VALUE).chain(&NOT_IN_A_TRANSLATION).copied().collect();
+        let unknown: Vec<&str> = victory_shader::emit::switches().filter(|name| !known.contains(name)).collect();
+        assert!(unknown.is_empty(), "the translator reads {unknown:?}, which no list of the shader cache's key has");
+        // (And no list names a switch the translator no longer reads.)
+        let read: Vec<&str> = victory_shader::emit::switches().collect();
+        let gone: Vec<&&str> = KEYED.iter().chain(&KEYED_WHEN_SET).chain(&KEYED_BY_VALUE).filter(|name| !read.contains(name)).collect();
+        assert!(gone.is_empty(), "the shader cache's key names {gone:?}, which the translator does not read");
     }
 }
