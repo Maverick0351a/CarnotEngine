@@ -97,6 +97,8 @@ mod tiles;
 pub mod signature;
 #[cfg(windows)]
 pub mod streamline;
+#[cfg(windows)]
+pub mod upscale_fallback;
 mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;

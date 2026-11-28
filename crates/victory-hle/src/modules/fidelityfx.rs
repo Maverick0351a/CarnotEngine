@@ -348,10 +348,16 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         Taken::Noted => own(),
         Taken::No(why) if created.clamped => {
             // The title's FidelityFX on a context made for 1080p at the
-            // output size asked would read past its tables: no upscaling
-            // this frame (the output keeps the last one) rather than that.
+            // output size asked would read past its tables. A plain
+            // upscaling (bilinear, `victory_gpu::upscale_fallback`) keeps
+            // the picture moving; where even that cannot run, none does and
+            // the output keeps the last frame.
             refused(why);
-            once!(warn, "FidelityFX: DLSS did not take an upscaling on a context made smaller than asked; none ran");
+            if victory_gpu::upscale_fallback::upscale(&up) {
+                once!(warn, "FidelityFX: DLSS did not take an upscaling on a context made smaller than asked; a plain (bilinear) one ran");
+            } else {
+                once!(warn, "FidelityFX: DLSS did not take an upscaling on a context made smaller than asked; none ran");
+            }
             OK
         }
         Taken::No(why) => {
