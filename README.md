@@ -16,7 +16,8 @@
 >
 > **Labels.** Please label your issue or pull request so it reaches the right
 > list. If GitHub doesn't let you set labels, put the label in your title instead,
-> for example `[crash] Stops after the first cutscene`, and we'll set it.
+> for example `[crash] Stops after the first cutscene`: a bot turns the
+> tags into labels and takes them out of the title.
 >
 > - **What it is:** `bug`, `crash`, `performance`, `enhancement`, `question`,
 >   `documentation` or `report` (a test report or results, nothing to fix).
