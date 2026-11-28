@@ -1765,6 +1765,41 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
 /// nothing returned.
 extern "system" fn ignored_state(_: This) {}
 
+/// The distinct masks [`sample_mask_x`] has seen, the first eight.
+static SAMPLE_MASKS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// `OMSetSampleMaskX(QuadSampleMask)` (newer lists, 0x470): the
+/// samples a 2x2 quad's pixels may write. The host's mask is its
+/// pipeline's, so this one is not applied. Which value means "every
+/// sample" is not documented, so none is assumed: each distinct value the
+/// title sets is logged once (the first eight), to show whether it masks
+/// samples at all.
+// shortcut: not applied; apply it through the pipeline's sample mask if a
+// title is seen to rely on it.
+extern "system" fn sample_mask_x(_: This, mask: u64) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    // The title sets it in every state flush: the same value again costs
+    // two loads.
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static ANY: AtomicBool = AtomicBool::new(false);
+    static FULL: AtomicBool = AtomicBool::new(false);
+    if FULL.load(Relaxed) || (ANY.load(Relaxed) && LAST.load(Relaxed) == mask) {
+        return;
+    }
+    LAST.store(mask, Relaxed);
+    ANY.store(true, Relaxed);
+    let mut seen = SAMPLE_MASKS.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&mask) {
+        return;
+    }
+    seen.push(mask);
+    FULL.store(seen.len() >= 8, Relaxed);
+    tracing::warn!(
+        mask = format_args!("{mask:#018x}"),
+        "OMSetSampleMaskX: a quad sample mask the host does not apply"
+    );
+}
+
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
@@ -2582,22 +2617,23 @@ const MORE_METHODS: [(usize, *const ()); 9] = [
 /// Newer titles' lists have two more methods in the console part of the
 /// base list, after the clears (0x198/0x1a0 as before) and before
 /// ExecuteIndirect, which moved from 0x1d8 to 0x1e8: every slot from 0x1d8
-/// on is two later (taken here as starting exactly at 0x1d8). Inferred from
-/// The title's call shapes: ExecuteIndirect 0x1e8, bottom-of-pipe
-/// writes 0x238/0x240, waits 0x248/0x250, depth bounds 0x230, shading rate
-/// 0x3f0/0x400, syncs 0x418/0x420, ResetX 0x458 (asserts on failure).
+/// on is two later. First inferred from the title's call shapes, now as
+/// the console's `ID3D12GraphicsCommandList8` has it
+/// (the test `newer_list_slots_are_where_the_console_puts_them` names each one
+/// we fill): ExecuteIndirect 0x1e8, bottom-of-pipe writes 0x238/0x240,
+/// waits 0x248/0x250, depth bounds 0x230, `RSSetShadingRate` 0x3f0
+/// (`RSSetShadingRateX` 0x400 is not written), syncs 0x418/0x420, ResetX
+/// 0x458 (asserts on failure).
 const fn newer_slot(slot: usize) -> usize {
     if slot >= 59 { slot + 2 } else { slot }
 }
 
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
-/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470:
+/// [`sample_mask_x`], called from the title's state flush.
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, sample_mask_x as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];
@@ -2642,6 +2678,106 @@ const _: () = assert!(object::slots(&NEWER_THIN_FUNCTIONS) >= object::console_sl
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// Every slot a newer list fills sits where
+    /// the console's `ID3D12GraphicsCommandList8` puts
+    /// the method it answers, named here by that method's name.
+    #[test]
+    fn newer_list_slots_are_where_the_console_puts_them() {
+        let at = |offset: usize| NEWER_LIST_FUNCTIONS.0[offset / 8];
+        #[rustfmt::skip]
+        let slots = [
+            (0x0, list_query as *const (), "QueryInterface"),
+            (0x8, object::add_ref as *const (), "AddRef"),
+            (0x10, list_release as *const (), "Release"),
+            (0x38, object::parent_device as *const (), "GetDevice"),
+            (0x40, list_type as *const (), "GetType"),
+            (0x48, close as *const (), "Close"),
+            (0x50, reset as *const (), "Reset"),
+            (0x60, state::draw as *const (), "DrawInstanced"),
+            (0x68, state::draw_indexed as *const (), "DrawIndexedInstanced"),
+            (0x70, state::dispatch as *const (), "Dispatch"),
+            (0x78, copy_buffer_region as *const (), "CopyBufferRegion"),
+            (0x80, copy_texture_region as *const (), "CopyTextureRegion"),
+            (0x88, copy_resource as *const (), "CopyResource"),
+            (0x98, resolve as *const (), "ResolveSubresource"),
+            (0xa0, state::topology as *const (), "IASetPrimitiveTopology"),
+            (0xa8, state::viewports as *const (), "RSSetViewports"),
+            (0xb0, state::scissors as *const (), "RSSetScissorRects"),
+            (0xb8, state::blend_factor as *const (), "OMSetBlendFactor"),
+            (0xc0, state::stencil_ref as *const (), "OMSetStencilRef"),
+            (0xc8, set_pipeline as *const (), "SetPipelineState"),
+            (0xd0, barrier as *const (), "ResourceBarrier"),
+            (0xe0, query_mark as *const (), "BeginQuery"),
+            (0xe8, query_mark as *const (), "EndQuery"),
+            (0xf0, resolve_queries as *const (), "ResolveQueryData"),
+            (0x100, state::heaps as *const (), "SetDescriptorHeaps"),
+            (0x108, ignored_state as *const (), "SetComputeRootSignature"),
+            (0x110, ignored_state as *const (), "SetGraphicsRootSignature"),
+            (0x118, state::compute_table as *const (), "SetComputeRootDescriptorTable"),
+            (0x120, state::graphics_table as *const (), "SetGraphicsRootDescriptorTable"),
+            (0x128, state::compute_constant as *const (), "SetComputeRoot32BitConstant"),
+            (0x130, state::graphics_constant as *const (), "SetGraphicsRoot32BitConstant"),
+            (0x138, state::compute_constants as *const (), "SetComputeRoot32BitConstants"),
+            (0x140, state::graphics_constants as *const (), "SetGraphicsRoot32BitConstants"),
+            (0x148, state::compute_view as *const (), "SetComputeRootConstantBufferView"),
+            (0x150, state::graphics_view as *const (), "SetGraphicsRootConstantBufferView"),
+            (0x158, state::compute_view as *const (), "SetComputeRootShaderResourceView"),
+            (0x160, state::graphics_view as *const (), "SetGraphicsRootShaderResourceView"),
+            (0x168, state::compute_view as *const (), "SetComputeRootUnorderedAccessView"),
+            (0x170, state::graphics_view as *const (), "SetGraphicsRootUnorderedAccessView"),
+            (0x178, state::index_buffer as *const (), "IASetIndexBuffer"),
+            (0x180, state::vertex_buffers as *const (), "IASetVertexBuffers"),
+            (0x190, state::targets as *const (), "OMSetRenderTargets"),
+            (0x198, clear_dsv as *const (), "ClearDepthStencilView"),
+            (0x1a0, clear_rtv as *const (), "ClearRenderTargetView"),
+            (0x1e8, execute_indirect as *const (), "ExecuteIndirect"),
+            (0x1f0, copy_memory as *const (), "CopyMemoryToMemoryX"),
+            (0x230, state::depth_bounds as *const (), "OMSetDepthBoundsX"),
+            (0x238, write32 as *const (), "Write32BitValueBottomOfPipeX"),
+            (0x240, write64 as *const (), "Write64BitValueBottomOfPipeX"),
+            (0x248, wait_value as *const (), "Wait32BitValueX"),
+            (0x250, wait_value64 as *const (), "Wait64BitValueX"),
+            (0x258, ignored_state as *const (), "SetPixelShaderDepthForceZOrderX"),
+            (0x280, dispatch_x as *const (), "DispatchX"),
+            (0x2a8, copy_texture_region_x as *const (), "CopyTextureRegionX"),
+            (0x2b0, copy_resource_x as *const (), "CopyResourceX"),
+            (0x320, state::dispatch_mesh_x as *const (), "DispatchMeshX"),
+            (0x328, driver_hint as *const (), "DriverHintX"),
+            (0x3f0, ignored_state as *const (), "RSSetShadingRate"),
+            (0x408, state::dispatch_mesh as *const (), "DispatchMesh"),
+            (0x418, sync as *const (), "SyncTopOfPipeX"),
+            (0x420, sync as *const (), "SyncBottomOfPipeX"),
+            (0x458, reset_x as *const (), "ResetX"),
+            (0x470, sample_mask_x as *const (), "OMSetSampleMaskX"),
+            (0x490, barrier_groups as *const (), "Barrier"),
+            (0x4a0, allocate_upload as *const (), "AllocateFromCommandAllocatorX"),
+        ];
+        for (offset, method, name) in slots {
+            assert_eq!(at(offset), method, "{name} at {offset:#x}");
+        }
+        // Thin lists start from the same table: their 0x470 is the same.
+        #[cfg(windows)]
+        assert_eq!(
+            NEWER_THIN_FUNCTIONS.0[0x470 / 8],
+            sample_mask_x as *const ()
+        );
+    }
+
+    /// Each distinct quad sample mask is noted once; the same one again
+    /// adds nothing.
+    #[test]
+    fn sample_masks_are_noted_once_each() {
+        let list = std::ptr::null();
+        for mask in [0xffff, 0xffff, 1, 0xffff, 1] {
+            sample_mask_x(list, mask);
+        }
+        let seen = SAMPLE_MASKS.lock().unwrap().clone();
+        for mask in [0xffff, 1] {
+            assert_eq!(seen.iter().filter(|&&m| m == mask).count(), 1, "{mask:#x}");
+        }
+        assert!(seen.len() <= 8);
+    }
 
     /// Only the oldest idle lists, those past the age, are stale (memory
     /// stack by skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0).

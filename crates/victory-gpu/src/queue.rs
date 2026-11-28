@@ -1505,12 +1505,14 @@ const METHODS: [(usize, *const ()); 15] = [
 ];
 
 /// Newer titles' queues have two more methods before Signal, which moved
-/// from 0x70 to 0x80: every slot from 0x70 on is two later (taken here as
-/// starting exactly at 0x70, the methods before it kept in place).
-/// Inferred from the title's calls: Signal 0x80 `(fence,
-/// value)`, timestamp frequency 0x90 (title+0x24841a6), suspend and resume
-/// 0xb8/0xc0, PresentX 0x100, the frame-token submission 0x118 `(count,
-/// lists, token, flags)` (title+0x24821dd).
+/// from 0x70 to 0x80: every slot from 0x70 on is two later, the methods
+/// before it kept in place. First inferred from the title's calls, now as
+/// the console's `ID3D12CommandQueue` has it: the two
+/// are `InsertGpuMarker` 0x70 and `InsertTimingMarker` 0x78, then Signal
+/// 0x80 `(fence, value)`, `GetTimestampFrequency` 0x90 (title+0x24841a6),
+/// `SuspendX`/`ResumeX` 0xb8/0xc0, `PresentX` 0x100 and
+/// `ExecuteCommandLists2X` 0x118 `(count, lists, token, flags)`
+/// (title+0x24821dd).
 const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
@@ -1577,7 +1579,8 @@ mod tests {
             }
         }
         let at = |offset: usize| NEWER_FUNCTIONS.0[offset / 8];
-        for (offset, method, name) in [
+        #[rustfmt::skip]
+        let slots = [
             (0x08, object::add_ref as *const (), "AddRef"),
             (0x10, release as *const (), "Release"),
             (0x50, execute as *const (), "ExecuteCommandLists"),
@@ -1589,7 +1592,8 @@ mod tests {
             (0x100, present as *const (), "PresentX"),
             (0x110, signal2_x as *const (), "Signal2X"),
             (0x118, execute_x as *const (), "ExecuteCommandLists2X"),
-        ] {
+        ];
+        for (offset, method, name) in slots {
             assert_eq!(at(offset), method, "{name} at {offset:#x}");
         }
     }

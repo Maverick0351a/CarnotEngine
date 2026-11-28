@@ -578,7 +578,9 @@ extern "system" fn removed_reason(_: This) -> HRESULT {
 /// IUnknown 3, object methods 4, device methods 76 (0x18-0x290), then the
 /// methods `ID3D12Device1` to `ID3D12Device8` add, in order: 3, 1, 3, 6, 9,
 /// 1, 2, 9 (0x298-0x3a0, the console's own among them), then those of
-/// `ID3D12Device9` to `ID3D12Device11`, whose console layout is unknown.
+/// `ID3D12Device9` to `ID3D12Device11`: 139 slots in all, as
+/// the console's `ID3D12Device11` lays them out (the
+/// test `device_slots_are_where_the_console_puts_them` names each one we fill).
 /// Every slot exists so that a call to one we have not written logs it.
 static FUNCTIONS: Table<160> = {
     let mut f = object::d3d12_object(object::missing_table::<{ object::DEVICE }, 160>());
@@ -641,6 +643,85 @@ const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::DEVICE
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// Every slot the device fills sits where the console's `ID3D12Device11`
+    /// puts the method it answers, named here by that
+    /// method's name. The two deserialize slots are generic functions,
+    /// whose address need not be unique, so they are called instead: both
+    /// fail and leave no pipeline.
+    #[test]
+    fn device_slots_are_where_the_console_puts_them() {
+        let at = |offset: usize| FUNCTIONS.0[offset / 8];
+        #[rustfmt::skip]
+        let slots = [
+            (0x0, query_interface as *const (), "QueryInterface"),
+            (0x8, object::add_ref as *const (), "AddRef"),
+            (0x38, node_count as *const (), "GetNodeCount"),
+            (0x40, queue::create as *const (), "CreateCommandQueue"),
+            (0x48, list::create_allocator as *const (), "CreateCommandAllocator"),
+            (0x50, pipeline::create_graphics as *const (), "CreateGraphicsPipelineState"),
+            (0x58, pipeline::create_compute as *const (), "CreateComputePipelineState"),
+            (0x60, list::create_list as *const (), "CreateCommandList"),
+            (0x68, check_feature_support as *const (), "CheckFeatureSupport"),
+            (0x70, descriptor::create_heap as *const (), "CreateDescriptorHeap"),
+            (0x78, descriptor::increment_size as *const (), "GetDescriptorHandleIncrementSize"),
+            (0x80, root::create as *const (), "CreateRootSignature"),
+            (0x88, descriptor::create_cbv as *const (), "CreateConstantBufferView"),
+            (0x90, descriptor::create_srv as *const (), "CreateShaderResourceView"),
+            (0x98, descriptor::create_uav as *const (), "CreateUnorderedAccessView"),
+            (0xa0, descriptor::create_rtv as *const (), "CreateRenderTargetView"),
+            (0xa8, descriptor::create_dsv as *const (), "CreateDepthStencilView"),
+            (0xb0, descriptor::create_sampler as *const (), "CreateSampler"),
+            (0xb8, descriptor::copy as *const (), "CopyDescriptors"),
+            (0xc0, descriptor::copy_simple as *const (), "CopyDescriptorsSimple"),
+            (0xc8, resource::allocation_info as *const (), "GetResourceAllocationInfo"),
+            (0xd0, resource::custom_heap_properties as *const (), "GetCustomHeapProperties"),
+            (0xd8, resource::create_committed as *const (), "CreateCommittedResource"),
+            (0xe0, resource::create_heap as *const (), "CreateHeap"),
+            (0xe8, resource::create_placed as *const (), "CreatePlacedResource"),
+            (0x120, fence::create as *const (), "CreateFence"),
+            (0x128, removed_reason as *const (), "GetDeviceRemovedReason"),
+            (0x130, resource::copyable_footprints as *const (), "GetCopyableFootprints"),
+            (0x138, query::create as *const (), "CreateQueryHeap"),
+            (0x148, signature::create as *const (), "CreateCommandSignature"),
+            (0x180, queue::create_x as *const (), "CreateCommandQueueX"),
+            (0x1e8, descriptor::create_sampler_x as *const (), "CreateSamplerX"),
+            (0x1f0, pipeline::create_compute_x as *const (), "CreateComputePipelineStateX"),
+            (0x228, object::ignore as *const (), "SetDebugErrorFilterX"),
+            (0x230, descriptor::create_placed_srv as *const (), "CreatePlacedRawShaderResourceViewX"),
+            (0x238, descriptor::create_placed_uav as *const (), "CreatePlacedRawUnorderedAccessViewX"),
+            (0x248, list::create_list_x as *const (), "CreateCommandListX"),
+            (0x250, resource::register_page_pool as *const (), "RegisterPagePoolX"),
+            (0x258, resource::unregister_page_pool as *const (), "UnregisterPagePoolX"),
+            (0x260, resource::create_committed as *const (), "CreateCommittedResourceX"),
+            (0x270, frame::set_interval as *const (), "SetFrameIntervalX"),
+            (0x278, frame::schedule as *const (), "ScheduleFrameEventX"),
+            (0x280, frame::wait as *const (), "WaitFrameEventX"),
+            (0x288, frame::statistics as *const (), "GetFrameStatisticsX"),
+            (0x2b0, pipeline::create_stream as *const (), "CreatePipelineState"),
+            (0x360, resource::allocation_info2 as *const (), "GetResourceAllocationInfo2"),
+            (0x3f8, resource::create_committed3 as *const (), "CreateCommittedResource3"),
+            (0x428, resource::create_at_address as *const (), "CreatePlacedResourceX1"),
+        ];
+        for (offset, method, name) in slots {
+            assert_eq!(at(offset), method, "{name} at {offset:#x}");
+        }
+        type Deserialize = extern "system" fn(This, *const u8, *const Iid, *mut This) -> HRESULT;
+        for (offset, name) in [
+            (0x1c8, "DeserializeGraphicsPipelineStateX"),
+            (0x218, "DeserializeComputePipelineStateX"),
+        ] {
+            // SAFETY: the slot holds `unknown_pipeline`, of this signature.
+            let f: Deserialize = unsafe { std::mem::transmute(at(offset)) };
+            let mut out = std::ptr::dangling::<Object>();
+            assert_eq!(
+                f(std::ptr::null(), std::ptr::null(), &IID, &mut out),
+                E_NOTIMPL,
+                "{name}"
+            );
+            assert!(out.is_null(), "{name} leaves no pipeline");
+        }
+    }
 
     fn create_as(iid: &Iid) -> (HRESULT, This) {
         let version = CHECKED_VERSION;
