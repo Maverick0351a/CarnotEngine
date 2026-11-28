@@ -321,11 +321,9 @@ extern "system" fn check_feature_support(
         FORMAT_SUPPORT => {
             // SAFETY: checked size and non-null.
             let q = unsafe { &mut *data.cast::<[u32; 3]>() };
-            // shortcut: every use of every format; answer from the host
-            // device once there is one.
-            q[1] = 0x7fff_ffff;
-            q[2] = 0xffff;
-            S_OK
+            let hr = format_support(q, host_format_support);
+            log_format_query(q, hr);
+            hr
         }
         MULTISAMPLE => {
             // SAFETY: checked size and non-null.
@@ -439,6 +437,105 @@ fn more_features(feature: u32, data: *mut c_void, size: u32) -> HRESULT {
             tracing::warn!(feature, size, "device feature query not implemented");
             E_NOTIMPL
         }
+    }
+}
+
+/// `E_FAIL`: what D3D12 answers a format query for a format the device does
+/// not support, with both support words zero.
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
+
+/// What the host device answers for a format: `None` without a host
+/// device, `Some(None)` for a format it does not support.
+type HostFormatSupport = fn(u32) -> Option<Option<(u32, u32)>>;
+
+/// Formats the console has that PC's DXGI has not, or has as another
+/// format (191 is PC's A4B4G4R4_UNORM): R10G10B10_7E3_A2_FLOAT,
+/// R10G10B10_6E4_A2_FLOAT, R10G10B10_SNORM_A2_UNORM, R4G4_UNORM,
+/// R24G8_UNORM. The host cannot be asked about them. (The 16-bit depth
+/// with stencil ones are asked as their 24-bit stand-ins.)
+const CONSOLE_ONLY_FORMATS: [u32; 5] = [116, 117, 189, 190, 191];
+
+/// `D3D12_FEATURE_DATA_FORMAT_SUPPORT` (format in, `Support1`, `Support2`
+/// out), from the host device. A format the host does not support fails
+/// as D3D12 does. Where the host renders to a stand-in for the format
+/// (`resource::target_format`), the stand-in's render target and unordered
+/// access uses count too: those are what we give the title. Without a
+/// host device, and for formats the host cannot be asked about, every use
+/// is claimed, as before (shortcut: which uses the console's GPU has
+/// for each format is not known).
+fn format_support(q: &mut [u32; 3], host: HostFormatSupport) -> HRESULT {
+    let format = q[0];
+    let claim_all = |q: &mut [u32; 3]| {
+        q[1] = 0x7fff_ffff;
+        q[2] = 0xffff;
+        S_OK
+    };
+    if CONSOLE_ONLY_FORMATS.contains(&format) {
+        return claim_all(q);
+    }
+    let Some(found) = host(resource::pc_format(format)) else {
+        return claim_all(q);
+    };
+    let Some((mut one, mut two)) = found else {
+        q[1] = 0;
+        q[2] = 0;
+        return E_FAIL;
+    };
+    let stand_in = resource::target_format(format);
+    if stand_in != format
+        && let Some(Some((s1, s2))) = host(stand_in)
+    {
+        // RENDER_TARGET, BLENDABLE, MULTISAMPLE_RESOLVE and _RENDERTARGET,
+        // TYPED_UNORDERED_ACCESS_VIEW; UAV typed load and store.
+        one |= s1 & (0x4000 | 0x8000 | 0x4_0000 | 0x20_0000 | 0x200_0000);
+        two |= s2 & (0x40 | 0x80);
+    }
+    q[1] = one;
+    q[2] = two;
+    S_OK
+}
+
+#[cfg(windows)]
+fn host_format_support(format: u32) -> Option<Option<(u32, u32)>> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_FORMAT_SUPPORT,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    let host = crate::host::host()?;
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: DXGI_FORMAT(format as i32),
+        ..Default::default()
+    };
+    // SAFETY: a plain query into our own structure.
+    let asked = unsafe {
+        host.device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&raw mut support).cast(),
+            size_of_val(&support) as u32,
+        )
+    };
+    let words = (support.Support1.0 as u32, support.Support2.0 as u32);
+    Some(asked.ok().map(|()| words))
+}
+
+#[cfg(not(windows))]
+fn host_format_support(_: u32) -> Option<Option<(u32, u32)>> {
+    None
+}
+
+/// Each format the title asks about, once (the first 64), with the answer.
+fn log_format_query(q: &[u32; 3], hr: HRESULT) {
+    static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 64 && !seen.contains(&q[0]) {
+        seen.push(q[0]);
+        tracing::info!(
+            format = q[0],
+            support1 = format_args!("{:#x}", q[1]),
+            support2 = format_args!("{:#x}", q[2]),
+            hr = format_args!("{:#x}", hr),
+            "format support asked"
+        );
     }
 }
 
@@ -899,6 +996,46 @@ mod tests {
         // The wrong size is refused; an unknown query is not implemented.
         assert_eq!(ask(8, vec![0; 5]).0, E_INVALIDARG);
         assert_eq!(ask(43, vec![0; 4]).0, E_NOTIMPL);
+    }
+
+    /// Format support is the host device's: a format it lacks fails with
+    /// nothing supported; without a host every use is claimed, as before.
+    #[test]
+    fn format_support_is_the_hosts() {
+        let ask = |format: u32, host: HostFormatSupport| {
+            let mut q = [format, 9, 9];
+            let hr = format_support(&mut q, host);
+            (hr, q[1], q[2])
+        };
+        let none: HostFormatSupport = |_| None;
+        assert_eq!(ask(28, none), (S_OK, 0x7fff_ffff, 0xffff));
+        let only_rgba8: HostFormatSupport = |f| Some((f == 28).then_some((0x4321, 0xc0)));
+        assert_eq!(ask(28, only_rgba8), (S_OK, 0x4321, 0xc0));
+        assert_eq!(ask(0x7777, only_rgba8), (E_FAIL, 0, 0));
+        // 16-bit depth with stencil is asked as the 24-bit one.
+        let d24s8: HostFormatSupport = |f| Some((f == 45).then_some((0x1_0000, 0)));
+        assert_eq!(ask(118, d24s8), (S_OK, 0x1_0000, 0));
+        // Formats PC does not have are not asked.
+        let fail: HostFormatSupport = |_| Some(None);
+        assert_eq!(ask(191, fail), (S_OK, 0x7fff_ffff, 0xffff));
+
+        // The device's own answer, through its slot.
+        type Check = extern "system" fn(This, u32, *mut c_void, u32) -> HRESULT;
+        let device = device();
+        let check = slot::<Check>(device, 0x68);
+        let mut q = [28u32, 0, 0];
+        let hr = check(device, 3, q.as_mut_ptr().cast(), 12);
+        if host_format_support(28).is_none() {
+            // No host GPU here.
+            assert_eq!((hr, q[1], q[2]), (S_OK, 0x7fff_ffff, 0xffff));
+            return;
+        }
+        // RGBA8: a 2D texture, a render target; an undefined format fails.
+        assert_eq!(hr, S_OK);
+        assert_eq!(q[1] & (0x20 | 0x4000), 0x20 | 0x4000, "{:#x}", q[1]);
+        let mut q = [0x7777u32, 1, 1];
+        assert_eq!(check(device, 3, q.as_mut_ptr().cast(), 12), E_FAIL);
+        assert_eq!(q[1..], [0, 0]);
     }
 
     #[test]

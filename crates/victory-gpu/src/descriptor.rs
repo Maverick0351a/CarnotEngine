@@ -997,7 +997,10 @@ fn increment(kind: u32) -> Option<u32> {
     [32, 16, 128, 128].get(kind as usize).copied()
 }
 
-/// Device method.
+/// Device method. Never inlined: small enough that a release build may give
+/// each codegen unit its own copy, and the device slot test compares
+/// addresses.
+#[inline(never)]
 pub(crate) extern "system" fn increment_size(_: This, kind: u32) -> u32 {
     increment(kind).unwrap_or(0)
 }
