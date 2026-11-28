@@ -50,7 +50,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
@@ -474,6 +474,55 @@ fn same_name(name: &str) -> MutexGuard<'static, ()> {
     LOADING[at % LOADING.len()].lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Set while a save serialises the library.
+static SAVING: AtomicBool = AtomicBool::new(false);
+
+/// `VICTORY_LIBRARY_LOADS=N`: at most N loads in the driver at once (with
+/// many workers loading from one library, single loads blocked for
+/// seconds). Unset, 0 or not a number: no limit.
+fn load_turn() -> Option<LoadTurn> {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        std::env::var("VICTORY_LIBRARY_LOADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    });
+    if most == 0 {
+        return None;
+    }
+    let mut loading = LOADING.lock().unwrap_or_else(|e| e.into_inner());
+    while *loading >= most {
+        loading = LOAD_DONE.wait(loading).unwrap_or_else(|e| e.into_inner());
+    }
+    *loading += 1;
+    Some(LoadTurn)
+}
+
+static LOADING: Mutex<usize> = Mutex::new(0);
+static LOAD_DONE: Condvar = Condvar::new();
+
+struct LoadTurn;
+
+impl Drop for LoadTurn {
+    fn drop(&mut self) {
+        *LOADING.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        LOAD_DONE.notify_one();
+    }
+}
+
+/// `VICTORY_LIBRARY_LOAD_HOLD=1`: a load waits while a save serialises,
+/// instead of going into the driver beside it (most slow loads we logged
+/// overlapped a save).
+fn hold_for_save() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_LOAD_HOLD").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_LIBRARY_SAVE_QUIET=ms`: a save on the clock waits until no
+/// load has run for that long; the save at exit does not.
+fn save_quiet_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| std::env::var("VICTORY_LIBRARY_SAVE_QUIET").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
 /// With `VICTORY_LIBRARY_LOCK=1`: held by every library call, as before.
 fn one_call() -> Option<MutexGuard<'static, ()>> {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -593,12 +642,32 @@ pub(crate) fn pipeline(
         return create();
     };
     let began = std::time::Instant::now();
-    let loaded = {
+    let (loaded, named, held, during_save) = {
+        let _turn = load_turn();
         let _all = one_call();
         let _one = same_name(name);
+        let named = began.elapsed();
+        let _save = hold_for_save().then(|| library.saving.read().unwrap_or_else(|e| e.into_inner()));
+        let held = began.elapsed();
+        let during_save = SAVING.load(Ordering::Relaxed);
         let _call = call("load", name);
-        load(&library.library, PCWSTR(wide.as_ptr()))
+        (load(&library.library, PCWSTR(wide.as_ptr())), named, held, during_save)
     };
+    let load_took = began.elapsed();
+    if load_took >= std::time::Duration::from_secs(2) {
+        // Splits a slow load into the wait for a turn and the same name,
+        // the wait for a save, and the driver's own call.
+        tracing::info!(
+            name,
+            ms = load_took.as_millis() as u64,
+            name_wait_ms = named.as_millis() as u64,
+            save_wait_ms = (held - named).as_millis() as u64,
+            call_ms = (load_took - held).as_millis() as u64,
+            during_save = during_save || SAVING.load(Ordering::Relaxed),
+            loaded = loaded.is_ok(),
+            "pipeline library: slow load"
+        );
+    }
     // The load read the library's file (see `trim`).
     LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
     TRIMMED.store(false, Ordering::Relaxed);
@@ -739,6 +808,10 @@ pub(crate) fn save(now: bool) {
         if !now && last.is_some_and(|t| t.elapsed() < every) {
             return;
         }
+        let quiet = save_quiet_ms();
+        if !now && quiet > 0 && crate::host::now_ms() < LOADED_AT.load(Ordering::Relaxed) + quiet {
+            return;
+        }
         *last = Some(std::time::Instant::now());
     }
     if let Err(e) = std::fs::create_dir_all(dir) {
@@ -768,7 +841,10 @@ pub(crate) fn save(now: bool) {
             // SAFETY: a plain query.
             let size = unsafe { library.library.GetSerializedSize() };
             let _call = call("serialise", "the whole library");
-            if let Err(e) = serialise(&library.library, &tmp, size) {
+            SAVING.store(true, Ordering::Relaxed);
+            let serialised = serialise(&library.library, &tmp, size);
+            SAVING.store(false, Ordering::Relaxed);
+            if let Err(e) = serialised {
                 tracing::warn!(error = %e, "host pipeline library not serialised");
                 let _ = std::fs::remove_file(&tmp);
                 return;
