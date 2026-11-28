@@ -72,10 +72,44 @@ const MOST: u64 = 512 << 20;
 /// and windows of title memory in the title's 32-bit graphics memory, view
 /// memory that is one stretch of a section, used in place); unset or
 /// anything else: off, everything as before.
+fn parse_mode(raw: Option<&str>) -> Option<bool> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "true" | "on") => Some(true),
+        Some("0" | "false" | "off") => Some(false),
+        _ => None,
+    }
+}
+
+fn is_ampere_adapter_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("rtx 30") || lower.contains("cmp ") || lower.contains("a100") || lower.contains("a40") || lower.contains("a6000") || lower.contains("a10") {
+        return true;
+    }
+    if lower.contains("nvidia") {
+        for token in ["ga102", "ga103", "ga104", "ga106", "ga107"] {
+            if lower.contains(token) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_port_mode(raw: Option<&str>, adapter_name: Option<&str>) -> bool {
+    match parse_mode(raw) {
+        Some(explicit) => explicit,
+        None => !adapter_name.is_some_and(is_ampere_adapter_name),
+    }
+}
+
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Read once, here: the switch of renderer port #1.
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| {
+        let raw = std::env::var("VICTORY_PORT_CONSTANTS").ok();
+        let adapter_name = victory_shader::emit::host::hardware_adapter().map(|(_, name, _)| name);
+        resolve_port_mode(raw.as_deref(), adapter_name.as_deref())
+    })
 }
 
 /// A stretch of title memory opened as a heap through a view of ours.
@@ -397,5 +431,25 @@ mod tests {
             mem::VirtualFree(hole.add(3 * K).cast(), 0, mem::MEM_RELEASE);
             windows_sys::Win32::Foundation::CloseHandle(section);
         }
+    }
+
+    #[test]
+    fn parse_mode_handles_explicit_values_and_defaults_to_none() {
+        assert_eq!(parse_mode(Some("1")), Some(true));
+        assert_eq!(parse_mode(Some(" true ")), Some(true));
+        assert_eq!(parse_mode(Some("ON")), Some(true));
+        assert_eq!(parse_mode(Some("0")), Some(false));
+        assert_eq!(parse_mode(Some("off")), Some(false));
+        assert_eq!(parse_mode(Some("auto")), None);
+        assert_eq!(parse_mode(None), None);
+    }
+
+    #[test]
+    fn resolve_port_mode_disables_default_on_ampere_but_honors_explicit_override() {
+        assert!(!resolve_port_mode(None, Some("NVIDIA GeForce RTX 3090")));
+        assert!(!resolve_port_mode(Some("auto"), Some("NVIDIA GeForce RTX 3060 Ti")));
+        assert!(resolve_port_mode(Some("1"), Some("NVIDIA GeForce RTX 3090")));
+        assert!(!resolve_port_mode(Some("0"), Some("NVIDIA GeForce RTX 4090")));
+        assert!(resolve_port_mode(None, Some("NVIDIA GeForce RTX 4090")));
     }
 }
