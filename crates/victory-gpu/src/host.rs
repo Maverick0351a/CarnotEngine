@@ -2394,11 +2394,12 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
 pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Drops spare scratch chunks kept idle when host memory is pressured.
-fn trim_spare_chunks() {
+/// Returns the bytes freed; zero if the pool was already empty.
+pub fn trim_spare_chunks() -> u64 {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.kept.is_empty() {
-            return;
+            return 0;
         }
         spare.bytes = 0;
         spare.low = 0;
@@ -2411,6 +2412,7 @@ fn trim_spare_chunks() {
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
     drop(freed);
+    bytes
 }
 
 /// What the host keeps for copies in the card's own memory

@@ -2079,6 +2079,22 @@ fn commit(base: usize, len: usize) -> bool {
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
         return true;
     }
+    // On commit limit, drop Victory's spare D3D12 upload buffers (they hold
+    // committed pages Windows can then reuse) and retry once.  16 GB systems
+    // hit the limit while streaming core_restofworld.rpf (~6.1 GB physical
+    // pages); logging freed_mb shows whether the pool had anything to give.
+    let freed = victory_gpu::trim_spare_chunks();
+    if freed > 0
+        && !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }
+            .is_null()
+    {
+        let freed_mb = freed / (1024 * 1024);
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!(freed_mb, "physical pages committed after spare scratch freed");
+        }
+        return true;
+    }
     commit_refused(len, "physical pages", std::io::Error::last_os_error());
     false
 }
