@@ -3,6 +3,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(windows)]
+use std::sync::{Arc, Mutex};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -40,27 +42,75 @@ struct Queue {
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
     #[cfg(windows)]
-    held: std::sync::Mutex<Vec<Held>>,
+    held: Arc<QueueLine>,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
 /// One thing a waiting queue holds back.
 #[cfg(windows)]
 enum Held {
-    /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    /// The queue waits for the fence to reach the value. It holds a
+    /// reference to the fence: the title may release it before the wait is
+    /// passed.
+    Wait(crate::fence::FenceRef, u64),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
     /// (which it may reset meanwhile), and the order they run in.
     Run(Vec<crate::list::Detached>, Vec<usize>),
-    /// A signal of the queue's, due after what it holds before it.
-    Signal(usize, u64),
+    /// A signal of the queue's, due after what it holds before it (the fence
+    /// is held as for a wait).
+    Signal(crate::fence::FenceRef, u64),
 }
 
-/// The queues that hold something (their addresses).
+// SAFETY: what a line holds is host lists and the title's blocks and state
+// that go with them. A line is reached only under its mutex, and the host
+// objects are free-threaded: the thread that releases the line (ours or the
+// title's) is not the one that filled it.
 #[cfg(windows)]
-static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+unsafe impl Send for Held {}
+
+/// A queue's line: what it holds, and whether the queue is gone. The line
+/// is shared: whoever
+/// runs what the line holds takes its own reference to it first, so a title
+/// that releases the queue meanwhile cannot leave that thread reading freed
+/// memory. A retired line is not run.
+#[cfg(windows)]
+#[derive(Default)]
+struct QueueLine {
+    commands: Mutex<Vec<Held>>,
+    retired: AtomicBool,
+}
+
+/// The queues that hold something: the address (for diagnostics only; the
+/// queue may be freed and another made at it) and the queue's line.
+#[cfg(windows)]
+static WAITING: Mutex<Vec<(usize, Arc<QueueLine>)>> = Mutex::new(Vec::new());
+
+/// Puts the queue `this` among those that hold something.
+#[cfg(windows)]
+fn register(this: This) {
+    let line = &queue(this).held;
+    let mut waiting = lock(&WAITING);
+    if !waiting.iter().any(|(_, other)| Arc::ptr_eq(other, line)) {
+        waiting.push((this as usize, line.clone()));
+    }
+}
+
+#[cfg(windows)]
+fn unregister(line: &Arc<QueueLine>) {
+    lock(&WAITING).retain(|(_, other)| !Arc::ptr_eq(other, line));
+}
+
+/// The last release of the queue retires its line and takes it off the list
+/// before the queue's memory is freed.
+#[cfg(windows)]
+impl Drop for Queue {
+    fn drop(&mut self) {
+        self.held.retired.store(true, Ordering::Release);
+        unregister(&self.held);
+    }
+}
 
 #[cfg(windows)]
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -134,7 +184,7 @@ fn submit_cut(this: This, lists: &[This]) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let first = if lock(&queue(this).held).is_empty() {
+    let first = if lock(&queue(this).held.commands).is_empty() {
         lists
             .iter()
             .position(|&l| crate::list::cut_list(l))
@@ -190,16 +240,13 @@ fn submit_cut(this: This, lists: &[This]) {
             );
         }
         {
-            let mut held = lock(&queue(this).held);
+            let mut held = lock(&queue(this).held.commands);
             for (waits, taken, order) in parts {
                 held.extend(waits.into_iter().map(Held::Value));
                 held.push(Held::Run(taken, order));
             }
         }
-        let mut waiting = lock(&WAITING);
-        if !waiting.contains(&(this as usize)) {
-            waiting.push(this as usize);
-        }
+        register(this);
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
@@ -216,7 +263,7 @@ fn submit_split(this: This, lists: &[This]) {
     };
     let by = crate::list::waits_by_list(lists);
     // Behind what the queue already holds, nothing runs now.
-    let cut = if lock(&queue(this).held).is_empty() {
+    let cut = if lock(&queue(this).held.commands).is_empty() {
         (0..lists.len())
             .find(|&i| by[i].iter().any(|w| !w.met()))
             .unwrap_or(lists.len())
@@ -283,11 +330,8 @@ fn submit_split(this: This, lists: &[This]) {
             pieces.push(Held::Run(taken, order));
             from = to;
         }
-        lock(&queue(this).held).extend(pieces);
-        let mut waiting = lock(&WAITING);
-        if !waiting.contains(&(this as usize)) {
-            waiting.push(this as usize);
-        }
+        lock(&queue(this).held.commands).extend(pieces);
+        register(this);
     }
     // What ran may be what another queue waits for, and what was just held
     // may be free to run already.
@@ -301,7 +345,7 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     if this.is_null() {
         return false;
     }
-    let mut held = lock(&queue(this).held);
+    let mut held = lock(&queue(this).held.commands);
     if held.is_empty() {
         return false;
     }
@@ -331,15 +375,15 @@ pub(crate) fn release_held(all: bool) {
     loop {
         let queues = lock(&WAITING).clone();
         let mut moved = false;
-        for q in queues {
-            // SAFETY: a live queue: one released is taken off the list.
-            let held = unsafe { &(*(q as *const Queue)).held };
-            let mut held = lock(held);
-            loop {
+        for (q, line) in queues {
+            // The line is ours to read whatever the title does meanwhile; a
+            // queue it has released is retired and is not run.
+            let mut held = lock(&line.commands);
+            while !line.retired.load(Ordering::Acquire) {
                 match held.first() {
                     None => break,
-                    Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::completed(fence as This) < value =>
+                    Some(Held::Wait(fence, value))
+                        if !all && crate::fence::completed(fence.as_this()) < *value =>
                     {
                         break;
                     }
@@ -421,15 +465,16 @@ pub(crate) fn release_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence, value) {
-                            crate::fence::set(fence as This, value);
+                        if !crate::host::late_signal(fence.as_this(), value) {
+                            crate::fence::set(fence.as_this(), value);
                         }
                     }
                 }
                 moved = true;
             }
             if held.is_empty() {
-                lock(&WAITING).retain(|&w| w != q);
+                drop(held);
+                unregister(&line);
             }
         }
         if !moved {
@@ -594,10 +639,11 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
+    // The last release drops the queue, and [`Queue`]'s drop retires its
+    // line and takes it off the list.
     let left = object::release_boxed::<Queue>(this);
     #[cfg(windows)]
     if left == 0 {
-        lock(&WAITING).retain(|&q| q != this as usize);
         lock(&KINDS).retain(|k| k.0 != this as usize);
     }
     left
@@ -637,11 +683,8 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
                 if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
                     tracing::info!(kind = queue(this).kind, ?unmet, "a submission is held for a memory value");
                 }
-                lock(&queue(this).held).extend(unmet.into_iter().map(Held::Value));
-                let mut waiting = lock(&WAITING);
-                if !waiting.contains(&(this as usize)) {
-                    waiting.push(this as usize);
-                }
+                lock(&queue(this).held.commands).extend(unmet.into_iter().map(Held::Value));
+                register(this);
             }
         }
         let kept = hold(this, || {
@@ -757,13 +800,13 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     // A queue that waits signals after what it holds.
     #[cfg(windows)]
-    if hold(this, || Held::Signal(fence as usize, value)) {
+    if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;
     }
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
     #[cfg(windows)]
-    if crate::host::late_signal(fence as usize, value) {
+    if crate::host::late_signal(fence, value) {
         return S_OK;
     }
     let _ = this;
@@ -798,10 +841,10 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             return S_OK;
         }
         let behind = {
-            let mut held = lock(&queue(this).held);
+            let mut held = lock(&queue(this).held.commands);
             let behind = !held.is_empty() || now < value;
             if behind && waits() {
-                held.push(Held::Wait(fence as usize, value));
+                held.push(Held::Wait(crate::fence::FenceRef::retain(fence), value));
             }
             behind
         };
@@ -818,12 +861,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             }
         }
         if behind && waits() {
-            {
-                let mut waiting = lock(&WAITING);
-                if !waiting.contains(&(this as usize)) {
-                    waiting.push(this as usize);
-                }
-            }
+            register(this);
             // The fence may have got there meanwhile.
             release_held(false);
         }
@@ -1477,5 +1515,135 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         Written::GpuTimestamp.write(at[1..].as_mut_ptr().cast(), 8);
         assert!(at[1] > first);
+    }
+
+    fn new_queue() -> This {
+        let null = std::ptr::null();
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 1 };
+        let mut q = null;
+        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        q
+    }
+
+    fn new_fence() -> This {
+        let null = std::ptr::null();
+        let mut f = null;
+        assert_eq!(crate::fence::create(null, 0, 0, &crate::fence::FENCE_IIDS[0], &mut f), S_OK);
+        f
+    }
+
+    /// The title's own release of an object (slot 2).
+    fn title_release(object: This) -> u32 {
+        slot::<extern "system" fn(This) -> u32>(object, 0x10)(object)
+    }
+
+    /// How many references an object has now.
+    fn refs(object: This) -> u32 {
+        let counted = crate::object::add_ref(object);
+        title_release(object);
+        counted - 1
+    }
+
+    /// The line whoever runs a
+    /// queue's commands holds outlives the queue, and is retired and off the
+    /// list when the queue is gone.
+    #[cfg(windows)]
+    #[test]
+    fn a_line_in_hand_outlives_its_queue_and_is_retired() {
+        let q = new_queue();
+        lock(&queue(q).held.commands).push(Held::Run(vec![], vec![]));
+        register(q);
+        register(q);
+        let worker = {
+            let waiting = lock(&WAITING);
+            let mut matches = waiting.iter().filter(|(_, line)| Arc::ptr_eq(line, &queue(q).held));
+            let line = matches.next().expect("registered").1.clone();
+            assert!(matches.next().is_none(), "registered once");
+            line
+        };
+        assert!(!worker.retired.load(Ordering::Acquire));
+        assert_eq!(title_release(q), 0);
+        assert!(worker.retired.load(Ordering::Acquire));
+        assert!(!lock(&WAITING).iter().any(|(_, line)| Arc::ptr_eq(line, &worker)));
+        assert!(matches!(&lock(&worker.commands)[..], [Held::Run(..)]), "what it held is still there to read");
+    }
+
+    /// A retired line is not run: what a thread that took the line before the
+    /// title released the queue finds is left where it is.
+    #[cfg(windows)]
+    #[test]
+    fn a_retired_line_is_not_run() {
+        let q = new_queue();
+        let gate = new_fence();
+        wait(q, gate, 1);
+        let line = queue(q).held.clone();
+        assert_eq!(lock(&line.commands).len(), 1);
+        crate::fence::set(gate, 1);
+        line.retired.store(true, Ordering::Release);
+        // The line is on the list still (the queue is not released): the wait
+        // is met, but a retired line is not looked at.
+        release_held(false);
+        assert_eq!(lock(&line.commands).len(), 1, "left as it was");
+        line.retired.store(false, Ordering::Release);
+        release_held(false);
+        assert!(lock(&line.commands).is_empty(), "run once it is not retired");
+        assert_eq!(title_release(q), 0);
+        title_release(gate);
+    }
+
+    /// A queued wait or
+    /// signal keeps its fence, whatever the title does with its own
+    /// reference, and lets it go when the command has run or the queue is
+    /// gone.
+    #[cfg(windows)]
+    #[test]
+    fn a_queued_wait_or_signal_keeps_its_fence() {
+        let (q, gate, signalled) = (new_queue(), new_fence(), new_fence());
+        assert_eq!(refs(gate), 1);
+        assert_eq!(wait(q, gate, 1), S_OK);
+        assert_eq!(refs(gate), 2, "the queue holds the fence it waits for");
+        // The queue waits, so its signal is held behind the wait.
+        assert_eq!(signal(q, signalled, 3), S_OK);
+        assert_eq!(refs(signalled), 2, "and the fence it will signal");
+        // The title lets go of the gate: the fence is still there to be read.
+        assert_eq!(title_release(gate), 1);
+        assert_eq!(crate::fence::completed(gate), 0);
+        // The fence is reached (by the card, here by hand): the wait is
+        // passed, the signal made, and both references let go.
+        crate::fence::set(gate, 1);
+        release_held(false);
+        assert_eq!(crate::fence::completed(signalled), 3);
+        assert_eq!(refs(signalled), 1, "the signal has run: only the title's");
+        assert!(lock(&queue(q).held.commands).is_empty());
+        title_release(signalled);
+        title_release(q);
+
+        // A queue released with a wait pending lets its fence go.
+        let (q, gate) = (new_queue(), new_fence());
+        assert_eq!(wait(q, gate, 1), S_OK);
+        assert_eq!(refs(gate), 2);
+        assert_eq!(title_release(q), 0);
+        assert_eq!(refs(gate), 1, "the queue is gone and took its reference with it");
+        title_release(gate);
+    }
+
+    /// The reference a queued command holds is another reference to the same
+    /// fence, which a clone and a place taker follow.
+    #[cfg(windows)]
+    #[test]
+    fn a_fence_reference_is_counted_and_cloned() {
+        let f = new_fence();
+        let held = crate::fence::FenceRef::retain(f);
+        assert_eq!(held.as_this(), f);
+        assert_eq!(refs(f), 2);
+        let again = held.clone();
+        assert_eq!(refs(f), 3);
+        drop(again);
+        drop(held);
+        assert_eq!(refs(f), 1);
+        let none = crate::fence::FenceRef::none();
+        let _also = none.clone();
+        drop(none);
+        title_release(f);
     }
 }
