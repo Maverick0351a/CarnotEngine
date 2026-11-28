@@ -10879,6 +10879,10 @@ impl Host {
             let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
+            // A screenshot the title asked for (`crate::screenshot`) is read
+            // back at once too.
+            let shot = crate::screenshot::take();
+            let read_now = read_now || shot.is_some();
             let slot = if late_free_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
@@ -10998,6 +11002,30 @@ impl Host {
                     }
                 })
                 .flatten();
+            // What is shown: the composed back buffer, or the texture just
+            // copied into it whole.
+            let shot = shot.and_then(|path| {
+                let read = if composed {
+                    list.ResourceBarrier(&[transition(
+                        &back,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    let read = crate::screenshot::read_back(&self.device, list, &back, 0);
+                    list.ResourceBarrier(&[transition(
+                        &back,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                    read
+                } else {
+                    crate::screenshot::read_back(&self.device, list, texture, 0)
+                };
+                if read.is_none() {
+                    tracing::warn!("screenshot not taken: no read-back buffer");
+                }
+                read.map(|(buffer, footprint)| (path, buffer, footprint))
+            });
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() || composed {
                 None
@@ -11065,6 +11093,10 @@ impl Host {
             }
             #[cfg(not(feature = "diagnostics"))]
             let _ = flown;
+            // The list was run and waited for (`read_now`): the rows are there.
+            if let Some((path, buffer, footprint)) = shot {
+                crate::screenshot::save(path, &buffer, &footprint);
+            }
             #[cfg(feature = "diagnostics")]
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);

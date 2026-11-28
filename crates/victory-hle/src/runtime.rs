@@ -150,6 +150,12 @@ impl Title {
     pub fn saves(&self) -> PathBuf {
         self.storage.with_file_name("saves")
     }
+
+    /// Where screenshots the title takes go (`XAppCaptureTakeScreenshot`):
+    /// beside the saves.
+    pub fn screenshots(&self) -> PathBuf {
+        self.storage.with_file_name("screenshots")
+    }
 }
 
 /// The trimmed text of one element: comments inside it are skipped, not

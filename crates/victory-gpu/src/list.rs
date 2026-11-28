@@ -1559,6 +1559,233 @@ extern "system" fn clear_dsv(
     let _ = (this, handle, flags, depth, stencil, count, rects);
 }
 
+/// What a clear of an unordered access view sets: four integers or four
+/// floats.
+#[derive(Clone, Copy)]
+enum ClearValues {
+    Uint([u32; 4]),
+    Float([f32; 4]),
+}
+
+/// `ClearUnorderedAccessViewUint` (0x1a8) and `…Float` (0x1b0), `(view in
+/// the current heap, view's CPU handle, resource, values, rectangle count,
+/// rectangles)`: a texture's unordered access view set to
+/// `values`, on the host list at its place in the title's. The view is the
+/// one the title recorded at its CPU handle. The host takes a clear's views
+/// from heaps of ours ([`ClearViews`]), the shader-visible one put on the
+/// list for the clear; the title's heaps, root signatures and pipeline go
+/// back after, as for any external pass. The texture is the host's from
+/// then on (what the title's memory holds is older).
+///
+/// shortcut: a buffer's view is not cleared (logged once): a buffer's host
+/// copy mirrors title memory by address, which this does not reach; add
+/// it when a title clears one.
+extern "system" fn clear_uav_uint(
+    this: This,
+    _gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    // SAFETY: the title passes four integers (null is tolerated).
+    if let Some(&values) = unsafe { values.as_ref() } {
+        clear_uav(this, cpu, resource, ClearValues::Uint(values), count, rects);
+    }
+}
+
+/// See [`clear_uav_uint`].
+extern "system" fn clear_uav_float(
+    this: This,
+    _gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [f32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    // SAFETY: the title passes four floats (null is tolerated).
+    if let Some(&values) = unsafe { values.as_ref() } {
+        clear_uav(
+            this,
+            cpu,
+            resource,
+            ClearValues::Float(values),
+            count,
+            rects,
+        );
+    }
+}
+
+fn clear_uav(
+    this: This,
+    cpu: u64,
+    resource: This,
+    values: ClearValues,
+    count: u32,
+    rects: *const Rect,
+) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::RECT;
+        let Some(crate::descriptor::View::Unordered(viewed, _, desc)) =
+            crate::descriptor::view(cpu)
+        else {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    cpu,
+                    "a clear of an unordered access view not recorded here: not done"
+                )
+            });
+            return;
+        };
+        let resource = if resource.is_null() {
+            viewed
+        } else {
+            resource as usize
+        };
+        let rects: Vec<RECT> = if count > 0 && !rects.is_null() {
+            // SAFETY: the title passes `count` rectangles, laid out as the host's.
+            unsafe { std::slice::from_raw_parts(rects.cast::<RECT>(), count as usize) }.to_vec()
+        } else {
+            Vec::new()
+        };
+        external(
+            this,
+            Box::new(move |list| clear_uav_on_host(list, resource as This, desc, values, &rects)),
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = (this, cpu, resource, values, count, rects);
+}
+
+/// The views clears take: a ring of slots in a shader-visible heap and the
+/// same in a CPU-only one (the host's clear takes both). A slot comes round
+/// again after `ClearViews::SLOTS` clears, long after the frames in flight
+/// that could read it.
+#[cfg(windows)]
+struct ClearViews {
+    shader: windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap,
+    cpu: windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap,
+    step: u32,
+    next: u32,
+}
+
+#[cfg(windows)]
+impl ClearViews {
+    const SLOTS: u32 = 4096;
+}
+
+#[cfg(windows)]
+fn clear_uav_on_host(
+    list: &crate::host::HostList,
+    resource: This,
+    desc: Option<[u32; 10]>,
+    values: ClearValues,
+    rects: &[windows::Win32::Foundation::RECT],
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        D3D12_GPU_DESCRIPTOR_HANDLE,
+    };
+    static VIEWS: std::sync::Mutex<Option<ClearViews>> = std::sync::Mutex::new(None);
+    const UNORDERED: u32 = 0x8;
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    if crate::resource::host_resource(resource).is_none() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!("a clear of a buffer's unordered access view: not done"));
+        return false;
+    }
+    // A clear of some rectangles keeps the rest: the texture's contents first.
+    if crate::external::prepare_input(list, resource).is_none() {
+        return false;
+    }
+    let Some((texture, state)) = crate::external::host_texture(list, resource, UNORDERED) else {
+        return false;
+    };
+    if state != UNORDERED {
+        return false;
+    }
+    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    if views.is_none() {
+        let heap = |flags| {
+            // SAFETY: a plain heap description.
+            unsafe {
+                host.device.CreateDescriptorHeap::<windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap>(
+                    &D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: ClearViews::SLOTS,
+                        Flags: flags,
+                        NodeMask: 0,
+                    },
+                )
+            }
+        };
+        match (
+            heap(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE),
+            heap(D3D12_DESCRIPTOR_HEAP_FLAG_NONE),
+        ) {
+            (Ok(shader), Ok(cpu)) => {
+                // SAFETY: a plain query.
+                let step = unsafe {
+                    host.device
+                        .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                };
+                *views = Some(ClearViews {
+                    shader,
+                    cpu,
+                    step,
+                    next: 0,
+                });
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                tracing::warn!(error = %e, "clears of unordered access views: no heap for their views");
+                return false;
+            }
+        }
+    }
+    let Some(v) = views.as_mut() else {
+        return false;
+    };
+    let offset = (v.next % ClearViews::SLOTS) * v.step;
+    v.next = v.next.wrapping_add(1);
+    let desc = desc.map(|d| crate::descriptor::host::uav_desc(&d));
+    let desc = desc.as_ref().map(std::ptr::from_ref);
+    // SAFETY: an open list, a live texture in the unordered access state,
+    // slots of our heaps no frame in flight reads.
+    unsafe {
+        let at = |heap: &windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap| {
+            D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr + offset as usize,
+            }
+        };
+        let (shader_cpu, cpu) = (at(&v.shader), at(&v.cpu));
+        host.device
+            .CreateUnorderedAccessView(&texture, None, desc, shader_cpu);
+        host.device
+            .CreateUnorderedAccessView(&texture, None, desc, cpu);
+        let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: v.shader.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(offset),
+        };
+        list.list.SetDescriptorHeaps(&[Some(v.shader.clone())]);
+        match values {
+            ClearValues::Uint(values) => list
+                .list
+                .ClearUnorderedAccessViewUint(gpu, cpu, &texture, &values, rects),
+            ClearValues::Float(values) => list
+                .list
+                .ClearUnorderedAccessViewFloat(gpu, cpu, &texture, &values, rects),
+        }
+    }
+    crate::external::output_written(resource);
+    true
+}
+
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
@@ -2619,7 +2846,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 52] = [
+const METHODS: [(usize, *const ()); 54] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -2660,6 +2887,8 @@ const METHODS: [(usize, *const ()); 52] = [
     (50, state::targets as *const ()),            // 0x190
     (51, clear_dsv as *const ()),                 // 0x198
     (52, clear_rtv as *const ()),                 // 0x1a0
+    (53, clear_uav_uint as *const ()),            // 0x1a8
+    (54, clear_uav_float as *const ()),           // 0x1b0
     (59, execute_indirect as *const ()),          // 0x1d8 indirect
     (60, copy_memory as *const ()),               // 0x1e0
     (68, state::depth_bounds as *const ()),       // 0x220 depth bounds
@@ -2804,6 +3033,8 @@ mod tests {
             (0x190, state::targets as *const (), "OMSetRenderTargets"),
             (0x198, clear_dsv as *const (), "ClearDepthStencilView"),
             (0x1a0, clear_rtv as *const (), "ClearRenderTargetView"),
+            (0x1a8, clear_uav_uint as *const (), "ClearUnorderedAccessViewUint"),
+            (0x1b0, clear_uav_float as *const (), "ClearUnorderedAccessViewFloat"),
             (0x1e8, execute_indirect as *const (), "ExecuteIndirect"),
             (0x1f0, copy_memory as *const (), "CopyMemoryToMemoryX"),
             (0x230, state::depth_bounds as *const (), "OMSetDepthBoundsX"),

@@ -761,12 +761,40 @@ extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Pipeline>(this)
 }
 
+/// `GetInformationX(type, options, blob)` (0x58): the console
+/// driver's facts about the pipeline's own native shader, its scratch size
+/// per wave (type 0) or its symbol table (type 1). The host's translated
+/// shaders have neither, so this fails with the blob null, as `_Out_`
+/// asks (the generic stub left it as the caller had it); each type is
+/// logged once. AMD's upscaler asks on Series S.
+extern "system" fn information_x(
+    _: This,
+    kind: u32,
+    _options: u64,
+    out: *mut *mut std::ffi::c_void,
+) -> HRESULT {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static ASKED: AtomicU32 = AtomicU32::new(0);
+    if !out.is_null() {
+        // SAFETY: the caller's out pointer.
+        unsafe { out.write(std::ptr::null_mut()) };
+    }
+    if kind < 32 && ASKED.fetch_or(1 << kind, Ordering::Relaxed) & (1 << kind) == 0 {
+        tracing::info!(
+            kind,
+            "GetInformationX: the console shader's information is not known here"
+        );
+    }
+    object::E_NOTIMPL
+}
+
 /// IUnknown 3, object 4, device child 1, pipeline 3.
 static FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<PIPELINE, 24>());
     f[0] = query as *const ();
     f[2] = release as *const ();
     f[7] = object::parent_device as *const (); // 0x38
+    f[11] = information_x as *const (); // 0x58
     Table(f)
 };
 const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::PIPELINE);
@@ -811,6 +839,28 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    /// `GetInformationX` (slot 0x58) fails for both of its types and leaves
+    /// the blob null, whatever the caller's pointer held.
+    #[test]
+    fn information_is_refused_with_a_null_blob() {
+        type Info =
+            extern "system" fn(super::This, u32, u64, *mut *mut std::ffi::c_void) -> super::HRESULT;
+        // SAFETY: slot 0x58 holds `information_x`, of this signature.
+        let info: Info = unsafe { std::mem::transmute(super::FUNCTIONS.0[0x58 / 8]) };
+        for kind in [0, 1] {
+            let mut blob = std::ptr::dangling_mut::<std::ffi::c_void>();
+            assert_eq!(
+                info(std::ptr::null(), kind, 0, &mut blob),
+                crate::object::E_NOTIMPL
+            );
+            assert!(blob.is_null());
+        }
+        assert_eq!(
+            info(std::ptr::null(), 0, 0, std::ptr::null_mut()),
+            crate::object::E_NOTIMPL
+        );
+    }
+
     #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
