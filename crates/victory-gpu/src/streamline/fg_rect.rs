@@ -173,7 +173,17 @@ enum Texel {
     Float2,
     Half4,
     Depth32,
+    /// Depth with a stencil plane (D32_FLOAT_S8X24): the depth plane's texels are 4 or 8 bytes
+    /// (the footprint says), the depth in the first four.
+    Depth32Stencil,
     Depth16,
+}
+
+impl Texel {
+    /// Bytes of a depth texel that hold the depth.
+    fn depth_bytes(self) -> u32 {
+        if self == Texel::Depth16 { 2 } else { 4 }
+    }
 }
 
 fn motion_texel(f: DXGI_FORMAT) -> Option<(Texel, u32)> {
@@ -189,6 +199,7 @@ fn motion_texel(f: DXGI_FORMAT) -> Option<(Texel, u32)> {
 fn depth_texel(f: DXGI_FORMAT) -> Option<(Texel, u32)> {
     Some(match f {
         DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_R32_FLOAT => (Texel::Depth32, 4),
+        DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS => (Texel::Depth32Stencil, 4),
         DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_R16_UNORM => (Texel::Depth16, 2),
         _ => return None,
     })
@@ -208,10 +219,10 @@ fn motion_row_zero(row: &[u8], texel: Texel, bpp: u32) -> bool {
     })
 }
 
-/// One value along the whole row.
-fn row_uniform(row: &[u8], bpp: u32) -> bool {
-    let bpp = bpp as usize;
-    row.len() >= bpp && row.chunks_exact(bpp).all(|c| c == &row[..bpp])
+/// One value along the whole row: the first `compare` bytes of every texel of `stride` bytes are the same.
+fn row_uniform(row: &[u8], stride: u32, compare: u32) -> bool {
+    let (stride, compare) = (stride as usize, (compare as usize).min(stride as usize));
+    row.len() >= stride && compare > 0 && row.chunks_exact(stride).all(|c| c[..compare] == row[..compare])
 }
 
 fn align(v: u64, to: u64) -> u64 {
@@ -344,11 +355,10 @@ impl Bars {
             let at = (moff + u64::from(y) * u64::from(mpitch)) as usize;
             &bytes[at..at + (mw * mbpp) as usize]
         };
-        let _ = dtexel;
         let cap = |h: u32| h * SCAN_PERCENT / 100;
         let runs = |from_end: bool| {
             [
-                (bar_run(|y| row_uniform(depth_row(y), dbpp), dh, from_end, cap(dh)), dh),
+                (bar_run(|y| row_uniform(depth_row(y), dbpp, dtexel.depth_bytes()), dh, from_end, cap(dh)), dh),
                 (bar_run(|y| motion_row_zero(motion_row(y), mtexel, mbpp), mh, from_end, cap(mh)), mh),
             ]
         };
@@ -369,19 +379,22 @@ impl Bars {
     ) {
         // SAFETY: live textures.
         let (dd, md) = unsafe { (depth.0.GetDesc(), motion.0.GetDesc()) };
-        let (Some((dtexel, dbpp)), Some((mtexel, mbpp))) = (depth_texel(dd.Format), motion_texel(md.Format)) else {
-            once!(warn, depth_format = dd.Format.0, motion_format = md.Format.0, "FSR 3 frame generation: the generation rectangle cannot be looked for in these formats");
+        let (Some((dtexel, dbpp_nominal)), Some((mtexel, mbpp))) = (depth_texel(dd.Format), motion_texel(md.Format)) else {
+            let (what, format) = if depth_texel(dd.Format).is_none() { ("depth", dd.Format.0) } else { ("motion vector", md.Format.0) };
+            once!(warn, depth_format = dd.Format.0, motion_format = md.Format.0, "FSR 3 frame generation: the generation rectangle cannot be looked for: the {what} format {format} is not supported");
             return;
         };
         let layout_of = |desc: &D3D12_RESOURCE_DESC, base: u64| {
             let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-            let mut total = 0u64;
+            let (mut total, mut row_bytes) = (0u64, 0u64);
             // SAFETY: a description of a live texture and out values.
-            unsafe { host.device.GetCopyableFootprints(desc, 0, 1, base, Some(&mut footprint), None, None, Some(&mut total)) };
-            (footprint, total)
+            unsafe { host.device.GetCopyableFootprints(desc, 0, 1, base, Some(&mut footprint), None, Some(&mut row_bytes), Some(&mut total)) };
+            (footprint, total, row_bytes)
         };
-        let (dfoot, dend) = layout_of(&dd, 0);
-        let (mfoot, mend) = layout_of(&md, align(dend, 512));
+        let (dfoot, dend, drow) = layout_of(&dd, 0);
+        let (mfoot, mend, _) = layout_of(&md, align(dend, 512));
+        // (The depth plane of a depth-stencil format is 4 bytes a texel in the buffer, or 8: what the footprint says.)
+        let dbpp = if dd.Width > 0 && drow >= dd.Width { (drow / dd.Width) as u32 } else { dbpp_nominal };
         let size = align(mend, 512);
         let index = self.frame as usize % SLOTS;
         if self.slots.get(index).is_none_or(|s| s.size != size) {
@@ -510,6 +523,7 @@ impl Bars {
         // Depth (a depth view of it, when it can be one).
         let view = match dd.Format {
             DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_R32_TYPELESS => Some(DXGI_FORMAT_D32_FLOAT),
+            DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => Some(DXGI_FORMAT_D32_FLOAT_S8X24_UINT),
             DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_R16_TYPELESS => Some(DXGI_FORMAT_D16_UNORM),
             _ => None,
         };
@@ -651,7 +665,24 @@ mod tests {
         let zero = [0u8, 0x80, 0, 0, 0, 0, 0, 0x80]; // two Half2 texels, one -0
         assert!(motion_row_zero(&zero, Texel::Half2, 4));
         assert!(!motion_row_zero(&[0, 0x3c, 0, 0], Texel::Half2, 4));
-        assert!(row_uniform(&[1, 2, 3, 4, 1, 2, 3, 4], 4));
-        assert!(!row_uniform(&[1, 2, 3, 4, 1, 2, 3, 5], 4));
+        assert!(row_uniform(&[1, 2, 3, 4, 1, 2, 3, 4], 4, 4));
+        assert!(!row_uniform(&[1, 2, 3, 4, 1, 2, 3, 5], 4, 4));
+        // Depth with a stencil plane: 8-byte texels, only the first four are depth.
+        assert!(row_uniform(&[1, 2, 3, 4, 9, 9, 9, 9, 1, 2, 3, 4, 7, 7, 7, 7], 8, 4));
+        assert!(!row_uniform(&[1, 2, 3, 4, 9, 9, 9, 9, 1, 2, 3, 5, 9, 9, 9, 9], 8, 4));
+        // The same plane as 4-byte texels.
+        assert!(row_uniform(&[1, 2, 3, 4, 1, 2, 3, 4], 4, Texel::Depth32Stencil.depth_bytes()));
+    }
+
+    #[test]
+    fn depth_formats() {
+        const R32G8X24: i32 = DXGI_FORMAT_R32G8X24_TYPELESS.0;
+        for f in [DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS] {
+            assert_eq!(depth_texel(f).map(|t| t.0), Some(Texel::Depth32Stencil));
+        }
+        assert_eq!(R32G8X24, 19);
+        assert!(depth_texel(DXGI_FORMAT_D32_FLOAT).is_some());
+        assert!(depth_texel(DXGI_FORMAT_R8G8B8A8_UNORM).is_none());
+        assert!(motion_texel(DXGI_FORMAT_R16G16_FLOAT).is_some());
     }
 }
