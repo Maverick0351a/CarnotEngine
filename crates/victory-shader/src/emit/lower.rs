@@ -6520,7 +6520,38 @@ impl<'a> Lower<'a> {
                 }
             });
         }
-        r.unwrap_or(x)
+        let r = r.unwrap_or(x);
+        self.quad_read_guarded(x, r, lanes)
+    }
+
+    /// In divergent control flow ([`quad_divergent_on`]), `r` (the quad read of `x`) where the
+    /// lane it reads runs this code on the host, else this lane's own `x`. A lane of the quad that
+    /// took the other way gives the host's leftover there: as a derivative's other half that was
+    /// a garbage normal or mip, and the bloom spread the bright or NaN pixels over the screen
+    /// (the sun's glare). Its own value makes that derivative 0. A helper lane is not in the
+    /// host's ballot, so a read of one in such code takes its own value too.
+    fn quad_read_guarded(&mut self, x: V, r: V, lanes: [u8; 4]) -> V {
+        if !self.s.pixel || all_lane_blocks(self.x.st).is_some_and(|all| all[self.cur_ir]) {
+            return r;
+        }
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let host_lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let (three, one, not3) = (self.s.m.i32(3), self.s.m.i32(1), self.s.m.i32(!3));
+        let pattern = lanes.iter().enumerate().fold(0u32, |p, (i, &l)| p | u32::from(l) << (2 * i));
+        let pattern = self.s.m.i32(pattern);
+        let pos = self.s.m.bin(c, Bin::And, host_lane, three);
+        let sh = self.s.m.bin(c, Bin::Shl, pos, one);
+        let pick = self.s.m.bin(c, Bin::LShr, pattern, sh);
+        let pick = self.s.m.bin(c, Bin::And, pick, three);
+        let base = self.s.m.bin(c, Bin::And, host_lane, not3);
+        let src = self.s.m.bin(c, Bin::Or, base, pick);
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let yes = self.s.m.bool(true);
+        let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
+        let (lo, hi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
+        let ok = self.lane_bit_of(c, src, lo, hi);
+        self.s.m.select(c, ok, r, x)
     }
 
     /// `x` in the first lane of this host wave where `guard` holds, and whether it has such a
