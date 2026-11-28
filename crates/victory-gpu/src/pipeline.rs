@@ -739,11 +739,14 @@ pub(crate) fn fspx_container(parts: [&[u8]; 4]) -> Vec<u8> {
 }
 
 /// Whether compute pipelines the console serialized are loaded
-/// (`VICTORY_DESERIALIZE_COMPUTE=0`: they fail as before, and the title
-/// goes without them).
+/// (`VICTORY_DESERIALIZE_COMPUTE=1`). Off by default: refused, the title
+/// builds those pipelines itself, from shaders that translate. Loaded, many
+/// of its own compute pipelines (not only FidelityFX's) came from console
+/// code the translator does not take, and their dispatches were dropped:
+/// the scene stayed grey behind the interface (2026-11-28).
 fn deserialize_compute_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_DESERIALIZE_COMPUTE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DESERIALIZE_COMPUTE").is_some_and(|v| v == "1"))
 }
 
 /// Device method 0x218 `DeserializeComputePipelineStateX(desc, iid, out)`:
@@ -752,8 +755,8 @@ fn deserialize_compute_on() -> bool {
 /// way, from the same `FSPX` parts its shader containers carry, so they
 /// become such a container ([`fspx_container`]) and a pipeline like any
 /// other. Like [`create_compute`], the root signature is the one the list
-/// binds. A description with a part missing, or whose program does not
-/// read, fails as a bad argument with `out` null.
+/// binds. Only with [`deserialize_compute_on`]; otherwise refused as an
+/// unloaded pipeline is ([`crate::device::unknown_pipeline`]).
 pub(crate) extern "system" fn deserialize_compute(
     this: This,
     desc: *const DeserializeCompute,
@@ -766,6 +769,16 @@ pub(crate) extern "system" fn deserialize_compute(
     }
     if !deserialize_compute_on() {
         return crate::device::unknown_pipeline::<0x218>(this, desc.cast(), iid, out);
+    }
+    load_compute(desc, iid, out)
+}
+
+/// [`deserialize_compute`]'s loading. A description with a part missing,
+/// or whose program does not read, fails as a bad argument with `out` null.
+fn load_compute(desc: *const DeserializeCompute, iid: *const Iid, out: *mut This) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { *out = std::ptr::null() };
     }
     // SAFETY: the title passes a description (null is tolerated).
     let Some(d) = (unsafe { desc.as_ref() }) else {
@@ -1092,7 +1105,7 @@ mod tests {
         let mut p = std::ptr::dangling();
         let whole = desc(stage(&parts[2], &parts[3]));
         assert_eq!(
-            deserialize_compute(std::ptr::null(), &whole, &PIPELINE_IIDS[0], &mut p),
+            load_compute(&whole, &PIPELINE_IIDS[0], &mut p),
             S_OK
         );
         let expected = fspx_container([&parts[0], &parts[1], &parts[2], &parts[3]]);
@@ -1102,7 +1115,7 @@ mod tests {
         let mut q = std::ptr::dangling();
         let no_code = desc(stage(&[], &parts[3]));
         assert_eq!(
-            deserialize_compute(std::ptr::null(), &no_code, &PIPELINE_IIDS[0], &mut q),
+            load_compute(&no_code, &PIPELINE_IIDS[0], &mut q),
             E_INVALIDARG
         );
         assert!(q.is_null());
@@ -1110,7 +1123,7 @@ mod tests {
         let short = desc(stage(&parts[2][..4], &parts[3]));
         let mut r = std::ptr::dangling();
         assert_eq!(
-            deserialize_compute(std::ptr::null(), &short, &PIPELINE_IIDS[0], &mut r),
+            load_compute(&short, &PIPELINE_IIDS[0], &mut r),
             E_INVALIDARG
         );
         assert!(r.is_null());
