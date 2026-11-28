@@ -2391,3 +2391,5 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
         }
     }
 }
+
+mod cost_checks;

@@ -82,6 +82,7 @@
 
 mod bitcode;
 mod container;
+mod cost;
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
 #[cfg(all(test, windows))]
