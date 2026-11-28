@@ -616,6 +616,55 @@ pub extern "system" fn MFBeginCreateFile(
     begin(access, open, flags, path, callback, state, cookie)
 }
 
+// The console's own calls for video on the GPU, which the
+// host's Media Foundation does not have. Each gives Media Foundation the
+// title's D3D12.X device or one of its textures; ours are translated
+// objects, and the frames a host decoder makes on the host device would be
+// host textures the title cannot use in its own descriptors. Until frames
+// can be handed to the title as its own resources, both refuse with the
+// error Media Foundation gives for a device it cannot use, so the title
+// takes its own way without a GPU decoder (memory buffers, or no video)
+// instead of the reporting stub's.
+
+/// `MF_E_UNSUPPORTED_D3D_TYPE`.
+const UNSUPPORTED_D3D_TYPE: HRESULT = 0xC00D_6D76_u32 as i32;
+
+/// Says once that the title asked for video on the GPU.
+fn no_gpu_video(call: &'static str) {
+    static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.contains(&call) {
+        said.push(call);
+        tracing::warn!(
+            call,
+            "media: the title asked for video on the GPU, which is not served (its device and textures are not the host's); refused with MF_E_UNSUPPORTED_D3D_TYPE"
+        );
+    }
+}
+
+pub extern "system" fn MFResetDXGIDeviceManagerX(manager: Unknown, device: Unknown, _token: u32) -> HRESULT {
+    if manager.is_null() || device.is_null() {
+        return E_POINTER;
+    }
+    no_gpu_video("MFResetDXGIDeviceManagerX");
+    UNSUPPORTED_D3D_TYPE
+}
+
+pub extern "system" fn MFCreateDXGISurfaceBufferX(
+    iid: *const [u8; 16],
+    surface: Unknown,
+    _subresource: u32,
+    _bottom_up: i32,
+    buffer: *mut Unknown,
+) -> HRESULT {
+    clear(buffer);
+    if iid.is_null() || surface.is_null() || buffer.is_null() {
+        return E_POINTER;
+    }
+    no_gpu_video("MFCreateDXGISurfaceBufferX");
+    UNSUPPORTED_D3D_TYPE
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "media",
@@ -624,6 +673,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(MFCreateSourceResolver),
             hle_export!(MFCreateFile),
             hle_export!(MFBeginCreateFile),
+            hle_export!(MFResetDXGIDeviceManagerX),
+            hle_export!(MFCreateDXGISurfaceBufferX),
         ],
     }
 }
@@ -951,6 +1002,20 @@ mod tests {
         if !cookie.is_null() {
             release(cookie);
         }
+    }
+
+    /// The console's GPU video calls are served (not the reporting stub)
+    /// and refuse with Media Foundation's code for a device it cannot use.
+    #[test]
+    fn gpu_video_calls_refuse_the_titles_device() {
+        let object = 0x1000usize as Unknown;
+        assert_eq!(MFResetDXGIDeviceManagerX(object, object, 7), UNSUPPORTED_D3D_TYPE);
+        assert_eq!(MFResetDXGIDeviceManagerX(std::ptr::null_mut(), object, 7), E_POINTER);
+        let mut buffer = 1usize as Unknown;
+        let hr = MFCreateDXGISurfaceBufferX(&IID_IUNKNOWN, object, 0, 0, &mut buffer);
+        assert_eq!((hr, buffer), (UNSUPPORTED_D3D_TYPE, std::ptr::null_mut()));
+        let names: Vec<_> = module().exports.iter().map(|e| e.name).collect();
+        assert!(names.contains(&"MFResetDXGIDeviceManagerX") && names.contains(&"MFCreateDXGISurfaceBufferX"));
     }
 
     #[test]
