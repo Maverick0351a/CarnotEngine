@@ -72,6 +72,9 @@ pub(super) fn folder() -> Option<PathBuf> {
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
+/// Time spent in the loads from the library and in the makes, in µs (for the log).
+pub(crate) static LOAD_US: AtomicU64 = AtomicU64::new(0);
+pub(crate) static MAKE_US: AtomicU64 = AtomicU64::new(0);
 /// For the memory lines: the bytes of the library's file, kept in memory
 /// while the library lives, and the bytes the last save wrote (a buffer of
 /// that size is made, filled and written every time pipelines were added,
@@ -633,6 +636,7 @@ pub(crate) fn pipeline(
     let refused = match loaded {
         Ok(pso) => {
             LOADED.fetch_add(1, Ordering::Relaxed);
+            LOAD_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
             crate::host::trail(|| {
                 let label = LABEL.with(|l| l.borrow().clone());
                 format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
@@ -647,6 +651,7 @@ pub(crate) fn pipeline(
         create()?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
+    MAKE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     crate::host::trail(|| {
         let label = LABEL.with(|l| l.borrow().clone());
         format!(
@@ -740,6 +745,8 @@ pub(crate) fn save(now: bool) {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            load_ms_each = LOAD_US.load(Ordering::Relaxed) / LOADED.load(Ordering::Relaxed).max(1) / 1000,
+            make_ms_each = MAKE_US.load(Ordering::Relaxed) / MADE.load(Ordering::Relaxed).max(1) / 1000,
             "host pipeline library saved"
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
@@ -875,6 +882,11 @@ pub(crate) fn wanted_early(key: &str) -> bool {
         return true;
     }
     used().as_ref().is_some_and(|s| s.contains(key))
+}
+
+/// The keys of the early list: the pipelines earlier runs drew with.
+pub(crate) fn early_keys() -> HashSet<String> {
+    used().clone().unwrap_or_default()
 }
 
 /// A draw or dispatch requested the title pipeline with `key`.
