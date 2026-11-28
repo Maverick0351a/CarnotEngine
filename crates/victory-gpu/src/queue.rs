@@ -760,6 +760,26 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _ = this;
     crate::fence::signal(fence, value)
 }
+
+/// `WaitX(fence, value, top_of_pipe)` (0x128 in newer queues): [`wait`]
+/// with sync parameters that only narrow what has to wait; waiting
+/// for all of it is the stricter and still correct reading.
+extern "system" fn wait_x(this: This, fence: This, value: u64, _top_of_pipe: *const ()) -> HRESULT {
+    wait(this, fence, value)
+}
+
+/// `SuspendX(flags)` and `ResumeX()` (0xb8 and 0xc0 in newer queues): the
+/// console stops a queue's work before the title is suspended and starts it
+/// again after. The title suspends its queues when its window is closed,
+/// just before it ends; our submissions run when they are made, so there
+/// is nothing to stop or restart.
+extern "system" fn suspend_x(_: This, _flags: u32) -> HRESULT {
+    S_OK
+}
+extern "system" fn resume_x(_: This) -> HRESULT {
+    S_OK
+}
+
 /// From here on the queue runs nothing it is given until `fence` reaches
 /// `value`: how the console orders work between queues (the title's
 /// compute queue waits for the depth the graphics queue draws). Our
@@ -1289,19 +1309,26 @@ const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
 
-const fn queue_table(newer: bool) -> [*const (); 36] {
-    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 36>());
+/// Newer queues end with `EnableLiveDebuggingX` (0x120, left missing) and
+/// `WaitX` (0x128), as d3d12_xs.h has them.
+const fn queue_table(newer: bool) -> [*const (); 38] {
+    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 38>());
     let mut i = 0;
     while i < METHODS.len() {
         let (slot, method) = METHODS[i];
         f[if newer { newer_slot(slot) } else { slot }] = method;
         i += 1;
     }
+    if newer {
+        f[23] = suspend_x as *const ();
+        f[24] = resume_x as *const ();
+        f[37] = wait_x as *const ();
+    }
     f
 }
 
-static FUNCTIONS: Table<36> = Table(queue_table(false));
-static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
+static FUNCTIONS: Table<38> = Table(queue_table(false));
+static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 
 #[cfg(test)]
 mod tests {
@@ -1373,6 +1400,9 @@ mod tests {
         assert_eq!(old[14], new[16]); // signal 0x70 → 0x80
         assert_eq!(old[30], new[32]); // present 0xf0 → 0x100
         assert_eq!(new[35], execute_x as *const ()); // 0x118
+        assert_eq!(new[23], suspend_x as *const ()); // 0xb8
+        assert_eq!(new[24], resume_x as *const ()); // 0xc0
+        assert_eq!(new[37], wait_x as *const ()); // 0x128
     }
 
     #[test]

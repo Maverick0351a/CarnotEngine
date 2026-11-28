@@ -29,9 +29,10 @@ pub static IID: Iid = guid(
 );
 
 /// The levels the device answers to, as on PC: `ID3D12Device1` to
-/// `ID3D12Device8`, and `ID3D12Device11`, which the title creates
-/// its device as. Each level's table is the one before plus its methods.
-const LEVEL_IIDS: [Iid; 9] = [
+/// `ID3D12Device11`, which the title creates its device as (and which
+/// derives from 9 and 10). Each level's table is the one before plus its
+/// methods.
+const LEVEL_IIDS: [Iid; 11] = [
     guid(
         0x77acce80,
         0x638e,
@@ -81,12 +82,27 @@ const LEVEL_IIDS: [Iid; 9] = [
         [0x9b, 0x52, 0x9b, 0x42, 0xa4, 0x84, 0xd5, 0xc9],
     ),
     guid(
+        0x4c80e962,
+        0xf032,
+        0x4f60,
+        [0xbc, 0x9e, 0xeb, 0xc2, 0xcf, 0xa1, 0xd8, 0x3c],
+    ),
+    guid(
+        0x517f8718,
+        0xaa66,
+        0x49f9,
+        [0xb0, 0x2b, 0xa7, 0xab, 0x89, 0xc0, 0x60, 0x31],
+    ),
+    guid(
         0x5405c344,
         0xd457,
         0x444e,
         [0xb4, 0xdd, 0x23, 0x66, 0xe4, 0x5a, 0xee, 0x39],
     ),
 ];
+
+/// `ID3D12Device11` in [`LEVEL_IIDS`].
+const DEVICE11: usize = 10;
 
 /// Whether `iid` names the device: its first interface or a newer level.
 pub(crate) fn is_device(iid: *const Iid) -> bool {
@@ -150,7 +166,7 @@ pub extern "system" fn create(
     if out.is_null() {
         return S_FALSE;
     }
-    if *iid == LEVEL_IIDS[8] {
+    if *iid == LEVEL_IIDS[DEVICE11] {
         NEWER.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     object::answer(object::DEVICE, iid, Some(device()), out)
@@ -505,7 +521,7 @@ mod tests {
     #[test]
     fn newer_device_levels_are_the_same_device() {
         // ID3D12Device11, as the title asks for it.
-        let (hr, device) = create_as(&LEVEL_IIDS[8]);
+        let (hr, device) = create_as(&LEVEL_IIDS[DEVICE11]);
         assert_eq!((hr, device), (S_OK, super::device()));
         let mut same = std::ptr::null();
         assert_eq!(query_interface(device, &LEVEL_IIDS[4], &mut same), S_OK);
