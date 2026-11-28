@@ -534,33 +534,10 @@ mod own_tests {
     }
 }
 
-/// The process's memory in bytes: in physical memory, and committed
-/// (private bytes).
-pub(crate) fn process_memory() -> (u64, u64) {
-    use windows_sys::Win32::System::ProcessStatus::{
-        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut c = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
-}
-
-/// The PC's memory in bytes: physical memory free, and what is left to
-/// commit.
-fn system_memory() -> (u64, u64) {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    unsafe { GlobalMemoryStatusEx(&mut m) };
-    (m.ullAvailPhys, m.ullAvailPageFile)
-}
+// The process's and the PC's memory in bytes live in procmem, which the
+// always-on process memory: line uses too.
+pub(crate) use crate::procmem::process_memory;
+use crate::procmem::system_memory;
 
 /// Whether the address space is walked for the memory map line
 /// ([`log_memory_map`]). On by default (this module is in diagnostics

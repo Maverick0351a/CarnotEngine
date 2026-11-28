@@ -21,6 +21,8 @@ mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
+mod cardmeter;
+#[cfg(windows)]
 mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -69,6 +71,8 @@ mod picked;
 mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
+#[cfg(windows)]
+pub mod procmem;
 #[cfg(windows)]
 mod primitive;
 pub mod query;

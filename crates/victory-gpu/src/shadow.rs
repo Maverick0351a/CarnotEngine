@@ -3451,6 +3451,12 @@ pub(crate) fn let_go_idle() {
     }
 }
 
+/// Host copies alive and the bytes of title memory they copy (counters only:
+/// the always-on process memory: line, crate::procmem).
+pub(crate) fn live_copies() -> [u64; 2] {
+    [LIVE[0].load(Ordering::Relaxed), LIVE[1].load(Ordering::Relaxed)]
+}
+
 /// For the memory line: host copies alive and their bytes, of them the
 /// windows of memory outside buffers and their bytes, and the snapshot
 /// buffers kept for reuse and the bytes they reserve.
