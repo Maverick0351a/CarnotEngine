@@ -207,20 +207,25 @@ fn mirror(handle: u64) {
     let Some(index) = heap.index(handle) else {
         return;
     };
-    if let Some(host) = heap.host.get() {
-        if let Some(host) = host {
-            host.mirror(index, handle, false);
+    mirror_slots(heap, [(index, handle)]);
+}
+
+#[cfg(windows)]
+fn mirror_slots(heap: &Heap, slots: impl IntoIterator<Item = (u32, u64)>) {
+    let host = match heap.host.get() {
+        Some(host) => host,
+        None => {
+            let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(host) = heap.host.get() else {
+                pending.extend(slots.into_iter().map(|(index, _)| index));
+                return;
+            };
+            host
         }
-        return;
-    }
-    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
-    match heap.host.get() {
-        None => pending.push(index),
-        Some(host) => {
-            drop(pending);
-            if let Some(host) = host {
-                host.mirror(index, handle, false);
-            }
+    };
+    if let Some(host) = host {
+        for (index, handle) in slots {
+            host.mirror(index, handle, false);
         }
     }
 }
@@ -271,37 +276,8 @@ fn mirror_range(dst: u64, count: u32, step: u64) {
         }
         return;
     }
-    if let Some(host) = heap.host.get() {
-        if let Some(host) = host {
-            for i in 0..count {
-                let index = first + i;
-                if index >= heap.desc.count {
-                    break;
-                }
-                host.mirror(index, dst + u64::from(i) * step, false);
-            }
-        }
-        return;
-    }
-    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
-    match heap.host.get() {
-        None => {
-            let avail = heap.desc.count.saturating_sub(first).min(count);
-            pending.extend(first..first + avail);
-        }
-        Some(host) => {
-            drop(pending);
-            if let Some(host) = host {
-                for i in 0..count {
-                    let index = first + i;
-                    if index >= heap.desc.count {
-                        break;
-                    }
-                    host.mirror(index, dst + u64::from(i) * step, false);
-                }
-            }
-        }
-    }
+    let count = heap.desc.count.saturating_sub(first).min(count);
+    mirror_slots(heap, (0..count).map(|i| (first + i, dst + u64::from(i) * step)));
 }
 
 /// Whether [`sync_heaps`] is done (`VICTORY_HEAP_SYNC=0`: not).
@@ -2047,7 +2023,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         return;
     };
     let len = u64::from(count) * step;
-    if dst != 0 && src != 0 {
+    if dst != 0 && src != 0 && count != 0 {
         // SAFETY: both ranges are descriptor slots the title owns.
         #[cfg(windows)]
         unsafe {
@@ -2663,6 +2639,40 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn contiguous_descriptor_copies_replay_pending_and_update_live_slots() {
+        let null = std::ptr::null();
+        let desc = HeapDesc { kind: SAMPLERS, count: 320, flags: SHADER_VISIBLE, nodes: 0 };
+        let mut h = null;
+        assert_eq!(create(desc, Placement { address: 0, size: 0 }, &mut h), S_OK);
+        let heap = heap(h);
+        let dst = heap.start;
+        let mut source = [[0u64; 2]; 304];
+        let src = source.as_mut_ptr() as u64;
+        for i in [0, 255, 256, 303] {
+            create_sampler(null, &[21, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0], src + i * 16);
+        }
+        copy_simple(null, 304, dst, src, SAMPLERS);
+        assert_eq!(heap.pending.lock().unwrap().as_slice(), (0..304).collect::<Vec<_>>());
+        if crate::host::host().is_some() {
+            let host = heap.host().expect("host sampler heap");
+            for i in [0, 255, 256, 303] {
+                assert!(host.made(i));
+            }
+            // SAFETY: these are full descriptors in the live source and destination.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src as *const u8, (dst + 16) as *mut u8, 16);
+                (dst as *mut [u64; 2]).write_unaligned([0; 2]);
+            }
+            copy_simple(null, 304, dst, dst, SAMPLERS);
+            assert!(!host.made(0));
+            assert!(host.made(1));
+            assert!(host.made(303));
+        }
+        release(h);
     }
 }
 
