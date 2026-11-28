@@ -1053,3 +1053,656 @@ fn the_console_threads_of_a_two_dimensional_group_are_each_given_once() {
     }
     eprintln!("ran on the hardware device: 64 of 64 console threads, each once");
 }
+
+fn native_lds64(body: &[u32], lds_blocks: u32) -> NativeProgram {
+    let mut prog = native(body);
+    if let StageIo::Cs(cs) = &mut prog.io {
+        cs.rsrc2 |= lds_blocks << 15;
+    }
+    prog
+}
+
+fn ds_enc_w(op: u8, off0: u8, off1: u8, addr: u8, data0: u8, data1: u8, vdst: u8) -> [u32; 2] {
+    let w0 = (0x36u32 << 26) | (u32::from(op) << 18) | (u32::from(off1) << 8) | u32::from(off0);
+    let w1 = (u32::from(vdst) << 24)
+        | (u32::from(data1) << 16)
+        | (u32::from(data0) << 8)
+        | u32::from(addr);
+    [w0, w1]
+}
+
+fn buffer_store_uav(vdata: u8, vaddr_bytes: u8) -> [u32; 2] {
+    [
+        0x38u32 << 26 | 0x1Cu32 << 18 | 0x1000,
+        0x80u32 << 24 | 2u32 << 16 | (u32::from(vdata) << 8) | u32::from(vaddr_bytes),
+    ]
+}
+
+fn run_wave32_lds_on_hardware(
+    label: &str,
+    native: &NativeProgram,
+    constants: [u32; 2],
+    uav_dwords: u32,
+) -> Option<Vec<u32>> {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, native).expect("io::raise");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let lowered_res = lower::lower(&lower::Parts {
+        native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    });
+    lower::TEST_HOST_WAVE.set(was);
+    let low = lowered_res.expect("wave32 lower failed");
+    assert_eq!(low.wave_size, Some(32), "{label}: expected recovered WaveSize(32)");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = low.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: low.dxil,
+        user_data: low.user_data,
+        samplers: low.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: low.root_cbvs,
+        root_srvs: low.root_srvs,
+        root_uavs: low.root_uavs,
+        root_indexed_views: res.root_indexed_views,
+    };
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = match Host::new(false) {
+        Ok(h) => h,
+        Err(e) => {
+            if std::env::var_os("VICTORY_REQUIRE_HW_GPU").is_some() {
+                panic!("hardware SM 6.6 D3D12 device required (VICTORY_REQUIRE_HW_GPU=1): {e}");
+            }
+            eprintln!("no SM 6.6 hardware device; not run");
+            return None;
+        }
+    };
+    let (root, pso) = match host.compute_pipeline(&shader) {
+        Ok(x) => x,
+        Err(e)
+            if std::env::var_os("VICTORY_REQUIRE_HW_GPU").is_none()
+                && (std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1")
+                    || e.contains("maximum wave lane count")) =>
+        {
+            eprintln!("{label}: device does not support WaveSize(32) ({e}); not run");
+            return None;
+        }
+        Err(e) => panic!("{label}: hardware GPU must accept recovered WaveSize(32) pipeline: {e}"),
+    };
+    let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    for u in &shader.user_data {
+        if let (RootType::Constants, 0, d @ 0..=1) = (u.root, u.slot, u.dword) {
+            ud[u.index as usize] = constants[d as usize];
+        }
+    }
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[View::RawUav(uav_dwords)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .unwrap_or_else(|e| panic!("{label}: hardware dispatch failed: {e}"));
+    eprintln!("{label}: ran recovered WaveSize(32) on hardware D3D12 device (no skip)");
+    Some(out.into_iter().next().unwrap())
+}
+
+/// Refinement A hardware GPU test: inside a per-lane branch across both 32-lane halves of a
+/// console Wave64 group, writes `[16, 20)` while reading `[4, 12)`, plus a post-branch read
+/// of `[16, 20)`. Executes on hardware D3D12 with bit-exact 64-lane + barrier semantics.
+#[test]
+fn lds_disjoint_ranges_in_lane_branch_execute_wave32_on_hardware() {
+    // Init (all block): lds[tid * 4] = (tid + 1) * 10
+    // Inside if (v0 < s0): ds_write_b32(16, s1), r4 = ds_read_b32(4), r8 = ds_read_b32(8),
+    //   uav[tid] = r4 + r8 + tid;
+    // After branch (all block): uav[64 + tid] = ds_read_b32(16)
+    let v_mov_s = |d: u8, s: u8| 0x7E00_0200 | (u32::from(d) << 17) | u32::from(s);
+    let v_mov_k = |d: u8, k: u8| 0x7E00_0200 | (u32::from(d) << 17) | u32::from(128 + k);
+    let v_lshlrev_k = |d: u8, sh: u8, s: u8| {
+        0x3400_0000 | (u32::from(d) << 17) | (u32::from(s) << 9) | u32::from(128 + sh)
+    };
+    let v_add_k = |d: u8, k: u8, s: u8| {
+        0x4A00_0000 | (u32::from(d) << 17) | (u32::from(s) << 9) | u32::from(128 + k)
+    };
+    let v_add_vv = |d: u8, a: u8, b: u8| {
+        0x4A00_0000 | (u32::from(d) << 17) | (u32::from(b) << 9) | (256 + u32::from(a))
+    };
+    let v_mul24_k = |d: u8, k: u8, s: u8| {
+        0x1600_0000 | (u32::from(d) << 17) | (u32::from(s) << 9) | u32::from(128 + k)
+    };
+
+    let mut inner = vec![
+        v_mov_k(2, 0),
+        v_mov_s(3, 1), // v3 = s1
+    ];
+    inner.extend(ds_enc_w(0x0d, 16, 0, 2, 3, 0, 0)); // ds_write_b32 addr=0+16, data=v3
+    inner.extend(ds_enc_w(0x36, 4, 0, 2, 0, 0, 4)); // v4 = ds_read_b32 addr=0+4 (=20)
+    inner.extend(ds_enc_w(0x36, 8, 0, 2, 0, 0, 5)); // v5 = ds_read_b32 addr=0+8 (=30)
+    inner.push(v_add_vv(6, 4, 5));
+    inner.push(v_add_vv(6, 6, 0)); // v6 = 20 + 30 + tid
+    inner.push(v_lshlrev_k(7, 2, 0)); // v7 = tid * 4
+    inner.extend(buffer_store_uav(6, 7));
+
+    let mut words = vec![
+        v_lshlrev_k(2, 2, 0),     // v2 = tid * 4
+        v_add_k(3, 1, 0),         // v3 = tid + 1
+        v_mul24_k(3, 10, 3),      // v3 = (tid + 1) * 10
+    ];
+    words.extend(ds_enc_w(0x0d, 0, 0, 2, 3, 0, 0)); // lds[tid * 4] = v3
+    words.extend([
+        0x7D88_0000,                        // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A,                        // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0000 | (inner.len() as u32), // s_cbranch_execz
+    ]);
+    words.extend_from_slice(&inner);
+    words.push(0xBEFE_040C); // s_mov_b64 exec, s[12:13]
+    words.push(v_mov_k(2, 0));
+    words.extend(ds_enc_w(0x36, 16, 0, 2, 0, 0, 8)); // v8 = lds[16]
+    words.push(v_lshlrev_k(7, 2, 0));
+    words.push(0x4A0E_0EFF);
+    words.push(256); // v_add_nc_u32 v7, 256, v7
+    words.extend(buffer_store_uav(8, 7));
+
+    let native = native_lds64(&words, 1);
+    for &(active, secret) in &[(48u32, 0xCAFE_1234u32), (64, 0xABCD_5678), (12, 0x9988_7766)] {
+        let Some(out) = run_wave32_lds_on_hardware("lds_disjoint_ranges", &native, [active, secret], 128) else {
+            return;
+        };
+        for tid in 0..64u32 {
+            let expected_branch = if tid < active { 50 + tid } else { 0 };
+            assert_eq!(out[tid as usize], expected_branch, "tid={tid}, active={active}");
+            assert_eq!(out[(64 + tid) as usize], secret, "post-barrier tid={tid}, active={active}");
+        }
+    }
+}
+
+/// Refinement A hardware GPU test with dual-offset `ds_write2_b32`/`ds_read2_b32` and
+/// 128-bit `ds_write_b128`/`ds_read_b128` inside a divergent branch across both halves.
+#[test]
+fn lds_dual_and_b128_disjoint_execute_wave32_on_hardware() {
+    let v_mov_k = |d: u8, k: u8| 0x7E00_0200 | (u32::from(d) << 17) | u32::from(128 + k);
+    let v_lshlrev_k = |d: u8, sh: u8, s: u8| {
+        0x3400_0000 | (u32::from(d) << 17) | (u32::from(s) << 9) | u32::from(128 + sh)
+    };
+    let v_add_k = |d: u8, k: u8, s: u8| {
+        0x4A00_0000 | (u32::from(d) << 17) | (u32::from(s) << 9) | u32::from(128 + k)
+    };
+    let v_add_vv = |d: u8, a: u8, b: u8| {
+        0x4A00_0000 | (u32::from(d) << 17) | (u32::from(b) << 9) | (256 + u32::from(a))
+    };
+
+    // Init all: lds[tid * 4] = tid + 10 (fills [0..256)).
+    // Branch (v0 < s0):
+    //   ds_write2_b32 off0=64 (256), off1=65 (260), data0=v3(=11), data1=v4(=22) -> [256, 264)
+    //   ds_read2_b32 v[8:9], addr=0, off0=2 (8), off1=3 (12) -> [8, 16) (= 12, 13)
+    //   ds_write_b128 addr=0+272, v[10:13] (= 1, 2, 3, 4) -> [272, 288)
+    //   ds_read_b128 v[12:15], addr=0+16 (= 14, 15, 16, 17) -> [16, 32)
+    //   uav[tid] = v8 + v9 + v12 + v15 = 12 + 13 + 14 + 17 = 56
+    // After branch: uav[64 + tid] = lds[256] + lds[260] + lds[272] + lds[284] = 11 + 22 + 1 + 4 = 38.
+    let mut inner = vec![
+        v_mov_k(2, 0),
+        v_mov_k(3, 11),
+        v_mov_k(4, 22),
+        v_mov_k(10, 1),
+        v_mov_k(11, 2),
+        v_mov_k(12, 3),
+        v_mov_k(13, 4),
+    ];
+    inner.extend(ds_enc_w(0x0e, 64, 65, 2, 3, 4, 0)); // ds_write2_b32
+    inner.extend(ds_enc_w(0x37, 2, 3, 2, 0, 0, 8)); // ds_read2_b32 -> v[8:9]
+    inner.extend(ds_enc_w(0xdf, 272u16 as u8, (272u16 >> 8) as u8, 2, 10, 0, 0)); // ds_write_b128
+    inner.extend(ds_enc_w(0xff, 16, 0, 2, 0, 0, 12)); // ds_read_b128 -> v[12:15]
+    inner.push(v_add_vv(6, 8, 9));
+    inner.push(v_add_vv(6, 6, 12));
+    inner.push(v_add_vv(6, 6, 15));
+    inner.push(v_lshlrev_k(7, 2, 0));
+    inner.extend(buffer_store_uav(6, 7));
+
+    let mut words = vec![v_lshlrev_k(2, 2, 0), v_add_k(3, 10, 0)];
+    words.extend(ds_enc_w(0x0d, 0, 0, 2, 3, 0, 0));
+    words.extend([
+        0x7D88_0000,
+        0xBE8C_246A,
+        0xBF88_0000 | (inner.len() as u32),
+    ]);
+    words.extend_from_slice(&inner);
+    words.push(0xBEFE_040C);
+    words.push(v_mov_k(2, 0));
+    words.extend(ds_enc_w(0x37, 64, 65, 2, 0, 0, 8)); // v[8:9] = [11, 22]
+    words.extend(ds_enc_w(0xff, 272u16 as u8, (272u16 >> 8) as u8, 2, 0, 0, 12)); // v[12:15] = [1, 2, 3, 4]
+    words.push(v_add_vv(6, 8, 9));
+    words.push(v_add_vv(6, 6, 12));
+    words.push(v_add_vv(6, 6, 15));
+    words.push(v_lshlrev_k(7, 2, 0));
+    words.push(0x4A0E_0EFF);
+    words.push(256);
+    words.extend(buffer_store_uav(6, 7));
+
+    let native = native_lds64(&words, 2);
+    let Some(out) = run_wave32_lds_on_hardware("lds_dual_and_b128_disjoint", &native, [44, 0], 128) else {
+        return;
+    };
+    for tid in 0..64u32 {
+        assert_eq!(out[tid as usize], if tid < 44 { 56 } else { 0 }, "tid={tid}");
+        assert_eq!(out[(64 + tid) as usize], 38, "post tid={tid}");
+    }
+}
+
+/// Refinement B hardware GPU test: lane-private 8-byte struct (`tid * 8 + 0`, `tid * 8 + 4`)
+/// with a returning atomic `ds_add_rtn_u32` and private read/write inside a divergent branch
+/// on hardware D3D12, compared against exact Wave64 results.
+#[test]
+fn lds_lane_private_with_rtn_atomic_executes_wave32_on_hardware() {
+    let v_mov_k = |d: u8, k: u8| 0x7E00_0200 | (u32::from(d) << 17) | u32::from(128 + k);
+    let v_lshlrev_k = |d: u8, sh: u8, s: u8| {
+        0x3400_0000 | (u32::from(d) << 17) | (u32::from(s) << 9) | u32::from(128 + sh)
+    };
+    let v_add_lit = |d: u8, lit: u32, s: u8| {
+        [
+            0x4A00_00FF | (u32::from(d) << 17) | (u32::from(s) << 9),
+            lit,
+        ]
+    };
+    let v_add_vv = |d: u8, a: u8, b: u8| {
+        0x4A00_0000 | (u32::from(d) << 17) | (u32::from(b) << 9) | (256 + u32::from(a))
+    };
+    let v_mul24_k = |d: u8, k: u8, s: u8| {
+        0x1600_0000 | (u32::from(d) << 17) | (u32::from(s) << 9) | u32::from(128 + k)
+    };
+
+    // Init all: lds[tid * 8 + 0] = 100 + tid, lds[tid * 8 + 4] = 200 + tid * 3.
+    // Inside if (v0 < s0):
+    //   old = ds_add_rtn_u32(tid * 8 + 0, 50)
+    //   b   = ds_read_b32(tid * 8 + 4)
+    //   ds_write_b32(tid * 8 + 4, old + b)
+    //   uav[tid] = old
+    // After branch (all):
+    //   uav[64 + tid]  = lds[tid * 8 + 0]
+    //   uav[128 + tid] = lds[tid * 8 + 4]
+    let mut inner = vec![v_lshlrev_k(2, 3, 0), v_mov_k(3, 50)];
+    inner.extend(ds_enc_w(0x20, 0, 0, 2, 3, 0, 4)); // v4 = ds_add_rtn_u32
+    inner.extend(ds_enc_w(0x36, 4, 0, 2, 0, 0, 5)); // v5 = lds[tid*8 + 4]
+    inner.push(v_add_vv(6, 4, 5));
+    inner.extend(ds_enc_w(0x0d, 4, 0, 2, 6, 0, 0)); // lds[tid*8 + 4] = old + b
+    inner.push(v_lshlrev_k(7, 2, 0));
+    inner.extend(buffer_store_uav(4, 7));
+
+    let mut words = vec![v_lshlrev_k(2, 3, 0)];
+    words.extend(v_add_lit(3, 100, 0));
+    words.extend(ds_enc_w(0x0d, 0, 0, 2, 3, 0, 0));
+    words.push(v_mul24_k(4, 3, 0));
+    words.extend(v_add_lit(4, 200, 4));
+    words.extend(ds_enc_w(0x0d, 4, 0, 2, 4, 0, 0));
+    words.extend([
+        0x7D88_0000,
+        0xBE8C_246A,
+        0xBF88_0000 | (inner.len() as u32),
+    ]);
+    words.extend_from_slice(&inner);
+    words.push(0xBEFE_040C);
+    words.push(v_lshlrev_k(2, 3, 0));
+    words.extend(ds_enc_w(0x36, 0, 0, 2, 0, 0, 8));
+    words.extend(ds_enc_w(0x36, 4, 0, 2, 0, 0, 9));
+    words.push(v_lshlrev_k(7, 2, 0));
+    words.extend(v_add_lit(7, 256, 7));
+    words.extend(buffer_store_uav(8, 7));
+    words.push(v_lshlrev_k(7, 2, 0));
+    words.extend(v_add_lit(7, 512, 7));
+    words.extend(buffer_store_uav(9, 7));
+
+    let native = native_lds64(&words, 2);
+    for &active in &[40u32, 64] {
+        let Some(out) = run_wave32_lds_on_hardware("lds_lane_private_rtn_atomic", &native, [active, 0], 192) else {
+            return;
+        };
+        for tid in 0..64u32 {
+            let active_lane = tid < active;
+            let expected_old = if active_lane { 100 + tid } else { 0 };
+            let expected_slot0 = if active_lane { 150 + tid } else { 100 + tid };
+            let expected_slot1 = if active_lane {
+                300 + 4 * tid
+            } else {
+                200 + 3 * tid
+            };
+            assert_eq!(out[tid as usize], expected_old, "old tid={tid}");
+            assert_eq!(out[(64 + tid) as usize], expected_slot0, "slot0 tid={tid}");
+            assert_eq!(out[(128 + tid) as usize], expected_slot1, "slot1 tid={tid}");
+        }
+    }
+}
+
+/// Negative Wave64 hardware test: when a divergent region contains a returning atomic at a
+/// shared uniform address, lowering keeps `WaveSize(64)` and does NOT unsafely lower to 32.
+#[test]
+fn lds_shared_returning_atomic_stays_wave64() {
+    let v_mov_k = |d: u8, k: u8| 0x7E00_0200 | (u32::from(d) << 17) | u32::from(128 + k);
+    let mut inner = vec![v_mov_k(2, 0), v_mov_k(3, 1)];
+    inner.extend(ds_enc_w(0x20, 0, 0, 2, 3, 0, 4));
+    inner.extend([0x38u32 << 26 | 0x1Cu32 << 18, 0x80u32 << 24 | 2u32 << 16 | (4 << 8)]);
+    let mut words = vec![
+        0x7D88_0000,
+        0xBE8C_246A,
+        0xBF88_0000 | (inner.len() as u32),
+    ];
+    words.extend_from_slice(&inner);
+    words.push(0xBEFE_040C);
+    let native = native_lds64(&words, 1);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let low = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
+    .expect("lower");
+    lower::TEST_HOST_WAVE.set(was);
+    assert_eq!(low.wave_size, Some(64));
+}
+
+/// Negative + opt-in hardware test for unproven dynamic write-only LDS in a divergent region:
+/// keeps `WaveSize(64)` by default, and lowers/executes as `WaveSize(32)` only when
+/// `VICTORY_LDS_WRITE_ONLY_OK=1` is enabled on a 32-lane host.
+#[test]
+fn lds_unresolved_dynamic_waw_stays_wave64_by_default_and_lowers_only_with_opt_in() {
+    let v_mov_k = |d: u8, k: u8| 0x7E00_0200 | (u32::from(d) << 17) | u32::from(128 + k);
+    let v_lshlrev_k = |d: u8, sh: u8, s: u8| {
+        0x3400_0000 | (u32::from(d) << 17) | (u32::from(s) << 9) | u32::from(128 + sh)
+    };
+    // `v_mul_hi_u32 v2, v0, v0` evaluates to 0 for `tid` in 0..64 while staying
+    // unmodelled in `eval_inst`, producing an unresolved dynamic address (`expr == None`).
+    let v_mul_hi_u32 = |d: u8, a: u8, b: u8| -> [u32; 2] {
+        [
+            (0xD4u32 << 24) | (0x16Au32 << 16) | u32::from(d),
+            ((256 + u32::from(b)) << 9) | (256 + u32::from(a)),
+        ]
+    };
+
+    let mut inner = Vec::new();
+    inner.extend(v_mul_hi_u32(2, 0, 0)); // runtime 0, statically `expr == None`
+    inner.push(v_mov_k(3, 11));
+    inner.push(v_mov_k(4, 22));
+    inner.extend(ds_enc_w(0x0d, 0, 0, 2, 3, 0, 0)); // ds_write_b32 [v2], 11
+    inner.extend(ds_enc_w(0x0d, 0, 0, 2, 4, 0, 0)); // ds_write_b32 [v2], 22
+
+    let mut words = vec![
+        0x7D88_0000,                        // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A,                        // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0000 | (inner.len() as u32), // s_cbranch_execz
+    ];
+    words.extend_from_slice(&inner);
+    words.push(0xBEFE_040C); // s_mov_b64 exec, s[12:13]
+    words.push(v_mov_k(2, 0));
+    words.extend(ds_enc_w(0x36, 0, 0, 2, 0, 0, 5)); // v5 = lds[0]
+    words.push(v_lshlrev_k(7, 2, 0));
+    words.extend(buffer_store_uav(5, 7));
+
+    let native = native_lds64(&words, 1);
+
+    // 1. Default (`VICTORY_LDS_WRITE_ONLY_OK` off): MUST stay Wave64.
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let low_default = super::lds::with_test_write_only_ok(false, || {
+        lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+    });
+    lower::TEST_HOST_WAVE.set(was);
+    assert_eq!(
+        low_default.wave_size,
+        Some(64),
+        "unresolved dynamic write-only LDS must stay Wave64 by default"
+    );
+
+    // 2. Opt-in (`VICTORY_LDS_WRITE_ONLY_OK=1`): lowers to Wave32 and runs on hardware D3D12.
+    let out = super::lds::with_test_write_only_ok(true, || {
+        run_wave32_lds_on_hardware("lds_unresolved_dynamic_waw_opt_in", &native, [64, 0], 64)
+    });
+    if let Some(out) = out {
+        for tid in 0..64usize {
+            assert_eq!(out[tid], 22, "tid={tid}");
+        }
+    }
+}
+
+/// Tile compute shader LDS pattern: thread 0 alone stores the tile's starting maximum (0,
+/// dword 0) and minimum (-1, dword 1), then every thread `ds_max_u32`s and `ds_min_u32`s its
+/// key in and reads both back. `max_start` replaces the 0; `stray` adds a dynamic-address
+/// write; `atomics: false` omits the atomics.
+fn tile_min_max(max_start: u32, stray: bool, atomics: bool) -> NativeProgram {
+    let mut body = vec![
+        0xBE8C_047E,           // s_mov_b64 s[12:13], exec
+        0x7D92_0080,           // v_cmpx_eq_u32 exec, 0, v0
+        0x7E06_02FF,
+        max_start,             // v_mov_b32 v3, max_start
+        0x7E08_02C1,           // v_mov_b32 v4, -1
+        0x7E0A_0280,           // v_mov_b32 v5, 0
+        0xD838_0100,
+        0x0004_0305,           // ds_write2_b32 v5, v3, v4 offset1:1
+        0xBEFE_040C,           // s_mov_b64 exec, s[12:13]
+        0x7E0A_0280,           // v_mov_b32 v5, 0
+    ];
+    if stray {
+        body.extend([0xD834_0000, 0x0000_0000]); // ds_write_b32 v0, v0
+    }
+    if atomics {
+        body.extend([
+            0xD81C_0004,
+            0x0000_0005, // ds_min_u32 v5, v0 offset:4
+            0xD820_0000,
+            0x0000_0005, // ds_max_u32 v5, v0
+        ]);
+    }
+    body.extend([0xD8DC_0100, 0x0600_0005]); // ds_read2_b32 v[6:7], v5 offset1:1
+    body.extend([
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | 6 << 8, // buffer_store_dword v6, off, s[8:11], 0
+    ]);
+    let mut program = native(&body);
+    if let StageIo::Cs(cs) = &mut program.io {
+        cs.rsrc2 |= 1 << 15;
+    }
+    program
+}
+
+#[test]
+fn accumulator_inits_are_hoisted_to_the_start() {
+    let hoists = |program: NativeProgram| {
+        let p = crate::spill::build(&program).unwrap();
+        lower::lds_init_hoists(&p, 128)
+    };
+    assert_eq!(hoists(tile_min_max(0, false, true)), [(0, 0), (1, u32::MAX)]);
+    // A start value that is not the maximum's identity stays unhoisted.
+    assert_eq!(hoists(tile_min_max(5, false, true)), [(1, u32::MAX)]);
+    // Plain stores without atomics are not accumulators.
+    assert_eq!(hoists(tile_min_max(0, false, false)), []);
+    // Any dynamic-address write prevents hoisting.
+    assert_eq!(hoists(tile_min_max(0, true, true)), []);
+    // The shader still lowers and passes DXIL validation.
+    let program = tile_min_max(0, false, true);
+    let p = crate::spill::build(&program).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &program.layout, program.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &program).unwrap();
+    let shader = lower::lower(&lower::Parts {
+        native: &program,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    })
+    .unwrap();
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut dxil = shader.dxil.clone();
+        v.validate(&mut dxil).unwrap();
+    }
+}
+
+/// A select on a lane mask held as a number takes the lane's own bit of it, so the program
+/// needs the console's lanes, as one reading the mask through a guard or as data does. It
+/// was lowered without them: in a release build each lane took the bit of its host lane
+/// (with no wave size, whatever the host's waves are); a debug build stopped on the
+/// assertion in `cross_lane`.
+#[test]
+fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
+    let words = [
+        0xBEEA_03FF, // s_mov_b32 vcc_lo, 0x55555555 (every other lane)
+        0x5555_5555,
+        0x7E0A_0281, // v_mov_b32 v5, 1
+        0x0200_0A80, // v_cndmask_b32 v0, 0, v5, vcc_lo
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
+    ];
+    // 64 threads in waves of 32: two console waves, and no LDS
+    let native = native_of(&words, false, 64);
+    let p = crate::spill::build(&native).expect("build");
+    let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
+    assert_eq!(wave, Some(32));
+}
+
+/// One console wave (64 threads) run as two host waves of 32: a per-lane loop (lane t adds 1
+/// to its sum (t >> 4) + 1 times), then `if ((t & 31) < s1)` the lane writes its sum to LDS
+/// and adds that of lane t ^ 32, in the other host wave. Per lane, that exchange stands where
+/// not every lane runs: the lowering asks for 64-lane waves and names the `if`, whose branch
+/// [`super::widen`] then takes wave-wide, for waves of 32.
+/// The retry of [`super::emit_program`] that takes the loop's branches by each host wave
+/// together still asks for 64 lanes here (the loop is not what needs them). It took the
+/// first lowering's named blocks with it, so `widen` saw none and gave up at waves of 64,
+/// which a 32-lane host refuses ("no wave32 lowering for this wave64 program").
+#[test]
+fn a_loop_retry_that_still_needs_64_lanes_leaves_the_widening_its_blocks() {
+    let words = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0: this lane's LDS dword
+        0x3A06_00A0, // v_xor_b32 v3, 32, v0
+        0x3406_0682, // v_lshlrev_b32 v3, 2, v3: the partner lane's (other host wave)
+        0x4A04_0000, // v_add_nc_u32 v2, s0, v0: the sum starts at s0 + t
+        0x2C0E_0084, // v_lshrrev_b32 v7, 4, v0
+        0x4A0E_0E81, // v_add_nc_u32 v7, 1, v7: rounds (t >> 4) + 1
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0xBE8E_047E, // s_mov_b64 s[14:15], exec
+        0x4A04_0481, // loop: v_add_nc_u32 v2, 1, v2
+        0x4A0A_0A81, // v_add_nc_u32 v5, 1, v5
+        0x7DA8_0B07, // v_cmpx_gt_u32 exec, v7, v5: the lanes with rounds left
+        0xBF89_FFFC, // s_cbranch_execnz loop
+        0xBEFE_040E, // s_mov_b64 exec, s[14:15]
+        0x3610_009F, // v_and_b32 v8, 31, v0
+        0x7D88_1001, // v_cmp_gt_u32 vcc, s1, v8
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0006, // s_cbranch_execz past
+        0xD834_0000,
+        0x0000_0201, // ds_write_b32 v1, v2
+        0xD8D8_0000,
+        0x0400_0003, // ds_read_b32 v4, v3
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x4A04_0902, // v_add_nc_u32 v2, v2, v4
+        0xBEFE_040C, // past: s_mov_b64 exec, s[12:13]
+        0xE070_1000,
+        0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+    ];
+    let mut native = native_of(&words, true, 64);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+    }
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    assert!(!lower::loop_branches(&p, &st).is_empty(), "a per-lane loop for the retry to take");
+    let bytes = crate::dxbc::build(&[]);
+    let c = super::Container::parse(&bytes).expect("an empty container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    lower::take_needs();
+    let widened = super::widen(&c, &native, &p, false, false, false);
+    lower::take_needs();
+    lower::TEST_HOST_WAVE.set(was);
+    let (shader, wave) = widened.expect("widened");
+    assert_eq!(wave, Some(32), "the `if` taken wave-wide: waves of 32");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    // the console: the wave's lanes in step, writes before reads
+    let console = |s0: u32, s1: u32| {
+        let looped: Vec<u32> = (0..64u32).map(|t| s0.wrapping_add(t).wrapping_add((t >> 4) + 1)).collect();
+        (0..64u32)
+            .map(|t| {
+                let mine = looped[t as usize];
+                if (t & 31) < s1 { mine.wrapping_add(looped[(t ^ 32) as usize]) } else { mine }
+            })
+            .collect::<Vec<u32>>()
+    };
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return;
+    };
+    let (root, pso) = match host.compute_pipeline(&shader) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("the hardware device does not take this program: {e}; not run");
+            return;
+        }
+    };
+    for (s0, s1) in [(0u32, 32u32), (1000, 0), (7, 20), (0xFFFF_FF00, 1)] {
+        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            match (u.root, u.slot, u.dword) {
+                (RootType::Constants, 0, 0) => ud[u.index as usize] = s0,
+                (RootType::Constants, 0, 1) => ud[u.index as usize] = s1,
+                _ => {}
+            }
+        }
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(64)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+        assert_eq!(&out[0][..64], &console(s0, s1)[..], "s0 = {s0:#x}, s1 = {s1}");
+    }
+    eprintln!("ran on the hardware device: the loop, then both halves' exchange, as the console runs them");
+}

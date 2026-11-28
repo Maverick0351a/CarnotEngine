@@ -438,6 +438,15 @@ pub(crate) fn release_held(all: bool) {
     }
 }
 
+/// What a present does with what queues still hold ([`forces`]), for a
+/// thread of the title's that blocks on a fence and so cannot present.
+#[cfg(windows)]
+pub(crate) fn release_forced() {
+    if !behind::on() {
+        release_held(forces());
+    }
+}
+
 /// Before a submission of ours that is waited for, or a wait for flights by
 /// a thread of the title's: what the title gave its queues before goes to the
 /// card first ([`behind`]).
@@ -919,6 +928,12 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
+/// The frame a list recorded now will be presented with. Used to lease movie
+/// frame generation off in presents, not wall-clock milliseconds.
+pub(crate) fn frame_count() -> u64 {
+    FRAMES.load(Ordering::Relaxed)
+}
+
 /// Shows the first plane's first resource in our window.
 ///
 /// shortcut: one plane, no scaling or placement, the source expected in
@@ -1035,11 +1050,15 @@ extern "system" fn present(
             .filter(|&over_res| base_res != Some(over_res))
             .and_then(take_copy);
         let resource = texture.as_ref().map_or(0, |t| t.0);
+        // The movie class belongs to this title frame. Decide it here, before
+        // the async line can separate the present from the plane upload that
+        // caused it, and carry the answer with the present.
+        let video = crate::streamline::take_movie_plane(frame);
         behind::present(
             this,
             texture.map(|(_, copy, state)| (copy, state)),
             overlay.map(|(_, copy, state)| (copy, state)),
-            Shown { frame, resource },
+            Shown { frame, resource, video },
         );
         called.end();
         #[cfg(feature = "diagnostics")]
@@ -1071,11 +1090,12 @@ extern "system" fn present(
                     (over_res, over_tex, over_state)
                 })
             });
+        let video = crate::streamline::take_movie_plane(frame);
         show_planes(
             texture,
             state,
             overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
-            Shown { frame, resource: resource as usize },
+            Shown { frame, resource: resource as usize, video },
         );
         crate::resource::host_transition(resource, state);
         if let Some((over_res, _, over_state)) = overlay {
@@ -1103,12 +1123,14 @@ fn frame_ends() {
     });
 }
 
-/// The frame a present shows, and the title's resource it shows.
+/// The frame a present shows, the title's resource it shows, and whether
+/// that frame was classed as a movie at the title's Present.
 #[cfg(windows)]
 #[derive(Clone, Copy)]
 struct Shown {
     frame: u64,
     resource: usize,
+    video: bool,
 }
 
 /// Shows `texture` (with optional `overlay` plane blended over it) in our window.
@@ -1122,7 +1144,7 @@ fn show_planes(
     let Some(host) = crate::host::host() else {
         return;
     };
-    let shown = host.present_planes(texture, state, overlay, what.frame);
+    let shown = host.present_planes(texture, state, overlay, what.frame, what.video);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]
@@ -1184,12 +1206,56 @@ pub(crate) struct PageBatch {
 /// Bytes per mapped page.
 const PAGE: u64 = 64 << 10;
 
+/// Whether what the queues' line holds and is free to run is run from the
+/// caller's thread before each of the title's page-mapping copies
+/// (`VICTORY_REMAP_SYNC=1`; off). Without it, a submission the title made
+/// just before such a copy may still stand in the line ([`behind`], with
+/// `VICTORY_ASYNC_SUBMIT=1` or `VICTORY_THIN=1`) when the pages are mapped.
+///
+/// Ported from Steenax6/VIctory-NVID 9e7edae, df2c40c and b63c115, where it
+/// was a stop-gap for a day for the host device lost at the open world's
+/// entry, where the title maps pages by the thousand (removal reason: hung):
+/// 34 of 115 entries lost without it, 1 of about 65 with it. Why it helped is
+/// not known. It is not the order of the reads and the remap: with the line
+/// run behind the remap none of 13 entries was lost, and with the
+/// submissions that stood reading the pages mapped before by their physical
+/// place 4 of 18 were. What the forms that held had in common is that the
+/// caller does not go on until the line is empty. That fork turned it off
+/// again for what it costs where the player moves and the title maps pages
+/// nearly every frame: 41 ms a frame of the title's two streaming threads
+/// stood in it, single calls up to 345 ms, more with list calls only written
+/// down (`crate::list::thin`: the line waits for the translation too). Since
+/// its texture slots show a new texture only once the texture's upload has
+/// run on the card (here `crate::descriptor::host::show_after` and
+/// `show_new_later`), 16 entries without it lost none (no proof: the rate
+/// was low). If the device is lost at the world's entry, this switch is the
+/// first thing to turn on.
+///
+/// That fork, after the line, also lands the flights in the air whose
+/// shaders may write the pages before it maps them, and every count above
+/// was taken with that. Here too ([`crate::host::land_before_remap`], from
+/// Steenax6/VIctory-NVID 20315a5), with or without this switch, unless
+/// `VICTORY_LAND_BEFORE_REMAP=0`: so what the line sends here lands before
+/// the remap if its shaders may write the pages. Neither is run in the game
+/// here; what the switch does here is not measured.
+#[cfg(windows)]
+fn remap_sync() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REMAP_SYNC").is_some_and(|v| v == "1"))
+}
+
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
 /// pages of a pool (memory the title mapped physical pages into) at the
 /// batches' addresses. The title streams textures into pool pages
 /// and maps them into its tiled heap this way (title+0xf2c470, ranges of
-/// one constant page or of unmapped pages). Done at once: every earlier
-/// submission has run.
+/// one constant page or of unmapped pages). Done at once, once the flights
+/// sent ahead whose shaders may write the pages have landed
+/// ([`crate::host::land_before_remap`]): every earlier submission has run,
+/// but for those that stand in the queues' line ([`remap_sync`] runs them
+/// first).
+/// shortcut: a submission a queue still holds behind a wait that is not
+/// met runs after the remap, where the console runs it before when it was
+/// sent first (fxceless/victory-fork #1131).
 extern "system" fn copy_page_mappings(
     _: This,
     count: u32,
@@ -1205,10 +1271,28 @@ extern "system" fn copy_page_mappings(
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's CopyPageMappings");
+    // With the switch: what the title sent before runs first (see above).
+    #[cfg(windows)]
+    if remap_sync() {
+        before_sync();
+    }
     let batches = (count > 0).then(|| {
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
+    // And what that work's shaders write must land in the pages mapped
+    // now, not in those mapped next (flights sent ahead land after their
+    // submission returned). No lock of ours is held here.
+    #[cfg(windows)]
+    for b in batches.into_iter().flatten() {
+        if b.ranges.is_null() {
+            continue;
+        }
+        // SAFETY: each batch holds `count` ranges.
+        let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
+        let len: u64 = ranges.iter().map(|r| u64::from(r.count) * PAGE).sum();
+        crate::host::land_before_remap(b.destination, len);
+    }
     let mut ok = true;
     let many = crate::resource::many_page_mapper();
     let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
