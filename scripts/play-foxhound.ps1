@@ -144,6 +144,23 @@ foreach ($k in $menu.Keys) {
     if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }
 }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
+# Mouse and keyboard (F1, MOUSE AND KEYBOARD), as victory.exe play does it (play.rs): the keys and
+# sensitivity in bindings.ini in %LOCALAPPDATA%\victory (VICTORY_HOME if set), written with the
+# repository's defaults the first time, and the game started with it. Without that file named, the game
+# had no mouse and keyboard however the menu was set, and KEY BINDINGS asked to turn them on (#1369).
+# A VICTORY_MNK_BINDINGS given with -More names another file.
+if ($settings.VICTORY_MNK -eq '1' -and -not $settings.VICTORY_MNK_BINDINGS) {
+    $mnkHome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
+    $bindings = Join-Path $mnkHome 'bindings.ini'
+    if (-not (Test-Path -LiteralPath $bindings)) {
+        New-Item -ItemType Directory -Force -Path $mnkHome | Out-Null
+        Copy-Item -LiteralPath (Join-Path $repo 'bindings.ini') -Destination $bindings -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $bindings) {
+        $settings.VICTORY_MNK_BINDINGS = $bindings
+        Write-Host "mouse/keyboard on: keys and sensitivity in $bindings"
+    }
+}
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 # For the menu: what it shows as the current choices, where it saves, and how it starts the game again
 # (-More is not carried over a restart from the menu).
