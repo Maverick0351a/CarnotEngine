@@ -643,6 +643,18 @@ pub(crate) fn pipeline(
     Ok(pso)
 }
 
+/// Whether a load from the library is running on any thread.
+fn loads_running() -> bool {
+    CALLS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c.1 == "load")
+}
+
+/// `VICTORY_LIBRARY_SAVE_AFTER_LOADS=1`: [`save_while_busy`] waits for a
+/// moment no load runs. Off by default.
+fn save_after_loads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_SAVE_AFTER_LOADS").is_some_and(|v| v == "1"))
+}
+
 /// As [`save`], from a worker while more pipelines are still queued.
 ///
 /// Every save serialises the whole library (over a gigabyte once it is warm)
@@ -653,6 +665,13 @@ pub(crate) fn pipeline(
 /// seconds (default 180; 20 as before); the save when the queue runs dry and
 /// the one at exit are as they were.
 pub(crate) fn save_while_busy() {
+    // Not while a load is in the driver: the serialise waits for it and every
+    // load after waits behind the serialise. One run's second save held 20.8 s
+    // for 26 MB and the title froze 15 s; its first, between loads, took
+    // 35 ms. The save is left for a later pipeline, still due.
+    if save_after_loads() && loads_running() {
+        return;
+    }
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     static EVERY: OnceLock<std::time::Duration> = OnceLock::new();
     let every = *EVERY.get_or_init(|| {
