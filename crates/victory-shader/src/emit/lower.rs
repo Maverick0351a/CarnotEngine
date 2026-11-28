@@ -14389,6 +14389,12 @@ mod tests {
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
+    thread_local! {
+        pub(super) static INSPECT_OFFSETS: std::cell::Cell<Option<fn(&super::super::bitcode::Module)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+
     /// A 128-thread group whose divergent region both reads and writes LDS. With that branch
     /// taken by both halves of a wave, the program lowers to wave 32 and the LDS sites meet
     /// per wave. Without the branch marked, no meet is emitted in the divergent block.
