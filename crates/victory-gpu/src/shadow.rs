@@ -3617,7 +3617,21 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
+        #[cfg(feature = "diagnostics")]
+        crate::facewatch::asked(self.face_side(), address, len);
         list.defer_refresh(self, address as usize, len as usize);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn face_side(&self) -> crate::facewatch::Side {
+        crate::facewatch::Side {
+            id: self.id,
+            in_place: self.place.is_some(),
+            window: self.window,
+            card: self.card.is_some(),
+            start: self.start,
+            len: self.len,
+        }
     }
 
     /// The bytes of the host buffer.
@@ -3681,6 +3695,8 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        #[cfg(feature = "diagnostics")]
+        crate::facewatch::wrote(self.face_side(), address, len);
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -4060,6 +4076,8 @@ impl Shadow {
     /// those of one of them (each once), and a range is done with when the
     /// last submission that declared it is ([`Flights`]).
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
+        #[cfg(feature = "diagnostics")]
+        crate::facewatch::landed(self.face_side(), ranges);
         if self.place.is_some() {
             return;
         }
@@ -4451,6 +4469,13 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        let n = self.update_ranges(address, len);
+        #[cfg(feature = "diagnostics")]
+        crate::facewatch::looked(self.face_side(), address as u64, len as u64, self.data.cast_const());
+        n
+    }
+
+    fn update_ranges(&self, address: usize, len: usize) -> usize {
         // In place: the card reads title memory itself.
         if self.place.is_some() {
             return 0;

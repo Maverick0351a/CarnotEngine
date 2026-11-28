@@ -116,6 +116,8 @@ pub mod timeline;
 pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod facewatch;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
