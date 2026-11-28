@@ -155,6 +155,23 @@ and without a VRAM budget, and with `VK_NV_raw_access_chains` on or off.
 (An earlier version of this note took `Xid 31` at the end of runs for the
 process being torn down; those were this fault.)
 
+`VKD3D_CONFIG=no_descriptor_heap` stopped it: 4 of 4 runs from that save
+through the cutscene with it, against nearly every run faulting without.
+vkd3d-proton master uses `VK_EXT_descriptor_heap` by default since
+2026-10-22; vkd3d-proton#3197 has the same `GPCCLIENT_GCC` fault (one of the
+same addresses, `0x6_01492000`) on an RTX 4090 with it. The frame rate did
+not drop measurably here.
+
+### Wine server: memory views in a tree
+
+The stock Wine server finds a memory view by walking a list of all of the
+process's views, on every map and unmap (Wine bug 60868, fixed upstream in
+`3217449b1f`, not in Proton Experimental 11.0-20261112). The title keeps
+tens of thousands. A server built from Proton's own Wine commit with
+BrayanOfficiel/VIctory-linux's `wineserver-view-tree.patch` (2 runs each, same
+save, chase cutscene): 19.1 and 19.3 fps against 13.7 and 15.3, preparing
+30 ms a frame against 54 to 88, no frame under 8 fps against 5 and 12 lines.
+
 Before that was known, `VICTORY_VRAM_BUDGET_MB=12000` made runs last
 longer. NVIDIA's Linux driver does not move memory out to system RAM the
 way Windows does, so a budget above what is free on the card is worse here
