@@ -17,6 +17,8 @@
 
 #[cfg(windows)]
 mod ahead;
+#[cfg(windows)]
+mod barstat;
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;

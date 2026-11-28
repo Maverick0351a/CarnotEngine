@@ -670,7 +670,7 @@ fn pass() -> Option<&'static Pass> {
 fn uav_barrier(list: &ID3D12GraphicsCommandList) {
     let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
     // SAFETY: an open list; the barrier names no resource.
-    unsafe { list.ResourceBarrier(&[barrier]) };
+    unsafe { crate::barstat::rb(&list, &[barrier]) };
 }
 
 fn parse_neutral(value: &str) -> Option<f32> {
@@ -1183,7 +1183,7 @@ mod tests {
             };
             let l = &gpu.list;
             l.CopyTextureRegion(&image, 0, 0, 0, &placed(&initial), None);
-            l.ResourceBarrier(&[crate::host::transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            crate::barstat::rb(&l, &[crate::host::transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
             l.SetDescriptorHeaps(&[Some(heap.clone())]);
             l.SetComputeRootSignature(&pass.root);
             let mut words = [0u32; 3];
@@ -1194,7 +1194,7 @@ mod tests {
             l.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
             l.SetPipelineState(&pass.pipeline);
             l.Dispatch(1, 1, 1);
-            l.ResourceBarrier(&[crate::host::transition(&texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            crate::barstat::rb(&l, &[crate::host::transition(&texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             l.CopyTextureRegion(&placed(&readback), 0, 0, 0, &image, None);
             gpu.submit_and_wait();
             let pixels = std::slice::from_raw_parts(readback_bytes.cast::<u32>(), 8);
@@ -1588,7 +1588,7 @@ mod tests {
                 );
                 harness.list.CopyBufferRegion(&pass.cells, 0, &up_cells, 0, CELL_BYTES);
                 harness.list.CopyBufferRegion(&pass.points, 0, &up_points, 0, POINT_BYTES);
-                harness.list.ResourceBarrier(&[
+                crate::barstat::rb(&harness.list, &[
                     transition(
                         &depth,
                         D3D12_RESOURCE_STATE_COPY_DEST,
@@ -1617,7 +1617,7 @@ mod tests {
                         &placed(&up_light, DXGI_FORMAT_R32_UINT),
                         None,
                     );
-                    list.ResourceBarrier(&[transition(
+                    crate::barstat::rb(&list, &[transition(
                         &light,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -1649,7 +1649,7 @@ mod tests {
                     list.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
                     list.Dispatch(2, 1, 1);
 
-                    list.ResourceBarrier(&[transition(
+                    crate::barstat::rb(&list, &[transition(
                         &light,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -1662,7 +1662,7 @@ mod tests {
                         &sub(&light),
                         None,
                     );
-                    list.ResourceBarrier(&[transition(
+                    crate::barstat::rb(&list, &[transition(
                         &light,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                         D3D12_RESOURCE_STATE_COPY_DEST,

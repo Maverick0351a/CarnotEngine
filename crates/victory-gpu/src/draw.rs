@@ -642,6 +642,8 @@ pub(crate) struct State {
     recording: u64,
     /// See [`State::rebinds`].
     rebinds: [u64; 2],
+    /// `VICTORY_BARRIER_STATS`: the title's waits and dispatches in this list.
+    pub(crate) bar: crate::barstat::Track,
 }
 
 impl Drop for State {
@@ -4136,6 +4138,10 @@ impl State {
         note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        if crate::barstat::on() {
+            let access = self.barstat_access(p, true);
+            self.bar.dispatch(access, false);
+        }
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -5508,9 +5514,88 @@ impl State {
         }
     }
 
+    /// `VICTORY_BARRIER_STATS`: what a dispatch of `p` touches, from its bindings (`None`: not known).
+    fn barstat_access(&self, p: &HostPipeline, compute: bool) -> Option<crate::barstat::Access> {
+        use crate::barstat::{Access, Key};
+        let mut a = Access::default();
+        let roots = self.roots_ref(compute);
+        // A view as the shader reads or writes it; false if it is not understood.
+        let view = |a: &mut Access, v: &View| -> bool {
+            let (resource, counter, write) = match v {
+                View::Constant(address, size) => {
+                    a.range(*address, u64::from(*size), false);
+                    return true;
+                }
+                View::Sampler(_) | View::ConsoleSampler(_) => return true,
+                View::Placed(..) => return false,
+                View::Shader(r, _) => (*r, 0, false),
+                View::Unordered(r, c, _) => (*r, *c, true),
+            };
+            let one = |a: &mut Access, r: usize, range: Option<(u64, u64)>| -> bool {
+                if let Some((at, len)) = range {
+                    a.range(at, len, write);
+                } else if let Some((data, size)) = crate::resource::buffer_bytes(r as This) {
+                    a.range(data as u64, size, write);
+                } else if crate::resource::alias_of(r as This).is_some() {
+                    return false;
+                } else {
+                    let twin = crate::resource::twin_resource(r as This).map(|t| t.as_raw() as usize);
+                    let host = crate::resource::host_resource(r as This).map(|t| t.as_raw() as usize);
+                    if twin.is_none() && host.is_none() {
+                        return false;
+                    }
+                    for t in twin.into_iter().chain(host) {
+                        a.0.push((Key::Texture(t), write));
+                    }
+                }
+                true
+            };
+            if !one(a, resource, crate::descriptor::host::buffer_range(v).filter(|r| r.1 > 0)) {
+                return false;
+            }
+            counter == 0 || one(a, counter, None)
+        };
+        for stage in &p.stages {
+            let t = stage.translated();
+            if stage.root_srvs.iter().any(|&(s, _)| s == victory_shader::emit::SLOT_MEMORY || s == victory_shader::emit::SLOT_STRIDES) {
+                return None;
+            }
+            for group in &t.tables.groups {
+                if !group.indexed.is_empty() {
+                    return None;
+                }
+                let Some(&Root::Table(table)) = roots.get(usize::from(group.slot)) else {
+                    return None;
+                };
+                for u in &group.entries {
+                    let v = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)?;
+                    if !view(&mut a, &v) {
+                        return None;
+                    }
+                }
+            }
+            for (views, write) in [(&stage.root_cbvs, false), (&stage.root_srvs, false), (&stage.root_uavs, true)] {
+                for &(slot, _) in views {
+                    if slot == victory_shader::emit::SLOT_FAULTS || slot == victory_shader::emit::SLOT_TABLE_STRIDES {
+                        continue;
+                    }
+                    let Some(&Root::View(address)) = roots.get(usize::from(slot)) else {
+                        return None;
+                    };
+                    let (start, len) = crate::shadow::extent(address)?;
+                    a.range(address, start + len - address.min(start + len), write);
+                }
+            }
+        }
+        Some(a)
+    }
+
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, p: Option<&HostPipeline>) {
+        if crate::barstat::on() {
+            self.bar.other_work();
+        }
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
         }
@@ -5518,6 +5603,9 @@ impl State {
 
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
     pub(crate) fn copied(&mut self) {
+        if crate::barstat::on() {
+            self.bar.other_work();
+        }
         self.window = None;
         self.batch = None;
     }
@@ -5871,6 +5959,16 @@ impl State {
         #[cfg(feature = "diagnostics")]
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
         if kind == DISPATCH {
+            if crate::barstat::on() {
+                let access = self.barstat_access(p, true).map(|mut a| {
+                    a.range(arguments, u64::from(stride) * u64::from(max.max(1)), false);
+                    if let Some(c) = count {
+                        a.range(c, 4, false);
+                    }
+                    a
+                });
+                self.bar.dispatch(access, true);
+            }
             self.buffers_written();
         } else {
             self.drew(Some(p));

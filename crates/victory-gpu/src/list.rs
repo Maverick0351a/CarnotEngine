@@ -897,6 +897,15 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// `VICTORY_BARRIER_STATS`: the title's wait for shader writes just recorded on `this`
+/// (`global`: for every resource).
+#[cfg(windows)]
+fn title_wait(this: This, global: bool) {
+    if crate::barstat::on() {
+        with_state(this, |_, state| state.bar.wait(global));
+    }
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -921,6 +930,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
+        if host.iter().any(|h| h.kind == 2) {
+            title_wait(this, host.iter().any(|h| h.kind == 2 && h.first.is_null()));
+        }
         if !host.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
@@ -933,7 +945,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 )
             };
             // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
+            unsafe { crate::barstat::rb(&list.list, host) };
         }
     }
     0
@@ -947,7 +959,7 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
         let state = crate::host::legal_state(texture, state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        unsafe { crate::barstat::rb(&list.list, &[barrier]) };
     }
 }
 
@@ -1499,7 +1511,7 @@ extern "system" fn clear_rtv(
         unsafe {
             if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
                 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-                list.list.ResourceBarrier(&[crate::host::transition(
+                crate::barstat::rb(&list.list, &[crate::host::transition(
                     texture,
                     State(before as i32),
                     State(RENDER_TARGET as i32),
@@ -1702,10 +1714,11 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 }
                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
             }
+            title_wait(this, true);
             // SAFETY: the same layout; no resource named.
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
             // SAFETY: an open list.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
+            unsafe { crate::barstat::rb(&list.list, &[barrier]) };
         }
     }
     let _ = (this, flags, control, address, size);
@@ -2406,10 +2419,11 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         if !group_waits(writes) {
             return;
         }
+        title_wait(this, true);
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        unsafe { crate::barstat::rb(&list.list, &[barrier]) };
     }
     #[cfg(not(windows))]
     let _ = (this, count, groups);
