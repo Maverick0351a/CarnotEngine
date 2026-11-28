@@ -914,6 +914,8 @@ mod tests {
                 #[cfg(windows)]
                 ambient: None,
                 #[cfg(windows)]
+                mirror: None,
+                #[cfg(windows)]
                 translated: OnceLock::new(),
             })
         };
@@ -1131,6 +1133,7 @@ mod tests {
                 hash: "1122334455667788".to_owned(),
                 container: name.to_vec(),
                 ambient: None,
+                mirror: None,
                 translated: OnceLock::from(None),
             })
         };
