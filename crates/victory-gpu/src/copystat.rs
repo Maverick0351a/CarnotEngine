@@ -556,8 +556,14 @@ fn memory_map() -> bool {
 }
 
 /// Asks which of the pages in `asked` (address, answer) are in physical
-/// memory and adds the bytes each stands for (kind, bytes) to its kind.
-fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, present: &mut [u64; 10]) {
+/// memory and adds the bytes each stands for (kind, allocation, bytes) to its
+/// kind, and those of the kinds the sizes below group to their allocation.
+fn in_memory(
+    asked: &mut Vec<[usize; 2]>,
+    stands: &mut Vec<(usize, usize, u64)>,
+    present: &mut [u64; 10],
+    present_by_base: &mut HashMap<usize, u64>,
+) {
     use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // SAFETY: our own process; `asked` holds that many entries of two
@@ -566,10 +572,15 @@ fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, presen
         K32QueryWorkingSetEx(GetCurrentProcess(), asked.as_mut_ptr().cast(), (asked.len() * 16) as u32)
     } != 0;
     if ok {
-        for (a, &(kind, bytes)) in asked.iter().zip(stands.iter()) {
+        for (a, &(kind, base, bytes)) in asked.iter().zip(stands.iter()) {
             // Bit 0 of the answer: the page is in the process's memory.
             if a[1] & 1 != 0 {
                 present[kind] += bytes;
+                // Only the kinds the sizes below group, so their map stays
+                // small.
+                if kind == 5 || kind == 6 {
+                    *present_by_base.entry(base).or_default() += bytes;
+                }
             }
         }
     }
@@ -673,22 +684,25 @@ fn log_memory_map() {
     let mut committed = [0u64; 10];
     let mut present = [0u64; 10];
     let mut asked: Vec<[usize; 2]> = Vec::with_capacity(4096);
-    let mut stands: Vec<(usize, u64)> = Vec::with_capacity(4096);
+    let mut stands: Vec<(usize, usize, u64)> = Vec::with_capacity(4096);
+    // What lies in the PC's memory, by allocation, for the kinds the sizes
+    // below group.
+    let mut present_by_base: HashMap<usize, u64> = HashMap::new();
     for r in regions.iter().filter(|r| r.3) {
         let k = kind(r);
         committed[k] += r.2 as u64;
         let mut offset = 0;
         while offset < r.2 {
             asked.push([r.1 + offset, 0]);
-            stands.push((k, STEP.min(r.2 - offset) as u64));
+            stands.push((k, r.0, STEP.min(r.2 - offset) as u64));
             if asked.len() == 4096 {
-                in_memory(&mut asked, &mut stands, &mut present);
+                in_memory(&mut asked, &mut stands, &mut present, &mut present_by_base);
             }
             offset += STEP;
         }
     }
     if !asked.is_empty() {
-        in_memory(&mut asked, &mut stands, &mut present);
+        in_memory(&mut asked, &mut stands, &mut present, &mut present_by_base);
     }
     let text: Vec<String> = (0..KINDS.len())
         .filter(|&k| committed[k] > 0)
@@ -704,7 +718,10 @@ fn log_memory_map() {
     // write-combined ones), grouped by their size: the sizes name their
     // owners (the pipeline library's file to the byte, a snapshot buffer
     // of a title heap's size, the driver's blocks). Committed bytes by
-    // allocation first, then allocations by (kind, whole size).
+    // allocation first, then allocations by (kind, whole size), each with
+    // what of it is in the PC's memory: the driver's own `DEFAULT` blocks
+    // (video memory the card holds, here `PAGE_WRITECOMBINE`) show 0 MB
+    // there, the uploads and staging buffers that sit in RAM their own.
     let mut by_allocation: HashMap<usize, (usize, u64)> = HashMap::new();
     for r in regions.iter().filter(|r| r.3) {
         let k = kind(r);
@@ -712,32 +729,62 @@ fn log_memory_map() {
             by_allocation.entry(r.0).or_insert((k, 0)).1 += r.2 as u64;
         }
     }
-    let mut groups: HashMap<(usize, usize), (u64, u64)> = HashMap::new();
-    for (base, &(k, bytes)) in &by_allocation {
+    let (total, biggest) = format_biggest_groups(&by_allocation, &whole, &present_by_base, 20);
+    tracing::info!(
+        "memory map, other private allocations by size, the {} biggest groups of {total} \
+         (committed, in memory): {}",
+        biggest.len(),
+        biggest.join("; ")
+    );
+}
+
+/// A group of allocations of one kind and one whole size, for the sizes
+/// line: how many there are, what they have committed, and how much of it
+/// is in the PC's memory.
+#[derive(Default)]
+struct Group {
+    count: u64,
+    committed: u64,
+    present: u64,
+}
+
+/// Groups `by_allocation` by (kind, whole size), sums each group's committed
+/// and in-memory bytes, and returns how many groups there are beside the
+/// `limit` biggest, as the sizes line prints them: the biggest first, equal
+/// sizes by kind and by size, so that the line does not move between runs.
+fn format_biggest_groups(
+    by_allocation: &HashMap<usize, (usize, u64)>,
+    whole: &HashMap<usize, usize>,
+    present_by_base: &HashMap<usize, u64>,
+    limit: usize,
+) -> (usize, Vec<String>) {
+    let mut groups: HashMap<(usize, usize), Group> = HashMap::new();
+    for (base, &(k, bytes)) in by_allocation {
         let group = groups.entry((k, whole.get(base).copied().unwrap_or(0))).or_default();
-        group.0 += 1;
-        group.1 += bytes;
+        group.count += 1;
+        group.committed += bytes;
+        group.present += present_by_base.get(base).copied().unwrap_or(0);
     }
-    let mut groups: Vec<((usize, usize), (u64, u64))> = groups.into_iter().collect();
-    groups.sort_by_key(|g| std::cmp::Reverse(g.1.1));
+    let mut groups: Vec<((usize, usize), Group)> = groups.into_iter().collect();
+    groups.sort_by_key(|entry| (std::cmp::Reverse(entry.1.committed), entry.0.0, entry.0.1));
+    let total = groups.len();
     let biggest: Vec<String> = groups
         .iter()
-        .take(20)
-        .map(|&((k, size), (n, bytes))| {
+        .take(limit)
+        .map(|entry| {
+            let (k, size) = entry.0;
+            let group = &entry.1;
+            let n = group.count;
+            let mb = group.committed >> 20;
+            let present = group.present >> 20;
+            let wc = if k == 5 { " write-combined" } else { "" };
             format!(
-                "{n} of {:.2} MB{}: {} MB",
-                size as f64 / (1 << 20) as f64,
-                if k == 5 { " write-combined" } else { "" },
-                bytes >> 20
+                "{n} of {:.2} MB{wc}: {mb} MB ({present} MB in memory)",
+                size as f64 / (1 << 20) as f64
             )
         })
         .collect();
-    tracing::info!(
-        "memory map, other private allocations by size, the {} biggest groups of {} (committed): {}",
-        biggest.len(),
-        groups.len(),
-        biggest.join("; ")
-    );
+    (total, biggest)
 }
 
 /// Logs where the memory is: the process and the PC, then what this crate
@@ -1432,6 +1479,85 @@ pub(crate) fn log(frames: f64) {
             n as f64 / frames,
             bytes as f64 / 1e6 / frames,
             us as f64 / 1e3 / frames
+        );
+    }
+}
+
+#[cfg(test)]
+mod memory_map_tests {
+    use super::format_biggest_groups;
+    use std::collections::HashMap;
+
+    /// One allocation of `kind`, `whole` bytes wide, holding `committed`
+    /// bytes of which `in_memory` are in the PC's memory: `by_allocation`,
+    /// `whole` and `present_by_base` as `log_memory_map` builds them.
+    type World = (
+        HashMap<usize, (usize, u64)>,
+        HashMap<usize, usize>,
+        HashMap<usize, u64>,
+    );
+
+    fn add(
+        world: &mut World,
+        base: usize,
+        (kind, whole, committed, in_memory): (usize, usize, u64, u64),
+    ) {
+        world.0.insert(base, (kind, committed));
+        world.1.insert(base, whole);
+        world.2.insert(base, in_memory);
+    }
+
+    /// The card's own blocks: `DEFAULT`, 64 MB whole and committed, and
+    /// nothing of them in the PC's memory.
+    #[test]
+    fn vram_blocks_show_nothing_in_memory() {
+        let mut world = World::default();
+        add(&mut world, 0x1000, (5, 64 << 20, 64 << 20, 0));
+        let (total, biggest) = format_biggest_groups(&world.0, &world.1, &world.2, 20);
+        assert_eq!(total, 1);
+        assert_eq!(biggest.join("; "), "1 of 64.00 MB write-combined: 64 MB (0 MB in memory)");
+    }
+
+    /// A group made of card memory and of a staging buffer in RAM says how
+    /// much of it is really here.
+    #[test]
+    fn a_group_says_what_of_it_is_in_memory() {
+        let mut world = World::default();
+        add(&mut world, 0x1000, (5, 64 << 20, 64 << 20, 0));
+        add(&mut world, 0x2000, (5, 64 << 20, 64 << 20, 64 << 20));
+        let (total, biggest) = format_biggest_groups(&world.0, &world.1, &world.2, 20);
+        assert_eq!(total, 1);
+        assert_eq!(biggest.join("; "), "2 of 64.00 MB write-combined: 128 MB (64 MB in memory)");
+    }
+
+    /// A 32 MB arena with holes, groups of the other private kind, and the
+    /// order and the limit the line prints them in.
+    #[test]
+    fn biggest_are_first_and_equal_sizes_keep_the_same_order() {
+        let mut world = World::default();
+        // An arena the driver keeps with 4 MB of it uncommitted.
+        add(&mut world, 0x3000, (5, 32 << 20, 28 << 20, 28 << 20));
+        // Other private allocations: the same 32 MB, and a bigger one.
+        add(&mut world, 0x4000, (6, 32 << 20, 20 << 20, 20 << 20));
+        add(&mut world, 0x5000, (6, 1 << 30, 40 << 20, 40 << 20));
+        // A staging block made and not written yet.
+        add(&mut world, 0x6000, (5, 64 << 20, 20 << 20, 0));
+        let (total, biggest) = format_biggest_groups(&world.0, &world.1, &world.2, 2);
+        assert_eq!(total, 4);
+        assert_eq!(
+            biggest.join("; "),
+            "1 of 1024.00 MB: 40 MB (40 MB in memory); \
+             1 of 32.00 MB write-combined: 28 MB (28 MB in memory)"
+        );
+        // Equal committed bytes: the write-combined kind comes first, then
+        // the sizes, so the same walk prints the same line.
+        let (_, all) = format_biggest_groups(&world.0, &world.1, &world.2, 20);
+        assert_eq!(
+            all.join("; "),
+            "1 of 1024.00 MB: 40 MB (40 MB in memory); \
+             1 of 32.00 MB write-combined: 28 MB (28 MB in memory); \
+             1 of 64.00 MB write-combined: 20 MB (0 MB in memory); \
+             1 of 32.00 MB: 20 MB (20 MB in memory)"
         );
     }
 }
