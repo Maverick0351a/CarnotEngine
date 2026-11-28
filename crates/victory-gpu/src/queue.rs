@@ -964,6 +964,50 @@ extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
 }
 const TIMESTAMP_FREQUENCY: u64 = 100_000_000;
 
+/// The GPU clock: [`TIMESTAMP_FREQUENCY`] ticks per second since its first
+/// reading.
+fn gpu_clock() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
+    (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64
+}
+
+/// `GetClockCalibration(gpu, cpu)`: the GPU clock and the CPU's performance
+/// counter, read together (the GPU's work runs on the CPU's timeline).
+extern "system" fn clock_calibration(_: This, gpu: *mut u64, cpu: *mut u64) -> HRESULT {
+    if gpu.is_null() || cpu.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: both checked non-null.
+    unsafe {
+        gpu.write(gpu_clock());
+        cpu.write(system_timestamp());
+    }
+    S_OK
+}
+
+/// `SuspendX(flags)`, which a title calls when the system suspends it:
+/// what it gave the queues goes to the card and what was sent there is
+/// settled, as before a fence wait, so nothing of it is left in flight.
+extern "system" fn suspend_x(_: This, flags: u32) -> HRESULT {
+    tracing::info!(flags, "the title suspends a queue");
+    #[cfg(windows)]
+    {
+        before_sync();
+        if crate::host::late() {
+            crate::host::settle_for_fence();
+        }
+        release_held(false);
+    }
+    S_OK
+}
+
+/// `ResumeX()`: the queue takes work again; it never stopped taking it.
+extern "system" fn resume_x(_: This) -> HRESULT {
+    tracing::info!("the title resumes a queue");
+    S_OK
+}
+
 /// What a list's bottom-of-pipe write stores when the list has run.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Written {
@@ -981,9 +1025,7 @@ impl Written {
         let value = match self {
             Written::Value(v) => v,
             Written::GpuTimestamp => {
-                static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-                let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
-                let now = (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64;
+                let now = gpu_clock();
                 #[cfg(all(windows, feature = "diagnostics"))]
                 crate::host::spans::stamped(at as usize, now);
                 as_loaded(now, at as usize, gpu_load())
@@ -1486,7 +1528,10 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 15] = [
+const METHODS: [(usize, *const ()); 18] = [
+    (17, clock_calibration as *const ()), // 0x88 (newer 0x98)
+    (21, suspend_x as *const ()),         // 0xa8 (newer 0xb8)
+    (22, resume_x as *const ()),          // 0xb0 (newer 0xc0)
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -1711,6 +1756,36 @@ mod tests {
         assert_eq!(old[14], new[16]); // signal 0x70 → 0x80
         assert_eq!(old[30], new[32]); // present 0xf0 → 0x100
         assert_eq!(new[35], execute_x as *const ()); // 0x118
+        // As the console's queue has them.
+        assert_eq!(new[0x98 / 8], clock_calibration as *const ()); // GetClockCalibration
+        assert_eq!(new[0xb8 / 8], suspend_x as *const ()); // SuspendX
+        assert_eq!(new[0xc0 / 8], resume_x as *const ()); // ResumeX
+    }
+
+    /// A calibration reads both clocks; suspending and resuming a queue
+    /// succeed (the title calls SuspendX when it is suspended).
+    #[test]
+    fn calibration_and_suspension_are_answered() {
+        let (mut gpu, mut cpu) = (0, 0);
+        assert_eq!(
+            clock_calibration(std::ptr::null(), &mut gpu, &mut cpu),
+            S_OK
+        );
+        let mut later = 0;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert_eq!(
+            clock_calibration(std::ptr::null(), &mut later, &mut cpu),
+            S_OK
+        );
+        assert!(later > gpu);
+        #[cfg(windows)]
+        assert!(cpu > 0);
+        assert_eq!(
+            clock_calibration(std::ptr::null(), std::ptr::null_mut(), &mut cpu),
+            E_INVALIDARG
+        );
+        assert_eq!(suspend_x(std::ptr::null(), 0), S_OK);
+        assert_eq!(resume_x(std::ptr::null()), S_OK);
     }
 
     #[test]
