@@ -646,6 +646,14 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
     }
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os("VICTORY_DESERIALIZE_DUMP") {
+        dump_description(
+            std::path::Path::new(&dir),
+            desc,
+            if compute { 1 } else { 7 },
+        );
+    }
     if calls <= 4 || calls.is_power_of_two() {
         let parts = deserialize_parts(desc, if compute { 1 } else { 7 });
         tracing::warn!(
@@ -656,6 +664,63 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
         );
     }
     E_NOTIMPL
+}
+
+/// Saves a deserialize description's parts whole under `dir`
+/// (`VICTORY_DESERIALIZE_DUMP`), so that the graphics layouts can be worked
+/// out from many of them: one folder per distinct description, named by
+/// the BLAKE3 of its parts, holding `packet`, `metadata` and each stage's
+/// `<stage>.code` and `<stage>.meta`. Read through the kernel, as
+/// [`deserialize_parts`] does; at most 4,096 descriptions.
+#[cfg(windows)]
+fn dump_description(dir: &std::path::Path, desc: *const u8, stages: usize) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SAVED: AtomicU32 = AtomicU32::new(0);
+    if SAVED.load(Ordering::Relaxed) >= 4096 {
+        return;
+    }
+    let read = |at: u64, len: u64| -> Option<Vec<u8>> {
+        // A part is a few KiB; refuse what cannot be one.
+        if at == 0 || len == 0 || len > 1 << 24 {
+            return None;
+        }
+        let mut bytes = vec![0u8; len as usize];
+        crate::host::read_into(at as *const u8, &mut bytes).then_some(bytes)
+    };
+    let Some(fields) = read(desc as u64, (5 + 4 * stages as u64) * 8) else {
+        return;
+    };
+    let field =
+        |i: usize| u64::from_le_bytes(fields[8 * i..8 * i + 8].try_into().expect("8 bytes"));
+    let names: &[&str] = if stages == 1 {
+        &["cs"]
+    } else {
+        &["ps", "vs", "gs", "es", "hs", "ls", "fs"]
+    };
+    let mut files = vec![
+        ("packet".to_owned(), read(field(1), field(2))),
+        ("metadata".to_owned(), read(field(3), field(4))),
+    ];
+    for (i, name) in names.iter().enumerate() {
+        let at = 5 + 4 * i;
+        files.push((format!("{name}.code"), read(field(at), field(at + 1))));
+        files.push((format!("{name}.meta"), read(field(at + 2), field(at + 3))));
+    }
+    let mut hasher = blake3::Hasher::new();
+    for (name, bytes) in &files {
+        hasher.update(name.as_bytes());
+        hasher.update(bytes.as_deref().unwrap_or_default());
+    }
+    let folder = dir.join(&hasher.finalize().to_hex()[..16]);
+    if folder.exists() || std::fs::create_dir_all(&folder).is_err() {
+        return;
+    }
+    SAVED.fetch_add(1, Ordering::Relaxed);
+    for (name, bytes) in files {
+        if let Some(bytes) = bytes {
+            let _ = std::fs::write(folder.join(name), bytes);
+        }
+    }
 }
 
 /// The parts of a deserialize description with `stages` shaders, for the
@@ -1010,6 +1075,41 @@ mod tests {
         assert_eq!(deserialize(std::ptr::null(), words.as_ptr().cast(), std::ptr::null(), &mut out), E_NOTIMPL);
         assert!(out.is_null());
         assert_eq!(deserialize_parts(std::ptr::null(), 7), "(the description is not readable)");
+    }
+
+    /// A dumped description keeps every part whole, once.
+    #[cfg(windows)]
+    #[test]
+    fn deserialize_descriptions_are_dumped_whole() {
+        let (packet, meta, code, code_meta) = ([1u8; 388], [2u8; 188], [3u8; 512], [4u8; 208]);
+        let mut words = vec![
+            0x1234,
+            packet.as_ptr() as u64,
+            388,
+            meta.as_ptr() as u64,
+            188,
+            code.as_ptr() as u64,
+            512,
+            code_meta.as_ptr() as u64,
+            208,
+        ];
+        words.resize(5 + 4 * 7, 0);
+        let dir = std::env::temp_dir().join(format!("victory-dump-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dump_description(&dir, words.as_ptr().cast(), 7);
+        dump_description(&dir, words.as_ptr().cast(), 7);
+        let folders: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(folders.len(), 1);
+        let read = |name: &str| std::fs::read(folders[0].join(name)).unwrap();
+        assert_eq!(read("packet"), packet);
+        assert_eq!(read("metadata"), meta);
+        assert_eq!(read("ps.code"), code);
+        assert_eq!(read("ps.meta"), code_meta);
+        assert!(!folders[0].join("vs.code").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The queries engines ask past the first five, answered as the console
