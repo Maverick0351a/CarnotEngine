@@ -111,7 +111,15 @@
   downloads it by itself from the mod's own GitHub release (v1.7.2, about 5 MB,
   checked against the SHA-256 its author published) into
   `%LOCALAPPDATA%\victory\mfg-unlocker`, and every start loads it. Nothing is
-  renamed or copied. On an RTX 20 or 30 the first start also asks once (No unless
+  renamed or copied. The script launcher loads it too
+  (`scripts\play-foxhound.ps1`, and Steam through it): before, only
+  `victory play` did, so a start from the script carried the switch and no mod.
+  What it unlocks is DLSS frame generation, so **DLSS has to be on and FRAME
+  GENERATION at 2X or more**; with frame generation off, or FSR 3 picked, the
+  mod is left out rather than loaded for nothing, and the start says so.
+  Generated frames appear only in the game itself, with its window focused —
+  not on the title screen or while loading. The start's notice then reads
+  `FRAME GEN: DLSS, UNLOCKED BY A MOD`. On an RTX 20 or 30 the first start also asks once (No unless
   you type y). `victory.exe get-mfg` downloads it by hand. The mod writes its own
   `RTXMFG-...` logs and settings beside `victory.exe`, and Backspace opens its
   menu. The start's notice says "UNLOCKED BY A MOD" and the log says it was
@@ -142,6 +150,79 @@ powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\
 
 Put the path to **your** `game_scarlett_master.exe` in the last line. The
 first start builds the layer, which takes a few minutes.
+
+**Starting it through Steam (controller support)**
+
+Steam's *Add a Non-Steam Game* browser lists `.exe` files only, so
+`play-foxhound.ps1` cannot be picked there — and a game started outside Steam
+gets neither Steam's overlay nor Steam Input, which is what a Stadia controller
+needs (over Bluetooth it is a generic HID pad, not XInput, and Steam Input is
+what turns it into the virtual Xbox pad the title reads).
+
+`scripts\play-foxhound.exe` is that script as a program Steam takes: it starts
+Windows PowerShell with `play-foxhound.ps1` beside it and hands every argument
+on, so the launch options are the script's own.
+
+1. Build it once (Rust is needed for this repository anyway):
+
+   ```powershell
+   scripts\build-steam-launcher.cmd
+   ```
+
+2. Steam, **Games → Add a Non-Steam Game → Browse** → the
+   `scripts\play-foxhound.exe` that step 1 built, then **Add Selected
+   Programs**. Rename it if you like (right-click, Properties).
+
+3. Right-click it, **Properties → Launch Options**, and put the path of **your
+   own** `game_scarlett_master.exe` there — nothing else:
+
+   ```
+   "D:\Games\MyDump\game_scarlett_master.exe"
+   ```
+
+   A first argument that is not a switch is taken as the title and gets `-Exe`
+   in front of it; the script's options work as well, e.g.
+   `"D:\Games\MyDump\game_scarlett_master.exe" -FrameGen -Dlss balanced`.
+   Or write the same lines into `scripts\play-args.txt` (one argument a line,
+   `#` for comments) and leave the launch options empty.
+
+   Switches the script takes through `-More` work here too, as `NAME=VALUE`
+   (a hashtable cannot be written on a command line): several of them
+   comma-separated, in one argument —
+   `-More VICTORY_GAMEPAD_LOG=1,VICTORY_AMBIENT=0.8`. `NAME=` unsets a switch.
+
+4. Controllers: Steam, **Settings → Controller** — turn on **Steam Input for
+   Xbox/PlayStation controllers** and **Generic Gamepad Configuration Support**
+   (a Stadia controller is a generic pad, so that second one is what makes
+   Steam Input answer for it). Start the game from Steam and, in its controller
+   settings, pick a gamepad template.
+
+   The game has to be started from Steam for this: Steam Input only reaches a
+   game Steam itself started. Pair the controller first (Stadia: hold
+   **Stadia** + **Y** until the light flashes; Windows, Settings, Bluetooth),
+   and check under Settings → Controller that Steam lists it.
+
+   If nothing answers in the game, start it once with
+   `... -More VICTORY_GAMEPAD_LOG=1`: the log
+   (`%LOCALAPPDATA%\victory\logs`, the file the console names on its `Log:`
+   line) then says, per pad slot, which XInput path answered and what the pad
+   sent, or that no pad answered it at all.
+
+   **F1's MOUSE AND KEYBOARD (`VICTORY_MNK=1`) turns the pad reader off
+   altogether** — the mouse and the keyboard stand in for the pad instead, and
+   then neither the Stadia controller nor Steam Input's virtual pad is read.
+   For a controller, switch MOUSE AND KEYBOARD off in F1 (the console line
+   `mouse/keyboard on: ...` at the start says when it is on).
+
+- The whole chain is what Steam started (its PowerShell, the script,
+  `victory.exe`, the title), so Steam counts the game as running and keeps its
+  overlay and Steam Input on it until the game window closes.
+- The F1 menu's saved settings stay where the script keeps them
+  (`victory-settings.txt` in this folder), because this runs the same script.
+- **Release download instead:** if `victory.exe` sits in your dump's folder, add
+  *that* to Steam with no launch options — started with no arguments it plays
+  the title beside it. Its switches are the built-in launcher's own, though,
+  and its F1 menu saves to `%LOCALAPPDATA%\victory\victory-settings.txt`.
 
 Options, requirements in full and the details are under
 [How to run it](#how-to-run-it).
@@ -364,7 +445,7 @@ fork has always had; its options:
 | `-FrameGenReady` | frame generation made ready but off, so the F1 menu can switch it while playing (costs frame rate: ready, frames go through Streamline's swap chain; without it, a change in F1 takes effect at the next start) |
 | `-FgType auto` / `dlss` / `fsr` | which frame generation (see the top of this page); FSR 3's DLLs from `VICTORY_FIDELITYFX_DIR`, else `amd-sdk\FidelityFX\bin` here |
 | `-Build diag` | the diagnostics build (slower; captures, timelines, recording time in the F3 panel) |
-| `-More @{VICTORY_X='1'}` | add or override any switch |
+| `-More @{VICTORY_X='1'}`, `-More VICTORY_X=1` | add or override any switch (the second form where a hashtable cannot be written: Steam's launch options, `play-args.txt`) |
 
 What the F1 menu saved (`victory-settings.txt`) goes over these at every start;
 delete that file to go back to them. Full screen: start the game, then run

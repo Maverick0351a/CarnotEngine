@@ -7,6 +7,8 @@
 #   .\scripts\play-foxhound.ps1 -Exe ... -SeriesS             Series S profile (1280x720 inside, faster, softer)
 #   .\scripts\play-foxhound.ps1 -Exe ... -Build diag          diagnostics build (slower; captures, timelines)
 #   .\scripts\play-foxhound.ps1 -Exe ... -More @{VICTORY_AMBIENT_SPECULAR='0'}   add or override switches
+#   .\scripts\play-foxhound.ps1 -Exe ... -More VICTORY_AMBIENT_SPECULAR=0     the same where a hashtable
+#       cannot be written (Steam's launch options); several pairs, comma-separated, in one -More
 #
 # In the game, F1 opens a settings menu (arrow keys pick and change, Enter does it). What it saves goes to
 # victory-settings.txt in the repository's folder and is applied here at every start, over the options above;
@@ -48,7 +50,11 @@ param(
     # Every shader and the loading pipelines made first (`victory preload`), then the game; the F1 menu's
     # PRELOAD SHADERS starts this again with it.
     [switch]$Preload,
-    [hashtable]$More = @{}
+    # Switches to add or override: a hashtable (`-More @{VICTORY_X='1'}`), or, where a hashtable
+    # cannot be written — Steam's launch options hand every argument over as it was typed, and
+    # anything else starting this with -File does too, and no parameter can be given twice —
+    # `NAME=VALUE`, several of them comma-separated in one `-More`; `NAME=` unsets a switch.
+    [object[]]$More = @()
 )
 $repo = Split-Path $PSScriptRoot -Parent
 # The F1 menu's "PRELOAD SHADERS" restarts this with -Preload (and VICTORY_PRELOAD=1, read here before the
@@ -163,7 +169,29 @@ foreach ($k in $menu.Keys) {
     if ($k -like 'VICTORY_MENU_*') { continue }
     if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }
 }
-foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
+# -More: a hashtable from a PowerShell window, or NAME=VALUE strings where one cannot be written
+# (Steam's launch options, and anything else that starts this with -File, hand the arguments over
+# as they were typed).
+$moreSettings = [ordered]@{}
+foreach ($item in $More) {
+    if ($item -is [System.Collections.IDictionary]) {
+        foreach ($k in $item.Keys) { $moreSettings["$k"] = "$($item[$k])" }
+        continue
+    }
+    # A command line PowerShell did not split itself (Steam's, and -File's): the pairs may be
+    # comma-separated there. A comma inside a value is left alone — VICTORY_LEAVE_OUT has one —
+    # so only a comma in front of another NAME= separates.
+    foreach ($pair in ("$item" -split ',(?=\s*VICTORY_[A-Z0-9_]+\s*=)')) {
+        if ($pair -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') {
+            $moreSettings[$Matches[1]] = $Matches[2].Trim()
+        } elseif ("$pair") {
+            Write-Host "Ignoring -More `"$pair`": not NAME=VALUE."
+        }
+    }
+}
+foreach ($k in $moreSettings.Keys) {
+    if ($moreSettings[$k]) { $settings[$k] = $moreSettings[$k] } else { $settings.Remove($k) }
+}
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 # For the menu: what it shows as the current choices, where it saves, and how it starts the game again
 # (-More is not carried over a restart from the menu).

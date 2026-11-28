@@ -544,6 +544,16 @@ fn main() -> Result<()> {
             title_args,
         } => {
             victory_hle::runtime::set_title_args(title_args);
+            // MFG Unlocker when the F1 menu (or victory-settings.txt) turned it on: `victory play`
+            // names the DLL itself in `VICTORY_MFG_UNLOCKER_DLL`, while this path — what
+            // scripts\play-foxhound.ps1 and the Steam program that runs it use — only ever set
+            // `VICTORY_MFG_UNLOCKER=1`, so the mod was on in the settings and never loaded in the
+            // game. Only a start that runs the title loads it (`victory run` without `--execute`
+            // binds the image and stops).
+            #[cfg(windows)]
+            if execute {
+                play::load_mfg_from_menu();
+            }
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
