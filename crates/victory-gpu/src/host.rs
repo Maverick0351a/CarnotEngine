@@ -4411,6 +4411,7 @@ fn late_line(frames: f64) {
 }
 
 pub(crate) mod aside;
+mod frame_log;
 pub(crate) mod awake;
 mod card_steps;
 #[cfg(feature = "diagnostics")]
@@ -10190,6 +10191,7 @@ fn frame_times_line(intervals: &mut Vec<f32>) {
 }
 
 struct Meter {
+    frame_log: Option<frame_log::FrameLog>,
     since: std::time::Instant,
     frames: u32,
     #[cfg(feature = "diagnostics")]
@@ -10207,12 +10209,14 @@ struct Meter {
 impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
+        let drawn = crate::draw::drawn();
         Meter {
+            frame_log: frame_log::FrameLog::open(now, drawn),
             since: now,
             frames: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
-            drawn: crate::draw::drawn(),
+            drawn,
             logged: now,
             last: now,
             intervals: Vec::with_capacity(512),
@@ -10237,6 +10241,12 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         let now = std::time::Instant::now();
+        if let Some(log) = &mut self.frame_log
+            && let Err(error) = log.present(now, crate::draw::drawn())
+        {
+            tracing::warn!(%error, "stopped writing frame CSV");
+            self.frame_log = None;
+        }
         self.intervals.push((now - self.last).as_secs_f32() * 1000.0);
         self.last = now;
         let elapsed = self.since.elapsed();
