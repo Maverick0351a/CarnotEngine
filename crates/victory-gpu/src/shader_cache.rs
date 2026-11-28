@@ -253,9 +253,24 @@ fn root_type(code: u32) -> RootType {
     }
 }
 
+/// Exact VSH1 serialized size: ten fixed words, byte payloads and records.
+fn encoded_len(s: &HostShader) -> usize {
+    40 + s.dxil.len()
+        + 16 * s.user_data.len()
+        + 16 * s.samplers.len()
+        + 40 * s.static_samplers.len()
+        + s.root_cbvs.len()
+        + s.root_srvs.len()
+        + s.root_uavs.len()
+        + 20 * s.root_indexed_views.len()
+}
+
 /// Little-endian words and length-prefixed lists.
 fn encode(s: &HostShader) -> Vec<u8> {
-    let mut out = MAGIC.to_vec();
+    // Allocate once; avoid growing and copying a potentially large DXIL
+    // payload when its metadata is appended.
+    let mut out = Vec::with_capacity(encoded_len(s));
+    out.extend_from_slice(MAGIC);
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
     word(&mut out, stage);
@@ -322,6 +337,12 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         fn word(&mut self) -> Option<u32> {
             Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
         }
+        // Reject impossible record counts before allocation or iteration.
+        // Division avoids overflow even when a corrupt count is u32::MAX.
+        fn count(&mut self, stride: usize) -> Option<usize> {
+            let n = self.word()? as usize;
+            (n <= self.0.len() / stride).then_some(n)
+        }
         fn list(&mut self) -> Option<Vec<u8>> {
             let n = self.word()? as usize;
             Some(self.take(n)?.to_vec())
@@ -333,7 +354,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     }
     let stage = *STAGES.get(r.word()? as usize)?;
     let dxil = r.list()?;
-    let n = r.word()? as usize;
+    let n = r.count(16)?;
     let mut user_data = Vec::with_capacity(n.min(256));
     for _ in 0..n {
         user_data.push(UserData {
@@ -343,12 +364,12 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             dword: r.word()?,
         });
     }
-    let n = r.word()? as usize;
+    let n = r.count(16)?;
     let mut samplers = Vec::with_capacity(n.min(256));
     for _ in 0..n {
         samplers.push([r.word()?, r.word()?, r.word()?, r.word()?]);
     }
-    let n = r.word()? as usize;
+    let n = r.count(40)?;
     let mut static_samplers = Vec::with_capacity(n.min(256));
     for _ in 0..n {
         static_samplers.push(StaticSampler {
@@ -365,7 +386,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     let root_cbvs = r.list()?;
     let root_srvs = r.list()?;
     let root_uavs = r.list()?;
-    let n = r.word()? as usize;
+    let n = r.count(20)?;
     let mut root_indexed_views = Vec::with_capacity(n.min(256));
     for _ in 0..n {
         root_indexed_views.push(RootIndexedView {
@@ -466,6 +487,50 @@ mod tests {
             }
         }
         files
+    }
+
+    #[test]
+    fn encoded_size_matches_large_and_empty_records() {
+        let mut large = shader();
+        large.dxil = vec![0x5a; 1 << 20];
+        large.user_data = (0..513).map(|_| shader().user_data.remove(0)).collect();
+        large.samplers = vec![[1, 2, 3, 4]; 257];
+        large.root_indexed_views = (0..513).map(|_| shader().root_indexed_views.remove(0)).collect();
+        let encoded = encode(&large);
+        assert_eq!(encoded.len(), encoded_len(&large));
+        assert_eq!(decode(&encoded), Some(large));
+
+        let mut empty = shader();
+        empty.dxil.clear();
+        empty.user_data.clear();
+        empty.samplers.clear();
+        empty.static_samplers.clear();
+        empty.root_cbvs.clear();
+        empty.root_srvs.clear();
+        empty.root_uavs.clear();
+        empty.root_indexed_views.clear();
+        assert_eq!(encoded_len(&empty), 40);
+        assert_eq!(decode(&encode(&empty)), Some(empty));
+    }
+
+    #[test]
+    fn impossible_record_counts_and_all_truncated_prefixes_are_rejected() {
+        let s = shader();
+        let bytes = encode(&s);
+        let user = 12 + s.dxil.len();
+        let samplers = user + 4 + 16 * s.user_data.len();
+        let static_samplers = samplers + 4 + 16 * s.samplers.len();
+        let indexed = static_samplers + 4 + 40 * s.static_samplers.len()
+            + 12 + s.root_cbvs.len() + s.root_srvs.len() + s.root_uavs.len();
+        for offset in [user, samplers, static_samplers, indexed] {
+            let mut corrupt = bytes.clone();
+            corrupt[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert_eq!(decode(&corrupt), None, "count at {offset}");
+        }
+        for end in 0..bytes.len() {
+            assert_eq!(decode(&bytes[..end]), None, "truncation at {end}");
+        }
+        assert_eq!(decode(&bytes), Some(s));
     }
 
     #[test]
