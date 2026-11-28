@@ -377,7 +377,14 @@ extern "system" fn connect_ex(
         std::ptr::null_mut(),
         std::ptr::null(),
     );
-    if found != 0 || real == 0 {
+    if found != 0 {
+        // `WSAIoctl` set the error.
+        return 0;
+    }
+    if real == 0 {
+        // FALSE must come with an error for the caller to read.
+        const WSAEINVAL: i32 = 10022;
+        wsa_error(WSAEINVAL);
         return 0;
     }
     // SAFETY: the provider's `ConnectEx` for this socket.
