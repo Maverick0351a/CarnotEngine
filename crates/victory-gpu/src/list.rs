@@ -1761,9 +1761,82 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
 }
 
 /// Draw state the host has no use for (root signatures: ours come with
-/// the pipeline; depth order and shading rate hints): any arguments,
+/// the pipeline): any arguments,
 /// nothing returned.
 extern "system" fn ignored_state(_: This) {}
+
+/// The distinct values a state the host does not apply has been set to,
+/// the first eight: the same value again costs two loads.
+struct Noted {
+    last: std::sync::atomic::AtomicU64,
+    any: std::sync::atomic::AtomicBool,
+    seen: std::sync::Mutex<Vec<u64>>,
+}
+
+impl Noted {
+    const fn new() -> Noted {
+        Noted {
+            last: std::sync::atomic::AtomicU64::new(0),
+            any: std::sync::atomic::AtomicBool::new(false),
+            seen: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// True the first time `value` is set, for the first eight values.
+    fn first(&self, value: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.any.load(Relaxed) && self.last.load(Relaxed) == value {
+            return false;
+        }
+        self.last.store(value, Relaxed);
+        self.any.store(true, Relaxed);
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() >= 8 || seen.contains(&value) {
+            return false;
+        }
+        seen.push(value);
+        true
+    }
+}
+
+/// `SetPixelShaderDepthForceZOrderX(ForceOrder)` (0x248, newer lists
+/// 0x258). The host has no such switch, so it is not
+/// applied; each value the title sets is logged once, to show whether it
+/// forces the order at all. Which value a list starts with is not
+/// known, so both are logged.
+// shortcut: not applied.
+extern "system" fn depth_force_z_order_x(_: This, force: i32) {
+    static NOTED: Noted = Noted::new();
+    if NOTED.first(force as u32 as u64) {
+        tracing::warn!(
+            force,
+            "SetPixelShaderDepthForceZOrderX: a depth order the host does not apply"
+        );
+    }
+}
+
+/// `RSSetShadingRate(baseShadingRate, combiners)` (0x3e0, newer lists
+/// 0x3f0): `combiners` is null or two
+/// `D3D12_SHADING_RATE_COMBINER`s. Not applied; each distinct setting
+/// other than 1x1 with pass-through combiners (`D3D12_SHADING_RATE_1X1`,
+/// `D3D12_SHADING_RATE_COMBINER_PASSTHROUGH`, both 0), D3D12's reset
+/// state, is logged once (the first eight), to show whether the title
+/// shades coarsely at all.
+// shortcut: not applied; every pixel is shaded at full rate.
+extern "system" fn shading_rate(_: This, rate: u32, combiners: *const [u32; 2]) {
+    static NOTED: Noted = Noted::new();
+    // SAFETY: the title passes null or two combiners.
+    let [first, second] = unsafe { combiners.as_ref() }.copied().unwrap_or([0, 0]);
+    let setting =
+        u64::from(rate) | u64::from(first & 0xffff) << 16 | u64::from(second & 0xffff) << 32;
+    if setting != 0 && NOTED.first(setting) {
+        tracing::warn!(
+            rate = format_args!("{rate:#x}"),
+            combiners = ?[first, second],
+            "RSSetShadingRate: a shading rate the host does not apply"
+        );
+    }
+}
 
 /// The distinct masks [`sample_mask_x`] has seen, the first eight.
 static SAMPLE_MASKS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
@@ -2594,10 +2667,10 @@ const METHODS: [(usize, *const ()); 52] = [
     (70, write64 as *const ()),                   // 0x230
     (71, wait_value as *const ()),                // 0x238, 32 bits
     (72, wait_value64 as *const ()),              // 0x240, 64 bits
-    (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
+    (73, depth_force_z_order_x as *const ()),     // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
-    (124, ignored_state as *const ()),            // 0x3e0 shading rate
+    (124, shading_rate as *const ()),             // 0x3e0 shading rate
     (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
@@ -2738,13 +2811,13 @@ mod tests {
             (0x240, write64 as *const (), "Write64BitValueBottomOfPipeX"),
             (0x248, wait_value as *const (), "Wait32BitValueX"),
             (0x250, wait_value64 as *const (), "Wait64BitValueX"),
-            (0x258, ignored_state as *const (), "SetPixelShaderDepthForceZOrderX"),
+            (0x258, depth_force_z_order_x as *const (), "SetPixelShaderDepthForceZOrderX"),
             (0x280, dispatch_x as *const (), "DispatchX"),
             (0x2a8, copy_texture_region_x as *const (), "CopyTextureRegionX"),
             (0x2b0, copy_resource_x as *const (), "CopyResourceX"),
             (0x320, state::dispatch_mesh_x as *const (), "DispatchMeshX"),
             (0x328, driver_hint as *const (), "DriverHintX"),
-            (0x3f0, ignored_state as *const (), "RSSetShadingRate"),
+            (0x3f0, shading_rate as *const (), "RSSetShadingRate"),
             (0x408, state::dispatch_mesh as *const (), "DispatchMesh"),
             (0x418, sync as *const (), "SyncTopOfPipeX"),
             (0x420, sync as *const (), "SyncBottomOfPipeX"),
@@ -2762,6 +2835,24 @@ mod tests {
             NEWER_THIN_FUNCTIONS.0[0x470 / 8],
             sample_mask_x as *const ()
         );
+    }
+
+    /// A state value is noted the first time it is set, for the first
+    /// eight values; the depth order and shading rate slots take theirs
+    /// (null combiners too) without applying them.
+    #[test]
+    fn unapplied_states_are_noted_once_each() {
+        let noted = Noted::new();
+        let firsts: Vec<bool> = [3, 3, 4, 3, 4].map(|v| noted.first(v)).into();
+        assert_eq!(firsts, [true, false, true, false, false]);
+        // Eight in all.
+        assert_eq!((10..20).filter(|&v| noted.first(v)).count(), 6);
+        let list = std::ptr::null();
+        depth_force_z_order_x(list, 1);
+        depth_force_z_order_x(list, 0);
+        shading_rate(list, 0, std::ptr::null());
+        shading_rate(list, 0x5, &[1, 0]);
+        shading_rate(list, 0x5, std::ptr::null());
     }
 
     /// Each distinct quad sample mask is noted once; the same one again
