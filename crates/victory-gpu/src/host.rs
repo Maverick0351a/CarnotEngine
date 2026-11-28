@@ -7649,9 +7649,10 @@ impl HostList {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
+        let detiles = self.deferred().detiles.clone();
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
-        if twins.is_empty() && uploads.is_empty() && states.is_empty() {
+        if twins.is_empty() && uploads.is_empty() && states.is_empty() && detiles.is_empty() {
             return None;
         }
         // The copies (depth texture, twin, whether into the twin); the
@@ -7741,7 +7742,6 @@ impl HostList {
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        let detiles: Vec<_> = self.deferred().detiles.clone();
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && detiles.is_empty() {
             return None;
         }
