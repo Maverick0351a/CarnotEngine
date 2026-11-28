@@ -150,9 +150,6 @@ pub(super) fn with_test_write_only_ok<T>(enabled: bool, f: impl FnOnce() -> T) -
     f()
 }
 
-/// Opt-in 32-lane host compatibility switch (`VICTORY_LDS_WRITE_ONLY_OK=1`) that restores the
-/// legacy write-only shortcut for `!all` regions with no plain `ds_read*` (including non-plain-read
-/// LDS atomics and shared-base write-only regions). Always disabled on non-32-lane hosts.
 thread_local! {
     /// The write-only shortcut as a last resort ([`with_last_resort`]).
     static LAST_RESORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -178,6 +175,9 @@ pub(super) fn last_resort_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_LAST_RESORT").is_none_or(|v| v != "0"))
 }
 
+/// Opt-in 32-lane host compatibility switch (`VICTORY_LDS_WRITE_ONLY_OK=1`) that restores the
+/// legacy write-only shortcut for `!all` regions with no plain `ds_read*` (including non-plain-read
+/// LDS atomics and shared-base write-only regions). Always disabled on non-32-lane hosts.
 fn lds_write_only_ok() -> bool {
     if super::lower::host_max_wave() != 32 {
         return false;

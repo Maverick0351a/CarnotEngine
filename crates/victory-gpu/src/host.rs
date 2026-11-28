@@ -10263,6 +10263,7 @@ struct Presenter {
     panel: panel::Panel,
     /// What the card does for frame generation, for the first seconds.
     notice: panel::Notice,
+    advisor: panel::Advisor,
     /// The F1 settings menu.
     menu: menu::Menu,
     /// The swap chain lets a frame be shown at once ([`tearing`]): its flags, kept for
@@ -11128,6 +11129,7 @@ impl Host {
             };
             p.panel.draw(self, copy, &back, (width, height), format);
             p.notice.draw(self, copy, &back, (width, height), format);
+            p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
             p.menu.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
@@ -11214,6 +11216,7 @@ impl Host {
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
+            p.advisor.frame();
             p.menu.frame();
             p.meter.frame(p.hwnd);
             showing.end();
@@ -11309,6 +11312,7 @@ impl Host {
                 composer: None,
                 panel: panel::Panel::new(),
                 notice: panel::Notice::new(),
+                advisor: panel::Advisor::new(),
                 menu: menu::Menu::new(),
                 tearing,
                 presents_tearing: tearing,
