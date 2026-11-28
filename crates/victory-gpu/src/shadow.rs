@@ -648,8 +648,10 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
+    // Windows keep a fifth of the budget free, as title buffers do, and never
+    // pass the texture line either.
     if let Some([budget, used, ..]) = host.video_memory()
-        && !crate::resource::card_copy_fits(budget, used, size)
+        && (used + size > budget / 10 * 8 || !crate::resource::card_copy_fits(budget, used, size))
     {
         return None;
     }
