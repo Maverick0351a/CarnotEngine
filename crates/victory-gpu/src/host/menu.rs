@@ -163,6 +163,7 @@ const ITEMS: &[Item] = &[
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
     Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: UNSET_ON, live: false },
     Item { var: BINDS, label: "KEY BINDINGS", values: &[("", "ENTER OPENS")], live: false },
+    Item { var: "VICTORY_VEHICLE_AUTO_CENTER", label: "VEHICLE AUTO-CENTER", values: UNSET_ON, live: true },
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
     Item { var: X_RES, label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
@@ -512,7 +513,17 @@ impl Menu {
         if std::env::var_os("VICTORY_MENU_OPEN").is_some_and(|v| v == "1") {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
-        let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
+        let values: Vec<String> = ITEMS
+            .iter()
+            .map(|i| {
+                let v = get(i.var);
+                if i.var == "VICTORY_VEHICLE_AUTO_CENTER" && v != "1" {
+                    String::new()
+                } else {
+                    v
+                }
+            })
+            .collect();
         Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
     }
 
@@ -959,6 +970,9 @@ impl Menu {
                 self.binds = None;
                 if !open {
                     self.read_imports();
+                    if let Some(i) = ITEMS.iter().position(|item| item.var == "VICTORY_VEHICLE_AUTO_CENTER") {
+                        self.values[i] = if get(ITEMS[i].var) == "1" { "1" } else { "" }.to_owned();
+                    }
                 }
                 self.changed = true;
                 continue;
@@ -1492,6 +1506,27 @@ mod tests {
         assert_eq!(menu.values[0], ITEMS[0].values[0].0);
         menu.change(0, -1);
         assert_eq!(menu.values[0], ITEMS[0].values[n - 1].0);
+    }
+
+    #[test]
+    fn vehicle_auto_center_zero_is_normalized_to_off() {
+        let item = ITEMS.iter().find(|i| i.var == "VICTORY_VEHICLE_AUTO_CENTER").expect("in the menu");
+        assert_eq!(shown_value(item, ""), "OFF");
+        assert_eq!(shown_value(item, "1"), "ON");
+        // SAFETY: isolated env var check inside menu unit tests.
+        let prev = std::env::var_os("VICTORY_VEHICLE_AUTO_CENTER");
+        unsafe { std::env::set_var("VICTORY_VEHICLE_AUTO_CENTER", "0") };
+        let menu = Menu::new();
+        let idx = ITEMS.iter().position(|i| i.var == "VICTORY_VEHICLE_AUTO_CENTER").unwrap();
+        assert_eq!(menu.values[idx], "");
+        assert_eq!(menu.started[idx], "");
+        assert_eq!(shown_value(item, &menu.values[idx]), "OFF");
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("VICTORY_VEHICLE_AUTO_CENTER", v),
+                None => std::env::remove_var("VICTORY_VEHICLE_AUTO_CENTER"),
+            }
+        }
     }
 
     #[test]

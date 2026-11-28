@@ -101,9 +101,37 @@
 **In the game**
 
 - **F1** brings up the settings menu (arrow keys pick and change, Enter does
-  it): DLSS, frame generation, frame rate cap and more.
+  it): DLSS, frame generation, frame rate cap, `VEHICLE AUTO-CENTER`, and more.
 - **F3** shows the stats panel (frame rate, frame generation, draws, GPU and
   memory numbers).
+- **F8** toggles vehicle camera auto-center bypass live (bypassed by default;
+  `VICTORY_VEHICLE_AUTO_CENTER=1` or **F1 > VEHICLE AUTO-CENTER** re-enables it).
+- **F9** manually toggles mouse cursor capture; **`[`** / **`]`** step mouse
+  sensitivity down/up by 15%.
+- **Native 1:1 mouse aiming & keyboard controls** (`VICTORY_NATIVE_MOUSE=1` by
+  default; `=0` falls back to `VICTORY_MOUSE_CAPTURE`):
+  - **Camera & menus**: raw mouse deltas drive 1:1 camera radians with native
+    ADS/zoom scaling, and automatically release/restore the cursor on the Pause
+    menu, Map, Shop/Modal UI, and the **F1** overlay (click back in to re-lock
+    without firing).
+  - **On foot / aircraft**: `WASD` move/pitch, `LMB` = RT (fire), `RMB` = LT
+    (aim), `MMB` / `H` / `Ctrl` = R3, `Shift` / `F` = L3, `Space` / `Enter` = A,
+    `R` / `Backspace` = B, `X` / `Y`, `Q` = LB, `E` = RB, `Esc` = Menu,
+    `Tab` = View, Arrow keys = D-pad (when no controller is attached, `IJKL` and
+    `Z`/`C` also drive the stand-in right stick and triggers).
+  - **Radial wheel (`Q`)**: moving the mouse selects sectors; scrolling the
+    mouse wheel cycles sub-slot items via `RT` / `LT` (`VICTORY_WHEEL_SCROLL_INVERT=1`
+    inverts wheel direction).
+  - **Driving (non-aircraft vehicles)**: `W` = RT (throttle), `S` = LT
+    (brake/reverse), `A`/`D` steer, `LShift`/`LCtrl` pitch forward/back
+    (bikes/boats), `Space` = A, `E` = RB (handbrake), `F` = L3 (horn), `MMB` = R3
+    (look behind), and when the radial wheel is closed `RMB` = LB / `LMB` = RB.
+  - **Tuning env vars**: `VICTORY_MOUSE_SENS` (default `0.0015`),
+    `VICTORY_MOUSE_INVERT_Y=1`, `VICTORY_WHEEL_SENS` (default `0.008`),
+    `VICTORY_WHEEL_SCROLL_INVERT=1`, `VICTORY_VEHICLE_AUTO_CENTER=1`,
+    `VICTORY_NATIVE_MOUSE=0`. With native aiming disabled, the existing
+    **F1 > MOUSE AND KEYBOARD** mode uses the custom keys and sensitivity in
+    `bindings.ini`.
 
 **Building it yourself instead**
 
