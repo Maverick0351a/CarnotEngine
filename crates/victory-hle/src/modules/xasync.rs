@@ -520,6 +520,116 @@ pub fn XTaskQueueTerminate(
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
+/// A callback waiting on a handle: what to submit, and to which queue.
+#[cfg(windows)]
+struct Waiter {
+    queue: Arc<Queue>,
+    port: u32,
+    context: usize,
+    callback: Callback,
+}
+
+/// Waiters by token: the system's wait and the boxed [`Waiter`] it calls
+/// back with, kept until the waiter is unregistered.
+#[cfg(windows)]
+static WAITERS: LazyLock<Mutex<HashMap<u64, (usize, usize)>>> = LazyLock::new(Default::default);
+
+/// Submits a waiter's callback to its port once its handle is signaled.
+#[cfg(windows)]
+unsafe extern "system" fn waiter_signaled(waiter: *mut c_void, _timed_out: bool) {
+    // SAFETY: the boxed waiter, alive until unregistering has waited for us.
+    let w = unsafe { &*waiter.cast::<Waiter>() };
+    let hr = w
+        .queue
+        .submit(w.port, 0, Task::new(w.context as *mut c_void, w.callback));
+    if hr < 0 {
+        tracing::warn!(
+            hr = format_args!("{:#010x}", hr as u32),
+            "a signaled waiter's callback was refused"
+        );
+    }
+}
+
+/// `XTaskQueueRegisterWaiter(queue, port, handle, context, callback,
+/// token)`: once `handle` is signaled, `callback` is submitted to the port,
+/// as `XTaskQueueSubmitCallback` would. The header says the queue invokes it
+/// when the handle is satisfied; it says nothing of it again, so it is
+/// submitted once per registration.
+pub fn XTaskQueueRegisterWaiter(
+    handle: *const Queue,
+    port: u32,
+    wait_on: *mut c_void,
+    context: *mut c_void,
+    callback: Option<Callback>,
+    token: *mut u64,
+) -> HRESULT {
+    let (Some(queue), Some(callback)) = (queue(handle), callback) else {
+        return E_INVALIDARG;
+    };
+    if token.is_null() || wait_on.is_null() || port > COMPLETION {
+        return E_INVALIDARG;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            INFINITE, RegisterWaitForSingleObject, WT_EXECUTEONLYONCE,
+        };
+        let waiter = Box::into_raw(Box::new(Waiter {
+            queue,
+            port,
+            context: context as usize,
+            callback,
+        }));
+        let mut wait = std::ptr::null_mut();
+        // SAFETY: the title's handle; the waiter outlives the wait.
+        let ok = unsafe {
+            RegisterWaitForSingleObject(
+                &mut wait,
+                wait_on,
+                Some(waiter_signaled),
+                waiter.cast(),
+                INFINITE,
+                WT_EXECUTEONLYONCE,
+            )
+        };
+        if ok == 0 {
+            // SAFETY: never handed to the system.
+            drop(unsafe { Box::from_raw(waiter) });
+            return E_INVALIDARG;
+        }
+        let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        lock(&WAITERS).insert(id, (wait as usize, waiter as usize));
+        // SAFETY: checked non-null.
+        unsafe { token.write(id) };
+        S_OK
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (queue, context, callback);
+        E_NOTIMPL
+    }
+}
+
+/// Ends a waiter, after its callback's submission if that is under way.
+pub fn XTaskQueueUnregisterWaiter(_handle: *const Queue, token: u64) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Threading::UnregisterWaitEx;
+        let Some((wait, waiter)) = lock(&WAITERS).remove(&token) else {
+            return;
+        };
+        // SAFETY: our wait; INVALID_HANDLE_VALUE waits out a running
+        // callback, after which the waiter is ours alone.
+        unsafe {
+            UnregisterWaitEx(wait as *mut c_void, INVALID_HANDLE_VALUE);
+            drop(Box::from_raw(waiter as *mut Waiter));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = token;
+}
+
 pub fn XTaskQueueRegisterMonitor(
     handle: *const Queue,
     context: *mut c_void,
@@ -1170,6 +1280,20 @@ extern "system" fn m_register_monitor(
 ) -> HRESULT {
     XTaskQueueRegisterMonitor(q, context, callback, token)
 }
+extern "system" fn m_register_waiter(
+    _: This,
+    q: *const Queue,
+    port: u32,
+    wait_on: *mut c_void,
+    context: *mut c_void,
+    callback: Option<Callback>,
+    token: *mut u64,
+) -> HRESULT {
+    XTaskQueueRegisterWaiter(q, port, wait_on, context, callback, token)
+}
+extern "system" fn m_unregister_waiter(_: This, q: *const Queue, token: u64) {
+    XTaskQueueUnregisterWaiter(q, token)
+}
 extern "system" fn m_unregister_monitor(_: This, q: *const Queue, token: u64) {
     XTaskQueueUnregisterMonitor(q, token)
 }
@@ -1221,8 +1345,8 @@ static VTABLE: Methods<31> = Methods([
     m_close as *const (),              // 0x88
     m_submit as *const (),             // 0x90
     m_submit_delayed as *const (),     // 0x98
-    missing::<20> as *const (),        // 0xa0 register a wait handle
-    missing::<21> as *const (),        // 0xa8 unregister it
+    m_register_waiter as *const (),    // 0xa0 register a wait handle
+    m_unregister_waiter as *const (),  // 0xa8 unregister it
     m_terminate as *const (),          // 0xb0
     m_register_monitor as *const (),   // 0xb8
     m_unregister_monitor as *const (), // 0xc0
@@ -1497,6 +1621,74 @@ mod tests {
 
         XAsyncCancel(&mut block);
         assert_eq!(XAsyncGetStatus(&mut block, false), E_ABORT);
+        XTaskQueueCloseHandle(q);
+    }
+
+    /// A waiter's callback is submitted to its port when its handle is
+    /// signaled, once; an unregistered waiter submits nothing.
+    #[cfg(windows)]
+    #[test]
+    fn a_signaled_waiter_submits_its_callback() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+        static RAN: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn ran(context: *mut c_void, canceled: bool) {
+            assert!(!canceled);
+            RAN.fetch_add(context as usize, Ordering::SeqCst);
+        }
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+        // SAFETY: plain auto-reset events, closed below.
+        let (event, other) = unsafe {
+            (
+                CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()),
+                CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()),
+            )
+        };
+        let (mut token, mut gone) = (0, 0);
+        let (one, hundred) = (
+            std::ptr::without_provenance_mut(1),
+            std::ptr::without_provenance_mut(100),
+        );
+        assert_eq!(
+            XTaskQueueRegisterWaiter(q, WORK, event, one, Some(ran), &mut token),
+            S_OK
+        );
+        assert_eq!(
+            XTaskQueueRegisterWaiter(q, WORK, other, hundred, Some(ran), &mut gone),
+            S_OK
+        );
+        assert_ne!(token, gone);
+        XTaskQueueUnregisterWaiter(q, gone);
+        // SAFETY: our events.
+        unsafe {
+            SetEvent(event);
+            SetEvent(other);
+        }
+        assert!(XTaskQueueDispatch(q, WORK, 5000));
+        assert_eq!(RAN.load(Ordering::SeqCst), 1);
+        // SAFETY: as above.
+        unsafe { SetEvent(event) };
+        assert!(!XTaskQueueDispatch(q, WORK, 50));
+        assert_eq!(RAN.load(Ordering::SeqCst), 1);
+        XTaskQueueUnregisterWaiter(q, token);
+        let mut none = 0;
+        assert_eq!(
+            XTaskQueueRegisterWaiter(
+                q,
+                WORK,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                Some(ran),
+                &mut none
+            ),
+            E_INVALIDARG
+        );
+        // SAFETY: our events, no longer waited on.
+        unsafe {
+            CloseHandle(event);
+            CloseHandle(other);
+        }
         XTaskQueueCloseHandle(q);
     }
 
