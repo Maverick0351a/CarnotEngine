@@ -114,13 +114,16 @@ extern "system" fn analytics_info(_: This, out: *mut AnalyticsInfo) -> *mut Anal
     out
 }
 
-static VTABLE: Methods<6> = Methods([
+static VTABLE: Methods<9> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
     console_id as *const (), // 0x18, by the older table; titles seen do not call it
     sandbox_id as *const (), // 0x20
     device_id as *const (),  // 0x28
+    missing::<6> as *const (), // 0x30 XSystemHandleTrack
+    missing::<7> as *const (), // 0x38 XSystemIsHandleValid
+    missing::<8> as *const (), // 0x40 XSystemAllowFullDownloadBandwidth
 ]);
 
 static ANALYTICS_VTABLE: Methods<4> = Methods([

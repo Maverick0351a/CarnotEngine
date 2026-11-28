@@ -278,7 +278,7 @@ extern "system" fn enumerate(
     S_OK
 }
 
-static VTABLE: Methods<40> = Methods([
+static VTABLE: Methods<42> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -319,6 +319,8 @@ static VTABLE: Methods<40> = Methods([
     mount_async as *const (),           // 0x128
     mount_result as *const (),          // 0x130
     enumerate as *const (),             // 0x138
+    missing::<40> as *const (), // 0x140 XPackageRegisterPackageInstalled
+    missing::<41> as *const (), // 0x148 XPackageGetPackageKind
 ]);
 
 #[cfg(test)]

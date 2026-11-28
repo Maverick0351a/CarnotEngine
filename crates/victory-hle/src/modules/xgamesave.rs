@@ -1009,7 +1009,7 @@ extern "system" fn submit(_: This, update: *const Update) -> HRESULT {
     get(update).map_or(E_INVALIDARG, Update::submit)
 }
 
-static VTABLE: Methods<30> = Methods([
+static VTABLE: Methods<33> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -1040,6 +1040,9 @@ static VTABLE: Methods<30> = Methods([
     submit as *const (),               // 0xd8
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
+    missing::<30> as *const (), // 0xf0 XGameSaveFilesGetFolderWithUiAsync
+    missing::<31> as *const (), // 0xf8 XGameSaveFilesGetFolderWithUiResult
+    missing::<32> as *const (), // 0x100 XGameSaveFilesGetRemainingQuota
 ]);
 
 #[cfg(test)]

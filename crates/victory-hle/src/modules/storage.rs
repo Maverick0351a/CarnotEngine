@@ -161,7 +161,7 @@ extern "system" fn prompt_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     xasync::XAsyncGetResult(block, (&raw const PROMPT).cast(), 0, none, none.cast())
 }
 
-static VTABLE: Methods<8> = Methods([
+static VTABLE: Methods<9> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -170,6 +170,7 @@ static VTABLE: Methods<8> = Methods([
     space_info as *const (),       // 0x28
     prompt_for_space as *const (), // 0x30
     prompt_result as *const (),    // 0x38
+    missing::<8> as *const (), // 0x40 XPersistentLocalStorageMountForPackage
 ]);
 
 #[cfg(test)]

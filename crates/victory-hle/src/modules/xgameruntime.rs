@@ -73,6 +73,9 @@ pub struct Object {
     vtable: *const *const (),
     /// Named in the log when a title calls a method we lack.
     area: &'static str,
+    /// Slots in the method table; a call past them would jump through
+    /// whatever follows it.
+    slots: usize,
 }
 
 // SAFETY: the table is a static array of function addresses.
@@ -83,6 +86,7 @@ impl Object {
         Object {
             vtable: methods.0.as_ptr(),
             area,
+            slots: N,
         }
     }
 }
@@ -291,6 +295,53 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
     use crate::modules::kernel::{FreeLibrary, GetProcAddress, LoadLibraryExA};
+
+    /// Every (provider, interface) pair we answer for that the GDK (2610)
+    /// title stubs in xgameruntime.lib call, with the last slot they use.
+    /// A method table shorter than that sends the title through whatever
+    /// memory follows it.
+    #[test]
+    fn method_tables_cover_every_gdk_slot() {
+        const GDK_LAST_SLOT: &[(u32, u32, usize)] = &[
+            (0x073b_7dcb, 0x073b_7dcb, 0xf0),
+            (0x01ac_d177, 0x01ac_d177, 0x120),
+            (0x01ac_d177, 0xeb9b_f948, 0x130),
+            (0x01ac_d177, 0xcef4_fac0, 0x18),
+            (0x7d82_4997, 0x0cc6_a956, 0x50),
+            (0xe349_bd1a, 0x1861_cf2e, 0x40),
+            (0xb884_675d, 0xb884_675d, 0x18),
+            (0x973a_344e, 0x2549_f142, 0x28),
+            (0x8836_fe87, 0x8836_fe87, 0x18),
+            (0x0651_aae2, 0x0651_aae2, 0x20),
+            (0xbbfb_dcc7, 0xbbfb_dcc7, 0x18),
+            (0xf4fa_f4d4, 0x41a4_e10c, 0x40),
+            (0x37e5_6907, 0xbf23_46b2, 0xa0),
+            (0xaf40_6016, 0x0b9d_556e, 0x148),
+            (0x03f0_fe74, 0x35f0_7670, 0x20),
+            (0x1b33_9674, 0x1b33_9674, 0x28),
+            (0xa4f1_aee2, 0x22e6_72d7, 0x88),
+            (0x704c_3f58, 0x1bff_f3af, 0x100),
+            (0x0dd1_12ac, 0xb09d_803c, 0x298),
+            (0x0dd1_12ac, 0x2d42_fea5, 0x240),
+            (0xdfcd_4649, 0xeaf6_69df, 0x190),
+            (0x3e24_1977, 0xd722_b373, 0xa8),
+        ];
+        let interfaces: Vec<_> = AREAS.iter().flat_map(|area| area.iter()).collect();
+        for &(provider, iid, last) in GDK_LAST_SLOT {
+            let Some((_, _, object)) = interfaces
+                .iter()
+                .find(|(p, i, _)| (p.data1, i.data1) == (provider, iid))
+            else {
+                panic!("{provider:08x}/{iid:08x} is no longer served");
+            };
+            assert!(
+                object.slots * 8 > last,
+                "{} ({provider:08x}/{iid:08x}): table ends at {:#x}, the GDK calls {last:#x}",
+                object.area,
+                object.slots * 8 - 8,
+            );
+        }
+    }
 
     #[test]
     fn title_stub_loads_the_runtime_dynamically() {

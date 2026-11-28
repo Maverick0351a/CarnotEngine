@@ -265,7 +265,7 @@ mod dialog {
     }
 }
 
-static VTABLE: Methods<20> = Methods([
+static VTABLE: Methods<51> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -286,6 +286,37 @@ static VTABLE: Methods<20> = Methods([
     text_entry_async as *const (),    // 0x88
     text_entry_size as *const (),     // 0x90
     text_entry_result as *const (),   // 0x98
+    missing::<20> as *const (), // 0xa0
+    missing::<21> as *const (), // 0xa8
+    missing::<22> as *const (), // 0xb0
+    missing::<23> as *const (), // 0xb8
+    missing::<24> as *const (), // 0xc0 XGameUiShowWebAuthenticationAsync
+    missing::<25> as *const (), // 0xc8 XGameUiShowWebAuthenticationResultSize
+    missing::<26> as *const (), // 0xd0 XGameUiShowWebAuthenticationResult
+    missing::<27> as *const (), // 0xd8 XGameUiShowWebAuthenticationWithOptionsAsync
+    missing::<28> as *const (), // 0xe0 XGameUiShowManageSpaceAsync
+    missing::<29> as *const (), // 0xe8 XGameUiShowManageSpaceResult
+    missing::<30> as *const (), // 0xf0 XGameUiShowMultiplayerActivityGameInviteAsync
+    missing::<31> as *const (), // 0xf8 XGameUiShowMultiplayerActivityGameInviteResult
+    missing::<32> as *const (), // 0x100
+    missing::<33> as *const (), // 0x108
+    missing::<34> as *const (), // 0x110 XGameUiTextEntryOpen
+    missing::<35> as *const (), // 0x118 XGameUiTextEntryClose
+    missing::<36> as *const (), // 0x120 XGameUiTextEntryGetState
+    missing::<37> as *const (), // 0x128 XGameUiTextEntryGetExtents
+    missing::<38> as *const (), // 0x130 XGameUiTextEntryUpdatePositionHint
+    missing::<39> as *const (), // 0x138 XGameUiTextEntryUpdateVisibility
+    missing::<40> as *const (), // 0x140 XGameUiShowStateShareAsync
+    missing::<41> as *const (), // 0x148 XGameUiShowStateShareResult
+    missing::<42> as *const (), // 0x150 XGameUiSetUiCallbacks
+    missing::<43> as *const (), // 0x158 XGameUiSetMessageDialogUiResponse
+    missing::<44> as *const (), // 0x160 XGameUiSetPlayerPickerUiResponse
+    missing::<45> as *const (), // 0x168 XGameUiSetTextEntryUiResponse
+    missing::<46> as *const (), // 0x170 XGameUiSetPlayerProfileCardUiResponse
+    missing::<47> as *const (), // 0x178 XGameUiSetSendGameInviteUiResponse
+    missing::<48> as *const (), // 0x180 XGameUiSetAchievementsUiResponse
+    missing::<49> as *const (), // 0x188 XGameUiSetMultiplayerActivityGameInviteUiResponse
+    missing::<50> as *const (), // 0x190 XGameUiSetErrorDialogUiResponse
 ]);
 
 #[cfg(test)]

@@ -157,7 +157,7 @@ extern "system" fn unregister(_: This, _token: u64, _wait: bool) -> bool {
     true
 }
 
-static VTABLE: Methods<18> = Methods([
+static VTABLE: Methods<21> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -176,6 +176,9 @@ static VTABLE: Methods<18> = Methods([
     connectivity_hint as *const (),         // 0x78
     register as *const (),                  // 0x80 hint changed (never)
     unregister as *const (),                // 0x88
+    missing::<18> as *const (), // 0x90 XNetworkingQueryConfigurationSetting
+    missing::<19> as *const (), // 0x98 XNetworkingSetConfigurationSetting
+    missing::<20> as *const (), // 0xa0 XNetworkingQueryStatistics
 ]);
 
 #[cfg(test)]

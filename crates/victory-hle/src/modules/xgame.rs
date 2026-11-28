@@ -201,12 +201,13 @@ extern "system" fn write_event(
     S_OK
 }
 
-static TITLE_VTABLE: Methods<5> = Methods([
+static TITLE_VTABLE: Methods<6> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
     title_id as *const (),        // 0x18
     launch_new_game as *const (), // 0x20
+    missing::<5> as *const (), // 0x28 XLaunchRestartOnCrash
 ]);
 
 static FEATURES_VTABLE: Methods<4> = Methods([

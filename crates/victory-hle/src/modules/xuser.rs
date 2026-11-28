@@ -269,7 +269,7 @@ extern "system" fn find_for_device(_: This, _device: *const c_void, _: *mut Hand
 
 // Unset slots (no title seen calls them): maximum users, gamer pictures,
 // the UTF-16 token calls, issue resolution.
-static VTABLE: Methods<35> = Methods([
+static VTABLE: Methods<39> = Methods([
     missing::<0> as *const (),             // 0x00 QueryInterface
     add_ref as *const (),                  // 0x08 AddRef
     add_ref as *const (),                  // 0x10 Release: the object is static
@@ -305,6 +305,10 @@ static VTABLE: Methods<35> = Methods([
     missing::<32> as *const (),            // 0x100 result
     register as *const (),                 // 0x108 change event
     unregister as *const (),               // 0x110
+    missing::<35> as *const (), // 0x118 XUserGetSignOutDeferral
+    missing::<36> as *const (), // 0x120 XUserCloseSignOutDeferralHandle
+    missing::<37> as *const (), // 0x128 XUserAddByIdWithUiAsync
+    missing::<38> as *const (), // 0x130 XUserAddByIdWithUiResult
 ]);
 
 static GAMERTAG_VTABLE: Methods<4> = Methods([
@@ -314,13 +318,18 @@ static GAMERTAG_VTABLE: Methods<4> = Methods([
     get_gamertag as *const (), // 0x18
 ]);
 
-static DEVICE_VTABLE: Methods<6> = Methods([
+static DEVICE_VTABLE: Methods<11> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
     find_for_device as *const (), // 0x18
     register as *const (),        // 0x20 device association changed
     unregister as *const (),      // 0x28
+    missing::<6> as *const (), // 0x30 XUserGetDefaultAudioEndpointUtf16
+    missing::<7> as *const (), // 0x38 XUserRegisterForDefaultAudioEndpointUtf16Changed
+    missing::<8> as *const (), // 0x40 XUserUnregisterForDefaultAudioEndpointUtf16Changed
+    missing::<9> as *const (), // 0x48 XUserFindControllerForUserWithUiAsync
+    missing::<10> as *const (), // 0x50 XUserFindControllerForUserWithUiResult
 ]);
 
 #[cfg(test)]
