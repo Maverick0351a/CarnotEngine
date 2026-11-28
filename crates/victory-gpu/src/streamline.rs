@@ -1785,9 +1785,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     } else {
         if calls.framegen_on {
             // No upscaling this frame (a menu, a load): what was tagged may
-            // no longer hold what it did.
+            // no longer hold what it did. (The extent of a null tag is not used, but Streamline
+            // warns of a zero one and resets it: the back buffer's size says the same quietly.)
             let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_UI_COLOR_AND_ALPHA]
-                .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::default()));
+                .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(planes.size)));
             // SAFETY: null tags.
             unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
         }
