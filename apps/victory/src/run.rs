@@ -832,7 +832,8 @@ fn hex_str(bytes: &[u8]) -> String {
 /// either unless `own_upscaler`: they make the title keep its own upscaler,
 /// and the FidelityFX path of DLSS and frame generation needs the title's
 /// choice left alone), then
-/// any from `VICTORY_TITLE_PATCH=<rva>:<old hex>:<new hex>,...`. The old
+/// any from `VICTORY_TITLE_PATCH=<rva>:<old hex>:<new hex>,...` and
+/// `VICTORY_SKIP_TO_IIS`. The old
 /// bytes must be there (another build of the title is refused), and the
 /// patched copy has a file name of its own.
 #[cfg(windows)]
@@ -861,6 +862,12 @@ fn apply_title_patches(
         let rva = u32::from_str_radix(parts[0].trim().trim_start_matches("0x"), 16)?;
         patches.push((rva, from_hex(parts[1])?, from_hex(parts[2])?));
         names.push("VICTORY_TITLE_PATCH".to_owned());
+    }
+    // `VICTORY_SKIP_TO_IIS=1` or `all`: the title's -skipToIIS switch (`victory_loader::scenes`).
+    let skip = std::env::var("VICTORY_SKIP_TO_IIS").unwrap_or_default();
+    for p in victory_loader::scenes::patches(skip.trim()) {
+        patches.push(p);
+        names.push("VICTORY_SKIP_TO_IIS".to_owned());
     }
     if patches.is_empty() {
         return Ok(());
