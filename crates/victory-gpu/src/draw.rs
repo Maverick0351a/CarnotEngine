@@ -2636,7 +2636,7 @@ impl State {
             index
         } else {
             let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-            let Some(index) = host.dynamic(1).or_else(|| {
+            let Some(index) = host.dynamic(1).or_else(|| unparked_room(key.0, host, 1)).or_else(|| {
                 crate::host::settle_for_fence();
                 host.dynamic(1)
             }) else {
@@ -2712,7 +2712,7 @@ impl State {
             index
         } else {
             let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-            let Some(index) = host.dynamic(1).or_else(|| {
+            let Some(index) = host.dynamic(1).or_else(|| unparked_room(key.0, host, 1)).or_else(|| {
                 crate::host::settle_for_fence();
                 host.dynamic(1)
             }) else {
@@ -5146,7 +5146,7 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n).or_else(|| {
+            let Some(first) = host.dynamic(n).or_else(|| unparked_room(heap_key.0, host, n)).or_else(|| {
                 crate::host::settle_for_fence();
                 host.dynamic(n)
             }) else {
@@ -6292,20 +6292,44 @@ fn shared_tables() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_SHARED_TABLES"))
 }
 
+/// Whether a shared table whose last list has run is kept for the frame's
+/// later lists (parked) instead of going back at once
+/// (`VICTORY_PARK_TABLES=1`, with [`shared_tables`]). In one run lists asked
+/// again for 516 million slots' worth of tables another list had made that
+/// frame with no constant views, of 656 million made, and found none of
+/// them shared: the first list had run and given them back before the next
+/// one asked.
+fn park_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PARK_TABLES"))
+}
+
+/// `n` dynamic slots of `host` once the tables parked in the title heap at
+/// `heap` went back, if any were.
+fn unparked_room(heap: usize, host: &crate::descriptor::host::HostHeap, n: u32) -> Option<u32> {
+    SharedTables::unpark(heap, host).then(|| host.dynamic(n)).flatten()
+}
+
 /// Title heap, then the table, its slot count and a hash of its records.
 type FreshKey = (usize, (u64, u32, u64));
 
 /// Tables made afresh this frame that other lists use as they are
 /// ([`shared_tables`]). A run of dynamic slots is given back once the last
-/// list using it has run.
+/// list using it has run, or with [`park_tables`] kept until the next frame
+/// or until a table finds no room.
 #[derive(Default)]
 struct SharedTables {
     frame: u64,
     /// Key and host heap id: first dynamic slot, made this frame.
     made: std::collections::HashMap<(FreshKey, u64), u32>,
     /// (title heap, host heap id, first dynamic slot): slot count, lists
-    /// using it, key.
+    /// using it (0: parked), key.
     held: std::collections::HashMap<(usize, u64, u32), (u32, u32, (u64, u32, u64))>,
+    /// Runs parked.
+    parked: u32,
+    /// Parked runs of past frames, to go back once the lock is let go:
+    /// (title heap, host heap id, first dynamic slot, slot count).
+    gone: Vec<(usize, u64, u32, u32)>,
 }
 
 static SHARED_TABLES: std::sync::Mutex<Option<SharedTables>> = std::sync::Mutex::new(None);
@@ -6315,7 +6339,31 @@ impl SharedTables {
         if self.frame != frame {
             self.frame = frame;
             self.made.clear();
+            self.unparked(None);
         }
+    }
+
+    /// Moves the parked runs of one title heap and host heap (of all for
+    /// `None`) to `gone`; whether there were any.
+    fn unparked(&mut self, heap: Option<(usize, u64)>) -> bool {
+        if self.parked == 0 {
+            return false;
+        }
+        let before = self.gone.len();
+        let (made, gone) = (&mut self.made, &mut self.gone);
+        self.held.retain(|&(at, id, first), &mut (n, users, key)| {
+            if users > 0 || heap.is_some_and(|h| h != (at, id)) {
+                return true;
+            }
+            if made.get(&((at, key), id)) == Some(&first) {
+                made.remove(&((at, key), id));
+            }
+            gone.push((at, id, first, n));
+            false
+        });
+        let taken = self.gone.len() - before;
+        self.parked -= taken as u32;
+        taken > 0
     }
 
     /// The first slot of the table made this frame for `key`, now used by
@@ -6323,7 +6371,11 @@ impl SharedTables {
     fn found(&mut self, frame: u64, key: FreshKey, id: u64) -> Option<u32> {
         self.this_frame(frame);
         let first = *self.made.get(&(key, id))?;
-        self.held.get_mut(&(key.0, id, first))?.1 += 1;
+        let users = &mut self.held.get_mut(&(key.0, id, first))?.1;
+        if *users == 0 {
+            self.parked -= 1;
+        }
+        *users += 1;
         Some(first)
     }
 
@@ -6333,11 +6385,17 @@ impl SharedTables {
         self.held.insert((key.0, id, first), (n, 1, key.1));
     }
 
-    /// One list less uses the run at `first`: its slot count once none does.
-    fn dropped(&mut self, heap: usize, id: u64, first: u32) -> Option<u32> {
+    /// One list less uses the run at `first`: its slot count once none does
+    /// and it is not parked.
+    fn dropped(&mut self, heap: usize, id: u64, first: u32, park: bool) -> Option<u32> {
         let held = self.held.get_mut(&(heap, id, first))?;
         held.1 -= 1;
         if held.1 > 0 {
+            return None;
+        }
+        // Still the run a list asking for this table would find.
+        if park && self.made.get(&((heap, held.2), id)) == Some(&first) {
+            self.parked += 1;
             return None;
         }
         let (n, _, key) = self.held.remove(&(heap, id, first))?;
@@ -6348,13 +6406,48 @@ impl SharedTables {
     }
 
     fn find(key: FreshKey, id: u64) -> Option<u32> {
-        let mut shared = SHARED_TABLES.lock().unwrap_or_else(|e| e.into_inner());
-        shared.get_or_insert_with(Default::default).found(crate::frame::current(), key, id)
+        let mut guard = SHARED_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = guard.get_or_insert_with(Default::default);
+        let found = shared.found(crate::frame::current(), key, id);
+        let gone = std::mem::take(&mut shared.gone);
+        drop(guard);
+        Self::give_back(gone);
+        found
     }
 
     fn add(key: FreshKey, id: u64, first: u32, n: u32) {
-        let mut shared = SHARED_TABLES.lock().unwrap_or_else(|e| e.into_inner());
-        shared.get_or_insert_with(Default::default).added(crate::frame::current(), key, id, first, n);
+        let mut guard = SHARED_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = guard.get_or_insert_with(Default::default);
+        shared.added(crate::frame::current(), key, id, first, n);
+        let gone = std::mem::take(&mut shared.gone);
+        drop(guard);
+        Self::give_back(gone);
+    }
+
+    /// Runs parked in past frames go back.
+    fn give_back(gone: Vec<(usize, u64, u32, u32)>) {
+        for (heap, id, first, n) in gone {
+            crate::descriptor::release_dynamic(heap, id, first, n);
+        }
+    }
+
+    /// The runs parked in the title heap at `heap` go back to `host`, its
+    /// host heap; whether there were any.
+    fn unpark(heap: usize, host: &crate::descriptor::host::HostHeap) -> bool {
+        let mut guard = SHARED_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(shared) = guard.as_mut() else {
+            return false;
+        };
+        let before = shared.gone.len();
+        if !shared.unparked(Some((heap, host.id()))) {
+            return false;
+        }
+        let ours = shared.gone.split_off(before);
+        drop(guard);
+        for (_, id, first, n) in ours {
+            host.release(id, first, n);
+        }
+        true
     }
 
     fn let_go(heap: usize, id: u64, first: u32) {
@@ -6362,7 +6455,7 @@ impl SharedTables {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
-            .and_then(|shared| shared.dropped(heap, id, first));
+            .and_then(|shared| shared.dropped(heap, id, first, park_tables()));
         if let Some(n) = n {
             crate::descriptor::release_dynamic(heap, id, first, n);
         }
@@ -6773,24 +6866,63 @@ mod tests {
         assert_eq!(shared.found(5, a, 8), None);
         assert_eq!(shared.found(5, a, 7), Some(100));
         assert_eq!(shared.found(5, a, 7), Some(100));
-        assert_eq!(shared.dropped(1, 7, 100), None);
-        assert_eq!(shared.dropped(1, 7, 100), None);
+        assert_eq!(shared.dropped(1, 7, 100, false), None);
+        assert_eq!(shared.dropped(1, 7, 100, false), None);
         // The next frame makes its own; the last list still using the old
         // run gives it back.
         assert_eq!(shared.found(6, a, 7), None);
-        assert_eq!(shared.dropped(1, 7, 100), Some(4));
-        assert_eq!(shared.dropped(1, 7, 100), None);
+        assert_eq!(shared.dropped(1, 7, 100, false), Some(4));
+        assert_eq!(shared.dropped(1, 7, 100, false), None);
         // Two lists that made the same table at once: each run goes back
         // with its own list, and the one found later is the last made.
         shared.added(6, a, 7, 200, 4);
         shared.added(6, a, 7, 300, 4);
         assert_eq!(shared.found(6, a, 7), Some(300));
-        assert_eq!(shared.dropped(1, 7, 200), Some(4));
+        assert_eq!(shared.dropped(1, 7, 200, false), Some(4));
         assert_eq!(shared.found(6, a, 7), Some(300));
-        assert_eq!(shared.dropped(1, 7, 300), None);
-        assert_eq!(shared.dropped(1, 7, 300), None);
-        assert_eq!(shared.dropped(1, 7, 300), Some(4));
+        assert_eq!(shared.dropped(1, 7, 300, false), None);
+        assert_eq!(shared.dropped(1, 7, 300, false), None);
+        assert_eq!(shared.dropped(1, 7, 300, false), Some(4));
         assert_eq!(shared.found(6, a, 7), None);
+        assert!(shared.gone.is_empty());
+    }
+
+    #[test]
+    fn parked_tables_wait_for_the_next_list_or_frame() {
+        let mut shared = SharedTables::default();
+        let (a, b) = ((1, (0x1000, 4, 9)), (1, (0x2000, 8, 9)));
+        shared.added(5, a, 7, 100, 4);
+        shared.added(5, b, 7, 200, 8);
+        // The list that made them has run: they stay for a later list.
+        assert_eq!(shared.dropped(1, 7, 100, true), None);
+        assert_eq!(shared.dropped(1, 7, 200, true), None);
+        assert_eq!(shared.parked, 2);
+        assert_eq!(shared.found(5, a, 7), Some(100));
+        assert_eq!(shared.parked, 1);
+        assert_eq!(shared.found(5, a, 7), Some(100));
+        assert_eq!(shared.dropped(1, 7, 100, true), None);
+        assert_eq!(shared.dropped(1, 7, 100, true), None);
+        // No room in another title heap or host heap leaves them; in theirs
+        // they go.
+        assert!(!shared.unparked(Some((2, 7))));
+        assert!(!shared.unparked(Some((1, 8))));
+        assert!(shared.unparked(Some((1, 7))));
+        assert_eq!(shared.parked, 0);
+        shared.gone.sort_unstable();
+        assert_eq!(std::mem::take(&mut shared.gone), [(1, 7, 100, 4), (1, 7, 200, 8)]);
+        assert_eq!(shared.found(5, a, 7), None);
+        // A run parked at the end of a frame goes back with the next.
+        shared.added(5, a, 7, 300, 4);
+        assert_eq!(shared.dropped(1, 7, 300, true), None);
+        assert_eq!(shared.found(6, a, 7), None);
+        assert_eq!(shared.gone, [(1, 7, 300, 4)]);
+        assert_eq!(shared.parked, 0);
+        // Of a frame gone by, nothing is parked.
+        shared.gone.clear();
+        shared.added(6, a, 7, 400, 4);
+        assert_eq!(shared.found(7, b, 7), None);
+        assert_eq!(shared.dropped(1, 7, 400, true), Some(4));
+        assert_eq!(shared.parked, 0);
     }
 
     #[test]
