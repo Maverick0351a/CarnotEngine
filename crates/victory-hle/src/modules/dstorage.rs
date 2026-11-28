@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::System::Threading::SetEvent;
+use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
 
 use victory_formats::bcpack::{self, Tables};
 
@@ -202,7 +202,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let path = kept.encode_utf16().collect();
+    let file = File { files, path };
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), file);
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -309,13 +311,22 @@ fn new_queue(desc: QueueDesc, iid: *const Guid, out: Out) -> HRESULT {
     let mut lanes = scheduler.lock();
     let id = lanes.next_id;
     lanes.next_id += 1;
+    // An unnamed manual-reset event, reset when the record is retrieved.
+    // SAFETY: plain event creation.
+    let error_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) } as usize;
     let mut lane = Lane::new(desc.priority, desc.capacity);
+    lane.error_event = error_event;
     lane.auto_submit = auto_submit;
     lanes.lanes.insert(id, lane);
     drop(lanes);
+    let queue = Queue {
+        id,
+        desc,
+        error_event,
+    };
     put(
         out,
-        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), Queue { id, desc }),
+        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), queue),
     )
 }
 
@@ -390,6 +401,8 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    /// The path as the title named it, for error records.
+    path: Vec<u16>,
 }
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
@@ -664,16 +677,95 @@ static STATUS_VTABLE: Methods<8> = Methods([
 
 // Queues.
 
-/// A queue object: its lane in the scheduler, and the description it was
-/// created with (for `Query`).
+/// A queue object: its lane in the scheduler, the description it was
+/// created with (for `Query`), and its error event (0 if none could be
+/// made).
 struct Queue {
     id: u64,
     desc: QueueDesc,
+    error_event: usize,
 }
 
 impl Drop for Queue {
     fn drop(&mut self) {
+        // Once closed no request finishes, so nothing sets the event after.
         close_lane(self.id);
+        if self.error_event != 0 {
+            // SAFETY: our own event.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.error_event as HANDLE) };
+        }
+    }
+}
+
+/// `DSTORAGE_ERROR_RECORD`, its `FirstFailure` flattened:
+/// the HRESULT, the command type, then the arm of its union for a request
+/// (`EnqueueRequest`'s parameters), the only command that fails here.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ErrorRecord {
+    /// Failed requests since the last `RetrieveErrorRecord`.
+    failure_count: u32,
+    _pad: u32,
+    hresult: HRESULT,
+    /// `DSTORAGE_COMMAND_TYPE`.
+    command_type: i32,
+    options: u64,
+    destination: *mut c_void,
+    destination_size: u32,
+    /// For a file source, the file's path (`MAX_PATH`).
+    filename: [u16; 260],
+    file_offset: u64,
+    /// For a memory source.
+    source: *const c_void,
+    source_size: u32,
+    tag: u64,
+    /// `DSTORAGE_REQUEST_MAX_NAME`.
+    name: [u8; 64],
+}
+
+/// `DSTORAGE_COMMAND_TYPE_NONE` and `_REQUEST`.
+const COMMAND_NONE: i32 = -1;
+const COMMAND_REQUEST: i32 = 0;
+
+impl ErrorRecord {
+    /// No failure: a zero count and no command.
+    fn none() -> ErrorRecord {
+        // SAFETY: plain data; zero (null pointers) is a valid value.
+        let mut record: ErrorRecord = unsafe { std::mem::zeroed() };
+        record.command_type = COMMAND_NONE;
+        record
+    }
+
+    /// The record of a failed request, read while it has not completed:
+    /// its name and file are still the title's to read.
+    fn of(request: &Request, hresult: HRESULT) -> ErrorRecord {
+        let mut record = ErrorRecord {
+            hresult,
+            command_type: COMMAND_REQUEST,
+            options: request.options,
+            destination: request.destination,
+            destination_size: request.destination_size,
+            source_size: request.source_size,
+            tag: request.tag,
+            ..ErrorRecord::none()
+        };
+        if request.options & MEMORY_SOURCE != 0 {
+            record.source = request.source;
+        } else if !request.source.is_null() {
+            // SAFETY: a file object we created; the title keeps it open.
+            let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+            let path = &file.path;
+            let n = path.len().min(record.filename.len() - 1);
+            record.filename[..n].copy_from_slice(&path[..n]);
+            record.file_offset = request.offset;
+        }
+        if !request.name.is_null() {
+            // SAFETY: the title's NUL-terminated name, valid until completion.
+            let name = unsafe { CStr::from_ptr(request.name) }.to_bytes();
+            let n = name.len().min(record.name.len() - 1);
+            record.name[..n].copy_from_slice(&name[..n]);
+        }
+        record
     }
 }
 
@@ -734,6 +826,11 @@ struct Lane {
     statuses: VecDeque<(u64, Mark)>,
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
+    /// The queue's error event, and the failures since the title last
+    /// retrieved them: how many, and the first in enqueue order with its
+    /// sequence number.
+    error_event: usize,
+    errors: (u32, Option<(u64, Box<ErrorRecord>)>),
     closed: bool,
     /// Submits itself once half full (the queue's options did not disable
     /// it).
@@ -1058,6 +1155,7 @@ impl Lanes {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
+                lane.failed(job, hr);
             }
             lane.flush();
         }
@@ -1113,8 +1211,26 @@ impl Lane {
             statuses: VecDeque::new(),
             running: BTreeSet::new(),
             failures: BTreeMap::new(),
+            error_event: 0,
+            errors: (0, None),
             closed: false,
             auto_submit: false,
+        }
+    }
+
+    /// Counts a failed request for the error record, keeps it if it was
+    /// enqueued before the first one kept, and sets the error event.
+    /// Nothing is cancelled here (`cancel_with_tag`), so no cancelled
+    /// request is counted.
+    fn failed(&mut self, job: &Job, hresult: HRESULT) {
+        let (count, first) = &mut self.errors;
+        *count = count.saturating_add(1);
+        if first.as_ref().is_none_or(|(seq, _)| job.seq < *seq) {
+            *first = Some((job.seq, Box::new(ErrorRecord::of(&job.request, hresult))));
+        }
+        if self.error_event != 0 {
+            // SAFETY: the queue's event, open while its lane is.
+            unsafe { SetEvent(self.error_event as HANDLE) };
         }
     }
 
@@ -1682,24 +1798,46 @@ extern "system" fn cancel_with_tag(_: QueueRef, mask: u64, value: u64) {
     );
 }
 
-/// `GetErrorEvent`: an event set when a request fails. Failures are
-/// reported through status entries here, so it is never set.
-extern "system" fn error_event(_: QueueRef) -> HANDLE {
-    static EVENT: OnceLock<usize> = OnceLock::new();
-    *EVENT.get_or_init(|| {
-        use windows_sys::Win32::System::Threading::CreateEventW;
-        // SAFETY: an unnamed manual-reset event, kept for the process.
-        (unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) }) as usize
-    }) as HANDLE
+/// `GetErrorEvent`: the queue's event, set when one of its requests fails
+/// ([`Lane::failed`]). Whether it resets itself is not known;
+/// ours stays set until the record is retrieved, so a title that waits on
+/// it and then retrieves, or polls it, sees each failure once.
+extern "system" fn error_event(this: QueueRef) -> HANDLE {
+    // SAFETY: a queue we created and the title still holds.
+    unsafe { &*this }.state.error_event as HANDLE
 }
 
-/// `RetrieveErrorRecord`: no failures are recorded, so the count is 0 and
-/// the rest of the record is not read.
-extern "system" fn error_record(_: QueueRef, out: *mut u32) {
-    if !out.is_null() {
-        // SAFETY: the record starts with its failure count.
-        unsafe { out.write(0) };
+/// `RetrieveErrorRecord`: the failures since the last call, how many and
+/// the first in enqueue order, then none again (the event reset).
+extern "system" fn error_record(this: QueueRef, out: *mut ErrorRecord) {
+    if out.is_null() {
+        return;
     }
+    // SAFETY: as above.
+    let queue = &unsafe { &*this }.state;
+    let (count, first) = scheduler()
+        .and_then(|s| {
+            let mut lanes = s.lock();
+            let lane = lanes.lanes.get_mut(&queue.id)?;
+            if lane.error_event != 0 {
+                // SAFETY: the queue's own event; under the lock, so a failure
+                // now sets it again.
+                unsafe { ResetEvent(lane.error_event as HANDLE) };
+            }
+            Some(std::mem::take(&mut lane.errors))
+        })
+        .unwrap_or_default();
+    let mut record = first.map_or_else(ErrorRecord::none, |(_, r)| *r);
+    record.failure_count = count;
+    if count > 0 {
+        tracing::warn!(
+            count,
+            hr = format_args!("{:#010x}", record.hresult as u32),
+            "dstorage: the title retrieves its queue's failures"
+        );
+    }
+    // SAFETY: checked non-null; the title passes room for the record.
+    unsafe { out.write_unaligned(record) };
 }
 
 /// The queue's description and room, as `Query`/`Query1` report them:
@@ -2384,6 +2522,79 @@ mod tests {
         assert_eq!(buffers[3], contents[..16]);
     }
 
+    fn error_event(queue: *mut c_void) -> HANDLE {
+        let f: extern "system" fn(*mut c_void) -> HANDLE = call(queue, 0x48);
+        let event = f(queue);
+        assert!(!event.is_null());
+        event
+    }
+
+    fn signaled(event: HANDLE) -> bool {
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        // SAFETY: the queue's event, open while the queue is.
+        unsafe { WaitForSingleObject(event, 0) == 0 }
+    }
+
+    /// `RetrieveErrorRecord` into a record filled with garbage first.
+    fn retrieve(queue: *mut c_void) -> (u32, ErrorRecord) {
+        let f: extern "system" fn(*mut c_void, *mut ErrorRecord) = call(queue, 0x50);
+        let mut bytes = [0xa5u8; size_of::<ErrorRecord>()];
+        let record = bytes.as_mut_ptr().cast::<ErrorRecord>();
+        f(queue, record);
+        // SAFETY: written whole above.
+        let record = unsafe { record.read_unaligned() };
+        (record.failure_count, record)
+    }
+
+    /// A failed request sets the queue's error event; the record counts
+    /// the failures since the last retrieval and names the first enqueued,
+    /// then is empty again.
+    #[test]
+    fn a_failed_request_is_in_the_error_record() {
+        let contents = pattern(4096);
+        let (dir, file) = file_with(&contents);
+        let (queue, array) = (new_queue(0), status_array(2));
+        let event = error_event(queue);
+        let mut buffers = [[0u8; 16]; 3];
+        let [past_end, bad_stream, fine] = buffers.each_mut().map(|b| b.as_mut_ptr().cast());
+        let mut past = request(0, past_end, 16, file, 4090, 16);
+        past.tag = 0x1234;
+        past.name = c"past the end".as_ptr();
+        enqueue(queue, &request(0, fine, 16, file, 0, 16));
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert!(!signaled(event), "nothing failed yet");
+
+        enqueue(queue, &past);
+        enqueue(queue, &request(ZLIB, bad_stream, 16, file, 0, 16));
+        enqueue_status(queue, array, 1);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 1), END_OF_FILE);
+        assert!(signaled(event));
+        let (count, record) = retrieve(queue);
+        assert_eq!(count, 2);
+        let failure = (record.hresult, record.command_type);
+        assert_eq!(failure, (END_OF_FILE, COMMAND_REQUEST));
+        assert_eq!(record.options, 0);
+        assert_eq!(record.destination, past_end);
+        assert_eq!((record.destination_size, record.source_size), (16, 16));
+        assert_eq!((record.file_offset, record.tag), (4090, 0x1234));
+        assert!(record.source.is_null());
+        let len = record.filename.iter().position(|&c| c == 0).unwrap();
+        let path = String::from_utf16(&record.filename[..len]).unwrap();
+        assert_eq!(std::path::Path::new(&path), dir.path().join("data.bin"));
+        let name = CStr::from_bytes_until_nul(&record.name).unwrap();
+        assert_eq!(name, c"past the end");
+
+        // Retrieved: no failures, the event reset.
+        assert!(!signaled(event));
+        let (count, record) = retrieve(queue);
+        let none = (count, record.command_type, record.hresult);
+        assert_eq!(none, (0, COMMAND_NONE, 0));
+        void(queue, 0x40);
+    }
+
     #[test]
     fn half_a_queue_waits_for_the_submit() {
         use crate::modules::xmem;
@@ -2595,12 +2806,9 @@ mod tests {
         query(queue, info.as_mut_ptr());
         assert_eq!(u16_at(&info, 8), 0x80);
         assert_eq!(u16_at(&info, 0x18), 0x7f);
-        let mut record = u32::MAX;
-        let error_record: extern "system" fn(*mut c_void, *mut u32) = call(queue, 0x50);
-        error_record(queue, &mut record);
-        assert_eq!(record, 0, "no failures");
-        let error_event: extern "system" fn(*mut c_void) -> HANDLE = call(queue, 0x48);
-        assert!(!error_event(queue).is_null());
+        let (count, _) = retrieve(queue);
+        assert_eq!(count, 0, "no failures");
+        assert!(!signaled(error_event(queue)));
         void(queue, 0x40);
     }
 
@@ -3151,6 +3359,12 @@ mod abi {
         assert_layout!(Request, 72, {
             options: 0, destination: 8, page_offset: 16, destination_size: 24, source: 32,
             offset: 40, source_size: 48, intermediate_size: 52, tag: 56, name: 64,
+        });
+        // DSTORAGE_ERROR_RECORD: FirstFailure at 8, its request arm at 16.
+        assert_layout!(ErrorRecord, 656, {
+            failure_count: 0, hresult: 8, command_type: 12, options: 16, destination: 24,
+            destination_size: 32, filename: 36, file_offset: 560, source: 568,
+            source_size: 576, tag: 584, name: 592,
         });
     }
 }
