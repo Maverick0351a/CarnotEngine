@@ -1008,6 +1008,186 @@ mod tests {
         close(s);
     }
 
+    fn v6(ip: [u8; 16], port: u16) -> [u8; 28] {
+        let mut a = [0u8; 28];
+        a[..2].copy_from_slice(&AF_INET6.to_le_bytes());
+        a[2..4].copy_from_slice(&port.to_be_bytes());
+        a[8..24].copy_from_slice(&ip);
+        a
+    }
+
+    /// `::ffff:a.b.c.d`.
+    fn mapped(ip: [u8; 4]) -> [u8; 16] {
+        let mut a = [0u8; 16];
+        a[10..12].copy_from_slice(&[0xff, 0xff]);
+        a[12..].copy_from_slice(&ip);
+        a
+    }
+
+    fn w(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(Some(0)).collect()
+    }
+
+    /// The edges of the boundary: IPv4-mapped IPv6 addresses count as the
+    /// IPv4 address they carry; other families and addresses too short for
+    /// their family are off the machine; a send without an address goes to
+    /// the connected peer; connecting by name takes loopback names and
+    /// literals only; lookups and WinHTTP refuse other names. Nothing here
+    /// leaves the machine: blocked calls stop before the host's.
+    #[test]
+    fn the_boundary_holds_at_its_edges() {
+        // Also starts Winsock for the raw calls below.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let socket = host!("ws2_32.dll", "socket": extern "system" fn(i32, i32, i32) -> Socket);
+        let close = host!("ws2_32.dll", "closesocket": extern "system" fn(Socket) -> i32);
+        let last_error = host!("ws2_32.dll", "WSAGetLastError": extern "system" fn() -> i32);
+        let set = host!("ws2_32.dll", "setsockopt": extern "system" fn(Socket, i32, i32, *const u8, i32) -> i32);
+        let dual_stack = |kind: i32, protocol: i32| {
+            let s = socket(23, kind, protocol);
+            assert_ne!(s, INVALID_SOCKET);
+            let only = 0u32;
+            assert_eq!(set(s, 41, 27, (&raw const only).cast(), 4), 0);
+            s
+        };
+        let refused = |result: i32| result == SOCKET_ERROR && last_error() == WSAENETUNREACH;
+
+        // IPv4-mapped IPv6: the IPv4 address decides.
+        let s = dual_stack(1, 6);
+        assert!(refused(connect(
+            s,
+            v6(mapped([8, 8, 8, 8]), 53).as_ptr(),
+            28
+        )));
+        assert!(refused(connect(s, v6(mapped(AWAY), 80).as_ptr(), 28)));
+        assert_eq!(connect(s, v6(mapped(HOME), port).as_ptr(), 28), 0);
+        listener.accept().unwrap();
+        close(s);
+        let u = dual_stack(2, 17);
+        let send = |to: &[u8]| sendto(u, b"x".as_ptr(), 1, 0, to.as_ptr(), to.len() as i32);
+        assert!(refused(send(&v6(mapped([8, 8, 8, 8]), 53))));
+        assert_eq!(send(&v6(mapped(HOME), port)), 1);
+        close(u);
+
+        // Other families, and addresses too short for theirs.
+        let s = socket(2, 1, 6);
+        let mut unix = [0u8; 110];
+        unix[0] = 1; // AF_UNIX
+        assert!(refused(connect(s, unix.as_ptr(), 110)));
+        let mut unknown = v4(HOME, port);
+        unknown[0] = 99;
+        assert!(refused(connect(s, unknown.as_ptr(), 16)));
+        assert!(refused(connect(s, v4(HOME, port).as_ptr(), 8)));
+        assert!(refused(connect(s, v6([0; 16], port).as_ptr(), 24)));
+        assert!(refused(connect(s, v4(HOME, port).as_ptr(), 3)));
+        assert!(refused(connect(s, v4(HOME, port).as_ptr(), -1)));
+        assert!(refused(connect(s, std::ptr::null(), 16)));
+        close(s);
+        let u = socket(2, 2, 17);
+        let send = |to: &[u8], len: i32| sendto(u, b"x".as_ptr(), 1, 0, to.as_ptr(), len);
+        assert!(refused(send(&unix, 110)));
+        assert!(refused(send(&v4(HOME, port), 8)));
+        // No address: to the peer `connect` vetted.
+        assert_eq!(connect(u, v4(HOME, port).as_ptr(), 16), 0);
+        assert_eq!(sendto(u, b"x".as_ptr(), 1, 0, std::ptr::null(), 0), 1);
+        close(u);
+
+        // Connecting by name: loopback names and literals pass the guard,
+        // bracketed IPv6 too; other literals are unreachable, names unknown.
+        for name in [
+            "localhost",
+            "LocalHost",
+            "127.0.0.1",
+            "127.1.2.3",
+            "::1",
+            "[::1]",
+        ] {
+            assert!(reachable_name(Some(name.into())), "{name}");
+        }
+        assert!(reachable_name(None), "the host rejects a null name");
+        for (name, error) in [
+            ("example.com", WSAHOST_NOT_FOUND),
+            ("localhost.example.com", WSAHOST_NOT_FOUND),
+            ("192.0.2.1", WSAENETUNREACH),
+            ("::ffff:8.8.8.8", WSAENETUNREACH),
+        ] {
+            let s = dual_stack(1, 6);
+            let null = std::ptr::null_mut();
+            let (node, service) = (w(name), w("80"));
+            let given = WSAConnectByNameW(
+                s,
+                node.as_ptr(),
+                service.as_ptr(),
+                null,
+                null.cast(),
+                null,
+                null.cast(),
+                null.cast(),
+                null.cast(),
+            );
+            assert_eq!((given, last_error()), (0, error), "{name}");
+            close(s);
+        }
+        // A loopback literal reaches the listener through the host.
+        let s = dual_stack(1, 6);
+        let null = std::ptr::null_mut();
+        let (node, service) = (w("127.0.0.1"), w(&port.to_string()));
+        let given = WSAConnectByNameW(
+            s,
+            node.as_ptr(),
+            service.as_ptr(),
+            null,
+            null.cast(),
+            null,
+            null.cast(),
+            null.cast(),
+            null.cast(),
+        );
+        assert_eq!(given, 1, "error {}", last_error());
+        listener.accept().unwrap();
+        close(s);
+
+        // Forward lookups of other names fail before the host's.
+        let mut result = std::ptr::null_mut();
+        for name in [c"example.com", c"localhost.example.com", c"[::1]"] {
+            let given = getaddrinfo(
+                name.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut result,
+            );
+            assert_eq!((given, result), (WSAHOST_NOT_FOUND, std::ptr::null_mut()));
+        }
+
+        // WinHTTP: no handle for a host that is not loopback.
+        let session = WinHttpOpen(
+            w("victory-test").as_ptr(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        );
+        assert!(!session.is_null());
+        for server in ["example.com", "192.0.2.1", "[::ffff:8.8.8.8]", "8.8.8.8"] {
+            assert!(
+                WinHttpConnect(session, w(server).as_ptr(), 443, 0).is_null(),
+                "{server}"
+            );
+            // SAFETY: no arguments.
+            let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            assert_eq!(error, ERROR_WINHTTP_CANNOT_CONNECT, "{server}");
+        }
+        let close_handle =
+            host!("winhttp.dll", "WinHttpCloseHandle": extern "system" fn(Handle) -> i32);
+        // A connection handle sends nothing until a request does.
+        for server in ["localhost", "127.0.0.1", "[::1]"] {
+            let connection = WinHttpConnect(session, w(server).as_ptr(), port, 0);
+            assert!(!connection.is_null(), "{server}");
+            close_handle(connection);
+        }
+        close_handle(session);
+    }
+
     #[test]
     fn only_loopback_is_reachable() {
         // Also starts Winsock for the raw calls below.
