@@ -144,6 +144,11 @@ struct Item {
 const ON_UNSET: &[(&str, &str)] = &[("1", "ON"), ("", "OFF")];
 const UNSET_ON: &[(&str, &str)] = &[("", "OFF"), ("1", "ON")];
 const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
+const ABOUT_SHADOW_LIFT: [&str; 3] = [
+    "BRIGHTENS DARK SCENE PIXELS BEFORE THE INTERFACE.",
+    "0% IS OFF, 100% IS THE MAXIMUM GRAY LIFT.",
+    "APPLIES LIVE AND SAVES WITHOUT RESTARTING.",
+];
 
 /// The first value of each is what the launcher starts with.
 #[rustfmt::skip]
@@ -171,6 +176,7 @@ const ITEMS: &[Item] = &[
     // The layer's switches.
     Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
     Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
+    Item { var: "VICTORY_SHADOW_LIFT", label: "GRAY SHADOW LIFT", values: &[("0", "0% (OFF)"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "100% (MAX)")], live: true },
     Item { var: "VICTORY_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
     Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "NONE")], live: false },
@@ -348,6 +354,9 @@ fn fps_line() -> Option<String> {
 /// The index of `value` among the item's values (an unknown value: shown as
 /// itself, at the end).
 fn index_of(item: &Item, value: &str) -> Option<usize> {
+    if item.var == "VICTORY_SHADOW_LIFT" && value.is_empty() {
+        return Some(0);
+    }
     item.values.iter().position(|(v, _)| *v == value)
 }
 
@@ -588,6 +597,8 @@ impl Menu {
             ABOUT_MFG
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == S_RES) {
             ABOUT_S_RES
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == "VICTORY_SHADOW_LIFT") {
+            ABOUT_SHADOW_LIFT
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == DLSS)
             && !matches!(self.values[self.at].as_str(), "" | "off")
             && std::env::var_os("VICTORY_STREAMLINE_DIR").is_none()
@@ -1284,6 +1295,51 @@ mod binds {
 mod tests {
     use super::*;
 
+    #[test]
+    fn gray_shadow_lift_is_live_and_saved_as_a_percentage() {
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (key, value) in &self.0 {
+                    // SAFETY: restore the two variables changed by this Windows-only test.
+                    unsafe {
+                        match value {
+                            Some(value) => std::env::set_var(key, value),
+                            None => std::env::remove_var(key),
+                        }
+                    }
+                }
+            }
+        }
+        let _restore = Restore(["VICTORY_MENU_FILE", "VICTORY_SHADOW_LIFT"].map(|key| (key, std::env::var_os(key))).into());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("victory-settings.txt");
+        // SAFETY: the focused test runs serially; Windows serializes environment access.
+        unsafe {
+            std::env::set_var("VICTORY_MENU_FILE", &file);
+            std::env::remove_var("VICTORY_SHADOW_LIFT");
+        }
+        let row = ITEMS.iter().position(|i| i.var == "VICTORY_SHADOW_LIFT").unwrap();
+        let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
+        let mut menu = Menu { started: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        assert_eq!(shown_value(&ITEMS[row], ""), "0% (OFF)");
+        assert!(live(&ITEMS[row]));
+        for percent in 1..=10 {
+            menu.change_and_save(row, 1);
+            // The same value reader feeds every newly recorded composition.
+            assert!((crate::compose::shadow_lift() - percent as f32 * 0.03).abs() < 0.000001);
+            assert_eq!(menu.note, "SAVED. ON NOW");
+            let saved = std::fs::read_to_string(&file).unwrap();
+            assert!(saved.lines().any(|line| line == format!("VICTORY_SHADOW_LIFT={}", menu.values[row])));
+        }
+        assert!(menu.lines().iter().any(|line| line.contains("100% (MAX)") && line.contains("LIVE")));
+        menu.change_and_save(row, 1);
+        assert_eq!(crate::compose::shadow_lift(), 0.0);
+        assert!(std::fs::read_to_string(&file).unwrap().contains("VICTORY_SHADOW_LIFT=0\r\n"));
+        menu.change_and_save(row, -1);
+        assert_eq!(crate::compose::shadow_lift(), 0.3);
+    }
+
     /// A mark that lands ends the warm-up; one that cannot (here, beside a
     /// file of the same name) does not: the launcher arms a new warm-up
     /// whenever no mark exists, and a restart without one would come back
@@ -1361,6 +1417,8 @@ mod tests {
                     assert_eq!(about, ABOUT_MFG);
                 } else if at < ITEMS.len() && ITEMS[at].var == S_RES {
                     assert_eq!(about, ABOUT_S_RES);
+                } else if at < ITEMS.len() && ITEMS[at].var == "VICTORY_SHADOW_LIFT" {
+                    assert_eq!(about, ABOUT_SHADOW_LIFT);
                 } else {
                     assert!(about.iter().all(String::is_empty), "{about:?}");
                 }
