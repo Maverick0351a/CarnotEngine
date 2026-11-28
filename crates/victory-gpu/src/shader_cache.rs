@@ -167,7 +167,7 @@ fn shader_variant(container: &[u8], link: Option<MeshLink<'_>>) -> Result<HostSh
         emit::with_program(&hash[..16], || match &link {
             None => emit::translate(c),
             Some(MeshLink::Pixel) => emit::link_pixel(c),
-            Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, pixel),
+            Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
         })
         .map_err(|e| e.to_string())
     };
