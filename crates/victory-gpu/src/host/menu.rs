@@ -56,10 +56,13 @@ const ABOUT_PRELOAD: [&str; 3] = [
 /// The action that deletes the shaders and pipelines made so far (`VICTORY_CLEAR_SHADERS=1` at
 /// the start it asks for, `victory clear-shaders`), and what is said of it while it is picked.
 const CLEAR: usize = 3;
+// The first start after a clear may draw without parts of the picture (a head, in a
+// test of the same clear on an RTX 4070: pipelines not made yet, as on a fresh
+// install); the next start, or a preload, has them (#629).
 const ABOUT_CLEAR: [&str; 3] = [
-    "DELETES THE SHADERS AND PIPELINES MADE SO FAR, THEN",
-    "STARTS THE GAME AGAIN. THEY ARE MADE AGAIN AS YOU PLAY",
-    "OR WITH PRELOAD SHADERS. SETTINGS AND SAVES ARE KEPT.",
+    "DELETES THE SHADERS AND PIPELINES MADE SO FAR AND RESTARTS.",
+    "THE FIRST START AFTER IT MAY MISS PARTS OF THE PICTURE:",
+    "START ONCE MORE, OR PRELOAD SHADERS. SAVES ARE KEPT.",
 ];
 /// The note after the first Enter on it: the second one does it.
 const CONFIRM_CLEAR: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND CLEAR SHADERS";
