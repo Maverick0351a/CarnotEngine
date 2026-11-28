@@ -2657,8 +2657,14 @@ pub fn title_memory_gpu_writable(at: usize, len: usize) {
     update_gpu_ro_bounds(&all);
 }
 
-/// The title let go of `[at, at + len)` (`len` 0: the whole allocation at
-/// `at`): GPU-read-only intervals in it are forgotten.
+/// Lock-free check whether any GPU-read-only interval extends past `at`.
+pub(crate) fn has_gpu_readonly_from(at: usize) -> bool {
+    GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) > at as u64
+}
+
+/// The title let go of `[at, at + len)` (`len` 0: fallback when the caller
+/// could not resolve an allocation extent): GPU-read-only intervals in it are
+/// forgotten.
 pub(crate) fn gpu_readonly_freed(at: usize, len: usize) {
     let start = at as u64;
     if GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) <= start {
@@ -7057,6 +7063,65 @@ mod gpu_readonly_tests {
         // Clean up both halves.
         gpu_readonly_freed(base, 0x6_0000);
         assert!(!overlaps_gpu_readonly(base as u64, 0x6_0000));
+    }
+
+    /// A zero-length `MEM_RELEASE` at a reservation's base (`title_memory_freed(base, 0)`)
+    /// resolves the live allocation extent via `VirtualQuery` and clears GPU-read-only
+    /// sub-ranges inside the reservation (both interior sub-ranges and split tails),
+    /// without disturbing a separate reservation.
+    #[test]
+    fn zero_length_release_clears_readonly_range_inside_reservation() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let total = 0x4_0000usize;
+        // SAFETY: reserving and committing private test pages, freed before return.
+        let base_ptr = unsafe { VirtualAlloc(std::ptr::null(), total, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!base_ptr.is_null());
+        let base = base_ptr as usize;
+        // Commit an interior region so the reservation spans multiple VAD sub-regions.
+        let inner = base + 0x1_0000;
+        let committed = unsafe { VirtualAlloc(inner as *const _, 0x1_0000, MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!committed.is_null());
+
+        let other_ptr = unsafe { VirtualAlloc(std::ptr::null(), 0x2_0000, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!other_ptr.is_null());
+        let other = other_ptr as usize;
+
+        // Interior RO sub-range + split tail inside `base`, plus an unrelated reservation `other`.
+        title_memory_gpu_readonly(inner, 0x3_0000);
+        title_memory_gpu_writable(base + 0x2_0000, 0x1_0000); // leaves [inner..+64K) and [base+0x3_0000..+64K)
+        title_memory_gpu_readonly(other, 0x1_0000);
+
+        assert_eq!(writable_subranges(inner as u64, 0x1_0000), Some(vec![]));
+        assert_eq!(writable_subranges((base + 0x3_0000) as u64, 0x1_0000), Some(vec![]));
+        assert_eq!(writable_subranges(other as u64, 0x1_0000), Some(vec![]));
+
+        // Release `base` with len == 0 (before VirtualFree, as `title_virtual_free` does).
+        crate::watch::title_memory_freed(base, 0);
+        // SAFETY: releasing our test reservation.
+        assert_ne!(unsafe { VirtualFree(base_ptr, 0, MEM_RELEASE) }, 0);
+
+        assert_eq!(
+            writable_subranges(inner as u64, 0x1_0000),
+            None,
+            "interior RO range must be cleared on zero-length release"
+        );
+        assert_eq!(
+            writable_subranges((base + 0x3_0000) as u64, 0x1_0000),
+            None,
+            "split RO tail inside reservation must be cleared on zero-length release"
+        );
+        assert_eq!(
+            writable_subranges(other as u64, 0x1_0000),
+            Some(vec![]),
+            "unrelated reservation must remain tracked"
+        );
+
+        crate::watch::title_memory_freed(other, 0);
+        // SAFETY: releasing our second test reservation.
+        assert_ne!(unsafe { VirtualFree(other_ptr, 0, MEM_RELEASE) }, 0);
+        assert_eq!(writable_subranges(other as u64, 0x1_0000), None);
     }
 }
 

@@ -77,10 +77,23 @@ const PAGE_GRAPHICS_RO_MASK: u32 =
     PAGE_GRAPHICS_READONLY | PAGE_GRAPHICS_EXECUTE | PAGE_GRAPHICS_EXECUTE_READ;
 const PAGE_GRAPHICS_RW_MASK: u32 = PAGE_GRAPHICS_READWRITE | PAGE_GRAPHICS_EXECUTE_READWRITE;
 
-fn note_gpu_protection(at: usize, size: usize, asked: u32) {
+const HOST_PAGE: usize = 4096;
+
+/// Expands `[at, at + size)` to the whole 4 KiB host pages that Windows
+/// `VirtualProtect` / `VirtualAlloc2` modify.
+fn page_aligned_range(at: usize, size: usize) -> Option<(usize, usize)> {
     if at == 0 || size == 0 {
-        return;
+        return None;
     }
+    let start = at & !(HOST_PAGE - 1);
+    let end = at.checked_add(size)?.checked_next_multiple_of(HOST_PAGE)?;
+    Some((start, end - start))
+}
+
+fn note_gpu_protection(at: usize, size: usize, asked: u32) {
+    let Some((at, size)) = page_aligned_range(at, size) else {
+        return;
+    };
     if asked & PAGE_GRAPHICS_RO_MASK != 0 && asked & PAGE_GRAPHICS_RW_MASK == 0 {
         victory_gpu::title_memory_gpu_readonly(at, size);
     } else if asked & PAGE_GRAPHICS_RW_MASK != 0 {
@@ -221,10 +234,12 @@ pub extern "system" fn XMemVirtualAlloc(
         victory_gpu::title_memory_write_combined(at as usize, size);
     }
     if !at.is_null() {
-        // Fresh reservation: clear any stale GPU-read-only records in case a
-        // previously split reservation was released with len == 0.
-        if constrained {
-            victory_gpu::title_memory_gpu_writable(at as usize, size);
+        // Fresh reservation (null-base or fixed-address): clear any stale
+        // GPU-read-only records before applying this reservation's protection.
+        if kind & MEM_RESERVE != 0
+            && let Some((page_at, page_size)) = page_aligned_range(at as usize, size)
+        {
+            victory_gpu::title_memory_gpu_writable(page_at, page_size);
         }
         note_gpu_protection(at as usize, size, asked);
     }
@@ -2845,7 +2860,14 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         victory_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let ok = unsafe { VirtualFree(address, size, kind) };
+    if ok != 0
+        && kind & MEM_COALESCE_PLACEHOLDERS != 0
+        && let Some((page_at, page_size)) = page_aligned_range(address as usize, size)
+    {
+        victory_gpu::title_memory_gpu_writable(page_at, page_size);
+    }
+    ok
 }
 
 /// The title's own `VirtualQuery`, while views are kept in the books alone
@@ -3881,5 +3903,18 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn gpu_protection_page_alignment() {
+        assert_eq!(page_aligned_range(0, 0x1000), None);
+        assert_eq!(page_aligned_range(0x1_0000, 0), None);
+        assert_eq!(page_aligned_range(0x1_0000, 0x1000), Some((0x1_0000, 0x1000)));
+        // Sub-page offset expands to the whole 4 KiB page.
+        assert_eq!(page_aligned_range(0x1_0123, 1), Some((0x1_0000, 0x1000)));
+        // Span crossing a 4 KiB boundary covers both pages.
+        assert_eq!(page_aligned_range(0x1_0f00, 0x200), Some((0x1_0000, 0x2000)));
+        // Overflow returns None instead of wrapping.
+        assert_eq!(page_aligned_range(usize::MAX - 0x10, 0x100), None);
     }
 }
