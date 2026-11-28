@@ -552,6 +552,7 @@ fn wait(p: &Pending, frame: u64) {
         if rest.is_zero() {
             break;
         }
+        let _span = crate::timeline::span("wait for demanded pipeline");
         held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(held);

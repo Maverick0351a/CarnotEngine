@@ -276,6 +276,7 @@ impl Trace {
         };
         for (i, e) in events.iter().enumerate() {
             match e.kind {
+                Kind::Point => (),
                 Kind::Span | Kind::Calls | Kind::Kernel => trace.spans.entry(e.thread).or_default().push(i),
                 Kind::Wait => trace.waits.entry(e.thread).or_default().push(Wait {
                     t0: e.t0,
@@ -745,6 +746,11 @@ pub(super) fn chrome(
                     escaped(&site)
                 )?;
             }
+            Kind::Point => write!(
+                out,
+                ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"name\":\"{}\",\"args\":{{\"id\":{}}}}}",
+                escaped(e.name), e.a
+            )?,
             _ => write!(
                 out,
                 ",\n{{\"ph\":\"X\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"dur\":{dur:.1},\"cat\":\"{:?}\",\"name\":\"{}\",\
