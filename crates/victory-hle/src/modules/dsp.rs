@@ -229,6 +229,20 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     S_OK
 }
 
+/// `XDspCommand`'s scales: frame `i` of the block is multiplied by
+/// `begin + i * (end - begin) / frames` (both 1.0: unchanged).
+fn ramp(output: &mut [f32], frames: u32, channels: u32, [begin, end]: [f32; 2]) {
+    if (begin, end) == (1.0, 1.0) || frames == 0 {
+        return;
+    }
+    let step = (end - begin) / frames as f32;
+    let channels = channels.max(1) as usize;
+    for (i, frame) in output.chunks_mut(channels).enumerate() {
+        let scale = begin + i as f32 * step;
+        frame.iter_mut().for_each(|s| *s *= scale);
+    }
+}
+
 /// Completes the command at once: its output block is the convolution where
 /// it is computed, silence otherwise.
 pub extern "system" fn XDspSubmitCommand(
@@ -247,7 +261,8 @@ pub extern "system" fn XDspSubmitCommand(
         let (input, output) = unsafe {
             (std::slice::from_raw_parts(command.input, samples), std::slice::from_raw_parts_mut(command.output, samples))
         };
-        convolver.process(input, output, command.gains[0] * gain());
+        convolver.process(input, output, gain());
+        ramp(output, stream.frames, stream.channels, command.gains);
     } else if !command.output.is_null() {
         // SAFETY: the title's output buffer holds one block of the stream.
         unsafe { std::ptr::write_bytes(command.output, 0, samples) };
@@ -378,6 +393,15 @@ mod tests {
         for n in 2..0x400 {
             let want = input[n - 2] * 0.5 * gain();
             assert!((output[n] - want).abs() < 1e-4, "sample {n}: {} vs {want}", output[n]);
+        }
+        // A scale from 1.0 down to 0.0 across the next block.
+        let command = Command { gains: [1.0, 0.0], ..command };
+        assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+        for n in 0..0x400 {
+            let earlier = if n < 2 { input[0x400 - 2 + n] } else { input[n - 2] };
+            let want = earlier * 0.5 * gain() * (1.0 - n as f32 / 0x400 as f32);
+            // The FFT leaves noise of about 1e-4 across the block boundary.
+            assert!((output[n] - want).abs() < 1e-3, "sample {n}: {} vs {want}", output[n]);
         }
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
