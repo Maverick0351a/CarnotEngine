@@ -68,6 +68,12 @@ pub fn image_containing(address: usize) -> Option<usize> {
         .find(|&base| address >= base && address - base < size(base))
 }
 
+/// The folder of the title's executable, where its DLLs are; none before
+/// the main image is mapped.
+pub fn title_dir() -> Option<PathBuf> {
+    Some(image_path(main_image()?)?.parent()?.to_owned())
+}
+
 /// The title image whose original file is called `file` (any case).
 pub fn image_named(file: &str) -> Option<usize> {
     let paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());

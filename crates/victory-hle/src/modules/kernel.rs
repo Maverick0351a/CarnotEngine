@@ -397,51 +397,94 @@ fn handle(m: &HleModule) -> *mut c_void {
 /// import binding); others fail. With `load`, a title DLL not mapped yet is
 /// mapped now.
 fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
+    let file = dll_file(path);
+    let found = resolve(&file, load, runtime::title_dir().as_deref());
+    answer(&file, found)
+}
+
+/// The file name a module name means: its last component, and, as the
+/// Windows loader reads it, a name without extension is a DLL.
+fn dll_file(path: &str) -> String {
     let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
-    // As the Windows loader does, a name without extension means a DLL.
-    let file = if file.contains('.') {
+    if file.contains('.') {
         file.to_owned()
     } else {
         format!("{file}.dll")
-    };
+    }
+}
+
+/// What [`resolve`] made of a module name.
+#[derive(Debug, PartialEq)]
+enum Found {
+    /// A title image or one of our pseudo modules (null: mapping failed).
+    Module(*mut c_void),
+    /// A DLL the host policy passes through: the host's to answer.
+    Host,
+    /// One of the title's DLLs, in its folder, not mapped (yet): asked
+    /// without loading it, as `GetModuleHandle` does.
+    NotLoaded,
+    /// A host DLL outside the host policy.
+    Refused,
+}
+
+/// [`find_module`] for the file name `file`, with the title's DLLs in
+/// `title_dir`.
+fn resolve(file: &str, load: bool, title_dir: Option<&std::path::Path>) -> Found {
     // Loads go through the title DLL loader first: it waits for a DLL that
     // another thread is still initialising, as the Windows loader lock does.
     if load {
-        match runtime::load_title_dll(&file) {
-            Ok(Some(base)) => return Some(base as *mut c_void),
+        match runtime::load_title_dll(file) {
+            Ok(Some(base)) => return Found::Module(base as *mut c_void),
             Ok(None) => {}
             // Not the host: it would load the unpatched DLL from the title's folder.
             Err(error) => {
                 tracing::error!(dll = file, %error, "mapping a title DLL failed");
                 host::set_last_error(ERROR_MOD_NOT_FOUND);
-                return Some(std::ptr::null_mut());
+                return Found::Module(std::ptr::null_mut());
             }
         }
     }
-    if let Some(base) = runtime::image_named(&file) {
-        return Some(base as *mut c_void);
+    if let Some(base) = runtime::image_named(file) {
+        return Found::Module(base as *mut c_void);
     }
     // DLLs the host has too are real host modules, whatever `--strict` says.
-    let host_dll = HostPolicy::default().allows(&file);
-    if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(&file)) {
+    let host_dll = HostPolicy::default().allows(file);
+    if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(file)) {
         if load {
             tracing::info!(dll = file, "loaded as a pseudo module");
         }
-        return Some(handle(m));
+        return Found::Module(handle(m));
     }
     if host_dll {
-        return None;
+        return Found::Host;
+    }
+    if !load && title_dir.is_some_and(|dir| dir.join(file).is_file()) {
+        return Found::NotLoaded;
     }
     // Any other host DLL (wininet, urlmon, ...) is beyond what we guard, and
     // the console does not have it.
-    refuse(&file);
+    Found::Refused
+}
+
+/// What the title is given for `found`: `None` asks the host; a title DLL
+/// not loaded yet and a refused one are `NULL` with `ERROR_MOD_NOT_FOUND`,
+/// as the host answers for a module it does not have.
+fn answer(file: &str, found: Found) -> Option<*mut c_void> {
+    match found {
+        Found::Module(module) => return Some(module),
+        Found::Host => return None,
+        Found::NotLoaded => tracing::debug!(dll = file, "a title DLL not loaded yet"),
+        Found::Refused => refuse(file),
+    }
     host::set_last_error(ERROR_MOD_NOT_FOUND);
     Some(std::ptr::null_mut())
 }
 
+/// DLL names the title was refused, each logged once.
+static REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// Logs a DLL name the title is refused, once.
 fn refuse(file: &str) {
-    static REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let file = file.to_ascii_lowercase();
     let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
     if !refused.contains(&file) {
@@ -1113,7 +1156,8 @@ mod tests {
             let mut back = vec![0u16; 256];
             // SAFETY: a NUL-terminated string into a buffer of 256 units.
             let len = unsafe {
-                MultiByteToWideChar(CP_ACP, 0, narrow.as_ptr().cast(), -1, back.as_mut_ptr(), 256)
+                let out = back.as_mut_ptr();
+                MultiByteToWideChar(CP_ACP, 0, narrow.as_ptr().cast(), -1, out, 256)
             };
             assert_eq!(&back[..len as usize], wide, "round trip");
         }
@@ -1218,6 +1262,37 @@ mod tests {
         let runtime = LoadLibraryA(c"xgameruntime.dll".as_ptr().cast());
         assert!(!runtime.is_null());
         assert_eq!(GetModuleHandleW(w("XGameRuntime.dll").as_ptr()), runtime);
+    }
+
+    /// A probe of one of the title's DLLs that is not mapped yet fails as
+    /// the host's would (`NULL`, `ERROR_MOD_NOT_FOUND`) without being taken
+    /// for a refused host DLL; host DLLs outside the policy still are.
+    #[cfg(windows)]
+    #[test]
+    fn a_title_dll_not_loaded_yet_is_not_refused() {
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+        let folder = tempfile::tempdir().unwrap();
+        let name = "amd_fidelityfx_upscaler_xbox.dll";
+        std::fs::write(folder.path().join(name), b"").unwrap();
+        std::fs::create_dir(folder.path().join("folder.dll")).unwrap();
+        let dir = Some(folder.path());
+        assert_eq!(resolve(name, false, dir), Found::NotLoaded);
+        let upper = dll_file("AMD_FidelityFX_Upscaler_Xbox");
+        assert_eq!(resolve(&upper, false, dir), Found::NotLoaded);
+        let refused = |file, dir| resolve(file, false, dir) == Found::Refused;
+        assert!(refused("folder.dll", dir), "a folder");
+        assert!(refused(name, None), "no title yet");
+        assert_eq!(resolve("wininet.dll", false, dir), Found::Refused);
+        // A load the title DLL loader turned down stays refused.
+        assert_eq!(resolve(name, true, dir), Found::Refused);
+
+        // SAFETY: this thread's last error.
+        unsafe { SetLastError(0) };
+        assert_eq!(answer(name, Found::NotLoaded), Some(std::ptr::null_mut()));
+        // SAFETY: as above.
+        assert_eq!(unsafe { GetLastError() }, ERROR_MOD_NOT_FOUND);
+        assert!(!REFUSED.lock().unwrap().iter().any(|f| f == name));
+        assert_eq!(answer("kernel32.dll", Found::Host), None);
     }
 
     /// No buffer: nothing written, the error says it was too small.
