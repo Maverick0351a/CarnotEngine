@@ -1579,7 +1579,12 @@ struct BoundTargets {
 
 impl BoundTargets {
     fn restore(&self, list: &HostList, host: &crate::host::Host) {
-        let handles = self.colour.iter().map(|(texture, desc)| host.rtv(texture.as_ref(), desc.as_ref()));
+        let handles = self.colour.iter().map(|(texture, desc)| {
+            if let Some(texture) = texture {
+                list.keep(texture);
+            }
+            host.rtv(texture.as_ref(), desc.as_ref())
+        });
         let mut inline = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
         let overflow;
         let rtvs = if handles.len() <= inline.len() {
@@ -1592,7 +1597,10 @@ impl BoundTargets {
             overflow = handles.collect::<Vec<_>>();
             &overflow
         };
-        let dsv = self.depth.as_ref().map(|(texture, desc)| host.dsv(texture, desc.as_ref()));
+        let dsv = self.depth.as_ref().map(|(texture, desc)| {
+            list.keep(texture);
+            host.dsv(texture, desc.as_ref())
+        });
         // SAFETY: an open list and descriptors that still name the original attachments.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -8083,6 +8091,154 @@ mod tests {
         assert_eq!(got.len(), 1024);
         assert_eq!(got.first(), Some(&2999));
         assert!(bake_candidates(vec![0, 0], |_| true).is_empty());
+    }
+
+    /// `OMSetRenderTargets` records references to the bound render-target and
+    /// depth-stencil host textures straight onto the command list. Even when no
+    /// draw runs with them (dropped draws or later target switches) and the
+    /// title releases the resources before submission, the list must keep both
+    /// host textures alive until `reset` releases them cleanly.
+    #[test]
+    fn render_and_depth_targets_stay_alive_until_list_reset() {
+        use super::State;
+        use crate::object::{S_OK, This};
+        use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+        use windows::core::Interface;
+
+        type Release = extern "system" fn(This) -> u32;
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let _ = host.log_messages();
+
+        let null = std::ptr::null();
+        let res_iid = crate::object::guid(
+            0x696442be,
+            0xa72e,
+            0x4059,
+            [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+        );
+        let make_target = |format: u32, flags: u32| -> This {
+            let heap_props: [u32; 5] = [1, 0, 0, 0, 0];
+            let desc: [u32; 14] = [
+                3,
+                0,
+                0,
+                0,
+                16,
+                0,
+                16,
+                1 | (1 << 16),
+                format,
+                1,
+                0,
+                0,
+                flags,
+                0,
+            ];
+            let mut out = null;
+            assert_eq!(
+                crate::resource::create_committed(
+                    null,
+                    heap_props.as_ptr().cast(),
+                    0,
+                    desc.as_ptr().cast(),
+                    0,
+                    null.cast(),
+                    &res_iid,
+                    &mut out,
+                ),
+                S_OK
+            );
+            out
+        };
+        let release = |o: This| crate::object::slot::<Release>(o, 0x10)(o);
+        let com_refs = |r: &ID3D12Resource| -> u32 {
+            // SAFETY: `r` is a live COM object; one reference is added and released.
+            unsafe {
+                let raw = r.as_raw();
+                let unknown = &*(raw as *const *const windows::core::IUnknown_Vtbl);
+                ((**unknown).AddRef)(raw);
+                ((**unknown).Release)(raw)
+            }
+        };
+
+        let mut rtv_slot = [0u64; 16];
+        let mut dsv_slot = [0u64; 16];
+        let rtv = rtv_slot.as_mut_ptr() as u64;
+        let dsv = dsv_slot.as_mut_ptr() as u64;
+
+        // Part 1: bind RTV + DSV, switch away, release both title resources
+        // with no probe held, close, and submit — D3D12 debug layer flags a
+        // deleted resource on `Close` if the command list did not retain them.
+        let rt1 = make_target(28, 1); // DXGI_FORMAT_R8G8B8A8_UNORM, ALLOW_RENDER_TARGET
+        let ds1 = make_target(40, 2); // DXGI_FORMAT_D32_FLOAT, ALLOW_DEPTH_STENCIL
+        crate::descriptor::create_rtv(null, rt1, std::ptr::null(), rtv);
+        crate::descriptor::create_dsv(null, ds1, std::ptr::null(), dsv);
+        let list = host.new_list().unwrap();
+        let mut state = State::default();
+        state.set_targets(&list, &[rtv], dsv);
+        state.set_targets(&list, &[], 0);
+        assert_eq!(release(rt1), 0);
+        assert_eq!(release(ds1), 0);
+        list.close();
+        assert_eq!(
+            host.log_messages(),
+            None,
+            "releasing bound render/depth targets before submission must not trigger D3D12 errors"
+        );
+        host.execute(&[&list]);
+        assert_eq!(
+            host.log_messages(),
+            None,
+            "submitting a list whose bound render/depth targets were released must stay valid"
+        );
+        list.reset();
+
+        // Part 2: verify exact COM reference retention on the list across
+        // target switch + submission and clean release on `HostList::reset`.
+        let rt2 = make_target(28, 1);
+        let ds2 = make_target(40, 2);
+        crate::descriptor::create_rtv(null, rt2, std::ptr::null(), rtv);
+        crate::descriptor::create_dsv(null, ds2, std::ptr::null(), dsv);
+        let probe_rt = crate::resource::host_resource(rt2).cloned().expect("host RT");
+        let probe_ds = crate::resource::host_resource(ds2).cloned().expect("host DS");
+        let rt_base = com_refs(&probe_rt);
+        let ds_base = com_refs(&probe_ds);
+        state.reset(null);
+        state.set_targets(&list, &[rtv], dsv);
+        state.set_targets(&list, &[], 0);
+        assert_eq!(
+            com_refs(&probe_rt),
+            rt_base + 1,
+            "command list must keep bound render target alive after switching targets"
+        );
+        assert_eq!(
+            com_refs(&probe_ds),
+            ds_base + 1,
+            "command list must keep bound depth target alive after switching targets"
+        );
+        assert_eq!(release(rt2), 0);
+        assert_eq!(release(ds2), 0);
+        list.close();
+        host.execute(&[&list]);
+        assert_eq!(host.log_messages(), None);
+        let rt_before_reset = com_refs(&probe_rt);
+        let ds_before_reset = com_refs(&probe_ds);
+        assert!(rt_before_reset > 1);
+        assert!(ds_before_reset > 1);
+        list.reset();
+        assert_eq!(
+            com_refs(&probe_rt),
+            rt_before_reset - 1,
+            "list reset must release its reference to the bound render target"
+        );
+        assert_eq!(
+            com_refs(&probe_ds),
+            ds_before_reset - 1,
+            "list reset must release its reference to the bound depth target"
+        );
+        drop((probe_rt, probe_ds));
     }
 }
 
