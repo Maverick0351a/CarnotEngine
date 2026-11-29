@@ -406,6 +406,16 @@ try {
         $writer.WriteLine("# $said"); Write-Host $said
         Complete-PreloadWindow $preloadWindow ('Preload {0} after {1:N1} min.' -f $how, $minutes) ($code -eq 0)
     }
+    # VICTORY_WARM_WAITED=1: the compute pipelines and passes over the screen of the title's book that no
+    # run drew with yet are made first, in processes of their own (`victory warm --waited`), so the driver has them
+    # when a dispatch or pass first asks; a compile of their own froze the game 3 to 11 s at a time. Those
+    # made before are skipped, so a later start spends a second here.
+    if ($settings.VICTORY_WARM_WAITED -eq '1' -and -not $WarmUsed) {
+        $warmArgs = @('warm', '--waited')
+        if ($settings.VICTORY_PRELOAD_JOBS -match '^[1-9][0-9]*$') { $warmArgs += @('--jobs', $settings.VICTORY_PRELOAD_JOBS) }
+        Write-Host 'Making the compute pipelines and screen passes no run has used yet (VICTORY_WARM_WAITED).'
+        & $victory @warmArgs 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine("# warm: $line"); $line }
+    }
     # DLSS Enabler (winmm.dll beside victory.exe) stays off in a process with a console window or console output,
     # so the layer runs without a window and its output comes through a pipe.
     $env:VFG_BIN = $victory; $env:VFG_EXE = $Exe

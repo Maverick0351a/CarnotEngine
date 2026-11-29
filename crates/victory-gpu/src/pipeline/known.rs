@@ -278,6 +278,38 @@ pub fn keys(dir: &Path) -> Vec<String> {
     all
 }
 
+/// The keys (as the early list writes them) of the pipelines known in `dir`
+/// that a run waits for when one is first asked for: compute pipelines, and
+/// passes over the screen without a mesh stage (`make::Pending`'s `screen`).
+/// A draw of another pipeline is dropped while it is made; these are the
+/// ones whose compile the game stopped for (`victory warm --waited`).
+pub fn waited(dir: &Path) -> HashSet<String> {
+    let mut all = HashSet::new();
+    let _ = walk_pipelines(dir, |_, e| {
+        if waited_entry(e) == Some(true) {
+            all.insert(e[..16].iter().map(|b| format!("{b:02x}")).collect());
+        }
+    });
+    all
+}
+
+fn waited_entry(entry: &[u8]) -> Option<bool> {
+    let mut rest = entry.get(16..)?;
+    let (&count, after) = rest.split_first()?;
+    rest = after;
+    let mut stages = Vec::new();
+    for _ in 0..count {
+        let (head, after) = rest.split_first_chunk::<33>()?;
+        stages.push(*STAGES.get(usize::from(head[0]))?);
+        rest = after;
+    }
+    let (&graphics, rest) = rest.split_first()?;
+    Some(match graphics {
+        0 => !stages.is_empty() && stages.iter().all(|&s| s == "compute"),
+        _ => !stages.contains(&"mesh") && GraphicsState::get(rest)?.screen_pass(),
+    })
+}
+
 /// What a driver's cached pipelines depend on besides the title's: the
 /// translator with its settings, and the driver.
 pub fn fingerprint() -> String {

@@ -86,6 +86,10 @@ pub(crate) struct Pending {
     /// Its build went past the library to the driver's compiler
     /// ([`compile_begins`]): a draw waits no more ([`waits_compiles`]).
     compiling: AtomicBool,
+    /// When the last of those began (`host::now_ms`), for [`compile_grace`].
+    compile_at: AtomicU64,
+    /// A thread of its own makes it for a dispatch ([`hurry`]).
+    hurried: AtomicBool,
 }
 
 /// Whether a draw keeps waiting for a pipeline the driver is compiling
@@ -97,8 +101,9 @@ pub(crate) struct Pending {
 /// into streets not met before. Off, a draw waits through the translation
 /// and the library's load as before and stops waiting when the compile
 /// begins; its draws are dropped until a worker has made it, as they were
-/// past the budget. Passes over the screen keep their own wait, and compute
-/// pipelines made on the asking thread are not affected.
+/// past the budget. Passes over the screen and dispatches wait
+/// [`compile_grace`] into the compile; on, all wait as before (compute ones
+/// made on the asking thread).
 fn waits_compiles() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_COMPILES").is_some_and(|v| v == "1"))
@@ -126,9 +131,11 @@ impl Drop for Building {
 }
 
 /// The library did not have the pipeline this thread is building, and the
-/// driver compiles it now: draws waiting for it are woken
-/// ([`waits_compiles`]).
-pub(super) fn compile_begins() {
+/// driver compiles it now, or one of its shaders is translated afresh (not
+/// from the translations on disk): draws waiting for it are woken
+/// ([`waits_compiles`]); passes over the screen and dispatches wait out
+/// [`compile_grace`] from now at most.
+pub(crate) fn compile_begins() {
     let p = BUILDING.with(|b| b.get());
     if p.is_null() {
         return;
@@ -136,6 +143,7 @@ pub(super) fn compile_begins() {
     // SAFETY: set by `make_with` on this thread for the time of its build,
     // which is under way: the pending pipeline it borrows is alive.
     let p = unsafe { &*p };
+    p.compile_at.store(crate::host::now_ms(), Ordering::SeqCst);
     if !p.compiling.swap(true, Ordering::SeqCst) && p.waiters.load(Ordering::SeqCst) > 0 {
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -427,6 +435,8 @@ impl Pending {
             dropped_draws: AtomicU64::new(0),
             ran_out: AtomicBool::new(false),
             compiling: AtomicBool::new(false),
+            compile_at: AtomicU64::new(0),
+            hurried: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -520,6 +530,7 @@ impl Pending {
         }
         self.retry_at.store(crate::host::now_ms() + RETRY_AFTER_MS, Ordering::Relaxed);
         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        self.hurried.store(false, Ordering::Relaxed);
     }
 }
 
@@ -650,9 +661,19 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // until its pause is over.)
         if !p.retry_waits() {
             if p.graphics.is_none() && compute_waits() && compute_room(frame) {
-                // Made here, or waited for while a worker makes it.
                 let began = Instant::now();
-                p.make();
+                if waits_compiles() {
+                    // Made here, or waited for while a worker makes it.
+                    p.make();
+                } else {
+                    // Made at once by a thread of its own, and waited for
+                    // until it is made, or [`compile_grace`] into a compile.
+                    hurry(p);
+                    wait_loop(p, compute_left(frame), Some(compile_grace()));
+                    if p.made.get().is_none() {
+                        dropped(p, frame);
+                    }
+                }
                 compute_spent(frame, began.elapsed());
             } else {
                 let frame = crate::frame::current();
@@ -792,8 +813,60 @@ fn compute_time_for_frame(spent: &mut (u64, Duration), frame: u64) -> Option<&mu
 /// when its frames stop that long (the access violation at
 /// `+0x23cf683`, #1031, #1428).
 fn compute_room(frame: u64) -> bool {
+    !compute_left(frame).is_zero()
+}
+
+/// What is left of frame `frame`'s [`compute_waits_most`].
+fn compute_left(frame: u64) -> Duration {
     let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
-    compute_time_for_frame(&mut spent, frame).is_some_and(|time| *time < compute_waits_most())
+    compute_time_for_frame(&mut spent, frame).map_or(Duration::ZERO, |time| compute_waits_most().saturating_sub(*time))
+}
+
+/// `VICTORY_PIPELINE_COMPILE_GRACE_MS` (default 50): how long a pass over the
+/// screen or a dispatch still waits for its pipeline once the build has gone
+/// to the driver's compiler or translates a shader afresh
+/// ([`compile_begins`]), counted from then. A pipeline the driver keeps in
+/// its cache on disk (`victory warm --waited`) comes within it; a compile of
+/// its own does not, and the frame goes on without it. Waiting for those
+/// froze the game for 3 to 11 s at a time on an RTX 4090: compute pipelines made
+/// on the title's own thread (8.5 s in the driver for one of them), and a
+/// pass over the screen waited its whole 10 s.
+fn compile_grace() -> Duration {
+    static GRACE: OnceLock<Duration> = OnceLock::new();
+    *GRACE.get_or_init(|| {
+        let ms = std::env::var("VICTORY_PIPELINE_COMPILE_GRACE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(50);
+        Duration::from_millis(ms)
+    })
+}
+
+/// Threads of their own making a compute pipeline a dispatch asked for
+/// ([`hurry`]), and how many may at once.
+static HURRYING: AtomicU64 = AtomicU64::new(0);
+const HURRY_MOST: u64 = 4;
+
+/// A dispatch asks for a compute pipeline no worker has taken yet: it is made
+/// at once on a thread of its own, at the title's priority, as the title's own
+/// thread made it before (which no longer does, so that a compile cannot hold
+/// it), instead of after the workers' queue. A worker that takes it meanwhile
+/// waits for that build and finds it made.
+fn hurry(p: &Arc<Pending>) {
+    if p.made.get().is_some() || p.maker.load(Ordering::SeqCst) != 0 || p.hurried.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if HURRYING.fetch_add(1, Ordering::SeqCst) >= HURRY_MOST {
+        HURRYING.fetch_sub(1, Ordering::SeqCst);
+        p.hurried.store(false, Ordering::SeqCst);
+        return;
+    }
+    let q = p.clone();
+    let spawned = std::thread::Builder::new().name("victory-pipeline-asked".into()).spawn(move || {
+        q.make();
+        HURRYING.fetch_sub(1, Ordering::SeqCst);
+    });
+    if spawned.is_err() {
+        HURRYING.fetch_sub(1, Ordering::SeqCst);
+        p.hurried.store(false, Ordering::SeqCst);
+    }
 }
 
 /// `took` was waited by a dispatch of `frame` for its compute pipeline.
@@ -1057,9 +1130,16 @@ fn wait(p: &Pending, frame: u64) {
     if screen && p.ran_out.load(Ordering::Relaxed) {
         return;
     }
-    // A draw does not wait for the driver's compile ([`waits_compiles`]).
-    let until_compile = !screen && !waits_compiles();
-    if until_compile && p.compiling.load(Ordering::SeqCst) {
+    // A draw does not wait for the driver's compile ([`waits_compiles`]); a
+    // pass over the screen only [`compile_grace`] into it.
+    let grace = if waits_compiles() {
+        None
+    } else if screen {
+        Some(compile_grace())
+    } else {
+        Some(Duration::ZERO)
+    };
+    if grace.is_some_and(|g| compile_over(p, g)) || p.retry_waits() {
         return;
     }
     let budget = if screen { screen_budget() } else { wait_budget() };
@@ -1096,30 +1176,7 @@ fn wait(p: &Pending, frame: u64) {
         return;
     }
     let started = Instant::now();
-    // A draw waits: the worker making it runs at the title's priority
-    // meanwhile ([`boost`]).
-    if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
-        boost(p, true);
-    }
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
-        // (`compile_begins` sets it, then looks for waiters: SeqCst on both
-        // sides, so either this sees it or that sees this waiter and wakes it.)
-        if until_compile && p.compiling.load(Ordering::SeqCst) {
-            break;
-        }
-        let rest = left.saturating_sub(started.elapsed());
-        if rest.is_zero() {
-            break;
-        }
-        let _span = crate::timeline::span("wait for demanded pipeline");
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
-    }
-    drop(held);
-    if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
-        boost(p, false);
-    }
+    wait_loop(p, left, grace);
     let waited = started.elapsed().min(left);
     if screen
         && screen_wait_once()
@@ -1162,6 +1219,54 @@ fn wait(p: &Pending, frame: u64) {
         crate::copystat::C::PipelineWaitUs,
         started.elapsed().as_micros() as u64,
     );
+}
+
+/// Whether `p`'s build went to the compiler (or translates afresh) at least
+/// `grace` ago ([`compile_begins`]).
+fn compile_over(p: &Pending, grace: Duration) -> bool {
+    p.compiling.load(Ordering::SeqCst)
+        && crate::host::now_ms().saturating_sub(p.compile_at.load(Ordering::SeqCst)) >= grace.as_millis() as u64
+}
+
+/// Waits up to `left` for `p` to be made; once its build has gone to the
+/// compiler, until `grace` from then at most (`None`: until it is made).
+/// Never past a build put off for the PC's memory ([`Pending::defer`]):
+/// nothing makes it until a later frame asks for it again, and the thread
+/// that would ask is this one. A pass over the screen slept out its whole
+/// 10 s for one put off 6 ms into its wait, then was made in 18 ms by the
+/// next frame's ask.
+fn wait_loop(p: &Pending, left: Duration, grace: Option<Duration>) {
+    let started = Instant::now();
+    // A draw waits: the worker making it runs at the title's priority
+    // meanwhile ([`boost`]).
+    if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
+        boost(p, true);
+    }
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while p.made.get().is_none() {
+        if p.retry_waits() {
+            break;
+        }
+        let mut rest = left.saturating_sub(started.elapsed());
+        // (`compile_begins` sets it, then looks for waiters: SeqCst on both
+        // sides, so either this sees it or that sees this waiter and wakes it.)
+        if let Some(grace) = grace
+            && p.compiling.load(Ordering::SeqCst)
+        {
+            let since = crate::host::now_ms().saturating_sub(p.compile_at.load(Ordering::SeqCst));
+            rest = rest.min(grace.saturating_sub(Duration::from_millis(since)));
+        }
+        if rest.is_zero() {
+            break;
+        }
+        let _span = crate::timeline::span("wait for demanded pipeline");
+        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    drop(held);
+    if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
+        boost(p, false);
+    }
 }
 
 /// The formats a draw with `p` draws into.
@@ -2059,6 +2164,67 @@ mod tests {
         finish.send(()).unwrap();
         assert!(builder.join().unwrap(), "the build's thread forgot it");
         assert!(matches!(p.made.get(), Some(None)), "made all the same");
+    }
+
+    /// A pass over the screen or a dispatch waits [`compile_grace`] into a
+    /// compile, not for the compile.
+    #[test]
+    fn a_wait_ends_its_grace_into_the_compile() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let (begun, began) = std::sync::mpsc::channel::<()>();
+        let builder = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                p.make_with(|| {
+                    compile_begins();
+                    begun.send(()).unwrap();
+                    finished.recv().unwrap();
+                    None
+                })
+            })
+        };
+        began.recv().unwrap();
+        let grace = Duration::from_millis(50);
+        let at = Instant::now();
+        wait_loop(&p, Duration::from_secs(5), Some(grace));
+        let waited = at.elapsed();
+        assert!(waited < Duration::from_secs(1), "the grace, not the compile ({waited:?})");
+        assert!(p.made.get().is_none(), "the compile is still running");
+        assert!(compile_over(&p, Duration::ZERO));
+        let at = Instant::now();
+        wait_loop(&p, Duration::from_secs(5), Some(grace));
+        assert!(at.elapsed() < Duration::from_millis(200), "a later wait has no grace of its own");
+        finish.send(()).unwrap();
+        builder.join().unwrap();
+        assert!(matches!(p.made.get(), Some(None)), "made all the same");
+    }
+
+    /// A build put off for memory is not waited for: nothing makes it before
+    /// a later ask.
+    #[test]
+    fn a_wait_ends_when_the_build_is_put_off() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        p.defer();
+        let at = Instant::now();
+        wait_loop(&p, Duration::from_secs(5), None);
+        assert!(at.elapsed() < Duration::from_millis(200), "returned at once");
+        assert!(p.made.get().is_none());
+    }
+
+    /// A dispatch's compute pipeline is made at once by a thread of its own,
+    /// once.
+    #[test]
+    fn a_dispatch_hurries_its_pipeline_once() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        hurry(&p);
+        hurry(&p);
+        let at = Instant::now();
+        while p.made.get().is_none() && at.elapsed() < Duration::from_secs(5) {
+            std::thread::yield_now();
+        }
+        assert!(matches!(p.made.get(), Some(None)), "made by the hurried thread");
+        assert!(p.hurried.load(Ordering::SeqCst));
     }
 
     /// A first use queues the pipeline and, within the budget, gets the

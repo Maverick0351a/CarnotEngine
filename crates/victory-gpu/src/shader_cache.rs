@@ -332,6 +332,9 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
     use victory_shader::emit;
     // (The container's name as run logs give it, for the settings that name programs.)
     let translate = |c: &[u8]| {
+        // Not in the translations on disk: up to half a second here.
+        #[cfg(windows)]
+        crate::pipeline::translation_begins();
         let _turn = worker_turn();
         let hash = blake3::hash(c).to_hex();
         let run = || match &link {

@@ -1245,6 +1245,12 @@ mod library;
 pub(crate) mod loose_trace;
 #[cfg(windows)]
 mod make;
+/// A shader of the pipeline this thread builds is translated afresh: what
+/// waits for that pipeline waits as for a compile (`make::compile_begins`).
+#[cfg(windows)]
+pub(crate) fn translation_begins() {
+    make::compile_begins();
+}
 #[cfg(windows)]
 pub(crate) mod samplers;
 #[cfg(windows)]
