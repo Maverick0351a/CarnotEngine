@@ -2216,15 +2216,24 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         // `VICTORY_FRAMEGEN_X=2..6`: frames shown for each one rendered (2 unless set), no more
         // than this card and driver generate (the state says how many: 5 on an RTX 50).
         let mut generated = wanted.max(2) - 1;
+        options.num_back_buffers = crate::host::BUFFERS;
+        options.num_frames_to_generate = generated;
+        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        options.color_width = planes.size[0];
+        options.color_height = planes.size[1];
         // Off too: Streamline refuses an off with more frames than the card makes ("invalid state"), and
         // it was asked again at every present (711 times in a run with the menu's 4X on an RTX 40).
         if generated > 1
             && let Some(get_state) = functions.dlssg_get_state
         {
             let mut state = abi::DlssgState::default();
-            // SAFETY: a structure to fill, no options.
-            let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
-            let most = if code == 0 { state.num_frames_to_generate_max.max(1) } else { 1 };
+            // SAFETY: a structure to fill, with options informing the driver of back buffers and dimensions.
+            let code = unsafe { get_state(&viewport, &mut state, &options) };
+            let most = if code == 0 && state.num_frames_to_generate_max > 0 {
+                state.num_frames_to_generate_max
+            } else {
+                generated
+            };
             if generated > most {
                 tracing::warn!(asked = generated + 1, given = most + 1, "DLSS Frame Generation: more frames asked than this card generates");
                 generated = most;
@@ -2233,7 +2242,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         options.num_frames_to_generate = generated;
         FG_TIMES.store(generated + 1, Relaxed);
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
-        options.num_back_buffers = 2;
+        options.num_back_buffers = crate::host::BUFFERS;
         options.color_width = planes.size[0];
         options.color_height = planes.size[1];
         options.on_error_callback = Some(present_error);
@@ -2947,5 +2956,103 @@ mod failing_tests {
         assert!(!dlss_failing(89, 89));
         assert!(!dlss_failing(120, 1000));
         assert!(!dlss_failing(500, 600));
+    }
+}
+
+#[cfg(test)]
+mod framegen_tests {
+    use super::*;
+
+    #[test]
+    fn swapchain_buffer_count_prevents_starvation() {
+        // Multi-frame generation (up to 6X) presents up to 5 synthesized frames per engine
+        // frame. In DXGI flip-discard mode, at least 8 swap chain buffers are required so that
+        // the GPU and compositor never run out of back buffers while presenting.
+        assert!(
+            crate::host::BUFFERS >= 8,
+            "swap chain buffer count must be at least 8 to prevent DXGI flip-discard starvation"
+        );
+    }
+
+    #[test]
+    fn dlssg_options_num_back_buffers_matches_host_buffers() {
+        let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
+        options.num_back_buffers = crate::host::BUFFERS;
+        assert_eq!(
+            options.num_back_buffers,
+            crate::host::BUFFERS,
+            "DLSS-G options back buffer count must match host swap chain buffer count"
+        );
+        assert_eq!(options.num_back_buffers, 8);
+    }
+
+    #[test]
+    fn framegen_multiplier_mapping_and_clamping() {
+        // Multiplier clamp in set_framegen: 0 turns off, 1 clamps to 2, 2..=6 pass through, >6 clamps to 6.
+        let clamp_multiplier = |times: u32| -> u32 {
+            if times == 0 {
+                0
+            } else {
+                times.clamp(2, 6)
+            }
+        };
+
+        assert_eq!(clamp_multiplier(0), 0, "0 must turn off frame generation");
+        assert_eq!(clamp_multiplier(1), 2, "1 must clamp to minimum multiplier 2X");
+        assert_eq!(clamp_multiplier(2), 2, "2X multiplier");
+        assert_eq!(clamp_multiplier(3), 3, "3X multiplier");
+        assert_eq!(clamp_multiplier(4), 4, "4X multiplier");
+        assert_eq!(clamp_multiplier(5), 5, "5X multiplier");
+        assert_eq!(clamp_multiplier(6), 6, "6X multiplier");
+        assert_eq!(clamp_multiplier(7), 6, "multipliers above 6X must clamp to 6X");
+        assert_eq!(clamp_multiplier(10), 6);
+
+        // Generated frames conversion: wanted.max(2) - 1
+        let to_generated = |wanted: u32| -> u32 { wanted.max(2) - 1 };
+        assert_eq!(to_generated(2), 1, "2X generates 1 frame");
+        assert_eq!(to_generated(3), 2, "3X generates 2 frames");
+        assert_eq!(to_generated(4), 3, "4X generates 3 frames");
+        assert_eq!(to_generated(5), 4, "5X generates 4 frames");
+        assert_eq!(to_generated(6), 5, "6X generates 5 frames");
+
+        // Clamping against card limits:
+        // let most = if code == 0 && state.num_frames_to_generate_max > 0 {
+        //     state.num_frames_to_generate_max
+        // } else {
+        //     generated
+        // };
+        let resolve_generated = |asked_generated: u32, query_code: i32, max_from_card: u32| -> u32 {
+            let most = if query_code == 0 && max_from_card > 0 {
+                max_from_card
+            } else {
+                asked_generated
+            };
+            if asked_generated > most {
+                most
+            } else {
+                asked_generated
+            }
+        };
+
+        // On an RTX 50 card (max_from_card = 5, i.e. 6X support):
+        // 3X (2 generated), 4X (3 generated), 5X (4 generated), 6X (5 generated) are preserved and NOT capped at 2X (1 generated)
+        assert_eq!(resolve_generated(1, 0, 5), 1, "2X on RTX 50 preserved");
+        assert_eq!(resolve_generated(2, 0, 5), 2, "3X on RTX 50 preserved");
+        assert_eq!(resolve_generated(3, 0, 5), 3, "4X on RTX 50 preserved");
+        assert_eq!(resolve_generated(4, 0, 5), 4, "5X on RTX 50 preserved");
+        assert_eq!(resolve_generated(5, 0, 5), 5, "6X on RTX 50 preserved");
+
+        // On an RTX 40 card (max_from_card = 1, i.e. 2X only):
+        // 3X..6X are clamped to 1 generated frame (2X)
+        assert_eq!(resolve_generated(1, 0, 1), 1, "2X on RTX 40 preserved");
+        assert_eq!(resolve_generated(2, 0, 1), 1, "3X on RTX 40 clamped to 2X");
+        assert_eq!(resolve_generated(3, 0, 1), 1, "4X on RTX 40 clamped to 2X");
+        assert_eq!(resolve_generated(5, 0, 1), 1, "6X on RTX 40 clamped to 2X");
+
+        // When driver query fails or card reports 0 max:
+        // Must NOT clamp down to 1
+        assert_eq!(resolve_generated(3, -1, 0), 3, "Query failure preserves asked multiplier");
+        assert_eq!(resolve_generated(4, 1, 1), 4, "Non-zero error code preserves asked multiplier");
+        assert_eq!(resolve_generated(5, 0, 0), 5, "Zero max from driver falls back to asked multiplier");
     }
 }

@@ -10250,7 +10250,12 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+/// The number of back buffers in the swap chain.
+///
+/// 8 buffers prevent buffer starvation in DXGI flip-discard mode when
+/// multi-frame generation (up to 6X) presents multiple synthesized frames per
+/// engine frame.
+pub const BUFFERS: u32 = 8;
 
 /// The swap chain and whether making or resizing it may be tried now: a
 /// desktop can become presentable again, and DXGI calls during an outage
