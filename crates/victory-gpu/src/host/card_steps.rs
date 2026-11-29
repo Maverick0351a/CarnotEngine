@@ -1187,6 +1187,15 @@ mod late {
         pages.as_ref().is_some_and(|p| (from / PAGE..to.div_ceil(PAGE)).any(|page| p.contains(&page)))
     }
 
+    /// The learned pages, all gone: the tests of this run one at a time and
+    /// forget between them, or one test inherits the heap pages the last
+    /// one's learn left on the addresses its Vec lands on (observed on a
+    /// four-core runner, where the two came up side by side).
+    #[cfg(test)]
+    pub(super) fn forget() {
+        *PAGES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     /// The submission has landed: what the fills of `sent` (place, length,
     /// place in the buffer between) read, in `back`, compared with title
     /// memory now.
@@ -2101,10 +2110,21 @@ mod tests {
         plan(does, 2, true, &mut None).unwrap()
     }
 
+    /// The tests of the learned pages run one at a time, the registry
+    /// forgotten between them: the pages are global, and heap reuse gives
+    /// one test's leftovers to the next.
+    fn learned_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        late::forget();
+        guard
+    }
+
     /// A place written between sending and landing is learned, page by page;
     /// one left alone is not.
     #[test]
     fn places_written_after_sending_are_learned() {
+        let _guard = learned_test_lock();
         // Two pages of memory of our own, page-aligned, as title memory.
         let memory = vec![0u8; 4 * 4096];
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
@@ -2128,6 +2148,7 @@ mod tests {
     /// again before landing, is learned; one that still matches is not.
     #[test]
     fn fills_done_on_the_cpu_are_learned_too() {
+        let _guard = learned_test_lock();
         let memory = vec![0u8; 4 * 4096];
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
         let (kept, changed) = (page + 16, page + 4096 + 0xbd0);
