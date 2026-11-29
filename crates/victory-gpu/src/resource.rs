@@ -205,18 +205,7 @@ fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
     if desc.dimension != BUFFER
         && let Some(t) = texture_layout(desc)
     {
-        // As the console: the layout's own alignment unless more is asked
-        // (4 KiB for 4 KiB modes, where PC says 64 KiB).
-        // The title keeps these sizes in its texture tables, and its streaming
-        // asserts when they disagree with the streamed layout.
-        let alignment = desc.alignment.max(t.alignment);
-        if !alignment.is_power_of_two() {
-            return None;
-        }
-        return Some(AllocationInfo {
-            size: t.size.checked_next_multiple_of(alignment)?,
-            alignment,
-        });
+        return layout_footprint(desc, &t);
     }
     let bytes = if desc.dimension == BUFFER {
         desc.width
@@ -252,6 +241,17 @@ fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
         size: bytes.checked_next_multiple_of(KIB_64)?,
         alignment,
     })
+}
+
+/// The known console layout's alignment, including any larger requested
+/// alignment. Unknown formats can use the generic size estimate for resource
+/// allocation, but the estimate cannot prove that title memory is absent.
+fn layout_footprint(desc: &ResourceDesc, layout: &texture::Texture) -> Option<AllocationInfo> {
+    let alignment = desc.alignment.max(layout.alignment);
+    if !alignment.is_power_of_two() {
+        return None;
+    }
+    Some(AllocationInfo { size: layout.size.checked_next_multiple_of(alignment)?, alignment })
 }
 
 /// A format as the host has it. The console's 16-bit depth with stencil
@@ -2867,29 +2867,40 @@ pub(crate) fn let_go_idle() {
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
-        if host_idle.is_some() {
-            // All of the placed texture's range, not just its first page:
-            // a smaller-but-mapped part would be lost with the copy. With
-            // neither end committed this is two queries and no walk
-            // (`texture::mapped_bytes`); a mapped first page answers at
-            // once. Portions mapped between the ends make it skip.
-            let unmapped = r.host.placed.load(Relaxed)
-                && footprint(&r.desc).is_some_and(|f| {
-                    f.size > 0 && crate::texture::mapped_bytes(r.data().cast_const(), f.size as usize) == 0
-                });
-            if !unmapped {
-                // Mapped, hot: the card's rule still decides when it may go.
-                continue;
-            }
-        }
         let gone = {
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let mut made = if host_idle.is_some() {
+                let Ok(made) = r.host.made.try_lock() else { continue };
+                made
+            } else {
+                r.host.made.lock().unwrap_or_else(|e| e.into_inner())
+            };
             let idle = made.as_ref().is_some_and(|(host, _)| {
                 crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
             if idle {
+                let pressure_gone = if host_idle.is_some() {
+                    let Backing::Address(address) = r.backing else { continue };
+                    if !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
+                        continue;
+                    }
+                    let Some(size) = texture_layout(&r.desc)
+                        .and_then(|layout| layout_footprint(&r.desc, &layout))
+                        .and_then(|footprint| usize::try_from(footprint.size).ok())
+                    else {
+                        continue;
+                    };
+                    let Some(reading) = crate::watch::title_memory_reading_now() else { continue };
+                    if !crate::texture::wholly_unmapped(address as usize, size, &reading) {
+                        continue;
+                    }
+                    // Detach before the remap guard goes away. The guard is
+                    // released before taking the staging lock.
+                    made.take()
+                } else {
+                    None
+                };
                 // Under the lock: the next use must not find the staging
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
@@ -2900,7 +2911,7 @@ pub(crate) fn let_go_idle() {
                 // to let go: a look cost 3 ms after a minute and 14 ms after
                 // 30 (issue #12). The next use stamps it under this lock.
                 r.host.used.store(0, Relaxed);
-                made.take()
+                pressure_gone.or_else(|| made.take())
             } else {
                 None
             }
