@@ -521,7 +521,52 @@ pub(super) fn advisor_shown() -> &'static AtomicBool {
 }
 
 /// The explainer's box: what holds the frame rate back now, and what helps.
-const ADVISOR: Shape = Shape { columns: 68, lines: 7 };
+const ADVISOR: Shape = Shape { columns: 68, lines: 9 };
+/// The lines [`advice`] may fill; the last two are the first start's ([`FIRST_START`]).
+const ADVICE_LINES: usize = 7;
+
+/// F2 was pressed since the last call, with one of our windows in front: the explainer is
+/// shown or hidden.
+fn f2_pressed() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F2;
+    static DOWN: AtomicBool = AtomicBool::new(false);
+    // SAFETY: a plain query.
+    let down = unsafe { GetAsyncKeyState(i32::from(VK_F2)) } < 0;
+    if DOWN.swap(down, Ordering::Relaxed) || !down {
+        return false;
+    }
+    let mut process = 0;
+    // SAFETY: plain queries; room for the answer.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+    process == std::process::id()
+}
+
+/// How long the explainer is shown on the first start of a build, whether it is asked for.
+const FIRST_START_FOR: Duration = Duration::from_secs(60);
+/// What it says then, below the advice.
+const FIRST_START: [&str; 2] = [
+    "SHOWN FOR 1 MINUTE ON THE FIRST START OF A NEW BUILD, TO SAY WHAT",
+    "THE GAME IS DOING. KEEP IT ON: F2, OR F1 > WHAT LIMITS FPS (F2)",
+];
+
+/// Whether this is the first start of this build here: its mark
+/// (`%LOCALAPPDATA%\victory\advisor-shown\<build>`) is written now, so the next start is not.
+/// `VICTORY_ADVISOR_FIRST=0`: never shown by itself.
+fn first_start_of_build() -> bool {
+    if std::env::var_os("VICTORY_ADVISOR_FIRST").is_some_and(|v| v == "0") {
+        return false;
+    }
+    let Some(home) = std::env::var_os("LOCALAPPDATA") else { return false };
+    let build: String = env!("VICTORY_BUILD").chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
+    let mark = std::path::Path::new(&home).join("victory").join("advisor-shown").join(build);
+    if mark.exists() {
+        return false;
+    }
+    let _ = std::fs::create_dir_all(mark.parent().unwrap_or(&mark));
+    // (Unwritten, it is shown again at the next start: no harm.)
+    let _ = std::fs::write(&mark, "the performance explainer was shown on this build's first start\r\n");
+    true
+}
 
 /// What a half second of play said, for [`advice`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -548,26 +593,36 @@ struct Sample {
 fn advice(s: &Sample) -> Vec<String> {
     let mut out = vec![format!("{:.0} FPS  ({:.1} MS PER FRAME)", s.fps, s.ms)];
     let mut add = |what: String, help: &str| {
-        if out.len() + 2 <= ADVISOR.lines as usize {
+        if out.len() + 2 <= ADVICE_LINES {
             out.push(what);
             out.push(format!("  TRY: {help}"));
         }
     };
     let capped = s.cap > 0.0 && s.fps >= s.cap * 0.95;
     let gpu = s.gpu_ms >= s.ms * 0.85 || s.wait_ms >= s.ms * 0.25;
-    if capped {
+    let gpu_help = if s.rays {
+        "TURN OFF RAY TRACING IN F1, OR PICK A LOWER DLSS MODE"
+    } else if matches!(s.dlss, Some("quality" | "dlaa") | None) {
+        "SET DLSS TO BALANCED OR PERFORMANCE IN F1"
+    } else if s.framegen < 2 {
+        "TURN ON FRAME GENERATION IN F1"
+    } else {
+        "PICK A LOWER DLSS MODE OR A SMALLER RESOLUTION"
+    };
+    let gpu_line = |lead: &str| format!("{lead}: YOUR GPU IS FULLY BUSY ({:.0} OF EVERY {:.0} MS)", s.gpu_ms, s.ms);
+    if s.making > 0 {
+        // The processor is making them: what it says of the CPU then is the compiling.
+        add(
+            format!("LIMIT: {} SHADERS STILL COMPILING (STUTTER, MISSING OBJECTS)", s.making),
+            "WAIT, IT CLEARS BY ITSELF. RUN THE PRELOAD BEFORE PLAYING",
+        );
+        if gpu {
+            add(gpu_line("ALSO"), gpu_help);
+        }
+    } else if capped {
         add(format!("LIMIT: THE FRAME RATE CAP ({:.0} FPS)", s.cap), "RAISE FRAME RATE CAP IN F1");
     } else if gpu {
-        let help = if s.rays {
-            "TURN OFF RAY TRACING IN F1, OR PICK A LOWER DLSS MODE"
-        } else if matches!(s.dlss, Some("quality" | "dlaa") | None) {
-            "SET DLSS TO BALANCED OR PERFORMANCE IN F1"
-        } else if s.framegen < 2 {
-            "TURN ON FRAME GENERATION IN F1"
-        } else {
-            "PICK A LOWER DLSS MODE OR A SMALLER RESOLUTION"
-        };
-        add(format!("LIMIT: YOUR GPU IS FULLY BUSY ({:.0} OF EVERY {:.0} MS)", s.gpu_ms, s.ms), help);
+        add(gpu_line("LIMIT"), gpu_help);
     } else {
         let help = if s.framegen < 2 {
             "TURN ON FRAME GENERATION IN F1. LOWER GRAPHICS WILL NOT HELP"
@@ -583,12 +638,7 @@ fn advice(s: &Sample) -> Vec<String> {
             "A LOWER DLSS MODE, OR CLOSE APPS THAT USE THE GPU",
         );
     }
-    if s.making > 0 {
-        add(
-            format!("ALSO: {} SHADERS STILL COMPILING (STUTTER, MISSING OBJECTS)", s.making),
-            "WAIT, IT CLEARS BY ITSELF. RUN THE PRELOAD BEFORE PLAYING",
-        );
-    } else if s.dropped >= 1.0 {
+    if s.making == 0 && s.dropped >= 1.0 {
         add(
             format!("NOTE: {:.0} DRAWS SKIPPED, THEIR SHADERS CANNOT BE CONVERTED YET", s.dropped),
             "NOTHING ON YOUR SIDE. A LATER BUILD FIXES THESE",
@@ -608,9 +658,18 @@ pub(super) struct Advisor {
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
+    /// The first start of this build ([`first_start_of_build`]): shown for [`FIRST_START_FOR`]
+    /// from when it is first drawn, whether it is asked for.
+    first: bool,
+    first_since: Option<Instant>,
 }
 
 impl Advisor {
+    /// Whether it is shown now: asked for, or the first start's minute.
+    fn on(&self) -> bool {
+        advisor_shown().load(Ordering::Relaxed) || self.first
+    }
+
     pub(super) fn new() -> Advisor {
         Advisor {
             since: Instant::now(),
@@ -620,12 +679,25 @@ impl Advisor {
             changed: false,
             buffers: None,
             failed: false,
+            first: first_start_of_build(),
+            first_since: None,
         }
     }
 
     /// A frame was presented.
     pub(super) fn frame(&mut self) {
-        if !advisor_shown().load(Ordering::Relaxed) {
+        if f2_pressed() {
+            // On during the first start's minute: kept on. Off: off, that minute too.
+            let on = !self.on();
+            advisor_shown().store(on, Ordering::Relaxed);
+            self.first = false;
+            self.changed = true;
+        }
+        if self.first_since.is_some_and(|at| at.elapsed() >= FIRST_START_FOR) {
+            self.first = false;
+            self.changed = true;
+        }
+        if !self.on() {
             self.frames = 0;
             return;
         }
@@ -681,8 +753,11 @@ impl Advisor {
         format: DXGI_FORMAT,
         notice: bool,
     ) {
-        if notice || !advisor_shown().load(Ordering::Relaxed) || self.lines.is_empty() || self.failed {
+        if notice || !self.on() || self.lines.is_empty() || self.failed {
             return;
+        }
+        if self.first && self.first_since.is_none() {
+            self.first_since = Some(Instant::now());
         }
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
@@ -696,6 +771,10 @@ impl Advisor {
         let Some(buffers) = &mut self.buffers else { return };
         if std::mem::take(&mut self.changed) {
             let mut lines = self.lines.clone();
+            lines.resize(ADVICE_LINES, String::new());
+            if self.first && !advisor_shown().load(Ordering::Relaxed) {
+                lines.extend(FIRST_START.map(str::to_owned));
+            }
             lines.resize(ADVISOR.lines as usize, String::new());
             buffers.write(&lines);
         }
@@ -796,13 +875,16 @@ mod tests {
         let cpu = advice(&Sample { gpu_ms: 20.0, ..base });
         assert!(cpu[1].starts_with("LIMIT: YOUR CPU") && cpu[1].contains("WAITS 30"), "{cpu:?}");
         let busy = advice(&Sample { making: 40, dropped: 12.0, vram: 10.0, ..base });
-        assert!(busy[3].starts_with("ALSO: VIDEO MEMORY") && busy[5].starts_with("ALSO: 40 SHADERS"), "{busy:?}");
-        assert_eq!(busy.len(), ADVISOR.lines as usize);
+        assert!(busy[1].starts_with("LIMIT: 40 SHADERS") && busy[3].starts_with("ALSO: YOUR GPU") && busy[5].starts_with("ALSO: VIDEO MEMORY"), "{busy:?}");
+        assert_eq!(busy.len(), ADVICE_LINES);
         let skipped = advice(&Sample { dropped: 47.0, ..base });
         assert!(skipped[3].starts_with("NOTE: 47 DRAWS SKIPPED"), "{skipped:?}");
         let capped = advice(&Sample { fps: 60.0, ms: 16.7, cap: 60.0, ..base });
         assert!(capped[1].contains("CAP"), "{capped:?}");
-        for line in lines.iter().chain(&cpu).chain(&busy).chain(&skipped).chain(&capped) {
+        let compiling = advice(&Sample { making: 247, gpu_ms: 39.0, ..base });
+        assert!(compiling[1].starts_with("LIMIT: 247 SHADERS") && !compiling.iter().any(|l| l.contains("CPU")), "{compiling:?}");
+        let first = FIRST_START.map(str::to_owned);
+        for line in lines.iter().chain(&cpu).chain(&busy).chain(&skipped).chain(&capped).chain(&compiling).chain(&first) {
             assert!(line.len() <= ADVISOR.columns as usize, "{line}");
             assert!(line.bytes().all(|b| b == b' ' || glyph(b) != glyph(b'~')), "{line}");
         }
