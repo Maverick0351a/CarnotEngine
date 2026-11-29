@@ -337,13 +337,38 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
     ask(what, 3);
 }
 
+/// `VICTORY_LIST_PRIORITY` (`-2..=2`) if set; else `BELOW_NORMAL` when placed
+/// on one V-Cache CCD, or `helper_prio` (`VICTORY_HELPER_PRIORITY`) otherwise.
+fn list_priority_for(is_placed: bool, override_val: Option<&str>, helper_prio: Option<i32>) -> Option<i32> {
+    if let Some(p) = override_val.and_then(|v| v.trim().parse::<i32>().ok()) {
+        return Some(p.clamp(-2, 2));
+    }
+    if is_placed {
+        Some(windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL)
+    } else {
+        helper_prio
+    }
+}
+
+/// Priority and core selection for command-list translators (`victory-list-*`).
+/// When placed on one V-Cache CCD, inherits its CPU sets and yields via `BELOW_NORMAL`.
+pub(crate) fn keep_list_worker(what: &str) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    select_fast_cores(what, 3);
+    let env = std::env::var("VICTORY_LIST_PRIORITY").ok();
+    let placed_now = PLACED.load(std::sync::atomic::Ordering::Acquire);
+    if let Some(priority) = list_priority_for(placed_now, env.as_deref(), helper_priority()) {
+        // SAFETY: this thread's own priority.
+        let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
+        tracing::debug!(what, priority, set, "list translator priority (VICTORY_LIST_PRIORITY)");
+    }
+}
+
 /// The priority our own threads that a frame waits for, and those they share
 /// their work with, run at (`VICTORY_HELPER_PRIORITY=<n>`, a thread priority
 /// from -2 to 2; not given: as made, normal, the submitting thread above
-/// normal). A frame's timeline in the first gameplay area (run timeline,
-/// 2026-11-26) had such threads woken and not running yet for 4-11 ms of its
-/// chain: the listing threads up to 5.4 ms at a time, while the title's own
-/// workers held every processor.
+/// normal). On a placed V-Cache CCD, [`keep_list_worker`] overrides list
+/// translators to `BELOW_NORMAL` so they yield to submit helpers and title work.
 fn helper_priority() -> Option<i32> {
     static PRIORITY: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
     *PRIORITY.get_or_init(|| {
@@ -352,12 +377,17 @@ fn helper_priority() -> Option<i32> {
 }
 
 fn ask(what: &str, from: u32) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets};
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
     if let Some(priority) = helper_priority() {
         // SAFETY: this thread's own priority.
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
         tracing::debug!(what, priority, set, "the thread's priority (VICTORY_HELPER_PRIORITY)");
     }
+    select_fast_cores(what, from);
+}
+
+fn select_fast_cores(what: &str, from: u32) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
     if stage() < from {
         return;
     }
@@ -488,6 +518,22 @@ mod tests {
         assert!(unsafe { GetProcessDefaultCpuSets(GetCurrentProcess(), ids.as_mut_ptr(), ids.len() as u32, &mut count) } != 0);
         assert_eq!(ids[..count as usize], *PROCESS_SETS.get().map_or(&[][..], Vec::as_slice));
         println!("placed on {count} of {} logical processors", cpu_sets().len());
+    }
+
+    #[test]
+    fn list_worker_priority_drops_below_normal_only_when_placed_or_overridden() {
+        use windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL;
+        // When not placed on one CCD, preserve `VICTORY_HELPER_PRIORITY` behaviour.
+        assert_eq!(list_priority_for(false, None, None), None);
+        assert_eq!(list_priority_for(false, None, Some(1)), Some(1));
+        assert_eq!(list_priority_for(false, Some("-1"), Some(1)), Some(-1));
+        // When placed on one V-Cache CCD, drop below normal unless explicitly overridden.
+        assert_eq!(list_priority_for(true, None, Some(1)), Some(THREAD_PRIORITY_BELOW_NORMAL));
+        assert_eq!(list_priority_for(true, None, None), Some(THREAD_PRIORITY_BELOW_NORMAL));
+        assert_eq!(list_priority_for(true, Some("0"), Some(1)), Some(0));
+        assert_eq!(list_priority_for(true, Some("9"), Some(1)), Some(2));
+        assert_eq!(list_priority_for(true, Some("-9"), Some(1)), Some(-2));
+        assert_eq!(list_priority_for(true, Some("bad"), Some(1)), Some(THREAD_PRIORITY_BELOW_NORMAL));
     }
 
     /// Stand-ins for the title's threads beside the cost tests after this one: `VICTORY_TEST_LOAD=<n>` (none
