@@ -4016,8 +4016,8 @@ pub(crate) fn install() {
             // (`OPEN_DONE`); no lock waited for, and Windows not asked
             // (`VICTORY_FAULT_ASK=1`: asked, for 100 microseconds at most,
             // as before).
-            let began = std::time::Instant::now();
             if fault_asks() {
+                let began = std::time::Instant::now();
                 while OPENING.any(block, block + 1) && began.elapsed().as_micros() < 100 {
                     if writable(at) {
                         #[cfg(feature = "diagnostics")]
@@ -4034,36 +4034,28 @@ pub(crate) fn install() {
                     }
                 }
             } else {
-                // The change itself took 0.6 to 0.75 ms where the address
-                // space was busy (FoxHound timelines opt8): waited for that
-                // long and a little more, yielding after the first 100 us.
-                const LONGEST: u128 = 2_000;
+                // Bounded fast spin without QPC/Instant syscalls, then yield
+                // up to 2 ms while `VirtualProtect` completes.
+                #[cfg(feature = "diagnostics")]
+                let began = std::time::Instant::now();
                 const MOST: u32 = 8;
-                while OPENING.any(block, block + 1) {
-                    if OPEN_DONE.any(block, block + 1) {
-                        if ours.is_none() && again(at, MOST) {
-                            #[cfg(feature = "diagnostics")]
-                            crate::faultbook::note(
-                                crate::faultbook::What::Open,
-                                block,
-                                began.elapsed().as_nanos() as usize,
-                                0,
-                            );
-                            return EXCEPTION_CONTINUE_EXECUTION;
-                        }
-                        break;
-                    }
-                    let us = began.elapsed().as_micros();
-                    if us >= LONGEST {
-                        break;
-                    }
-                    if us < 100 {
-                        for _ in 0..64 {
-                            std::hint::spin_loop();
-                        }
-                    } else {
-                        std::thread::yield_now();
-                    }
+                if matches!(
+                    wait_open_done(
+                        || OPENING.any(block, block + 1),
+                        || OPEN_DONE.any(block, block + 1),
+                    ),
+                    OpenWait::Done
+                ) && ours.is_none()
+                    && again(at, MOST)
+                {
+                    #[cfg(feature = "diagnostics")]
+                    crate::faultbook::note(
+                        crate::faultbook::What::Open,
+                        block,
+                        began.elapsed().as_nanos() as usize,
+                        0,
+                    );
+                    return EXCEPTION_CONTINUE_EXECUTION;
                 }
             }
             #[cfg(feature = "diagnostics")]
@@ -6559,6 +6551,115 @@ mod ask_holds {
         .join()
         .expect("spawned thread completes");
         assert!(!super::again_at(addr_b, 1, t0 + Duration::from_millis(2)));
+    }
+
+    #[test]
+    fn wait_open_done_covers_immediate_fast_spin_yield_cleared_and_timeout() {
+        use super::{OpenWait, wait_open_done_with};
+
+        // 1. Already cleared before any spin or clock read.
+        assert_eq!(wait_open_done_with(8, 1_000, || false, || true), OpenWait::Cleared);
+
+        // 2. Already done immediately on entry.
+        assert_eq!(wait_open_done_with(8, 1_000, || true, || true), OpenWait::Done);
+
+        // 3. Done during Phase 1 fast spin without entering Phase 2 yield.
+        let mut checks = 0usize;
+        let res = wait_open_done_with(
+            8,
+            1_000,
+            || true,
+            || {
+                checks += 1;
+                checks >= 4
+            },
+        );
+        assert_eq!(res, OpenWait::Done);
+
+        // 4. Done during Phase 2 cooperative yield after exhausting `fast_spins`.
+        let mut polls = 0usize;
+        let res = wait_open_done_with(
+            2,
+            10_000,
+            || true,
+            || {
+                polls += 1;
+                polls >= 6
+            },
+        );
+        assert_eq!(res, OpenWait::Done);
+
+        // 5. Opening bit cleared during Phase 2 without `OPEN_DONE` being set.
+        let mut open_polls = 0usize;
+        let res = wait_open_done_with(
+            2,
+            10_000,
+            || {
+                open_polls += 1;
+                open_polls < 5
+            },
+            || false,
+        );
+        assert_eq!(res, OpenWait::Cleared);
+
+        // 6. Times out once `longest_us` elapses while still opening.
+        assert_eq!(wait_open_done_with(1, 500, || true, || false), OpenWait::TimedOut);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenWait {
+    Done,
+    Cleared,
+    TimedOut,
+}
+
+const OPEN_FAST_SPINS: usize = 8;
+const OPEN_LONGEST_US: u128 = 2_000;
+
+/// Waits for another thread's block opening (`OPENING` -> `OPEN_DONE`) with a
+/// bounded QPC-free fast spin (`OPEN_FAST_SPINS` rounds of 64 pauses) before
+/// yielding cooperatively up to `OPEN_LONGEST_US` microseconds, avoiding
+/// cross-CCD contention and `Instant::now()` overhead in the hot loop.
+fn wait_open_done(is_opening: impl FnMut() -> bool, is_done: impl FnMut() -> bool) -> OpenWait {
+    wait_open_done_with(OPEN_FAST_SPINS, OPEN_LONGEST_US, is_opening, is_done)
+}
+
+fn wait_open_done_with(
+    fast_spins: usize,
+    longest_us: u128,
+    mut is_opening: impl FnMut() -> bool,
+    mut is_done: impl FnMut() -> bool,
+) -> OpenWait {
+    if !is_opening() {
+        return OpenWait::Cleared;
+    }
+    if is_done() {
+        return OpenWait::Done;
+    }
+    for _ in 0..fast_spins {
+        for _ in 0..64 {
+            std::hint::spin_loop();
+        }
+        if !is_opening() {
+            return OpenWait::Cleared;
+        }
+        if is_done() {
+            return OpenWait::Done;
+        }
+    }
+    let began = std::time::Instant::now();
+    loop {
+        if !is_opening() {
+            return OpenWait::Cleared;
+        }
+        if is_done() {
+            return OpenWait::Done;
+        }
+        if began.elapsed().as_micros() >= longest_us {
+            return OpenWait::TimedOut;
+        }
+        std::thread::yield_now();
     }
 }
 
