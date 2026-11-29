@@ -2347,6 +2347,9 @@ pub fn on_raw_input(hwnd: windows_sys::Win32::Foundation::HWND, lparam: isize) {
     }
 }
 
+#[cfg(any(windows, test))]
+mod xinput_route;
+
 /// Host input: XInput pads, the keyboard while our process has focus.
 #[cfg(windows)]
 mod host {
@@ -2373,6 +2376,7 @@ mod host {
         GetForegroundWindow, GetWindowThreadProcessId,
     };
 
+    use super::xinput_route::XInputRoute;
     use super::*;
 
     /// Asking XInput about an empty slot is slow; look again this often.
@@ -2523,9 +2527,6 @@ mod host {
 
     impl Host {
         fn xinput(&mut self, slot: usize) -> Option<PadState> {
-            if !super::native_mouse_enabled() && super::mnk::enabled() {
-                return None;
-            }
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return None;
             }
@@ -2679,10 +2680,17 @@ mod host {
             // 1 too. The F1 menu's DualSense source: both, no XInput.
             if slot == 0 {
                 use super::playstation::Mode;
-                // Mouse and keyboard owns the gameplay slot: no XInput pad there.
-                let mnk = super::mnk::enabled();
                 let dualsense_only = controls() == Controls::DualSense;
-                let xinput = if dualsense_only || mnk { [None; PADS] } else { std::array::from_fn(|slot| self.xinput(slot)) };
+                let route = XInputRoute::for_poll(
+                    dualsense_only,
+                    super::native_mouse_enabled(),
+                    super::mnk::enabled(),
+                );
+                let xinput = if route == XInputRoute::Gameplay {
+                    std::array::from_fn(|slot| self.xinput(slot))
+                } else {
+                    [None; PADS]
+                };
                 let sony = if dualsense_only { Mode::Both } else { super::playstation::mode() };
                 let generic = super::generic::enabled();
                 let hid_mode = if sony == Mode::Off && generic { Mode::Auto } else { sony };
@@ -2707,10 +2715,12 @@ mod host {
                 if mode != victory_gpu::SettingsPadMode::Off && previous_hid != self.hid_slots[0] {
                     self.menu_pad.disconnected(victory_gpu::settings_pad_key);
                 }
-                // Mouse and keyboard owns the gameplay slot. A physical XInput
-                // sample for menu navigation must never enter the game snapshot.
                 let mut menu_only;
-                let input = if mnk && mode != victory_gpu::SettingsPadMode::Off && self.pads[0].is_none() {
+                // A legacy-MNK menu sample must not enter the gameplay snapshot.
+                let input = if route == XInputRoute::MenuOnly
+                    && mode != victory_gpu::SettingsPadMode::Off
+                    && self.pads[0].is_none()
+                {
                     menu_only = self.xinput(0);
                     &mut menu_only
                 } else {
