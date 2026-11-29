@@ -3364,3 +3364,385 @@ fn a_counted_dispatch_keeps_the_meetings_as_they_were() {
     let plain = in_the_pair_form(&native, &p, &wide);
     assert!(plain.root_uavs.contains(&super::SLOT_PAIR_MISSES));
 }
+
+/// Builds a 64-thread console wave64 compute program with no lane reads and no LDS where
+/// `writer` loads, increments, and stores `uav[2 * group_id]`, and `reader` subsequently loads
+/// `uav[2 * group_id]` and stores the observed value to `uav[2 * group_id + 1]`.
+/// When `branched` is true, each role sits inside an `s_cbranch_execz` per-lane branch separated
+/// by a convergent join block; when false, both roles execute masked in one convergent block.
+fn cross_half_uav_order_program(writer: u32, reader: u32, branched: bool) -> NativeProgram {
+    assert!(writer < 64 && reader < 64);
+    let mut words = vec![
+        0x7E06_0205, // v_mov_b32 v3, s5 (GroupId.x)
+        0x3406_0683, // v_lshlrev_b32 v3, 3, v3 (byte offset = group_id * 8)
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
+        125 << 25, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0x7D84_0000 | (0x80 + writer), // v_cmp_eq_u32 vcc, writer, v0
+        0xBE8C_246A,                   // s_and_saveexec_b64 s[12:13], vcc
+    ];
+    if branched {
+        words.push(0xBF88_0005); // s_cbranch_execz over load + add + store (5 words)
+    }
+    words.extend_from_slice(&[
+        0xE030_1000,
+        0x8002_0103, // buffer_load_dword v1, v3, s[8:11], 0 offen
+        0x4A02_0281, // v_add_nc_u32 v1, 1, v1
+        0xE070_1000,
+        0x8002_0103, // buffer_store_dword v1, v3, s[8:11], 0 offen
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0x7D84_0000 | (0x80 + reader), // v_cmp_eq_u32 vcc, reader, v0
+        0xBE8C_246A,                   // s_and_saveexec_b64 s[12:13], vcc
+    ]);
+    if branched {
+        words.push(0xBF88_0004); // s_cbranch_execz over load + store (4 words)
+    }
+    words.extend_from_slice(&[
+        0xE030_1000,
+        0x8002_0203, // buffer_load_dword v2, v3, s[8:11], 0 offen
+        0xE070_1004,
+        0x8002_0203, // buffer_store_dword v2, v3, s[8:11], 0 offen offset:4
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        S_ENDPGM,
+    ]);
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: (5 << 1) | (1 << 7), // 5 user SGPRs (s0..s4) + GroupId.x in s5
+            threads: [64, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+fn lower_uav_order_case(
+    native: &NativeProgram,
+    host_wave: u32,
+    uav_order_enabled: Option<bool>,
+) -> (Option<u32>, HostShader) {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, native).expect("io::raise");
+    let prev_wave = lower::TEST_HOST_WAVE.replace(Some(host_wave));
+    let prev_ord = lower::TEST_UAV_ORDER.replace(uav_order_enabled);
+    let lowered = lower::lower(&lower::Parts {
+        native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    });
+    lower::TEST_UAV_ORDER.set(prev_ord);
+    lower::TEST_HOST_WAVE.set(prev_wave);
+    let lowered = lowered.expect("lower");
+    let wave_size = lowered.wave_size;
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: lowered.dxil,
+        user_data: lowered.user_data,
+        samplers: lowered.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: lowered.root_cbvs,
+        root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
+        root_indexed_views: res.root_indexed_views,
+    };
+    (wave_size, shader)
+}
+
+/// Regression test for Marvisak/VIctory#3766: a wave64 compute shader with no lane reads and no
+/// LDS where one half writes a UAV dword and the other half subsequently loads it without an
+/// `s_barrier`.
+/// - On 64-lane hosts (`host_wave = 64`): requests `WaveSize(64)` at zero barrier cost.
+/// - On 32-lane hosts (`host_wave = 32`): emits `dx.op.barrier(1 | 2)` (sync + UAV fence),
+///   validates cleanly with `dxil.dll`, and runs 256 dispatches on hardware with 0 stale reads,
+///   while the negative control without the barrier exhibits stale reads on hardware.
+#[test]
+fn wave64_uav_write_then_read_without_lane_reads_or_lds_orders_across_halves() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).ok();
+
+    for &(writer, reader, branched, label) in &[
+        (5u32, 40u32, true, "5->40 branched"),
+        (40u32, 5u32, true, "40->5 branched"),
+        (5u32, 40u32, false, "5->40 masked"),
+        (40u32, 5u32, false, "40->5 masked"),
+    ] {
+        let native = cross_half_uav_order_program(writer, reader, branched);
+
+        // (a) 64-lane host: emits WaveSize(64) and zero barriers.
+        let (wave64_meta, shader64) = lower_uav_order_case(&native, 64, None);
+        assert_eq!(wave64_meta, Some(64), "{label}: 64-lane host must request WaveSize(64)");
+        let modes64 = super::bitcode::census::barrier_modes(&shader64.dxil).expect("barrier modes");
+        assert!(
+            modes64.is_empty(),
+            "{label}: 64-lane host should emit zero barriers, got {modes64:?}"
+        );
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut shader64.dxil.clone())
+                .unwrap_or_else(|e| panic!("{label} (64-lane) DXIL invalid: {e}"));
+        }
+
+        // (b) 32-lane host: emits dx.op.barrier(1 | 2) = 3, validates with dxil.dll, and runs
+        // 256 dispatches on hardware with 0 stale reads.
+        let (wave32_meta, shader32) = lower_uav_order_case(&native, 32, None);
+        assert_eq!(wave32_meta, None, "{label}: 32-lane host should not force WaveSize(64)");
+        let modes32 = super::bitcode::census::barrier_modes(&shader32.dxil).expect("barrier modes");
+        assert_eq!(
+            modes32,
+            vec![1 | 2],
+            "{label}: 32-lane host must emit one group+UAV barrier (mode 3), got {modes32:?}"
+        );
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut shader32.dxil.clone())
+                .unwrap_or_else(|e| panic!("{label} (32-lane) DXIL invalid: {e}"));
+        }
+
+        if let Some(host) = &host {
+            let (root, pso) = host
+                .compute_pipeline(&shader32)
+                .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+            let groups = 16u32;
+            let ud = vec![0u32; shader32.user_data_dwords().max(1) as usize];
+            let mut stale = 0u32;
+            for _ in 0..256 {
+                let out = host
+                    .dispatch(
+                        &root,
+                        &pso,
+                        &Dispatch {
+                            roots: vec![(0, Root::Constants(ud.clone()))],
+                            views: &[View::RawUav(2 * groups)],
+                            samplers: &[],
+                            groups: [groups, 1, 1],
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+                let data = &out[0];
+                for g in 0..groups as usize {
+                    if data[2 * g] != 1 || data[2 * g + 1] != 1 {
+                        stale += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                stale, 0,
+                "{label}: expected 0 stale reads across 256 dispatches ({} waves), got {stale}",
+                256 * groups
+            );
+            eprintln!("{label}: 0 / 256 dispatches stale ({} waves on hardware)", 256 * groups);
+        }
+    }
+
+    // Negative control on hardware: without the UAV ordering barrier, the branched cross-half
+    // write->read races on a 32-lane GPU and produces stale reads.
+    if let Some(host) = &host {
+        let mut unfixed_stale = 0u32;
+        for &(writer, reader) in &[(5u32, 40u32), (40u32, 5u32)] {
+            let native = cross_half_uav_order_program(writer, reader, true);
+            let (_, unfixed) = lower_uav_order_case(&native, 32, Some(false));
+            let modes = super::bitcode::census::barrier_modes(&unfixed.dxil).expect("barrier modes");
+            assert!(modes.is_empty(), "negative control must emit 0 barriers, got {modes:?}");
+            let (root, pso) = host.compute_pipeline(&unfixed).expect("negative control pipeline");
+            let groups = 64u32;
+            let ud = vec![0u32; unfixed.user_data_dwords().max(1) as usize];
+            for _ in 0..64 {
+                let out = host
+                    .dispatch(
+                        &root,
+                        &pso,
+                        &Dispatch {
+                            roots: vec![(0, Root::Constants(ud.clone()))],
+                            views: &[View::RawUav(2 * groups)],
+                            samplers: &[],
+                            groups: [groups, 1, 1],
+                        },
+                    )
+                    .expect("negative control dispatch");
+                for g in 0..groups as usize {
+                    if out[0][2 * g + 1] != 1 {
+                        unfixed_stale += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("negative control without barrier: {unfixed_stale} stale reads observed on hardware");
+        assert!(
+            unfixed_stale > 0,
+            "negative control without barrier must reproduce cross-half stale reads on a 32-lane GPU"
+        );
+    }
+}
+
+/// Negative controls for cross-half UAV ordering:
+/// - Write-only, read-only, and straight-line read-then-write wave64 compute shaders emit ZERO
+///   extra `dx.op.barrier` calls on 32-lane hosts and do not force `WaveSize(64)` on 64-lane hosts.
+/// - Wave32 compute shaders with UAV write->read emit ZERO extra `dx.op.barrier` calls.
+/// - A UAV write->read inside a single divergent per-lane branch emits a fence-only barrier
+///   (`mode == 2`, never a group sync) and executes on hardware without deadlocking when one half
+///   skips the branch.
+#[test]
+fn wave64_uav_order_negative_controls_and_divergent_safety() {
+    // 1. Write-only wave64 compute shader: zero barriers, no WaveSize(64).
+    let write_only = native_of(
+        &[
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0xE070_1000,
+            0x8002_0001, // buffer_store_dword v0, v1, s[8:11], 0 offen
+        ],
+        true,
+        64,
+    );
+    let (w64, s64) = lower_uav_order_case(&write_only, 64, None);
+    let (_, s32) = lower_uav_order_case(&write_only, 32, None);
+    assert_eq!(w64, None, "write-only wave64 must not force WaveSize(64)");
+    assert!(super::bitcode::census::barrier_modes(&s64.dxil).unwrap().is_empty());
+    assert!(
+        super::bitcode::census::barrier_modes(&s32.dxil).unwrap().is_empty(),
+        "write-only wave64 must emit 0 barriers"
+    );
+
+    // 2. Read-only wave64 compute shader (loads from UAV): zero barriers, no WaveSize(64).
+    let read_only = native_of(
+        &[
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0xE030_1000,
+            0x8002_0201, // buffer_load_dword v2, v1, s[8:11], 0 offen
+        ],
+        true,
+        64,
+    );
+    let (w64, _) = lower_uav_order_case(&read_only, 64, None);
+    let (_, s32) = lower_uav_order_case(&read_only, 32, None);
+    assert_eq!(w64, None, "read-only wave64 must not force WaveSize(64)");
+    assert!(
+        super::bitcode::census::barrier_modes(&s32.dxil).unwrap().is_empty(),
+        "read-only wave64 must emit 0 barriers"
+    );
+
+    // 3. Straight-line read-modify-write (load before store, no load after store): zero barriers.
+    let rmw_only = native_of(
+        &[
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0xE030_1000,
+            0x8002_0201, // buffer_load_dword v2, v1, s[8:11], 0 offen
+            0x4A04_0481, // v_add_nc_u32 v2, 1, v2
+            0xE070_1000,
+            0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+        ],
+        true,
+        64,
+    );
+    let (w64, _) = lower_uav_order_case(&rmw_only, 64, None);
+    let (_, s32) = lower_uav_order_case(&rmw_only, 32, None);
+    assert_eq!(w64, None, "straight-line RMW wave64 must not force WaveSize(64)");
+    assert!(
+        super::bitcode::census::barrier_modes(&s32.dxil).unwrap().is_empty(),
+        "straight-line RMW wave64 must emit 0 barriers"
+    );
+
+    // 4. Wave32 compute shader with UAV store -> load: zero barriers.
+    let wave32_store_load = native_of(
+        &[
+            0xE070_0000,
+            0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
+            0xE030_0000,
+            0x8002_0100, // buffer_load_dword v1, off, s[8:11], 0
+            0xE070_0004,
+            0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0 offset:4
+        ],
+        false,
+        64,
+    );
+    let (_, s32) = lower_uav_order_case(&wave32_store_load, 32, None);
+    assert!(
+        super::bitcode::census::barrier_modes(&s32.dxil).unwrap().is_empty(),
+        "wave32 program must emit 0 UAV ordering barriers"
+    );
+
+    // 5. Divergent same-region UAV write -> read (inside `if (v0 < s0)`): must NEVER emit a
+    // group sync (bit 0) inside the divergent block, and must execute on hardware without hanging
+    // when half 1 skips the branch (`s0 = 16`).
+    let divergent_write_read = native_of(
+        &[
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0 (v0 < s0)
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0006, // s_cbranch_execz over store + load + store (6 words)
+            0xE070_1000,
+            0x8002_0001, // buffer_store_dword v0, v1, s[8:11], 0 offen
+            0xE030_1000,
+            0x8002_0201, // buffer_load_dword v2, v1, s[8:11], 0 offen
+            0xE070_1000,
+            0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        ],
+        true,
+        64,
+    );
+    let (_, div32) = lower_uav_order_case(&divergent_write_read, 32, None);
+    let div_modes = super::bitcode::census::barrier_modes(&div32.dxil).expect("barrier modes");
+    assert_eq!(
+        div_modes,
+        vec![2],
+        "divergent UAV write->read must emit fence-only barrier(2), never group sync, got {div_modes:?}"
+    );
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut div32.dxil.clone()).expect("divergent DXIL invalid");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(host) = Host::new(false) {
+        let (root, pso) = host.compute_pipeline(&div32).expect("divergent pipeline");
+        let mut ud = vec![0u32; div32.user_data_dwords().max(1) as usize];
+        ud[0] = 16; // only lanes 0..15 enter; upper half (32..63) skips completely
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(64)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .expect("divergent dispatch must not deadlock");
+        let expected: Vec<u32> = (0..64).map(|i| if i < 16 { i } else { 0 }).collect();
+        assert_eq!(out[0], expected);
+    }
+}
