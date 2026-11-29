@@ -551,6 +551,8 @@ const BINDS_TITLE: &str = "KEY BINDINGS                      ESC GOES BACK";
 const BINDS_HELP: &str = "UP/DOWN PICK  ENTER, THEN A KEY OR MOUSE BUTTON";
 const BINDS_BACK: &str = "BACK TO THE SETTINGS";
 const BINDS_OFF: &str = "TURN ON MOUSE AND KEYBOARD AND RESTART FIRST";
+/// A wait for a key ended because another program came in front ([`binds::Heard::Lost`]).
+const BINDS_LOST: &str = "NOT CHANGED: THE GAME WINDOW WAS NOT IN FRONT";
 const ABOUT_BINDS: [&str; 3] = [
     "THE KEY OR MOUSE BUTTON PRESSED REPLACES THE LINE KEYS.",
     "ESC CANCELS. LEFT/RIGHT CHANGES THE SENSITIVITY.",
@@ -1078,7 +1080,15 @@ impl Menu {
     /// While a binding waits for its key: the key or button pressed is written.
     fn hear_binding(&mut self) {
         let Some(b) = self.binds.as_mut() else { return };
-        let Some(vk) = b.heard() else { return };
+        let vk = match b.heard() {
+            binds::Heard::Key(vk) => vk,
+            binds::Heard::Lost => {
+                self.note = BINDS_LOST.to_owned();
+                self.changed = true;
+                return;
+            }
+            binds::Heard::Nothing => return,
+        };
         let (name, label) = binds::ROWS[b.at];
         let key = binds::name(vk);
         self.note = if b.set(name, &key) { format!("{label}: {}", key.to_ascii_uppercase()) } else { "COULD NOT SAVE BINDINGS.INI".to_owned() };
@@ -1706,16 +1716,44 @@ mod binds {
         }
 
         /// While waiting: a key or mouse button pressed since (not Esc, which cancels, nor F1).
-        pub(super) fn heard(&mut self) -> Option<u8> {
-            let was = self.waiting.as_mut()?;
+        pub(super) fn heard(&mut self) -> Heard {
+            self.heard_from(super::focused(), held)
+        }
+
+        /// [`Binds::heard`]'s rule, with `ours` (a window of ours is in front) and the keys held
+        /// now given. `GetAsyncKeyState` answers for the whole desktop, not for our window: the
+        /// menu's own keys are only counted while we are in front (`watch_keys`), but a wait for
+        /// a key went on after Alt+Tab or a click on another window, and the next key typed or
+        /// button clicked there was written to `bindings.ini`. So a wait ends, with the line as
+        /// it was, as soon as we are not in front, before any key is asked for.
+        pub(super) fn heard_from(&mut self, ours: bool, held: impl FnOnce() -> [bool; 256]) -> Heard {
+            let Some(was) = self.waiting.as_mut() else { return Heard::Nothing };
+            if !ours {
+                self.waiting = None;
+                return Heard::Lost;
+            }
             let now = held();
             let key = (1..255).find(|&vk| now[vk] && !was[vk] && !matches!(vk, 0x1B | 0x70)).map(|vk| vk as u8);
             *was = now;
-            if key.is_some() {
-                self.waiting = None;
+            match key {
+                Some(vk) => {
+                    self.waiting = None;
+                    Heard::Key(vk)
+                }
+                None => Heard::Nothing,
             }
-            key
         }
+    }
+
+    /// What a frame of [`Binds::heard`] came to.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum Heard {
+        /// Not waiting, or nothing pressed yet.
+        Nothing,
+        /// This key or mouse button: the wait is over.
+        Key(u8),
+        /// Another program is in front: the wait is over and nothing is bound.
+        Lost,
     }
 
     fn held() -> [bool; 256] {
@@ -2157,7 +2195,7 @@ mod tests {
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
         let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
         menu.started = menu.values.clone();
-        let mut fixed = [BINDS_TITLE, BINDS_HELP, BINDS_BACK, BINDS_OFF, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
+        let mut fixed = [BINDS_TITLE, BINDS_HELP, BINDS_BACK, BINDS_OFF, BINDS_LOST, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
         fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
         for at in 0..=binds::ROWS.len() {
             menu.binds.as_mut().expect("shown").at = at;
@@ -2173,6 +2211,34 @@ mod tests {
                 assert_ne!(glyph(c.to_ascii_uppercase()), glyph(b'#'), "{line}: {}", c as char);
             }
         }
+    }
+
+    /// A wait for a key ends when another program comes in front, before any key is asked
+    /// for: what is typed there is not bound, and the wait does not go on once we are back.
+    #[test]
+    fn a_wait_for_a_key_ends_when_the_window_is_not_in_front() {
+        let pressed = |vk: usize| {
+            let mut down = [false; 256];
+            down[vk] = true;
+            down
+        };
+        let mut b = binds::Binds::of("Y = F\n");
+        // not waiting: nothing, in front or not, and no key is asked for
+        assert_eq!(b.heard_from(false, || panic!("keys asked for with no wait")), binds::Heard::Nothing);
+        // waiting and in front: Esc and F1 are not bound, the first other key is
+        b.waiting = Some([false; 256]);
+        assert_eq!(b.heard_from(true, || [false; 256]), binds::Heard::Nothing);
+        assert_eq!(b.heard_from(true, || pressed(0x1B)), binds::Heard::Nothing);
+        assert!(b.waiting.is_some());
+        assert_eq!(b.heard_from(true, || pressed(usize::from(b'E'))), binds::Heard::Key(b'E'));
+        assert!(b.waiting.is_none());
+        // waiting, and another program in front: over, with no key asked for
+        b.waiting = Some([false; 256]);
+        assert_eq!(b.heard_from(false, || panic!("keys asked for while not in front")), binds::Heard::Lost);
+        assert!(b.waiting.is_none(), "the wait went on");
+        // back in front: a key pressed now is not bound
+        assert_eq!(b.heard_from(true, || panic!("keys asked for after the wait ended")), binds::Heard::Nothing);
+        assert_eq!(b.value("Y"), "F");
     }
 
     #[test]
