@@ -180,11 +180,23 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
     let paths = crate::default_paths(paths)?;
     let threads = jobs.unwrap_or(4).max(1);
     let began = std::time::Instant::now();
+    // Resolve and validate the optional dump directory once. Doing this inside
+    // every worker iteration performs an environment lookup and repository
+    // policy check for every shader.
+    let shader_save = std::env::var_os("VICTORY_SHADER_SAVE").and_then(|dir| {
+        let path = PathBuf::from(dir);
+        victory_core::ensure_outside_repo(&path).ok().map(|_| path)
+    });
     let done = Mutex::new(HashSet::new());
     let counts = [const { AtomicUsize::new(0) }; 5];
     for root in &paths {
         for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+            // Avoid reading common texture, media, audio, and metadata packs.
+            // They cannot contain shader containers and are frequent in title dumps.
+            if !entry.file_type().is_file()
+                || !may_hold_shaders(entry.path())
+                || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE
+            {
                 continue;
             }
             let Ok(data) = std::fs::read(entry.path()) else {
@@ -209,10 +221,8 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
                             }
                             // `VICTORY_SHADER_SAVE=<dir>` (outside the repository): each container asked for,
                             // as `<hash>.cdxil`, for `shader-info --disasm` and `translate --list`.
-                            if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE")
-                                && victory_core::ensure_outside_repo(Path::new(&dir)).is_ok()
-                            {
-                                let _ = std::fs::write(Path::new(&dir).join(format!("{hash}.cdxil")), &bytes);
+                            if let Some(dir) = shader_save.as_deref() {
+                                let _ = std::fs::write(dir.join(format!("{hash}.cdxil")), &bytes);
                             }
                             let n = counts[4].fetch_add(1, Ordering::Relaxed) + 1;
                             if n.is_multiple_of(1000) {
@@ -288,7 +298,10 @@ pub fn run(
             .into_iter()
             .filter_map(Result::ok)
         {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+            if !entry.file_type().is_file()
+                || !may_hold_shaders(entry.path())
+                || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE
+            {
                 continue;
             }
             let Ok(data) = std::fs::read(entry.path()) else {
@@ -435,6 +448,38 @@ fn may_hold_shaders(path: &std::path::Path) -> bool {
                 | "config"
                 | "alignmentchunk"
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::may_hold_shaders;
+    use std::path::Path;
+
+    #[test]
+    fn skips_known_non_shader_assets_case_insensitively() {
+        for extension in [
+            "ttpf", "png", "jpg", "jpeg", "dds", "bik", "bk2", "wem", "bnk", "xml", "pri",
+            "config", "alignmentchunk",
+        ] {
+            assert!(!may_hold_shaders(Path::new(&format!("asset.{extension}"))));
+            assert!(!may_hold_shaders(Path::new(&format!(
+                "asset.{}",
+                extension.to_ascii_uppercase()
+            ))));
+        }
+    }
+
+    #[test]
+    fn keeps_unknown_and_extensionless_files() {
+        for path in [
+            "game_scarlett_master.exe",
+            "chunk.bin",
+            "shader.pack",
+            "no-extension",
+        ] {
+            assert!(may_hold_shaders(Path::new(path)));
+        }
     }
 }
 
