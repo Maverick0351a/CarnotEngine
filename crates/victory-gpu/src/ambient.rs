@@ -29,6 +29,8 @@
 //! - `constant:<level>`: the constant, as beloooo's fork has it.
 //!
 //! `VICTORY_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
+//! `VICTORY_AMBIENT_PROBE_OUTLIERS=1` fades unusually bright probe samples
+//! toward the local diffuse estimate on dim surfaces.
 //! `VICTORY_AMBIENT_ONCE=1`: one bounce of the title's own light, without the
 //! stand-in's light coming back to it ([`once`]).
 //!
@@ -211,6 +213,9 @@ const SOURCE: &str = r#"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
+#ifdef RAISE_OUTLIERS
+#define RAISE
+#endif
 #define PX 160
 #define PY 90
 cbuffer Set : register(b0) {
@@ -476,6 +481,16 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     float3 now = max(was, found);
+#ifdef RAISE_OUTLIERS
+    // The temporal resolve can retain tiles of high radiance on a dim floor.
+    // Fade them only where the unbounded probe greatly exceeds the estimate.
+    float predicted = max(dot(found, LUMA), 1e-6);
+    float dim = 1.0 - smoothstep(0.06, 0.18, predicted);
+    float reject = dim * smoothstep(2.0, 5.0, has / predicted);
+    now = lerp(now, found, reject);
+    // Only the retained probe contribution feeds the one-bounce estimate.
+    was *= 1.0 - reject;
+#endif
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -536,7 +551,16 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
-    let raise = pipeline("RAISE", s!("raise"))?;
+    let raise = if std::env::var_os("VICTORY_AMBIENT_PROBE_OUTLIERS").is_some_and(|v| v == "1") {
+        pipeline("RAISE_OUTLIERS", s!("raise"))
+            .inspect(|_| tracing::info!("using the diffuse probe outlier filter"))
+            .or_else(|e| {
+                tracing::warn!(%e, "could not build the diffuse probe outlier filter");
+                pipeline("RAISE", s!("raise"))
+            })?
+    } else {
+        pipeline("RAISE", s!("raise"))?
+    };
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
@@ -771,6 +795,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diffuse_probe_outlier_shader_compiles() {
+        let code = format!("#define RAISE_OUTLIERS\n{SOURCE}");
+        crate::host::compile(&code, s!("raise"), s!("cs_5_1")).unwrap();
+    }
 
     #[test]
     fn settings() {
