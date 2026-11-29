@@ -761,17 +761,27 @@ pub fn with_program<T>(hash: &str, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// The reflections' programs (`sr_tracing:CS_RayPrePass_Opaque_SSR`, `sr_denoising:CS_TemporalResolve*`):
+/// in the wave-wide form they wrote garbage colour into every glossy surface (green floors, glitter in
+/// windows, 2026-11-28); left without it, as before that form, reflections are right.
+const WIDE_SKIP_DEFAULT: [&str; 13] = [
+    "068786c4b7e04851", "0ffd3b911e35e7d0", "1069ceb574bc92ca", "34992f2b65a789a5", "3c9d23fa83d63d43",
+    "4031c6c05fa7ec48", "441c0b3940ddfa2d", "6547aeeef562cc81", "7168dd781ca7efb9", "71883e40620a567a",
+    "780546beec578f2c", "81c535cf85fd9fd5", "cdaa46da629ca631",
+];
+
 /// Whether the program being translated ([`with_program`]) is one of
 /// `VICTORY_WAVE_WIDE_FALLBACK_SKIP=<hash prefix>,...` (or `+`): no wave-wide last resort for it.
+/// Unset: [`WIDE_SKIP_DEFAULT`]; empty: none.
 pub(super) fn wide_fallback_skipped() -> bool {
     static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let list = LIST.get_or_init(|| {
-        std::env::var("VICTORY_WAVE_WIDE_FALLBACK_SKIP")
-            .unwrap_or_default()
+    let list = LIST.get_or_init(|| match std::env::var("VICTORY_WAVE_WIDE_FALLBACK_SKIP") {
+        Err(_) => WIDE_SKIP_DEFAULT.iter().map(|h| (*h).to_owned()).collect(),
+        Ok(v) => v
             .split([',', '+'])
             .map(|h| h.trim().to_ascii_lowercase())
             .filter(|h| !h.is_empty())
-            .collect()
+            .collect(),
     });
     !list.is_empty() && PROGRAM.with(|p| {
         let p = p.borrow();
