@@ -1116,7 +1116,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
 /// memory's). Returns the bytes compared.
 pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize, (usize, u32, u32))) -> usize {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
+    let mut all: Vec<Arc<Shadow>> = buffers_read().map.values().filter_map(|e| e.shadow.clone()).collect();
     all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
     all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
@@ -7513,13 +7513,82 @@ struct Entry {
     shadow: Option<Arc<Shadow>>,
 }
 
+struct Buffers {
+    map: BTreeMap<(u64, usize), Entry>,
+    /// Live registration count per buffer size, keeping `max_size()` exact
+    /// in O(log n) across inserts, in-place replacements, and removals.
+    sizes: BTreeMap<u64, usize>,
+}
+
+impl Buffers {
+    const fn new() -> Self {
+        Self {
+            map: BTreeMap::new(),
+            sizes: BTreeMap::new(),
+        }
+    }
+
+    fn max_size(&self) -> u64 {
+        self.sizes.keys().next_back().copied().unwrap_or(0)
+    }
+
+    fn insert(&mut self, resource: usize, start: u64, len: u64) {
+        if let Some(prev) = self.map.insert(
+            (start, resource),
+            Entry {
+                end: start + len,
+                shadow: None,
+            },
+        ) {
+            let old_len = prev.end - start;
+            if old_len == len {
+                return;
+            }
+            self.decrement_size(old_len);
+        }
+        *self.sizes.entry(len).or_insert(0) += 1;
+    }
+
+    fn remove(&mut self, resource: usize, start: u64) -> Option<Entry> {
+        let removed = self.map.remove(&(start, resource))?;
+        self.decrement_size(removed.end - start);
+        Some(removed)
+    }
+
+    fn decrement_size(&mut self, len: u64) {
+        if let std::collections::btree_map::Entry::Occupied(mut entry) = self.sizes.entry(len) {
+            if *entry.get() > 1 {
+                *entry.get_mut() -= 1;
+            } else {
+                entry.remove();
+            }
+        }
+    }
+}
+
+fn find_buffer(
+    map: &BTreeMap<(u64, usize), Entry>,
+    max_size: u64,
+    address: u64,
+    end: u64,
+) -> Option<(u64, usize)> {
+    let lowest = end.saturating_sub(max_size);
+    if lowest > address {
+        return None;
+    }
+    map.range((lowest, 0)..=(address, usize::MAX))
+        .rev()
+        .find(|(_, e)| e.end >= end)
+        .map(|(k, _)| *k)
+}
+
 /// Title buffers by (start address, resource), with their copy once made.
 ///
 /// Read by every view a draw names, on all recording threads at once, and
 /// written when a buffer comes, goes or gets its copy: readers share it.
-static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::RwLock::new(BTreeMap::new());
+static BUFFERS: std::sync::RwLock<Buffers> = std::sync::RwLock::new(Buffers::new());
 
-fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
+fn buffers() -> std::sync::RwLockWriteGuard<'static, Buffers> {
     let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
     // What threads remember of it ([`FOUND`]) is of before.
     BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
@@ -7584,35 +7653,28 @@ fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
     });
 }
 
-fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), Entry>> {
+fn buffers_read() -> std::sync::RwLockReadGuard<'static, Buffers> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(
-        (start, resource),
-        Entry {
-            end: start + len,
-            shadow: None,
-        },
-    );
+    buffers().insert(resource, start, len);
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    buffers().remove(resource, start);
 }
 
 /// The title buffer holding `address`, as (start, length), without making
 /// its copy (which buffer a dropped program's root view names, and what a dispatch's root views touch for `VICTORY_BARRIER_STATS`).
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end > address)
-        .map(|(k, e)| (k.0, e.end - k.0))
+    let end = address.checked_add(1)?;
+    let state = buffers_read();
+    let key = find_buffer(&state.map, state.max_size(), address, end)?;
+    let entry = state.map.get(&key)?;
+    Some((key.0, entry.end - key.0))
 }
 
 /// Title memory `[at, at + len)` is about to show something else or be
@@ -7632,9 +7694,9 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
     }
     {
-        // As `lookup` finds a buffer: among the 256 that start below.
-        let mut map = buffers();
-        for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
+        let mut state = buffers();
+        let lowest = at.saturating_sub(state.max_size());
+        for (_, entry) in state.map.range_mut((lowest, 0)..(end, 0)).rev() {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
                 gone.extend(entry.shadow.take());
             }
@@ -7651,7 +7713,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
 /// bytes, false) and the windows outside buffers that have a copy (start,
 /// bytes, true).
 pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
-    let mut spans: Vec<(u64, u64, bool)> = buffers_read().iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
+    let mut spans: Vec<(u64, u64, bool)> = buffers_read().map.iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
     spans
@@ -7703,7 +7765,9 @@ fn take_longer() -> bool {
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
-    buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
+    let state = buffers_read();
+    let key = find_buffer(&state.map, state.max_size(), address, end)?;
+    state.map.get(&key)?.shadow.clone()
 }
 
 /// All live host copies (title buffer shadows and loose windows) whose title
@@ -7714,13 +7778,14 @@ pub(crate) fn peek_overlapping(address: u64, len: u64) -> Vec<Arc<Shadow>> {
     };
     let mut out = Vec::new();
     {
-        let map = buffers_read();
-        for (_, entry) in map.range((address, 0)..(end, 0)) {
+        let state = buffers_read();
+        for (_, entry) in state.map.range((address, 0)..(end, 0)) {
             if let Some(shadow) = &entry.shadow {
                 out.push(shadow.clone());
             }
         }
-        for (_, entry) in map.range(..(address, 0)).rev().take(64) {
+        let lowest = address.saturating_sub(state.max_size());
+        for (_, entry) in state.map.range((lowest, 0)..(address, 0)).rev() {
             if entry.end > address
                 && let Some(shadow) = &entry.shadow
             {
@@ -7749,10 +7814,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     }
     let end = address.checked_add(len.max(1))?;
     {
-        let map = buffers_read();
-        match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
+        let state = buffers_read();
+        match find_buffer(&state.map, state.max_size(), address, end).and_then(|k| state.map.get(&k)) {
             // The copy is made already (nearly always).
-            Some((_, Entry { shadow: Some(shadow), .. })) => {
+            Some(Entry { shadow: Some(shadow), .. }) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
@@ -7761,23 +7826,17 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             }
             Some(_) => {}
             None => {
-                drop(map);
+                drop(state);
                 return loose(address, end, len <= 1, any);
             }
         }
     }
-    let mut map = buffers();
-    let key = map
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end >= end)
-        .map(|(k, _)| *k);
-    let Some(key) = key else {
-        drop(map);
+    let mut state = buffers();
+    let Some(key) = find_buffer(&state.map, state.max_size(), address, end) else {
+        drop(state);
         return loose(address, end, len <= 1, any);
     };
-    let entry = map.get_mut(&key)?;
+    let entry = state.map.get_mut(&key)?;
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
@@ -8099,7 +8158,7 @@ pub(crate) fn copy_kind(buffer: &ID3D12Resource) -> usize {
     if EXACT.map.read().unwrap_or_else(|e| e.into_inner()).values().any(|(s, _)| is(s)) {
         return 2;
     }
-    if buffers_read().values().any(|e| e.shadow.as_deref().is_some_and(is)) {
+    if buffers_read().map.values().any(|e| e.shadow.as_deref().is_some_and(is)) {
         return 3;
     }
     4
@@ -8181,16 +8240,19 @@ fn longest_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u6
 /// Whether `[address, address + len)` lies in one title buffer.
 pub(crate) fn in_buffer(address: u64, len: u64) -> Option<(u64, u64)> {
     let end = address.checked_add(len)?;
-    let map = buffers_read();
-    let found = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end);
-    found.map(|(k, e)| (k.0, e.end - k.0))
+    let state = buffers_read();
+    let key = find_buffer(&state.map, state.max_size(), address, end)?;
+    let entry = state.map.get(&key)?;
+    Some((key.0, entry.end - key.0))
 }
 
 /// Whether a title buffer of at most `most` bytes lies in `[address, address
 /// + len)`, all of it or in part.
 pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
-    let map = buffers_read();
-    map.range((address.saturating_sub(most), 0)..(address + len, 0))
+    let state = buffers_read();
+    state
+        .map
+        .range((address.saturating_sub(most), 0)..(address + len, 0))
         .any(|(key, entry)| entry.end > address && entry.end - key.0 <= most)
 }
 
@@ -9787,7 +9849,8 @@ mod exact_tests {
 /// For device-removed reports: the copy of title memory whose host range
 /// starts closest below host GPU address `va`, and where `va` is in it.
 pub(crate) fn near(va: u64) -> String {
-    let mut all: Vec<(u64, u64, u64)> = buffers()
+    let mut all: Vec<(u64, u64, u64)> = buffers_read()
+        .map
         .values()
         .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
         .collect();
@@ -9873,6 +9936,140 @@ mod arena_card_tests {
         assert_eq!(arenas.load(Ordering::Relaxed), 3 << 30);
         assert!(take_under(&arenas, 1 << 30, 4 << 30), "exactly the most fits");
         assert!(!take_under(&windows, 1, 1 << 30));
+    }
+}
+
+#[cfg(test)]
+mod buffer_lookup_tests {
+    use super::*;
+
+    #[test]
+    fn find_reaches_covering_buffer_past_many_inner_buffers() {
+        use crate::object::{This, slot};
+        let outer_len = 64 * 1024u64;
+        let outer_res = crate::resource::test_buffer(outer_len);
+        let (ptr, _) = crate::resource::buffer_bytes(outer_res).expect("test buffer bytes");
+        let base = ptr as u64;
+        let outer_id = outer_res as usize;
+
+        for i in 0..128usize {
+            register(outer_id + 1 + i, base + (i as u64) * 256, 128);
+        }
+
+        // All 128 inner buffers start strictly below `target`, so a fixed
+        // `.take(64)` reverse scan misses the covering outer buffer.
+        let target = base + 48 * 1024;
+        {
+            let state = buffers_read();
+            assert_eq!(
+                find_buffer(&state.map, state.max_size(), target, target + 64),
+                Some((base, outer_id))
+            );
+        }
+        assert_eq!(extent(target), Some((base, outer_len)));
+        assert_eq!(in_buffer(target, 64), Some((base, outer_len)));
+        if let Some(outer) = find(target, 64) {
+            assert_eq!((outer.start, outer.len), (base, outer_len));
+            assert!(peek(target, 64).is_some_and(|s| Arc::ptr_eq(&s, &outer)));
+            assert!(
+                peek_overlapping(target, 64)
+                    .iter()
+                    .any(|s| Arc::ptr_eq(s, &outer))
+            );
+        }
+
+        for i in 0..128usize {
+            unregister(outer_id + 1 + i, base + (i as u64) * 256);
+        }
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(outer_res, 0x10)(outer_res), 0);
+    }
+
+    #[test]
+    fn find_stops_at_max_size_bound_and_tightens_on_unregister() {
+        let mut state = Buffers::new();
+        let base = 0x7e00_0000_0000_u64;
+        let huge = 64 << 20;
+        let small = 256;
+
+        state.insert(1, base, huge);
+        state.insert(2, base + 0x1000, small);
+        assert_eq!(state.max_size(), huge);
+        assert_eq!(
+            find_buffer(&state.map, state.max_size(), base + 0x2000, base + 0x2040),
+            Some((base, 1))
+        );
+
+        // Removing the largest buffer tightens `max_size` to the remaining buffers.
+        assert!(state.remove(1, base).is_some());
+        assert_eq!(state.max_size(), small);
+        assert_eq!(
+            find_buffer(&state.map, state.max_size(), base + 0x2000, base + 0x2040),
+            None
+        );
+
+        // Entries starting further back than `max_size` are not visited on a miss.
+        let mut stale = BTreeMap::new();
+        stale.insert(
+            (base, 3),
+            Entry {
+                end: base + 1024,
+                shadow: None,
+            },
+        );
+        assert_eq!(find_buffer(&stale, small, base + 512, base + 576), None);
+
+        // Also exercise global `register` / `unregister` tightening `max_size`.
+        register(0x7e00_0001, base, huge);
+        assert!(buffers_read().max_size() >= huge);
+        unregister(0x7e00_0001, base);
+        assert!(buffers_read().max_size() < huge);
+    }
+
+    #[test]
+    fn max_size_tracks_equal_sizes_replacements_and_descending_removals() {
+        let mut state = Buffers::new();
+        let base = 0x7d00_0000_0000_u64;
+        assert_eq!(state.max_size(), 0);
+
+        // Multiple equal maximum-size buffers keep `max_size()` pinned until the
+        // last one is removed, then fall back cleanly to the next largest size.
+        state.insert(1, base, 512);
+        state.insert(2, base + 0x1000, 4096);
+        state.insert(3, base + 0x2000, 4096);
+        state.insert(4, base + 0x3000, 4096);
+        assert_eq!(state.max_size(), 4096);
+
+        assert!(state.remove(2, base + 0x1000).is_some());
+        assert_eq!(state.max_size(), 4096);
+        assert!(state.remove(3, base + 0x2000).is_some());
+        assert_eq!(state.max_size(), 4096);
+        assert!(state.remove(4, base + 0x3000).is_some());
+        assert_eq!(state.max_size(), 512);
+
+        // In-place replacement: equal size is a no-op, growing raises the max,
+        // shrinking lowers it immediately to the exact remaining maximum.
+        state.insert(5, base + 0x4000, 2048);
+        assert_eq!(state.max_size(), 2048);
+        state.insert(5, base + 0x4000, 2048);
+        assert_eq!(state.max_size(), 2048);
+        state.insert(5, base + 0x4000, 8192);
+        assert_eq!(state.max_size(), 8192);
+        state.insert(5, base + 0x4000, 1024);
+        assert_eq!(state.max_size(), 1024);
+
+        // Removing distinct sizes in strictly descending order steps down to 0.
+        state.insert(6, base + 0x5000, 256);
+        for (resource, addr, next_max) in [
+            (5, base + 0x4000, 512),
+            (1, base, 256),
+            (6, base + 0x5000, 0),
+        ] {
+            assert!(state.remove(resource, addr).is_some());
+            assert_eq!(state.max_size(), next_max);
+        }
+        assert!(state.map.is_empty());
+        assert!(state.sizes.is_empty());
+        assert_eq!(state.max_size(), 0);
     }
 }
 
