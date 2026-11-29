@@ -9068,7 +9068,11 @@ mod view_limit_tests {
         // SAFETY: optional debug-layer enablement before creating a standalone test device.
         unsafe {
             let mut dbg: Option<ID3D12Debug> = None;
-            if D3D12GetDebugInterface(&mut dbg).is_ok()
+            // Only when asked: the layer turned on after the host device was made (an
+            // earlier test in this process) removes that device, and every later GPU
+            // test fails (VICTORY_TEST_DEBUG_LAYER=1, the test alone).
+            if std::env::var_os("VICTORY_TEST_DEBUG_LAYER").is_some_and(|v| v == "1")
+                && D3D12GetDebugInterface(&mut dbg).is_ok()
                 && let Some(d) = &dbg
             {
                 d.EnableDebugLayer();
