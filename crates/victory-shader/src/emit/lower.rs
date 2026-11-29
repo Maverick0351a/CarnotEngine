@@ -114,9 +114,24 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
 /// bc3cd4b0, which does so for two of the programs by their digests).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
+    lower_with_particles(parts, counted, None)
+}
+
+pub(super) fn lower_container(parts: &Parts, digest: [u8; 16]) -> Result<Lowered, ShaderError> {
+    // The two identically named materials have different output behaviour (#695).
+    const DUST: [u8; 16] = [0x5a, 0xff, 0x83, 0x7f, 0x99, 0xef, 0xce, 0x46, 0xe9, 0xb8, 0xbd, 0x74, 0xd1, 0x18, 0x3b, 0xbe];
+    if digest == DUST && parts.native.stage == HwStage::Ps && let Some(knee) = super::particle_knee() {
+        return lower_with_particles(parts, counted_in_threads(parts), Some(knee));
+    }
+    lower(parts)
+}
+
+fn lower_with_particles(parts: &Parts, counted: bool, knee: Option<f32>) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad).run(counted) {
+        let mut lower = Lower::new(parts, &bad);
+        lower.particle_knee = knee;
+        match lower.run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -410,6 +425,10 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    particle_knee: Option<f32>,
+    small_particle_weight: Option<V>,
+    /// The source-light export and its scale, for the paired transmission export in the same block.
+    particle_source_scale: Option<(usize, V)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
 }
@@ -2114,6 +2133,9 @@ impl<'a> Lower<'a> {
             sections: HashMap::new(),
             section_out: HashSet::new(),
             code_table: None,
+            particle_knee: None,
+            small_particle_weight: None,
+            particle_source_scale: None,
             counters: HashMap::new(),
             abort: None,
         }
@@ -2903,6 +2925,9 @@ impl<'a> Lower<'a> {
                 },
             };
             self.vals.insert(v, val);
+        }
+        if self.particle_knee.is_some() {
+            self.small_particle_weight = Some(self.particle_footprint().map_err(|why| unsupported(0, why))?);
         }
         Ok(())
     }
@@ -13002,6 +13027,46 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Measure the primitive before the title's divergent discard paths. The
+    /// Jacobian of two barycentric coordinates estimates the reciprocal area
+    /// of the billboard in screen pixels (exact for a camera-facing quad).
+    fn particle_footprint(&mut self) -> Result<V, Why> {
+        let Val::I32(i) = self.barycentric(Barycentric::PerspectiveCenter, 0) else { return Err("particle barycentric i"); };
+        let Val::I32(j) = self.barycentric(Barycentric::PerspectiveCenter, 1) else { return Err("particle barycentric j"); };
+        let (i, j) = (self.as_float(i), self.as_float(j));
+        let (ix, iy) = (self.unary(83, i), self.unary(84, i));
+        let (jx, jy) = (self.unary(83, j), self.unary(84, j));
+        let c = self.cur;
+        let a = self.s.m.bin(c, Bin::Mul, ix, jy);
+        let b = self.s.m.bin(c, Bin::Mul, iy, jx);
+        let det = self.s.m.bin(c, Bin::Sub, a, b);
+        let inv_area = self.unary(6, det);
+        // Full weight below 16 pixels, fading to zero by 64 pixels.
+        let wide = self.s.m.f32((1.0_f32 / 64.0).to_bits());
+        let ramp = self.s.m.f32((64.0_f32 / 3.0).to_bits());
+        let distance = self.s.m.bin(c, Bin::Sub, inv_area, wide);
+        let weight = self.s.m.bin(c, Bin::Mul, distance, ramp);
+        Ok(self.unary(7, weight))
+    }
+
+    /// Compute one hue-preserving scale from the bright tail of the source.
+    fn particle_light_scale(&mut self, rgb: [Value; 3], knee: f32, weight: V) -> Result<V, Why> {
+        let (r, g, b) = (self.float_of(rgb[0])?, self.float_of(rgb[1])?, self.float_of(rgb[2])?);
+        let rg = self.binary(35, r, g);
+        let peak = self.binary(35, rg, b);
+        let c = self.cur;
+        let one = self.s.m.f32(1.0_f32.to_bits());
+        let knee = self.s.m.f32(knee.to_bits());
+        let safe_peak = self.binary(35, peak, knee);
+        // For peak > knee the curve is 2*knee - knee*knee/peak, with
+        // value and slope continuous at knee. A dim particle has scale 1.
+        let ratio = self.s.m.bin(c, Bin::SDiv, knee, safe_peak);
+        let lost = self.s.m.bin(c, Bin::Sub, one, ratio);
+        let lost_squared = self.s.m.bin(c, Bin::Mul, lost, lost);
+        let loss = self.s.m.bin(c, Bin::Mul, weight, lost_squared);
+        Ok(self.s.m.bin(c, Bin::Sub, one, loss))
+    }
+
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
         let e = *self
             .exports
@@ -13187,6 +13252,21 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        let particle_scale = match (e.target, self.particle_knee, self.small_particle_weight, e.values) {
+            (Target::Color(0), Some(knee), Some(weight), [Some(r), Some(g), Some(b), _]) => {
+                Some(self.particle_light_scale([r, g, b], knee, weight)?)
+            }
+            _ => None,
+        };
+        if let Some(scale) = particle_scale {
+            self.particle_source_scale = Some((b, scale));
+        }
+        let transmission_loss = if e.target == Target::Color(1) {
+            self.particle_source_scale.filter(|(source, _)| *source == b).map(|(_, scale)| {
+                let one = self.s.m.f32(1.0_f32.to_bits());
+                self.s.m.bin(self.cur, Bin::Sub, one, scale)
+            })
+        } else { None };
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -13215,6 +13295,17 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
+            let x = if let Some(scale) = particle_scale.filter(|_| col < 3 && suffix == ".f32") {
+                self.s.m.bin(self.cur, Bin::Mul, x, scale)
+            } else if let Some(loss) = transmission_loss.filter(|_| col < 3 && suffix == ".f32") {
+                // Original dual-source blend is S + T*background. Scale the
+                // contribution as a whole: S' = w*S, T' = T+(1-w)*(1-T).
+                // This keeps a faint mote from cutting a dark hole in a window.
+                let one = self.s.m.f32(1.0_f32.to_bits());
+                let absorbed = self.s.m.bin(self.cur, Bin::Sub, one, x);
+                let restored = self.s.m.bin(self.cur, Bin::Mul, loss, absorbed);
+                self.s.m.bin(self.cur, Bin::Add, x, restored)
+            } else { x };
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),

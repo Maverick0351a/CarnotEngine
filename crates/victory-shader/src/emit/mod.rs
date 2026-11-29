@@ -151,6 +151,15 @@ pub fn loop_limit() -> u32 {
     })
 }
 
+/// Linear highlight knee for the measured small-particle material, off by default.
+pub fn particle_knee() -> Option<f32> {
+    static KNEE: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *KNEE.get_or_init(|| {
+        std::env::var("VICTORY_PARTICLE_KNEE").ok()?.parse::<f32>().ok()
+            .filter(|value| (0.0001..=1.0).contains(value))
+    })
+}
+
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first
 /// lane's (`lower.rs` `first_lane`); on unless `VICTORY_HELPER_OWN=0`. Part of the translation:
 /// the shader cache keys on it.
@@ -1087,7 +1096,7 @@ fn emit_program_plain(
         }
         _ => EarlyDepth::NotAsked,
     };
-    let l = lower::lower(&lower::Parts {
+    let l = lower::lower_container(&lower::Parts {
         native,
         p,
         st,
@@ -1097,7 +1106,7 @@ fn emit_program_plain(
         outputs,
         prims,
         mesh_stride,
-    })?;
+    }, c.digest)?;
     let counted = match early {
         EarlyDepth::NotAsked => None,
         EarlyDepth::Given => Some(0),
