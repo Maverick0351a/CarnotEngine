@@ -35,10 +35,12 @@ jobs:
               new RegExp(String.raw`\b(?:any ?one|anybody|someone|somebody|pls|please|can (?:you|u|someone))\b[^.?!\n]{0,30}?\b(?:have|has|got|send|share|give|upload|post|dm)\b[^.?!\n]{0,20}?(?:(?:a |the )?(?:link|links|source|mirror|download|down ?link|dl)\s+(?:to|for|of)\s+)?` + GAME, 'i'),
               // link/source for <game>
               new RegExp(String.raw`\b(?:link|links|source|mirror|download|down ?link|dl)\s+(?:to|for|of)\s+` + GAME, 'i'),
+              // do you have the main exe (for the game) / does anyone have the dump
+              new RegExp(String.raw`\b(?:do|does|did)\s+(?:you|u|ya|any ?one|anybody|someone|somebody|you guys)\s+(?:still\s+)?(?:have|got|has)\s+(?:a\s+|the\s+|your\s+)?(?:(?:main|retail|original|xbox|console|real|game|official)\s+)+(?:game\s+)?(?:exe|executable|dump|files?)\b`, 'i'),
               // i have all the files except the exe
               new RegExp(String.raw`\bi (?:have|got) (?:all|every|the rest)\b[^.?!\n]{0,25}?\bfiles?\b[^.?!\n]{0,10}?\b(?:except|but|apart from|besides|without)\b[^.?!\n]{0,15}?\b(?:exe|executable)\b`, 'i'),
               // i need the dump
-              new RegExp(String.raw`\b(?:i|we)\s+(?:need|want|dont have|don't have|do not have)\s+` + GAME, 'i'),
+              new RegExp(String.raw`\b(?:i|we)\s+(?:need|want)\s+` + GAME, 'i'),
             ];
             // Quoted replies, code and logs are not the poster's own question.
             const plain = (text) => (text || '')
@@ -48,11 +50,20 @@ jobs:
             // A short post that names the game or its files anywhere (the title "game_scarlett_master.exe")
             // and asks where or how to get or find something anywhere else ("where can i find this file?").
             const NAMES = new RegExp(GAME, 'i');
-            const WHERE = /\b(?:where|how)\b[^.?!\n]{0,25}?\b(?:get|find|download|obtain|grab|buy|acquire)\b/i;
+            const WHERE = /\b(?:where\b[^.?!\n]{0,25}?|how\s+(?:do|can|could|to|did|would|should)\s+(?:i|we|u|you|one|people)?\s*)\b(?:get|find|download|obtain|grab|buy|acquire)\b/i;
+            // A warning ("sharing links to the game files would get the repo removed", "this repo does
+            // not share game files") is not a request: a match right after one of these words is skipped.
+            const NOT = /(?:sharing|posting|\bno\b|\bnot\b|n't|\bnever\b|without)\W+(?:\w+\W+){0,2}$/i;
+            const asks = (re, text) => {
+              for (const m of text.matchAll(new RegExp(re.source, re.flags + 'g'))) {
+                if (!NOT.test(text.slice(Math.max(0, m.index - 30), m.index))) return true;
+              }
+              return false;
+            };
             const asksForGame = (title, body) => {
               const text = `${plain(title)}\n${plain(body)}`;
-              if (ASKS.some((re) => re.test(text))) return true;
-              return text.length < 400 && NAMES.test(text) && WHERE.test(text);
+              if (ASKS.some((re) => asks(re, text))) return true;
+              return text.length < 400 && asks(NAMES, text) && WHERE.test(text);
             };
             // RULES-END
             const { owner, repo } = context.repo;
