@@ -9,7 +9,6 @@ use std::sync::{
 use super::Shader;
 use crate::object::This;
 
-const MAX_CODE_BYTES: usize = 1 << 20;
 const MAX_METADATA_BYTES: usize = 4096;
 const MAX_EVENTS: u64 = 32768;
 const DEFAULT_EVENTS: u64 = 1024;
@@ -123,18 +122,6 @@ fn dword(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().expect("whole metadata dword"))
 }
 
-#[derive(PartialEq, Eq)]
-struct NativeHash {
-    bytes: usize,
-    digest: blake3::Hash,
-}
-
-impl std::fmt::Debug for NativeHash {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}:{}", self.bytes, self.digest.to_hex())
-    }
-}
-
 fn read_memory(at: usize, to: &mut [u8]) -> bool {
     at != 0 && at.checked_add(to.len()).is_some() && crate::host::read_into(at as *const u8, to)
 }
@@ -190,66 +177,6 @@ fn record43_hash(
     Some(MetadataId(record[4..].try_into().ok()?))
 }
 
-/// The declared code length, rather than a search for a plausible instruction
-/// prefix, defines the body. Graphics parts have a 32-byte header and
-/// a 64-byte-aligned allocation size. Bytes outside the body are ignored.
-/// Compute parts are exact.
-fn native_part(
-    code: Part,
-    metadata: Part,
-    graphics: bool,
-    read: impl Fn(usize, &mut [u8]) -> bool,
-) -> Result<Option<NativeHash>, &'static str> {
-    if graphics && code.absent() && metadata.absent() {
-        return Ok(None);
-    }
-    let prefix = if graphics { 0x20 } else { 0 };
-    let meta_overhead = if graphics { 0xc } else { 0x14 };
-    let min_metadata = if graphics { 0x10 } else { 0x18 };
-    if !code.valid(prefix + 4, MAX_CODE_BYTES + 0x40 + prefix)
-        || !metadata.valid(min_metadata, MAX_METADATA_BYTES)
-    {
-        return Err("part pointer or size is invalid");
-    }
-    let mut header = [0; 16];
-    if !read(metadata.address, &mut header) {
-        return Err("metadata header is unreadable");
-    }
-    if dword(&header, 0) != if graphics { 2 } else { 0x403 }
-        || dword(&header, 4) as usize + meta_overhead != metadata.size
-    {
-        return Err("unknown metadata layout");
-    }
-    let bytes = (dword(&header, 8) as usize)
-        .checked_mul(4)
-        .ok_or("code length overflow")?;
-    if bytes == 0 || bytes > MAX_CODE_BYTES {
-        return Err("declared code length is invalid");
-    }
-    let end = prefix + bytes;
-    let padded = if graphics {
-        end.next_multiple_of(0x40)
-    } else {
-        end
-    };
-    if padded != code.size {
-        return Err("declared code length disagrees with part size");
-    }
-    let mut scratch = [0; 4096];
-    let mut hasher = blake3::Hasher::new();
-    for offset in (0..bytes).step_by(scratch.len()) {
-        let chunk = (bytes - offset).min(scratch.len());
-        if !read(code.address + prefix + offset, &mut scratch[..chunk]) {
-            return Err("code is unreadable");
-        }
-        hasher.update(&scratch[..chunk]);
-    }
-    Ok(Some(NativeHash {
-        bytes,
-        digest: hasher.finalize(),
-    }))
-}
-
 /// Whether the opt-in trace replaces the legacy descriptor-word warning.
 pub(crate) fn rejected(slot: usize, desc: *const u8) -> bool {
     if limit().is_none() {
@@ -277,61 +204,38 @@ pub(crate) fn rejected(slot: usize, desc: *const u8) -> bool {
     let sizes: Vec<_> = (0..count).map(|index| part(index).size).collect();
     let root = word(&desc_bytes, 0);
     if graphics {
-        let pixel = native_part(part(2), part(3), true, read_memory);
-        let vertex = native_part(part(4), part(5), true, read_memory);
+        let pixel_absent = part(2).absent() && part(3).absent();
+        let vertex_absent = part(4).absent() && part(5).absent();
         let pixel_hash = record43_hash(part(3), true, read_memory);
         let vertex_hash = record43_hash(part(5), true, read_memory);
         tracing::info!(
             slot = op.slot(), seq = event.seq, ordinal = event.ordinal, thread = ?std::thread::current().id(),
-            root = format_args!("{root:#x}"), ?sizes, ?vertex, ?pixel, ?vertex_hash, ?pixel_hash, "loose PSO rejected"
+            root = format_args!("{root:#x}"), ?sizes, vertex_absent, pixel_absent, ?vertex_hash, ?pixel_hash,
+            "loose PSO rejected"
         );
     } else {
-        let compute = native_part(part(2), part(3), false, read_memory);
         let compute_record43_hash = record43_hash(part(3), false, read_memory);
         tracing::info!(
             slot = op.slot(), seq = event.seq, ordinal = event.ordinal, thread = ?std::thread::current().id(),
-            root = format_args!("{root:#x}"), ?sizes, ?compute, ?compute_record43_hash, "loose PSO rejected"
+            root = format_args!("{root:#x}"), ?sizes, ?compute_record43_hash, "loose PSO rejected"
         );
     }
     true
 }
 
-/// Cache by Shader identity. The shader table owns every Arc for the process,
-/// so the key cannot be reused for another container.
-fn programs(shader: &Shader) -> ProgramTrace {
-    static PROGRAMS: OnceLock<Mutex<HashMap<usize, ProgramTrace>>> = OnceLock::new();
-    let cache = PROGRAMS.get_or_init(|| Mutex::new(HashMap::new()));
+/// The shader table keeps its entries alive for the process, so a shader
+/// address can key the trace's cache.
+fn shader_dxbc_hash(shader: &Shader) -> Option<MetadataId> {
+    static IDS: OnceLock<Mutex<HashMap<usize, Option<MetadataId>>>> = OnceLock::new();
+    let cache = IDS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-    cache.entry(std::ptr::from_ref(shader) as usize).or_insert_with(|| {
-        let dxbc = dxbc_hash(&shader.container);
-        let Some(programs) = shader.programs().filter(|v| !v.is_empty()) else {
-            return ProgramTrace { native: Arc::from("unavailable"), dxbc };
-        };
-        let identities: Vec<_> = programs.iter().map(|program| {
-            let hash = blake3::hash(&program.code);
-            let mut identity = format!("{:?}:{}:{}", program.stage, program.code.len(), hash.to_hex());
-            if matches!(&program.io, victory_shader::native::StageIo::Ps { patches, .. } if !patches.is_empty()) {
-                use std::fmt::Write;
-                let patched = blake3::hash(&program.patched_code());
-                if patched != hash {
-                    let _ = write!(identity, "+patched:{}", patched.to_hex());
-                }
-            }
-            identity
-        }).collect();
-        ProgramTrace { native: Arc::from(identities.join(",")), dxbc }
-    }).clone()
-}
-
-#[derive(Clone)]
-struct ProgramTrace {
-    native: Arc<str>,
-    dxbc: Option<MetadataId>,
+    *cache
+        .entry(std::ptr::from_ref(shader) as usize)
+        .or_insert_with(|| dxbc_hash(&shader.container))
 }
 
 #[derive(Default)]
 struct ShaderSetTrace {
-    native: Vec<String>,
     dxbc: Vec<String>,
     compute_dxbc_hash: Option<MetadataId>,
 }
@@ -339,12 +243,7 @@ struct ShaderSetTrace {
 fn stages(shaders: &[Arc<Shader>]) -> ShaderSetTrace {
     let mut trace = ShaderSetTrace::default();
     for shader in shaders.iter().take(MAX_STAGES) {
-        let program = programs(shader);
-        trace.native.push(format!(
-            "{}:{}:{}",
-            shader.stage, shader.hash, program.native
-        ));
-        if let Some(hash) = program.dxbc {
+        if let Some(hash) = shader_dxbc_hash(shader) {
             trace.dxbc.push(format!("{}:{hash:?}", shader.stage));
             if shader.stage == "compute" {
                 trace.compute_dxbc_hash = Some(hash);
@@ -394,7 +293,7 @@ impl Created {
         tracing::info!(
             slot = event.op.slot(), seq = event.seq, ordinal = event.ordinal, thread = ?std::thread::current().id(),
             root = format_args!("{root:#x}"), pipeline = format_args!("{pipeline:#x}"),
-            result = format_args!("0x{:08x}", result as u32), stage_count, native = ?shaders.native,
+            result = format_args!("0x{:08x}", result as u32), stage_count,
             dxbc = ?shaders.dxbc, compute_dxbc_hash = ?shaders.compute_dxbc_hash, "container PSO creation"
         );
     }
@@ -408,7 +307,7 @@ pub(super) fn first_bind(this: This, creation_seq: u64, shaders: &[Arc<Shader>])
     tracing::info!(
         slot = event.op.slot(), seq = event.seq, ordinal = event.ordinal, thread = ?std::thread::current().id(),
         frame = crate::frame::current(), pipeline = ?this, creation_seq, stage_count = shaders.len(),
-        native = ?trace.native, dxbc = ?trace.dxbc, "container PSO first bind"
+        dxbc = ?trace.dxbc, "container PSO first bind"
     );
 }
 
@@ -417,85 +316,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn graphics_key_hashes_declared_body_without_prefix_or_padding() {
-        let mut memory = [0u8; 128];
-        let data = [1, 2, 3, 4, 0, 0, 0, 0];
-        memory[16..20].copy_from_slice(&2u32.to_le_bytes());
-        memory[20..24].copy_from_slice(&4u32.to_le_bytes());
-        memory[24..28].copy_from_slice(&2u32.to_le_bytes());
-        memory[64..96].fill(0x44);
-        memory[96..104].copy_from_slice(&data);
-        let code = Part {
-            address: 64,
-            size: 64,
-        };
-        let metadata = Part {
-            address: 16,
-            size: 16,
-        };
-        let parse = |memory: &[u8], code| {
-            native_part(code, metadata, true, |at, to| {
-                to.copy_from_slice(&memory[at..at + to.len()]);
-                true
-            })
-        };
-        let got = parse(&memory, code).unwrap().unwrap();
-        assert_eq!(
-            got,
-            NativeHash {
-                bytes: data.len(),
-                digest: blake3::hash(&data)
-            }
-        );
-        memory[104] = 1;
-        assert_eq!(parse(&memory, code).unwrap().unwrap(), got);
-        memory[24..28].copy_from_slice(&9u32.to_le_bytes());
-        assert_eq!(
-            parse(&memory, code),
-            Err("declared code length disagrees with part size")
-        );
-        assert_eq!(
-            parse(&memory, Part { size: 32, ..code }),
-            Err("part pointer or size is invalid")
-        );
-    }
-
-    #[test]
-    fn compute_key_uses_the_whole_exact_part_and_graphics_stage_may_be_absent() {
-        let mut memory = [0u8; 96];
-        let data = [1, 2, 3, 4];
-        memory[16..20].copy_from_slice(&0x403u32.to_le_bytes());
-        memory[20..24].copy_from_slice(&4u32.to_le_bytes());
-        memory[24..28].copy_from_slice(&1u32.to_le_bytes());
-        memory[64..68].copy_from_slice(&data);
-        let code = Part {
-            address: 64,
-            size: 4,
-        };
-        let metadata = Part {
-            address: 16,
-            size: 24,
-        };
-        let read = |at: usize, to: &mut [u8]| {
-            to.copy_from_slice(&memory[at..at + to.len()]);
-            true
-        };
-        assert_eq!(
-            native_part(code, metadata, false, read).unwrap().unwrap(),
-            NativeHash {
-                bytes: data.len(),
-                digest: blake3::hash(&data)
-            }
-        );
-        let zero = Part {
-            address: 0,
-            size: 0,
-        };
-        assert_eq!(native_part(zero, zero, true, read), Ok(None));
-        assert_eq!(
-            native_part(code, zero, true, read),
-            Err("part pointer or size is invalid")
-        );
+    fn dxbc_hash_uses_the_digest_after_the_hash_flags() {
+        let mut bytes = [0u8; 64];
+        bytes[..4].copy_from_slice(b"DXBC");
+        bytes[20..22].copy_from_slice(&1u16.to_le_bytes());
+        bytes[24..28].copy_from_slice(&64u32.to_le_bytes());
+        bytes[28..32].copy_from_slice(&1u32.to_le_bytes());
+        bytes[32..36].copy_from_slice(&36u32.to_le_bytes());
+        bytes[36..40].copy_from_slice(b"HASH");
+        bytes[40..44].copy_from_slice(&20u32.to_le_bytes());
+        bytes[44..48].fill(0x11);
+        bytes[48..].fill(0x72);
+        assert_eq!(dxbc_hash(&bytes), Some(MetadataId([0x72; 16])));
+        assert_eq!(dxbc_hash(&bytes[..63]), None);
     }
 
     #[test]
