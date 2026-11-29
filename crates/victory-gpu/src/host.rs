@@ -2951,7 +2951,7 @@ static SPARE_SHARED: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 /// Whether pooled [`HostList`] scratch chunks (`<= SCRATCH_CHUNK`) use CPU
 /// write-back (`L0`) memory: on by default on discrete NVIDIA adapters, or set
 /// via `VICTORY_SCRATCH_WB=1`/`0`.
-fn scratch_wb(host: &Host) -> bool {
+pub(crate) fn scratch_wb(host: &Host) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var_os("VICTORY_SCRATCH_WB") {
         Some(v) if v == "0" => false,

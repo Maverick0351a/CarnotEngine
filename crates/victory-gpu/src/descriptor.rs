@@ -778,10 +778,11 @@ pub(crate) fn sync_heaps() {
                             .map_or(0, u32::from_le_bytes)
                     };
                     if !samplers && word(0) == VIEW_TAG {
+                        let record = [VIEW_TAG, word(1), word(2)];
                         // A draw's own table: the draw makes what it
                         // reads of it (`draw.rs` `tables`).
                         if host.copied_tabled(index, frame) {
-                            host.copied_view_address(index, start + u64::from(index) * step);
+                            host.copied_view_address_sync(index, start + u64::from(index) * step, record, in_place);
                             out.tabled += 1;
                             continue;
                         }
@@ -790,7 +791,7 @@ pub(crate) fn sync_heaps() {
                         // or a pass: noted some frames on, unless a
                         // draw's table turns out to hold them.
                         if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
-                            host.copied_view_address(index, start + u64::from(index) * step);
+                            host.copied_view_address_sync(index, start + u64::from(index) * step, record, in_place);
                             out.wait.push(index);
                             continue;
                         }
@@ -1595,6 +1596,41 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
     kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
 }
 
+#[cfg(windows)]
+pub(super) const SHAPE_ADDR_UNSET: u64 = 0;
+#[cfg(windows)]
+pub(super) const SHAPE_ADDR_NONE: u64 = 1;
+#[cfg(windows)]
+pub(super) const SHAPE_ADDR_FALLBACK: u64 = 2;
+
+#[cfg(windows)]
+const SHAPE_ADDR_CHUNK: usize = 1024;
+#[cfg(windows)]
+const SHAPE_ADDR_CHUNKS: usize = SHAPES / SHAPE_ADDR_CHUNK;
+
+// Append-only lock-free side table mapping placed shape index to its address rule.
+#[cfg(windows)]
+static SHAPE_ADDR_CACHE: [std::sync::OnceLock<Box<[std::sync::atomic::AtomicU64; SHAPE_ADDR_CHUNK]>>; SHAPE_ADDR_CHUNKS] =
+    [const { std::sync::OnceLock::new() }; SHAPE_ADDR_CHUNKS];
+
+#[cfg(windows)]
+fn cache_shape_address(at: u32, shape: &Shape) {
+    let idx = at as usize;
+    let Some(slot) = SHAPE_ADDR_CACHE.get(idx / SHAPE_ADDR_CHUNK) else {
+        return;
+    };
+    let chunk = slot.get_or_init(|| Box::new([const { std::sync::atomic::AtomicU64::new(SHAPE_ADDR_UNSET) }; SHAPE_ADDR_CHUNK]));
+    let code = host::placed_shape_address_code(shape.0, &shape.1, &shape.2);
+    chunk[idx % SHAPE_ADDR_CHUNK].store(code, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(windows)]
+fn shape_address_code(shape: usize) -> Option<u64> {
+    let chunk = SHAPE_ADDR_CACHE.get(shape / SHAPE_ADDR_CHUNK)?.get()?;
+    let code = chunk[shape % SHAPE_ADDR_CHUNK].load(std::sync::atomic::Ordering::Acquire);
+    (code != SHAPE_ADDR_UNSET).then_some(code)
+}
+
 impl ViewShapes {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
@@ -1608,6 +1644,8 @@ impl ViewShapes {
         #[cfg(all(windows, feature = "diagnostics"))]
         shape_census(&shape, self.shapes.len());
         let at = self.shapes.len() as u32;
+        #[cfg(windows)]
+        cache_shape_address(at, &shape);
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
         Some(at)
@@ -2155,6 +2193,25 @@ pub(crate) fn forget(resource: usize) {
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
     with_view_at(i, generation, View::clone)
+}
+
+#[cfg(windows)]
+pub(super) fn view_address_at(i: u32, generation: u32) -> u64 {
+    match generation >> KIND_SHIFT {
+        CONSTANT => payload(i, generation) & ((1 << CONSTANT_ADDRESS_BITS) - 1),
+        PLACED => {
+            let p = payload(i, generation);
+            let shape = (p >> PLACED_ADDRESS_BITS) as usize;
+            let base = p & ((1 << PLACED_ADDRESS_BITS) - 1);
+            match shape_address_code(shape) {
+                Some(SHAPE_ADDR_NONE) => 0,
+                Some(code) if code & 3 == 3 => base.checked_add(code >> 2).unwrap_or(0),
+                _ => with_view_at(i, generation, host::view_address).flatten().unwrap_or(0),
+            }
+        }
+        0 => with_view_at(i, generation, host::view_address).flatten().unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// For object-backed views, keep the record live while reading the resource's
