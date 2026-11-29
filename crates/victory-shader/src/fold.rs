@@ -62,6 +62,14 @@ pub fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_FOLDED").is_some_and(|v| v == "1"))
 }
 
+/// Whether, with folding off, a program is still folded where its next form would
+/// be one that costs group barriers (deep skips, wave-wide branches), an approximate
+/// one, or none: yes unless `VICTORY_WAVE_FOLDED=0`.
+pub fn last_resort() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_FOLDED").is_none_or(|v| v != "0"))
+}
+
 /// Which console half a copy of a vector instruction runs for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Half {

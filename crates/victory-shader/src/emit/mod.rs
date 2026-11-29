@@ -957,6 +957,22 @@ fn emit_strict(
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
             if !exact {
+                // Before the forms that cost group barriers (deep skips, wave-wide branches)
+                // and the approximate ones, the program folded: foliage flickered from an
+                // empty shader cache with folding off and those forms taken (v2026.11.29.02).
+                // `VICTORY_WAVE_FOLDED=0` leaves this out.
+                if !crate::fold::enabled() && crate::fold::last_resort() && fold_named(c) {
+                    let r = folded(c, native, why);
+                    if why {
+                        match &r {
+                            Ok(_) => eprintln!("WAVE64-RETRY folded (before wave-wide): wave Some(32)"),
+                            Err(e) => eprintln!("WAVE64-RETRY folded (before wave-wide): {e}"),
+                        }
+                    }
+                    if let Ok(shader) = r {
+                        return Ok(shader);
+                    }
+                }
                 // Before anything approximate, the exact forms that cost group barriers.
                 // Every skip left out that the code after it cannot see
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
@@ -1070,6 +1086,23 @@ fn emit_strict(
                 if done(&again) {
                     return again.map(|(shader, _)| shader);
                 }
+            }
+        }
+        // Folding is off by default for what it costs in card time, but a program no
+        // other form takes was left untranslated and its dispatches dropped (three
+        // compute programs in v2026.11.29.02, and foliage flickered from an empty
+        // shader cache). Those few are folded after all; `VICTORY_WAVE_FOLDED=0`
+        // leaves them out.
+        if !crate::fold::enabled() && crate::fold::last_resort() && fold_named(c) {
+            let r = folded(c, native, why);
+            if why {
+                match &r {
+                    Ok(_) => eprintln!("WAVE64-RETRY folded (last resort): wave Some(32)"),
+                    Err(e) => eprintln!("WAVE64-RETRY folded (last resort): {e}"),
+                }
+            }
+            if let Ok(shader) = r {
+                return Ok(shader);
             }
         }
     }
