@@ -5303,6 +5303,50 @@ mod tests {
         assert!(made_with_view(&thin, 32 << 10));
     }
 
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    #[ignore = "requires VICTORY_D3D12_WARP=1 and a readback for 256x256f41"]
+    fn only_addressable_textures_record_readbacks() {
+        use victory_formats::texture::Swizzle;
+
+        assert!(crate::switch::on("VICTORY_D3D12_WARP"));
+        let adapter = crate::host::warp_adapter().expect("verified D3D12 software adapter");
+        let host = crate::host::host().expect("D3D12 software device");
+        // SAFETY: queries of the verified adapter and our live device.
+        let (software, active) = unsafe { (adapter.GetDesc().unwrap().AdapterLuid, host.device.GetAdapterLuid()) };
+        assert_eq!((active.HighPart, active.LowPart), (software.HighPart, software.LowPart));
+
+        let null = std::ptr::null();
+        let storage = vec![0u8; 256 * 256 * 4 + (64 << 10) + 256];
+        let base = (storage.as_ptr() as usize).next_multiple_of(64 << 10);
+        for (swizzle, bias, remap, records) in [
+            (Swizzle::SW_4KB_S, 0, false, true),
+            (Swizzle::SW_64KB_R_X, 0, false, true),
+            (Swizzle::SW_64KB_R_X, 256, false, false),
+            (Swizzle::SW_4KB_S, 0, true, false),
+        ] {
+            let desc = ResourceDesc { layout: 0x100 | swizzle.0, flags: 4, ..texture(256, 256, 41, 1) };
+            let mut title = null;
+            assert_eq!(
+                create_at_address(null, (base + bias) as u64, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut title),
+                S_OK
+            );
+            assert!(crate::texback::wanted(title));
+            assert!(host_copy(title).is_some());
+            let list = host.new_list().unwrap();
+            list.texture_written(title);
+            list.texture_written(title);
+            if remap {
+                let (_, at, size) = title_texture(title).unwrap();
+                crate::texback::remapped(at, size);
+            }
+            list.close();
+            assert_eq!(list.has_recorded_work(), records, "swizzle {}, bias {bias}, remap {remap}", swizzle.0);
+            drop(list);
+            assert_eq!(resource_release(title), 0);
+        }
+    }
+
     fn texture(width: u64, height: u32, format: u32, mips: u16) -> ResourceDesc {
         ResourceDesc {
             dimension: 3,
