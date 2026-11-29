@@ -259,7 +259,7 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     if !native_mouse_enabled() && let Some(state) = mnk::sample() {
         return state;
     }
-    let on_key = |vk: u8| {
+    let on_key = |vk: u8| -> f32 {
         if keys.iter().any(|k| pad_key(k) == vk) {
             1.0
         } else {
