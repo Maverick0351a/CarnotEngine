@@ -696,6 +696,7 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
+                Err(_) if super::library::naming_only() => return None,
                 Err(e) => {
                     let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
                     if super::refused::failed("compute", shaders, &e, &dxils, driver_oom.as_deref_mut()) {
@@ -783,6 +784,7 @@ impl HostPipeline {
             );
             let pso = match mesh_pipeline(&host.device, &root, ms, ps, g, depth_bounds, &name) {
                 Ok(pso) => pso,
+                Err(_) if super::library::naming_only() => return None,
                 Err(e) => {
                     let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
                     super::refused::failed("mesh", shaders, &e, &dxils, driver_oom.as_deref_mut());
@@ -879,6 +881,9 @@ impl HostPipeline {
             )
         };
         let mut made = make(&desc, &name(rect_gs.as_ref()));
+        if made.is_err() && super::library::naming_only() {
+            return None;
+        }
         if made.as_ref().is_err_and(|e| driver_oom.is_none() || e.code() != windows::Win32::Foundation::E_OUTOFMEMORY)
             && rect_gs.is_some() && !crate::memguard::deferred()
         {
@@ -953,6 +958,18 @@ impl HostPipeline {
                     b.RenderTargetWriteMask
                 )
             },
+        })
+    }
+}
+
+impl HostPipeline {
+    /// The library name [`HostPipeline::new`] would give this pipeline (the
+    /// hash of its translated code, root signature and state), found without
+    /// asking the driver for anything but the root signature; `None` where it
+    /// would have none.
+    pub(crate) fn name_of(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<String> {
+        super::library::name_only(|| {
+            let _ = HostPipeline::new(shaders, g);
         })
     }
 }
