@@ -731,6 +731,14 @@ fn lds_bounds() -> bool {
         && !lds_bounds_exempt()
 }
 
+/// Mesh programs take every LDS dword as inside with `VICTORY_LDS_MESH_FREE=1`. The console gives
+/// the group more than its header's size (the vertex and primitive rings come after it), so the
+/// outputs they pass through there read 0 under the bounds and peds stand in their bind pose.
+fn lds_mesh_free() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_MESH_FREE").is_some_and(|v| v == "1"))
+}
+
 /// Programs the bounds above are not applied to (`VICTORY_LDS_BOUNDS_EXEMPT=<16 hex digits>[,..]`,
 /// the BLAKE3 of the title's container as run logs name shaders; `0` or empty: none; unset: the
 /// face programs below). The face network's operations (`compute_graph_ops`: the matrix
@@ -6935,7 +6943,11 @@ impl<'a> Lower<'a> {
         // 2026-11-27. The list those captures hold, 7,200 dwords, is two lists of 3,600 one
         // behind the other, the tiles with cloud in them and those without; all 3,680 tiles of
         // the frame were in it once each in cloud4.)
-        let limit = if lds_bounds() { self.s.title_lds_dwords } else { 0 };
+        let limit = if lds_bounds() && !(self.s.mesh.is_some() && lds_mesh_free()) {
+            self.s.title_lds_dwords
+        } else {
+            0
+        };
         let dword = |l: &mut Self, bytes: u32| -> (V, Option<V>) {
             let c = l.cur;
             let o = l.s.m.i32(bytes);
