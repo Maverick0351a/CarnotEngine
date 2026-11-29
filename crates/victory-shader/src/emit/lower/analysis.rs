@@ -499,6 +499,7 @@ pub(super) fn lane_uniform(
                         && v.sdwa.is_none()
                         && !name.starts_with("v_mbcnt")
                         && !name.starts_with("v_cmpx")
+                        && !name.starts_with("v_div_fmas")
                         && !name.contains("lane") =>
                 {
                     v.src.iter().all(|op| match *op {
@@ -524,6 +525,9 @@ pub(super) fn lane_uniform(
                                 inst.read(Reg::S(c)).is_none_or(|x| !is_mask(x) || same.contains(&x))
                             })
                         }
+                        // these depend on execution (EXECZ, VCCZ, SCC, the LDS
+                        // direct) or an attribute: not one value per wave
+                        Operand::Const(251..=254) | Operand::Attr { .. } => false,
                         _ => true,
                     })
                 }
@@ -577,7 +581,12 @@ pub(super) fn lane_uniform(
                 }
                 _ => false,
             };
-            if alike {
+            // Implicit vector reads: a MAC's accumulator, a swap's other
+            // side (`v_div_fmas`'s VCC is left out above). After coasting
+            // (GPL-3.0).
+            let implicit = !(name == "v_swap_b32" || name.contains("mac_"))
+                || inst.reads.iter().all(|(r, x)| !matches!(r, Reg::V(_)) || same.contains(x));
+            if alike && implicit {
                 same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
             }
         }
