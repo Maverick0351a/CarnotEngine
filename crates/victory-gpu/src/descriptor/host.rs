@@ -6827,9 +6827,9 @@ fn kin(old: &View, new: &View) -> Kin {
 /// showing the one it shows until the new one is made and its upload has run
 /// (`VICTORY_KEEP_SHOWN`): 0: never, it reads as zeros, then as the neutral
 /// texture; 1: one of the same kind in another place or size; 2: any of the
-/// same dimension; `checked`: as 1, except that a texture of the same
-/// description placed elsewhere ([`Kin::Moved`]) is kept only when both
-/// memories begin and end with the same 4 KiB.
+/// same dimension; `checked` (the default): as 1, except that a texture of
+/// the same description placed elsewhere ([`Kin::Moved`]) is kept only when
+/// both memories begin and end with the same 4 KiB.
 fn keep_shown() -> u8 {
     #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(on) = crate::ab::pick("VICTORY_KEEP_SHOWN") {
@@ -6839,19 +6839,21 @@ fn keep_shown() -> u8 {
     *KEEP.get_or_init(|| std::env::var("VICTORY_KEEP_SHOWN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
 }
 
-/// `VICTORY_KEEP_SHOWN=checked`: as 1, except that a slot written with a
-/// texture of the same description placed elsewhere ([`Kin::Moved`]) goes on
-/// showing the old one only where both memories begin and end with the same
-/// bytes, i.e. the title moved the texture. Otherwise it shows the neutral
-/// texture until the new one's upload has run.
+/// `VICTORY_KEEP_SHOWN=checked`, on unless the variable holds a number: as 1,
+/// except that a slot written with a texture of the same description placed
+/// elsewhere ([`Kin::Moved`]) goes on showing the old one only where both
+/// memories begin and end with the same bytes, i.e. the title moved the
+/// texture. Otherwise it shows the neutral texture until the new one's upload
+/// has run.
 ///
 /// Why: "the same kind elsewhere" also matches a streamer reusing a slot for
 /// a different texture of the same size and format (e.g. an albedo where a
 /// mask or another character's map was), which renders rainbow-noise texels on
-/// the surface until the upload lands.
+/// the surface until the upload lands, or a shirt showing another character's
+/// map of the same size, a different one each run.
 fn keep_checked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_KEEP_SHOWN").is_ok_and(|v| v.trim() == "checked"))
+    *ON.get_or_init(|| std::env::var("VICTORY_KEEP_SHOWN").map_or(true, |v| v.trim() == "checked"))
 }
 
 /// Since the start, under `VICTORY_KEEP_SHOWN=checked`: `[0]` moved slots
