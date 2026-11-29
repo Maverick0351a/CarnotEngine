@@ -1263,6 +1263,11 @@ mod late {
             }
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn reset() {
+        *PAGES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 /// Why a submission is refused for [`late`].
@@ -2105,6 +2110,7 @@ mod tests {
     /// one left alone is not.
     #[test]
     fn places_written_after_sending_are_learned() {
+        late::reset();
         // Two pages of memory of our own, page-aligned, as title memory.
         let memory = vec![0u8; 4 * 4096];
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
@@ -2128,6 +2134,7 @@ mod tests {
     /// again before landing, is learned; one that still matches is not.
     #[test]
     fn fills_done_on_the_cpu_are_learned_too() {
+        late::reset();
         let memory = vec![0u8; 4 * 4096];
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
         let (kept, changed) = (page + 16, page + 4096 + 0xbd0);
