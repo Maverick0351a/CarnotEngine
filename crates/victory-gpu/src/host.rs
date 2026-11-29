@@ -11662,6 +11662,8 @@ impl Host {
                 ));
                 list.ResourceBarrier(&post);
             }
+            // Sampled-slot bitmask readback + GPU clear (once every SWEEP_EVERY frames).
+            let sampled_copied = crate::sampled::on_present(self, list, frame);
             // FSR 3 frame generation: this frame's prepare dispatch, last in
             // the list before the Present (its own descriptor heaps). `video`
             // is the class decided at this title present, not one sampled
@@ -11688,6 +11690,9 @@ impl Host {
                     0
                 }
             };
+            if sampled_copied {
+                crate::sampled::sent(flown, frame);
+            }
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
@@ -11732,7 +11737,10 @@ impl Host {
             p.meter.frame(p.hwnd);
             showing.end();
             #[cfg(feature = "diagnostics")]
-            return Some(probe.is_some_and(|b| crate::capture::black(&b)));
+            let black = probe.is_some_and(|b| crate::capture::black(&b));
+            crate::sampled::wake_pending();
+            #[cfg(feature = "diagnostics")]
+            return Some(black);
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }
@@ -12254,6 +12262,16 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// Non-blocking check whether the main direct-queue fence has reached `value`.
+    pub(crate) fn fence_reached(&self, value: u64) -> bool {
+        if value == 0 {
+            return true;
+        }
+        // SAFETY: `self.fence` lives as long as `Host`.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        completed != u64::MAX && completed >= value
     }
 
     /// A device-local buffer shaders may write (unordered access) and indirect
