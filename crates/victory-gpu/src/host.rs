@@ -4929,15 +4929,280 @@ fn split_send() -> bool {
         && host_made().is_some_and(|host| host.relay_copying().is_some())
 }
 
+/// Declared ranges passed from [`Host::card_take`] to [`Host::card_record`].
+/// When recording synchronously on the same thread ([`Host::card_before`]) and
+/// no picked writes need merging, borrows directly from the caller's slice so
+/// each submission avoids cloning every `(Arc<Shadow>, Vec<(usize, usize)>)`.
+enum CardDeclared<'a> {
+    Borrowed(&'a [Declared]),
+    Owned(Vec<Declared>),
+}
+
+impl CardDeclared<'_> {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Borrowed(slice) => !slice.iter().any(|(shadow, _)| shadow.carded()),
+            Self::Owned(vec) => vec.is_empty(),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Declared> {
+        let (slice, filter_carded) = match self {
+            Self::Borrowed(slice) => (*slice, true),
+            Self::Owned(vec) => (vec.as_slice(), false),
+        };
+        slice.iter().filter(move |(shadow, _)| !filter_carded || shadow.carded())
+    }
+
+    fn contains_shadow(&self, target: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
+        self.iter().any(|(s, _)| std::sync::Arc::ptr_eq(s, target))
+    }
+}
+
+/// Look-only picked ranges passed from [`Host::card_take`] to
+/// [`Host::card_record`].
+enum CardLooked<'a> {
+    Borrowed(&'a [crate::picked::Range]),
+    Owned(Vec<crate::picked::Range>),
+}
+
+impl CardLooked<'_> {
+    fn is_empty(&self, declared: &CardDeclared<'_>) -> bool {
+        match self {
+            Self::Borrowed(slice) => !slice.iter().any(|l| !declared.contains_shadow(&l.0)),
+            Self::Owned(vec) => vec.is_empty(),
+        }
+    }
+
+    fn iter<'b>(&'b self, declared: &'b CardDeclared<'_>) -> impl Iterator<Item = &'b crate::picked::Range> + 'b {
+        let (slice, filter_declared) = match self {
+            Self::Borrowed(slice) => (*slice, true),
+            Self::Owned(vec) => (vec.as_slice(), false),
+        };
+        slice.iter().filter(move |l| !filter_declared || !declared.contains_shadow(&l.0))
+    }
+}
+
 /// What [`Host::submit`] took for copies in the card's memory, for
 /// [`Host::card_record`].
-struct CardTake {
-    declared: Vec<Declared>,
-    looked: Vec<crate::picked::Range>,
+struct CardTake<'a> {
+    declared: CardDeclared<'a>,
+    looked: CardLooked<'a>,
     sent_as: u64,
     dirty: Vec<(std::sync::Arc<crate::shadow::Shadow>, std::sync::Arc<Vec<(usize, usize)>>)>,
     whole: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     own: Option<send::Own>,
+}
+
+/// Returns sorted, coalesced ranges for `ranges`: borrows `ranges` directly
+/// with zero heap allocations when it is already sorted and strictly disjoint
+/// (including the common 0- and 1-range cases), and otherwise sorts and
+/// coalesces in place inside `scratch`.
+fn normalized_ranges<'a>(
+    ranges: &'a [(usize, usize)],
+    scratch: &'a mut Vec<(usize, usize)>,
+) -> &'a [(usize, usize)] {
+    if ranges.windows(2).all(|w| w[0] <= w[1] && w[0].1 < w[1].0) {
+        return ranges;
+    }
+    scratch.clear();
+    scratch.extend_from_slice(ranges);
+    scratch.sort_unstable();
+    let mut write = 0usize;
+    for read in 0..scratch.len() {
+        let (from, to) = scratch[read];
+        if write > 0 && from <= scratch[write - 1].1 {
+            scratch[write - 1].1 = scratch[write - 1].1.max(to);
+        } else {
+            scratch[write] = (from, to);
+            write += 1;
+        }
+    }
+    scratch.truncate(write);
+    scratch.as_slice()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CardBatchKey {
+    buf_gpu: u64,
+    before_gpu: u64,
+    skew: u32,
+    size: u32,
+    mode: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CardBatchGroup {
+    key: CardBatchKey,
+    pieces: u64,
+    count: usize,
+    head: u32,
+    tail: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CardBatchNode {
+    idx: usize,
+    next: u32,
+}
+
+const CARD_BATCH_NO_NEXT: u32 = u32::MAX;
+const CARD_BATCH_LINEAR_LIMIT: usize = 8;
+const CARD_RECORD_SCRATCH_CAP: usize = 4096;
+
+/// Groups compare-list range indices by [`CardBatchKey`] in O(N) amortized
+/// time without per-group `Vec` allocations, preserving first-seen group order
+/// and insertion order within each group.
+#[derive(Default)]
+struct CardBatcher {
+    groups: Vec<CardBatchGroup>,
+    nodes: Vec<CardBatchNode>,
+    index: std::collections::HashMap<CardBatchKey, usize, std::hash::BuildHasherDefault<AddressHash>>,
+}
+
+impl CardBatcher {
+    fn clear(&mut self) {
+        self.groups.clear();
+        self.nodes.clear();
+        if !self.index.is_empty() {
+            self.index.clear();
+        }
+    }
+
+    fn shrink_if_oversized(&mut self) {
+        if self.groups.capacity() > CARD_RECORD_SCRATCH_CAP {
+            self.groups = Vec::new();
+        }
+        if self.nodes.capacity() > CARD_RECORD_SCRATCH_CAP {
+            self.nodes = Vec::new();
+        }
+        if self.index.capacity() > CARD_RECORD_SCRATCH_CAP {
+            self.index = Default::default();
+        }
+    }
+
+    fn push(&mut self, key: CardBatchKey, idx: usize, pieces: u64) {
+        debug_assert!(self.nodes.len() < CARD_BATCH_NO_NEXT as usize);
+        let node_idx = self.nodes.len() as u32;
+        self.nodes.push(CardBatchNode { idx, next: CARD_BATCH_NO_NEXT });
+        // Fast path: consecutive ranges for the same copy/skew/size/mode.
+        if let Some(last) = self.groups.last_mut()
+            && last.key == key
+        {
+            self.nodes[last.tail as usize].next = node_idx;
+            last.tail = node_idx;
+            last.pieces += pieces;
+            last.count += 1;
+            return;
+        }
+        let existing = if !self.index.is_empty() {
+            self.index.get(&key).copied()
+        } else {
+            self.groups.iter().position(|g| g.key == key)
+        };
+        if let Some(g) = existing {
+            let group = &mut self.groups[g];
+            self.nodes[group.tail as usize].next = node_idx;
+            group.tail = node_idx;
+            group.pieces += pieces;
+            group.count += 1;
+        } else {
+            let g = self.groups.len();
+            self.groups.push(CardBatchGroup {
+                key,
+                pieces,
+                count: 1,
+                head: node_idx,
+                tail: node_idx,
+            });
+            if !self.index.is_empty() {
+                self.index.insert(key, g);
+            } else if self.groups.len() > CARD_BATCH_LINEAR_LIMIT {
+                self.index.reserve(self.groups.len() * 2);
+                for (gi, grp) in self.groups.iter().enumerate() {
+                    self.index.insert(grp.key, gi);
+                }
+            }
+        }
+    }
+
+    fn groups(&self) -> &[CardBatchGroup] {
+        &self.groups
+    }
+
+    fn iter_group(&self, group: &CardBatchGroup) -> CardBatchIter<'_> {
+        CardBatchIter {
+            nodes: &self.nodes,
+            cur: group.head,
+        }
+    }
+}
+
+struct CardBatchIter<'a> {
+    nodes: &'a [CardBatchNode],
+    cur: u32,
+}
+
+impl Iterator for CardBatchIter<'_> {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        if self.cur == CARD_BATCH_NO_NEXT {
+            return None;
+        }
+        let node = self.nodes[self.cur as usize];
+        self.cur = node.next;
+        Some(node.idx)
+    }
+}
+
+type PreparedCardRange =
+    (std::sync::Arc<crate::shadow::Shadow>, usize, usize, crate::shadow::CardSpan, bool, bool, bool);
+
+#[derive(Default)]
+struct CardRecordScratch {
+    ranges: Vec<(usize, usize)>,
+    prepared: Vec<PreparedCardRange>,
+    batcher: CardBatcher,
+}
+
+impl CardRecordScratch {
+    fn reset(&mut self) {
+        self.ranges.clear();
+        self.prepared.clear();
+        self.batcher.clear();
+        if self.ranges.capacity() > CARD_RECORD_SCRATCH_CAP {
+            self.ranges = Vec::new();
+        }
+        if self.prepared.capacity() > CARD_RECORD_SCRATCH_CAP {
+            self.prepared = Vec::new();
+        }
+        self.batcher.shrink_if_oversized();
+    }
+}
+
+thread_local! {
+    static CARD_RECORD_SCRATCH: std::cell::Cell<Option<CardRecordScratch>> = const { std::cell::Cell::new(None) };
+}
+
+struct CardRecordScratchGuard(CardRecordScratch);
+
+impl CardRecordScratchGuard {
+    fn take() -> Self {
+        let mut s = CARD_RECORD_SCRATCH.with(|c| c.take()).unwrap_or_default();
+        s.ranges.clear();
+        s.prepared.clear();
+        s.batcher.clear();
+        Self(s)
+    }
+}
+
+impl Drop for CardRecordScratchGuard {
+    fn drop(&mut self) {
+        self.0.reset();
+        CARD_RECORD_SCRATCH.with(|c| c.set(Some(std::mem::take(&mut self.0))));
+    }
 }
 
 /// A published submission ([`split_send`]), for [`sender`].
@@ -4950,7 +5215,7 @@ struct Handoff {
     /// another part begins.
     firsts: Vec<usize>,
     parts: Vec<usize>,
-    take: Option<CardTake>,
+    take: Option<CardTake<'static>>,
     flown: bool,
     heaps: crate::descriptor::SyncedHeaps,
     /// The slots its steps on the card fill ([`off_line`]).
@@ -7425,10 +7690,20 @@ impl Host {
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
     fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
+        if !crate::shadow::cards() {
+            return None;
+        }
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
-        let take = self.card_take(declared, picked, order.as_deref_mut())?;
+        let card_declared = if crate::picked::lands() && !picked.written.is_empty() {
+            let owned: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
+            CardDeclared::Owned(crate::picked::with(owned, &picked.written))
+        } else {
+            CardDeclared::Borrowed(declared)
+        };
+        let looked = CardLooked::Borrowed(&picked.looked);
+        let take = self.card_take_prepared(card_declared, looked, order.as_deref_mut())?;
         self.card_record(take, order, flown)
     }
 
@@ -7436,17 +7711,36 @@ impl Host {
     /// sides is taken, numbered with `order` (the order of the queue, which
     /// the caller holds), with its bytes as they are now ([`send`]); copies
     /// declared for the first time get the buffers of their hashes.
-    fn card_take(&self, declared: &[Declared], picked: &crate::picked::Ranges, order: Option<&mut u64>) -> Option<CardTake> {
-        use std::sync::Arc;
+    fn card_take(&self, declared: &[Declared], picked: &crate::picked::Ranges, order: Option<&mut u64>) -> Option<CardTake<'static>> {
         if !crate::shadow::cards() {
             return None;
         }
         // The ranges this submission's shaders may write, per copy.
-        let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
-        let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
+        let owned: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
+        let owned = if crate::picked::lands() && !picked.written.is_empty() {
+            crate::picked::with(owned, &picked.written)
+        } else {
+            owned
+        };
+        let card_declared = CardDeclared::Owned(owned);
         // (Of a copy with a declared range here, that says it.)
-        let looked: Vec<crate::picked::Range> =
-            picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).cloned().collect();
+        let looked = if picked.looked.is_empty() {
+            CardLooked::Owned(Vec::new())
+        } else {
+            CardLooked::Owned(
+                picked.looked.iter().filter(|l| !card_declared.contains_shadow(&l.0)).cloned().collect(),
+            )
+        };
+        self.card_take_prepared(card_declared, looked, order)
+    }
+
+    fn card_take_prepared<'a>(
+        &self,
+        declared: CardDeclared<'a>,
+        looked: CardLooked<'a>,
+        order: Option<&mut u64>,
+    ) -> Option<CardTake<'a>> {
+        use std::sync::Arc;
         let sent_as = match order {
             Some(order) => {
                 *order += 1;
@@ -7457,7 +7751,7 @@ impl Host {
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let mut dirty = crate::shadow::card_dirty(sent_as);
         gathering.end();
-        if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
+        if declared.is_empty() && dirty.is_empty() && looked.is_empty(&declared) {
             return None;
         }
         // (Not under CARD_WORK's lock, which the thread that sends holds while
@@ -7468,7 +7762,7 @@ impl Host {
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
-        for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
+        for shadow in declared.iter().map(|d| &d.0).chain(looked.iter(&declared).map(|l| &l.0)) {
             if shadow.card_make_before(|size| {
                 let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
@@ -7497,7 +7791,7 @@ impl Host {
     /// [`Host::card_before`]'s second half: the list that sends what was
     /// taken goes to the queue (`order`, if held, is let go once it is
     /// there), and the compare of the declared ranges is recorded.
-    fn card_record(&self, take: CardTake, order: Option<std::sync::MutexGuard<'_, u64>>, flown: bool) -> Option<CardPlan> {
+    fn card_record(&self, take: CardTake<'_>, order: Option<std::sync::MutexGuard<'_, u64>>, flown: bool) -> Option<CardPlan> {
         use std::sync::Arc;
         let CardTake {
             declared,
@@ -7695,21 +7989,15 @@ impl Host {
         // Each byte once, as the copy-back joins the declared ranges. Prepare
         // the merged spans outside `CARD_WORK` so the lock is held only to
         // reserve slots in `differs` and pop a pooled compare list.
-        let mut prepared_ranges: Vec<(Arc<crate::shadow::Shadow>, usize, usize, crate::shadow::CardSpan, bool, bool, bool)> = Vec::new();
-        for (shadow, ranges) in &declared {
-            let mut sorted = ranges.clone();
-            sorted.sort_unstable();
-            let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (from, to) in sorted {
-                match spans.last_mut() {
-                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                    _ => spans.push((from, to)),
-                }
+        let mut scratch = CardRecordScratchGuard::take();
+        for (shadow, ranges) in declared.iter() {
+            if ranges.is_empty() {
+                continue;
             }
             let twin = shadow.card_has_before();
             let lazy_copy = twin && lazy::on(shadow);
             let start = shadow.span().0 as usize;
-            for (from, to) in spans {
+            for &(from, to) in normalized_ranges(ranges, &mut scratch.0.ranges) {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
@@ -7721,11 +8009,11 @@ impl Host {
                             continue;
                         }
                         let span = shadow.card_run(lo, hi);
-                        prepared_ranges.push((shadow.clone(), start + lo, start + hi, span, true, false, true));
+                        scratch.0.prepared.push((shadow.clone(), start + lo, start + hi, span, true, false, true));
                     }
                     continue;
                 }
-                prepared_ranges.push((shadow.clone(), from, to, span, twin, false, false));
+                scratch.0.prepared.push((shadow.clone(), from, to, span, twin, false, false));
             }
         }
         // `lazy`: the pieces forced by a send and the sweep's next ones, of
@@ -7744,14 +8032,14 @@ impl Host {
                 let start = shadow.span().0 as usize;
                 for span in lazy::sweep(shadow) {
                     let (from, to) = (start + span.from as usize, start + span.to as usize);
-                    prepared_ranges.push((shadow.clone(), from, to, span, true, false, true));
+                    scratch.0.prepared.push((shadow.clone(), from, to, span, true, false, true));
                 }
             }
         }
-        for (shadow, from, len) in &looked {
+        for (shadow, from, len) in looked.iter(&declared) {
             let twin = shadow.card_has_before();
             if twin && let Some(span) = shadow.card_span(*from, from + len) {
-                prepared_ranges.push((shadow.clone(), *from, from + len, span, true, true, false));
+                scratch.0.prepared.push((shadow.clone(), *from, from + len, span, true, true, false));
             }
         }
         let check_prelude = {
@@ -7759,7 +8047,8 @@ impl Host {
             let work = work.as_mut()?;
             let mut at = work.taken;
             let mut any_compared = false;
-            for (shadow, from, to, span, twin, picked_range, lazy) in prepared_ranges {
+            plan.ranges.reserve(scratch.0.prepared.len());
+            for (shadow, from, to, span, twin, picked_range, lazy) in scratch.0.prepared.drain(..) {
                 let fits = u64::from(at + span.pieces) * 4 <= shared.differs.2;
                 if picked_range && !fits {
                     continue;
@@ -7821,15 +8110,7 @@ impl Host {
                     if card_batch() {
                         // Group compared ranges by `(buf_gpu, before_gpu, skew, size, mode)`
                         // for one batched dispatch per copy and mode.
-                        #[derive(PartialEq, Eq)]
-                        struct BatchKey {
-                            buf_gpu: u64,
-                            before_gpu: u64,
-                            skew: u32,
-                            size: u32,
-                            mode: u32,
-                        }
-                        let mut groups: Vec<(BatchKey, u64, Vec<usize>)> = Vec::new();
+                        let batcher = &mut scratch.0.batcher;
                         for (idx, r) in plan.ranges.iter().enumerate() {
                             if !r.compared || r.span.pieces == 0 {
                                 continue;
@@ -7842,27 +8123,23 @@ impl Host {
                             // (`lazy`'s keep what they find: a piece left out
                             // keeps its old hashes, one compared takes new ones.)
                             let mode = if r.lazy || flown && !r.picked { 2 } else { 1 };
-                            let key = BatchKey {
+                            let key = CardBatchKey {
                                 buf_gpu: r.shadow.buffer_gpu(),
                                 before_gpu,
                                 skew: r.span.skew,
                                 size: size as u32,
                                 mode,
                             };
-                            if let Some((_, pieces, indices)) = groups.iter_mut().find(|(k, _, _)| *k == key) {
-                                *pieces += u64::from(r.span.pieces);
-                                indices.push(idx);
-                            } else {
-                                groups.push((key, u64::from(r.span.pieces), vec![idx]));
-                            }
+                            batcher.push(key, idx, u64::from(r.span.pieces));
                         }
                         let jobs_gpu = shared.jobs.0.GetGPUVirtualAddress();
                         let jobs_cap = (shared.jobs.2 / 8) as u32;
                         let mut bound_batch: Option<bool> = None;
                         let mut last_bound = (0u64, 0u64);
-                        for (key, total_pieces_u64, indices) in groups {
-                            let batch_pieces = (indices.len() > 1)
-                                .then(|| u32::try_from(total_pieces_u64).ok())
+                        for group in batcher.groups() {
+                            let key = group.key;
+                            let batch_pieces = (group.count > 1)
+                                .then(|| u32::try_from(group.pieces).ok())
                                 .flatten()
                                 .and_then(|t| Some((t, take_card_jobs(t, jobs_cap, &mut out_counted)?)));
                             if let Some((total_pieces, first_job)) = batch_pieces {
@@ -7880,7 +8157,7 @@ impl Host {
                                     last_bound = (key.buf_gpu, key.before_gpu);
                                 }
                                 let mut out = (shared.jobs.1 as *mut [u32; 2]).add(first_job as usize);
-                                for idx in indices {
+                                for idx in batcher.iter_group(group) {
                                     let r = &plan.ranges[idx];
                                     for p in 0..r.span.pieces {
                                         out.write([r.span.first + p, (r.at + p) * 4]);
@@ -7903,7 +8180,7 @@ impl Host {
                                     list.SetComputeRootUnorderedAccessView(2, key.before_gpu);
                                     last_bound = (key.buf_gpu, key.before_gpu);
                                 }
-                                for idx in indices {
+                                for idx in batcher.iter_group(group) {
                                     let r = &plan.ranges[idx];
                                     card_pass(list, &r.span, key.size, r.at, key.mode);
                                     CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
@@ -19371,6 +19648,295 @@ void main(uint3 tid : SV_DispatchThreadID) {
         assert_eq!(got[0] & 1, 0, "piece 0 must remain unchanged");
         assert_eq!(got[1] & 1, 1, "piece 1 must be flagged after heavy UAV write");
         assert_ne!(got[0] >> 1, got[1] >> 1, "piece hashes must differ after mutation");
+    }
+
+    fn reference_normalize_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        let mut sorted = ranges.to_vec();
+        sorted.sort_unstable();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for (from, to) in sorted {
+            match spans.last_mut() {
+                Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                _ => spans.push((from, to)),
+            }
+        }
+        spans
+    }
+
+    #[test]
+    fn normalized_ranges_matches_reference_across_shapes() {
+        use super::normalized_ranges;
+        let mut scratch = Vec::new();
+
+        // Empty and 1-range fast paths borrow input directly with zero scratch writes.
+        let empty: [(usize, usize); 0] = [];
+        let out = normalized_ranges(&empty, &mut scratch);
+        assert!(out.is_empty());
+        assert_eq!(scratch.capacity(), 0);
+
+        let single = [(0x1000, 0x2000)];
+        let out = normalized_ranges(&single, &mut scratch);
+        assert_eq!(out, &single[..]);
+        assert_eq!(out.as_ptr(), single.as_ptr());
+        assert_eq!(scratch.capacity(), 0);
+
+        // Already-sorted strictly disjoint ranges borrow input directly.
+        let disjoint = [(0x100, 0x200), (0x201, 0x300), (0x1000, 0x1800)];
+        let out = normalized_ranges(&disjoint, &mut scratch);
+        assert_eq!(out, &disjoint[..]);
+        assert_eq!(out.as_ptr(), disjoint.as_ptr());
+        assert_eq!(scratch.capacity(), 0);
+
+        // Adjacent, overlapping, contained, unsorted, duplicate, and degenerate cases.
+        let cases: &[&[(usize, usize)]] = &[
+            &[(0x100, 0x200), (0x200, 0x300)],
+            &[(0x100, 0x300), (0x200, 0x400)],
+            &[(0x100, 0x500), (0x200, 0x300)],
+            &[(0x500, 0x600), (0x100, 0x250), (0x200, 0x300), (0x300, 0x350), (0x550, 0x580)],
+            &[(0x100, 0x100), (0x100, 0x100)],
+            &[(10, 5), (8, 12)],
+            &[(10, 5), (10, 4)],
+            &[(10, 5), (10, 12)],
+        ];
+        for &case in cases {
+            assert_eq!(normalized_ranges(case, &mut scratch), reference_normalize_ranges(case).as_slice());
+        }
+
+        // Fast path after slow path must still borrow cleanly without leaking stale scratch.
+        let out = normalized_ranges(&disjoint, &mut scratch);
+        assert_eq!(out, &disjoint[..]);
+        assert_eq!(out.as_ptr(), disjoint.as_ptr());
+
+        // Deterministic fuzz across 500 synthetic cases.
+        let mut seed = 0x5eed_cafe_1234_5678u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 32) as usize
+        };
+        let mut input = Vec::new();
+        for _ in 0..500 {
+            input.clear();
+            let n = next() % 16;
+            for _ in 0..n {
+                let a = (next() % 64) * 64;
+                let len = (next() % 12) * 64;
+                input.push((a, a + len));
+            }
+            let expected = reference_normalize_ranges(&input);
+            let actual = normalized_ranges(&input, &mut scratch);
+            assert_eq!(actual, expected.as_slice());
+        }
+    }
+
+    #[test]
+    fn card_batcher_matches_reference_grouping_and_order() {
+        use super::{CARD_BATCH_LINEAR_LIMIT, CARD_RECORD_SCRATCH_CAP, CardBatchKey, CardBatcher};
+
+        let reference = |items: &[(CardBatchKey, usize, u64)]| -> Vec<(CardBatchKey, u64, Vec<usize>)> {
+            let mut groups: Vec<(CardBatchKey, u64, Vec<usize>)> = Vec::new();
+            for &(key, idx, pieces) in items {
+                if let Some((_, p, indices)) = groups.iter_mut().find(|(k, _, _)| *k == key) {
+                    *p += pieces;
+                    indices.push(idx);
+                } else {
+                    groups.push((key, pieces, vec![idx]));
+                }
+            }
+            groups
+        };
+
+        let make_key = |id: u64, mode: u32| CardBatchKey {
+            buf_gpu: 0x1000_0000 + id * 0x10_0000,
+            before_gpu: 0x8000_0000 + id * 0x4_0000,
+            skew: (id % 4) as u32 * 4096,
+            size: (64 << 10) + ((id % 3) as u32) * (64 << 10),
+            mode,
+        };
+
+        let mut batcher = CardBatcher::default();
+        let assert_eq_ref = |batcher: &mut CardBatcher, items: &[(CardBatchKey, usize, u64)]| {
+            batcher.clear();
+            for &(key, idx, pieces) in items {
+                batcher.push(key, idx, pieces);
+            }
+            let actual: Vec<(CardBatchKey, u64, Vec<usize>)> = batcher
+                .groups()
+                .iter()
+                .map(|g| {
+                    let indices: Vec<usize> = batcher.iter_group(g).collect();
+                    assert_eq!(indices.len(), g.count);
+                    (g.key, g.pieces, indices)
+                })
+                .collect();
+            assert_eq!(actual, reference(items));
+        };
+
+        // Empty & single
+        assert_eq_ref(&mut batcher, &[]);
+        assert_eq_ref(&mut batcher, &[(make_key(1, 1), 0, 4)]);
+
+        // Consecutive identical keys
+        let same: Vec<_> = (0..25).map(|i| (make_key(7, 2), i * 2, (i % 5 + 1) as u64)).collect();
+        assert_eq_ref(&mut batcher, &same);
+
+        // Exact boundary around linear -> HashMap transition (1..=12 distinct keys)
+        for distinct in [CARD_BATCH_LINEAR_LIMIT - 1, CARD_BATCH_LINEAR_LIMIT, CARD_BATCH_LINEAR_LIMIT + 1, 12] {
+            let mut items = Vec::new();
+            for round in 0..3 {
+                for k in 0..distinct {
+                    items.push((make_key(k as u64, (k % 2 + 1) as u32), round * distinct + k, (k % 7 + 1) as u64));
+                }
+            }
+            assert_eq_ref(&mut batcher, &items);
+        }
+
+        // Large interleaved workload & all-unique keys reused across cycles
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 32) as usize
+        };
+        for cycle in 0..20 {
+            let mut items = Vec::with_capacity(200);
+            for idx in 0..200 {
+                let k = if cycle % 4 == 0 { idx } else { next() % 64 };
+                let mode = (next() % 2 + 1) as u32;
+                items.push((make_key(k as u64, mode), idx, (next() % 16 + 1) as u64));
+            }
+            assert_eq_ref(&mut batcher, &items);
+        }
+
+        // Outlier capacity spike is released by shrink_if_oversized.
+        batcher.clear();
+        for i in 0..(CARD_RECORD_SCRATCH_CAP + 64) {
+            batcher.push(make_key(i as u64, 1), i, 1);
+        }
+        batcher.clear();
+        batcher.shrink_if_oversized();
+        assert_eq!(batcher.groups.capacity(), 0);
+        assert_eq!(batcher.nodes.capacity(), 0);
+        assert_eq!(batcher.index.capacity(), 0);
+    }
+
+    #[test]
+    #[ignore = "synthetic release microbenchmark"]
+    fn bench_card_record_bookkeeping_before_vs_after() {
+        use super::{CardBatchKey, CardBatcher, normalized_ranges};
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Synthetic workload: 30 submissions/frame x 100 frames = 3000 submissions.
+        // Per submission: 150 declared copies (80% 1-range, 15% 2-4 sorted-disjoint,
+        // 5% unsorted/overlapping) + 200 compare items across 64 distinct keys.
+        const SUBS_PER_FRAME: usize = 30;
+        const FRAMES: usize = 100;
+        const TOTAL_SUBS: usize = SUBS_PER_FRAME * FRAMES;
+
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 32) as usize
+        };
+
+        let declared_ranges: Vec<Vec<(usize, usize)>> = (0..150)
+            .map(|i| match i % 20 {
+                0 => vec![(0x4000, 0x5000), (0x1000, 0x2800), (0x2000, 0x3000), (0x4800, 0x5800)],
+                1..=3 => vec![(0x1000, 0x2000), (0x4000, 0x5000), (0x8000, 0x9000)],
+                _ => vec![(0x10000 + i * 0x1000, 0x10800 + i * 0x1000)],
+            })
+            .collect();
+
+        let batch_items: Vec<(CardBatchKey, usize, u64)> = (0..200)
+            .map(|idx| {
+                let id = if idx % 3 == 0 { (idx / 3) % 64 } else { next() % 64 } as u64;
+                let key = CardBatchKey {
+                    buf_gpu: 0x1000_0000 + id * 0x10_0000,
+                    before_gpu: 0x8000_0000 + id * 0x4_0000,
+                    skew: (id % 4) as u32 * 4096,
+                    size: 64 << 10,
+                    mode: (id % 2 + 1) as u32,
+                };
+                (key, idx, (idx % 8 + 1) as u64)
+            })
+            .collect();
+
+        // Warmup + BEFORE (reference allocation-heavy + O(N^2) linear group search)
+        let mut before_sum = 0u64;
+        let t0 = Instant::now();
+        for _ in 0..TOTAL_SUBS {
+            let mut range_acc = 0u64;
+            for ranges in &declared_ranges {
+                let mut sorted = ranges.clone();
+                sorted.sort_unstable();
+                let mut spans: Vec<(usize, usize)> = Vec::new();
+                for (from, to) in sorted {
+                    match spans.last_mut() {
+                        Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                        _ => spans.push((from, to)),
+                    }
+                }
+                for (from, to) in spans {
+                    range_acc = range_acc.wrapping_add((from ^ to) as u64);
+                }
+            }
+            let mut groups: Vec<(CardBatchKey, u64, Vec<usize>)> = Vec::new();
+            for &(key, idx, pieces) in &batch_items {
+                if let Some((_, p, indices)) = groups.iter_mut().find(|(k, _, _)| *k == key) {
+                    *p += pieces;
+                    indices.push(idx);
+                } else {
+                    groups.push((key, pieces, vec![idx]));
+                }
+            }
+            let mut batch_acc = 0u64;
+            for (g_idx, (key, pieces, indices)) in groups.into_iter().enumerate() {
+                batch_acc = batch_acc.wrapping_add(pieces ^ key.buf_gpu ^ (g_idx as u64));
+                for idx in indices {
+                    batch_acc = batch_acc.wrapping_add(idx as u64);
+                }
+            }
+            before_sum = before_sum.wrapping_add(black_box(range_acc ^ batch_acc));
+        }
+        let before_ns = t0.elapsed().as_nanos() as f64;
+
+        // AFTER (zero-alloc fast path + in-place scratch + O(N) flat CardBatcher)
+        let mut range_scratch = Vec::new();
+        let mut batcher = CardBatcher::default();
+        let mut after_sum = 0u64;
+        let t1 = Instant::now();
+        for _ in 0..TOTAL_SUBS {
+            let mut range_acc = 0u64;
+            for ranges in &declared_ranges {
+                for &(from, to) in normalized_ranges(ranges, &mut range_scratch) {
+                    range_acc = range_acc.wrapping_add((from ^ to) as u64);
+                }
+            }
+            batcher.clear();
+            for &(key, idx, pieces) in &batch_items {
+                batcher.push(key, idx, pieces);
+            }
+            let mut batch_acc = 0u64;
+            for (g_idx, group) in batcher.groups().iter().enumerate() {
+                batch_acc = batch_acc.wrapping_add(group.pieces ^ group.key.buf_gpu ^ (g_idx as u64));
+                for idx in batcher.iter_group(group) {
+                    batch_acc = batch_acc.wrapping_add(idx as u64);
+                }
+            }
+            after_sum = after_sum.wrapping_add(black_box(range_acc ^ batch_acc));
+        }
+        let after_ns = t1.elapsed().as_nanos() as f64;
+
+        assert_eq!(before_sum, after_sum);
+        let before_sub_us = before_ns / TOTAL_SUBS as f64 / 1000.0;
+        let after_sub_us = after_ns / TOTAL_SUBS as f64 / 1000.0;
+        println!(
+            "card_record bookkeeping (150 declared + 200 compare items, 30 subs/frame): \
+             before={before_sub_us:.2} us/sub ({:.1} us/frame), after={after_sub_us:.2} us/sub ({:.1} us/frame), \
+             speedup={:.2}x",
+            before_sub_us * SUBS_PER_FRAME as f64,
+            after_sub_us * SUBS_PER_FRAME as f64,
+            before_ns / after_ns,
+        );
     }
 }
 
