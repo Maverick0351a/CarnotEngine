@@ -594,8 +594,9 @@ pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read
 mod analysis;
 pub use analysis::with_program;
 pub use analysis::{lds_clamped, lds_clamped_mesh};
+pub(super) use analysis::last_resort_wanted;
 pub(in crate::emit) use analysis::lane_regions;
-use analysis::once_per_thread;
+pub(in crate::emit) use analysis::once_per_thread;
 use analysis::{CLAMPED, CLAMPED_MESH, lds_mesh_free};
 pub(super) use analysis::{
     LdsOrder, all_lane_blocks, branches_around, lds_init_hoists, lds_order, loop_branches,

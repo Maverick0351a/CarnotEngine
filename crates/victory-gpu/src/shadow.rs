@@ -1,4 +1,4 @@
-﻿//! Host copies of title buffers (decision 0007, step 3 and "Copies of title
+//! Host copies of title buffers (decision 0007, step 3 and "Copies of title
 //! memory"). Title buffers are title memory, which the host GPU cannot
 //! read, so a buffer a draw uses gets a persistent host buffer of its size
 //! on first use (system memory shaders may also write), and the ranges each
@@ -281,7 +281,7 @@ pub(crate) fn cards() -> bool {
 /// local VRAM budget (`DXGI_QUERY_VIDEO_MEMORY_INFO.Budget`), in bytes.
 ///
 /// - Unknown (`None`, e.g. WARP): `(16, 512)` MiB.
-/// - `<= 12 GiB` (8鈥?2 GB cards, whose WDDM budget is below 12 GiB): 16 MiB,
+/// - `<= 12 GiB` (8–12 GB cards, whose WDDM budget is below 12 GiB): 16 MiB,
 ///   and 18% of the budget between 512 and 2048 MiB. At 512 an RTX 4070
 ///   SUPER (budget 11,229 MB) kept 592 MB of copies on the card and 5.7 GB in
 ///   the PC's memory, which its shaders read over the bus: the opening
@@ -9323,7 +9323,12 @@ mod window_tests {
 
         // The launcher's 64 KiB minimum spends the allowance before the large copy arrives.
         assert_eq!(run(64 << 10), (1294, false, 1294 * MIB));
-        assert_eq!(run(default_min), (0, true, LARGE));
+        // A 16 MiB minimum (the default before 65dc0af3) keeps the allowance for the large copy.
+        assert_eq!(run(16 * MIB), (0, true, LARGE));
+        // Since 65dc0af3 a card of 12 GiB or less keeps copies from half a MiB, so small copies
+        // take the allowance first: measured faster there (CPU search 377 MB to 14.7 MB a frame).
+        assert_eq!(default_min, 512 << 10);
+        assert_eq!(run(default_min), (1294, false, 1294 * MIB));
     }
 
     #[test]
@@ -9345,7 +9350,7 @@ mod window_tests {
         assert_eq!(default_card_limits_mb(Some(15 * GIB)), (1, 2048));
         assert_eq!(default_card_limits_mb(Some(16 * GIB)), (1, 2048));
 
-        // 24鈥?2+ GB tier (>= 20 GiB): 1 MiB min, 25% of budget capped at 8192 MiB.
+        // 24–32+ GB tier (>= 20 GiB): 1 MiB min, 25% of budget capped at 8192 MiB.
         assert_eq!(default_card_limits_mb(Some(20 * GIB)), (1, 5120));
         assert_eq!(default_card_limits_mb(Some(24 * GIB)), (1, 6144));
         assert_eq!(default_card_limits_mb(Some(32 * GIB)), (1, 8192));

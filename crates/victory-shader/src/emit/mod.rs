@@ -729,7 +729,7 @@ fn emit_once(
     } else {
         strict
     };
-    if refused(&strict) && lds::last_resort_on() {
+    if refused(&strict) && lower::last_resort_wanted() {
         return match lds::with_last_resort(|| emit_strict(c, native, p, st, io, res)) {
             Ok(shader) => Ok(shader),
             Err(_) => strict,
@@ -976,7 +976,10 @@ fn emit_strict(
         // `CS_GenerateShaderBinOffsets` and `CS_IrradianceCache_IntegrateIrradianceSH`
         // from falling back to `local waves (APPROXIMATE, any mask)`, which
         // breaks cross-half prefix sums, LDS reductions, and lane-63 broadcasts.
+        // `VICTORY_SAFE_SINGLE_WAVE=0` leaves these to the forms before #1006 (a test while
+        // foliage flickered in the combined build only, 2026-11-28).
         let safe_single_wave = wide_option.is_none()
+            && std::env::var_os("VICTORY_SAFE_SINGLE_WAVE").is_none_or(|v| v != "0")
             && !wide_on
             && !driver_loop
             && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64);

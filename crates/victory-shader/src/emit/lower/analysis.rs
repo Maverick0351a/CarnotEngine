@@ -34,7 +34,7 @@ pub(super) fn all_lane_blocks_of(st: &Structured, group: bool) -> Option<Vec<boo
 /// Per IR block: whatever the branches decide, a thread that runs to an end passes it exactly
 /// once – every way from the entry to an end goes through it (it post-dominates the entry) and
 /// no way leads from it back to it (it is on no cycle). None with an indirect exit.
-pub(super) fn once_per_thread(st: &Structured) -> Option<Vec<bool>> {
+pub(in crate::emit) fn once_per_thread(st: &Structured) -> Option<Vec<bool>> {
     let n = st.exits.len();
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (b, e) in st.exits.iter().enumerate() {
@@ -299,10 +299,13 @@ pub fn with_program<T>(hash: &str, f: impl FnOnce() -> T) -> T {
 /// The reflections' programs (`sr_tracing:CS_RayPrePass_Opaque_SSR`, `sr_denoising:CS_TemporalResolve*`):
 /// in the wave-wide form they wrote garbage colour into every glossy surface (green floors, glitter in
 /// windows, 2026-11-28); left without it, as before that form, reflections are right.
-const WIDE_SKIP_DEFAULT: [&str; 13] = [
+const WIDE_SKIP_DEFAULT: [&str; 20] = [
     "068786c4b7e04851", "0ffd3b911e35e7d0", "1069ceb574bc92ca", "34992f2b65a789a5", "3c9d23fa83d63d43",
     "4031c6c05fa7ec48", "441c0b3940ddfa2d", "6547aeeef562cc81", "7168dd781ca7efb9", "71883e40620a567a",
     "780546beec578f2c", "81c535cf85fd9fd5", "cdaa46da629ca631",
+    // The indirect light's screen probes.
+    "0f9382de73901605", "5964b734c70b91eb", "be1e7049f0bd75d0", "c44697c4f620d86e", "ca91c1392fd098a4",
+    "d5f6125b52723fc9", "f76abe011ea678b3",
 ];
 
 /// Whether the program being translated ([`with_program`]) is one of
@@ -323,6 +326,39 @@ pub(in crate::emit) fn wide_fallback_skipped() -> bool {
         !p.is_empty() && list.iter().any(|h| p.starts_with(h.as_str()))
     })
 }
+
+/// The programs given the LDS last resort (`lds::with_last_resort`) when the analysis refuses
+/// them on a 32-lane host. By default only the ray-tracing structure builder's one refused
+/// program: its 53 stages run all or none, so without it ray tracing stays off. Brought back
+/// for every refused program (`VICTORY_LDS_LAST_RESORT=1`) they cost 3.6 fps and left garbage
+/// in window reflections (play session 2026-11-28). A list of hashes picks others; `0`: none.
+const LAST_RESORT_DEFAULT: [&str; 1] = ["e63d22c4def9ba6a"];
+
+pub(in crate::emit) fn last_resort_wanted() -> bool {
+    // `None`: every refused program.
+    static LIST: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| match std::env::var("VICTORY_LDS_LAST_RESORT") {
+        Err(_) => Some(LAST_RESORT_DEFAULT.iter().map(|h| (*h).to_owned()).collect()),
+        Ok(v) if v.trim() == "1" => None,
+        Ok(v) => Some(
+            v.split([',', '+'])
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty() && h != "0")
+                .collect(),
+        ),
+    });
+    match list {
+        None => true,
+        Some(list) => {
+            !list.is_empty()
+                && PROGRAM.with(|p| {
+                    let p = p.borrow();
+                    !p.is_empty() && list.iter().any(|h| p.starts_with(h.as_str()))
+                })
+        }
+    }
+}
+
 
 fn lds_bounds_exempt() -> bool {
     static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();

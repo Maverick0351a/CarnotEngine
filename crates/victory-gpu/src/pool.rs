@@ -1695,9 +1695,10 @@ mod tests {
     #[test]
     fn empty_texture_blocks_scale_only_when_opted_in() {
         for (gib, without_ripe, with_ripe) in [
-            (1u64, 8, 12),
-            (8, 8, 12),
-            (12, 8, 12),
+            // Without a ripe target: a 32nd of the card, at least STAGING_KEPT (2 since 62c13818).
+            (1u64, 2, 12),
+            (8, 4, 12),
+            (12, 6, 12),
             (16, 8, 12),
             (24, 12, 12),
             (32, 16, 16),

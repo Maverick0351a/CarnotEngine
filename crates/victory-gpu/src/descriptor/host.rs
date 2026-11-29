@@ -9350,14 +9350,16 @@ void main() {
                     let mut b_flat = QueueBatch::default();
                     let mut b_idx = QueueBatch::default();
                     let op = if next() % 2 == 0 {
-                        QueueOp::Write { index: slot, frame, due: frame + (next() % 5), seen: next() % 2 == 0 }
+                        QueueOp::Write { index: slot, state: 0, frame, due: frame + (next() % 5), seen: next() % 2 == 0 }
                     } else {
-                        QueueOp::RemoveIf { index: slot, write: use_write }
+                        QueueOp::RemoveIf { index: slot, state: 0, write: use_write, frame }
                     };
                     b_flat.ops.push(op);
                     b_idx.ops.push(op);
-                    b_flat.apply(&mut flat);
-                    b_idx.apply(&mut idx);
+                    // (Every slot in state 0, as the ops say.)
+                    let states: Vec<std::sync::atomic::AtomicU32> = (0..=slot).map(|_| std::sync::atomic::AtomicU32::new(0)).collect();
+                    b_flat.apply(&mut flat, &states);
+                    b_idx.apply(&mut idx, &states);
                 }
             }
 

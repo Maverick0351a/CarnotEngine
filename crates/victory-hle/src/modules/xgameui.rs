@@ -756,7 +756,7 @@ mod tests {
 
     #[test]
     fn the_game_ui_table_has_room_after_its_last_method() {
-        crate::modules::xgameruntime::assert_room(&super::VTABLE, 20);
+        crate::modules::xgameruntime::assert_room(&super::VTABLE, 51);
     }
 
     fn block() -> AsyncBlock {

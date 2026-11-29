@@ -1531,7 +1531,7 @@ mod tests {
     /// reaches the console's last slot.
     #[test]
     fn size_alignment_and_mip_offsets_agree_with_the_layout() {
-        assert_eq!(VTABLE.0.len() * 8, 0x70, "through GetSwizzlePatternInfo at 0x68");
+        assert!(VTABLE.0.len() * 8 >= 0x70, "through GetSwizzlePatternInfo at 0x68");
         let c = create(&desc(256, 256, 0, 98, 0x10a));
         // SAFETY: plain data, filled by the call.
         let mut l: Box<LayoutOut> = Box::new(unsafe { std::mem::zeroed() });

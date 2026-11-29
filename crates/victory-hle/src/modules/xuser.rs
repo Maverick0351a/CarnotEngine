@@ -428,7 +428,7 @@ mod tests {
 
     #[test]
     fn the_user_table_has_room_after_its_last_method() {
-        crate::modules::xgameruntime::assert_room(&super::VTABLE, 35);
+        crate::modules::xgameruntime::assert_room(&super::VTABLE, 39);
     }
 
     #[test]
@@ -438,7 +438,7 @@ mod tests {
 
     #[test]
     fn the_devices_table_has_room_after_its_last_method() {
-        crate::modules::xgameruntime::assert_room(&super::DEVICE_VTABLE, 6);
+        crate::modules::xgameruntime::assert_room(&super::DEVICE_VTABLE, 11);
     }
 
     #[test]

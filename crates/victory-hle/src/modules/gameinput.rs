@@ -812,6 +812,10 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        // CONTROLS GAMEPAD (or DUALSENSE): no keyboard nor mouse device at all, so the title
+        // shows its controller prompts (a keyboard with no keys down still turned them to keys).
+        let pads_only = pads_only();
+        let mouse = mouse.filter(|_| !pads_only);
         let look = self.look.pad(mouse, &LOOK);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         // One source only: the keys' stand-in pad and that source merged.
@@ -823,7 +827,7 @@ impl State {
                 .fold(merged(merged(base_fallback, look), overlay.pad), merged);
             let pad = apply_trigger_overrides(pad, overlay.lt_override, overlay.rt_override);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
-            self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+            self.update(devices, KEYBOARD, (!pads_only).then(|| Value::Keys(keys)), now, &mut events);
             return events;
         }
         // Counted over the pads actually shown below: an all-zero pad is no
@@ -869,7 +873,7 @@ impl State {
             ))
         });
         self.update(devices, FALLBACK, fallback, now, &mut events);
-        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        self.update(devices, KEYBOARD, (!pads_only).then(|| Value::Keys(keys)), now, &mut events);
         events
     }
 
@@ -937,6 +941,36 @@ pub(super) fn controls() -> Controls {
         _ => Controls::Auto,
     });
     *MODE
+}
+
+/// Whether the title sees pads only, with no keyboard nor mouse device, so it shows its
+/// controller prompts from the start. True unless MOUSE AND KEYBOARD is on in F1
+/// (`VICTORY_MNK=1`) or CONTROLS is KEYBOARD; GAMEPAD and DUALSENSE are pads only always.
+#[cfg(windows)]
+fn pads_only() -> bool {
+    // The device tests feed keys and a mouse whatever the switches say.
+    !cfg!(test) && pads_only_for(controls(), mnk_on())
+}
+
+/// [`pads_only`] for a CONTROLS mode and MOUSE AND KEYBOARD.
+#[cfg(windows)]
+fn pads_only_for(controls: Controls, mnk: bool) -> bool {
+    match controls {
+        Controls::Gamepad | Controls::DualSense => true,
+        Controls::Keyboard => false,
+        Controls::Auto => !mnk,
+    }
+}
+
+/// MOUSE AND KEYBOARD in F1 (`VICTORY_MNK=1`).
+#[cfg(windows)]
+fn mnk_on() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_MNK").is_some_and(|v| v == "1"));
+    *ON
+}
+#[cfg(not(windows))]
+fn pads_only() -> bool {
+    false
 }
 
 #[cfg(windows)]
@@ -1653,8 +1687,12 @@ const WHEEL_MIN_DEFLECTION: f32 = 0.90;
 const WHEEL_MIN_PHASE_US: u64 = 45_000;
 const WHEEL_STALL_CAP_US: u64 = 500_000;
 
-static NATIVE_MOUSE_ON: LazyLock<bool> =
-    LazyLock::new(|| std::env::var_os("VICTORY_NATIVE_MOUSE").is_none_or(|v| v != "0"));
+/// The native mouse path: only with MOUSE AND KEYBOARD on in F1 (`VICTORY_MNK=1`), as the
+/// rest of the keyboard and mouse input; `VICTORY_NATIVE_MOUSE=0` turns it off even then.
+static NATIVE_MOUSE_ON: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var_os("VICTORY_MNK").is_some_and(|v| v == "1")
+        && std::env::var_os("VICTORY_NATIVE_MOUSE").is_none_or(|v| v != "0")
+});
 static MOUSE_INVERT_Y: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v == "1"));
 static WHEEL_SCROLL_INVERT: LazyLock<bool> =
@@ -3467,6 +3505,19 @@ mod tests {
             log.lock().unwrap()[3..],
             [(0, 0, STATUS_CONNECTED), (FALLBACK, STATUS_CONNECTED, 0)]
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn controller_prompts_unless_mouse_and_keyboard_is_on() {
+        use super::{Controls, pads_only_for};
+        assert!(pads_only_for(Controls::Auto, false), "AUTO with MOUSE AND KEYBOARD off");
+        assert!(!pads_only_for(Controls::Auto, true), "AUTO with MOUSE AND KEYBOARD on");
+        for mnk in [false, true] {
+            assert!(pads_only_for(Controls::Gamepad, mnk));
+            assert!(pads_only_for(Controls::DualSense, mnk));
+            assert!(!pads_only_for(Controls::Keyboard, mnk));
+        }
     }
 
     #[test]

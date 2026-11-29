@@ -310,7 +310,7 @@ mod tests {
 
     #[test]
     fn the_title_table_has_room_after_its_last_method() {
-        crate::modules::xgameruntime::assert_room(&super::TITLE_VTABLE, 5);
+        crate::modules::xgameruntime::assert_room(&super::TITLE_VTABLE, 6);
     }
 
     #[test]
@@ -320,7 +320,7 @@ mod tests {
 
     #[test]
     fn the_invites_table_has_room_after_its_last_method() {
-        crate::modules::xgameruntime::assert_room(&super::INVITES_VTABLE, 5);
+        crate::modules::xgameruntime::assert_room(&super::INVITES_VTABLE, 8);
     }
 
     #[test]

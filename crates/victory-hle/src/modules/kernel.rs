@@ -1879,11 +1879,11 @@ mod tests {
 
         // SAFETY: this thread's last error.
         unsafe { SetLastError(0) };
-        assert_eq!(answer(name, Found::NotLoaded), Some(std::ptr::null_mut()));
+        assert!(matches!(answer(name, Found::NotLoaded), ModuleLookup::Resolved(p) if p.is_null()));
         // SAFETY: as above.
         assert_eq!(unsafe { GetLastError() }, ERROR_MOD_NOT_FOUND);
         assert!(!REFUSED.lock().unwrap().iter().any(|f| f == name));
-        assert_eq!(answer("kernel32.dll", Found::Host), None);
+        assert!(matches!(answer("kernel32.dll", Found::Host), ModuleLookup::Host(_)));
     }
 
     /// A load as data or resources of one of the title's DLLs that is not
@@ -1915,7 +1915,7 @@ mod tests {
         // The host loads the file as an image resource: its version
         // resource (RT_VERSION 16, id 1) is there.
         let found = resolve(name, Ask::library(0x20), dir);
-        let module = answer(name, found).unwrap();
+        let ModuleLookup::Resolved(module) = answer(name, found) else { panic!("a data file is loaded") };
         assert!(!module.is_null());
         // `MAKEINTRESOURCE`: an integer resource name.
         let id = |n: usize| std::ptr::without_provenance::<u16>(n);

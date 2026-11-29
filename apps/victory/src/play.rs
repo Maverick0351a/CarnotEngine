@@ -88,13 +88,16 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
     ("VICTORY_TEXTURE_CATCHUP", "1"),
     ("VICTORY_TEXTURE_STAGE_MS", "24"),
-    ("VICTORY_LEVELS_ON_DEMAND", "auto"),
+    // Off again (2026-11-28) while foliage flickers in play: was "auto".
+    ("VICTORY_LEVELS_ON_DEMAND", "0"),
+    // Off while foliage flickers in the combined build (#1006 with wave 1, 2026-11-28).
     ("VICTORY_PRELUDE_UPLOADS", "1"),
     ("VICTORY_SHOW_NEW_LATER", "1"),
     // Small textures at 4 KiB in the pool. One switch, RTX 2060, Series S:
     // about 10 fps to 13, about 800 MB less on the card (2026-11-28).
     // The device losses that kept this off are where the switch is read.
-    ("VICTORY_POOL_SMALL", "1"),
+    // Off again (2026-11-28): with it on, trees flashed in and out in play.
+    ("VICTORY_POOL_SMALL", "0"),
     ("VICTORY_TABLED_REREAD", "1"),
     ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
     // Descriptor heaps' records
@@ -105,7 +108,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_HEAP_SYNC_AT_SUBMIT", "1"),
     // Light without the title's ray tracing
     ("VICTORY_AMBIENT", "0.8"),
-    ("VICTORY_AMBIENT_AIR", "1.5"),
+    ("VICTORY_AMBIENT_AIR", "1"),
     // (VICTORY_AMBIENT_SPECULAR off: its stand-in reflections took garbage colours, whole
     // vehicles green or purple, 2026-11-28; F1 REFLECTION ESTIMATE turns it on)
     // Rays miss every node while the structure builder is off (no garbage
@@ -125,7 +128,8 @@ const SETTINGS: &[(&str, &str)] = &[
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
     ("VICTORY_SLOT_EVICT", "1"),
     ("VICTORY_SAMPLED_MARKS", "1"),
-    ("VICTORY_SAMPLED_EVICT", "1"),
+    // Off (2026-11-28): textures it let go flickered on foliage in play.
+    ("VICTORY_SAMPLED_EVICT", "0"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
 ];

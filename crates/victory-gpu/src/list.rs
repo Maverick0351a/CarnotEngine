@@ -1209,29 +1209,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
             }
             submit(&host);
-        } else if barriers.len() < 16 {
-            let mut stack = [const { std::mem::MaybeUninit::<Barrier>::uninit() }; 16];
-            let mut n = 0usize;
-            for b in barriers {
-                if let Some(hb) = host_barrier(list, b) {
-                    stack[n].write(hb);
-                    n += 1;
-                }
-            }
-            if needs_uav {
-                stack[n].write(UAV_BARRIER);
-                n += 1;
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
-            }
-            // SAFETY: `stack[..n]` are all initialized.
-            let slice = unsafe { std::slice::from_raw_parts(stack.as_ptr().cast::<Barrier>(), n) };
-            submit(slice);
-            for item in &mut stack[..n] {
-                // SAFETY: initialized above and no longer borrowed by `slice`.
-                unsafe { item.assume_init_drop() };
-            }
         } else {
+            // Every other batch goes through one list, short ones too: with
+            // the second wave, a stack array for short batches made foliage
+            // vanish. Seen in play, not yet understood.
             let mut host: Vec<Barrier> = barriers
                 .iter()
                 .filter_map(|b| host_barrier(list, b))

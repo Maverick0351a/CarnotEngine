@@ -503,10 +503,12 @@ impl Queue {
         let terminated = {
             let mut running = lock(&self.running);
             running.0 -= 1;
+            // Every end: a terminate waiting inside one of the queue's callbacks waits for
+            // all but its own (see `XTaskQueueTerminate`).
+            self.idle.notify_all();
             if running.0 > 0 {
                 return;
             }
-            self.idle.notify_all();
             running.1.take()
         };
         if let Some((context, callback)) = terminated {
@@ -688,12 +690,19 @@ pub fn XTaskQueueTerminate(
     for task in pending {
         task.run(true);
     }
-    // Called from one of the queue's own callbacks, waiting would wait for
-    // the caller: it returns instead, and the callback's end completes it.
-    let inside = RUNNING.with_borrow(|r| r.contains(&(Arc::as_ptr(&queue) as usize)));
+    // With `wait` it returns after the termination callback (XTaskQueue.h). Called from
+    // the queue's own callbacks it waits for all of them but those it is inside of, then
+    // calls it: as 84570e1a did (`a_callback_may_terminate_its_own_queue_and_wait`).
+    let me = Arc::as_ptr(&queue) as usize;
+    let own = RUNNING.with_borrow(|r| r.iter().filter(|&&q| q == me).count());
     let mut running = lock(&queue.running);
-    if wait && !inside {
-        running = queue.idle.wait_while(running, |r| r.0 > 0).unwrap_or_else(|e| e.into_inner());
+    if wait {
+        running = queue.idle.wait_while(running, |r| r.0 > own).unwrap_or_else(|e| e.into_inner());
+        drop(running);
+        if let Some(callback) = callback {
+            callback(context);
+        }
+        return S_OK;
     }
     if running.0 > 0 {
         running.1 = callback.map(|callback| (context as usize, callback as usize));
@@ -1141,7 +1150,8 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
         // provider runs, then publish and remove it under the registry lock.
         *done = Some(result);
         drop(done);
-        call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
+        // Now, or when a `DoWork` or `Cancel` under way returns (44dfab53).
+        call.cleanup(block);
         let mut calls = lock(&CALLS);
         publish();
         calls.remove(&(block as usize));
@@ -2837,9 +2847,10 @@ mod tests {
         XTaskQueueCloseHandle(b);
     }
 
-    /// A callback that terminates its own queue and asks to wait: waiting
-    /// would wait for itself, so the call returns, and termination
-    /// completes when the callback does.
+    /// A callback that terminates its own queue and asks to wait: it waits for
+    /// the queue's other callbacks, not itself, and returns after the
+    /// termination callback, as a waiting terminate does (libHttpClient's
+    /// TaskQueue.cpp would hang there instead).
     #[test]
     fn terminate_waiting_from_its_own_callback_returns() {
         struct Own {
@@ -2873,7 +2884,7 @@ mod tests {
         let context = std::ptr::from_ref(own).cast_mut().cast();
         assert_eq!(XTaskQueueSubmitDelayedCallback(q, WORK, 0, context, Some(terminates)), S_OK);
         done_rx.recv_timeout(LONG).expect("the termination never completed");
-        assert_eq!(*lock(&own.events), ["returned", "terminated"]);
+        assert_eq!(*lock(&own.events), ["terminated", "returned"]);
         XTaskQueueCloseHandle(q);
     }
 

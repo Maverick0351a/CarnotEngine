@@ -2969,6 +2969,8 @@ fn a_ballot_inside_a_wave_wide_branch_of_several_console_waves_stays_refused() {
         "{:?}",
         r.map(|l| l.wave_size)
     );
+}
+
 // ---- The pair form: a half that left is not waited for, a pair that runs out stores
 // ---- nothing more, and programs another form takes do not change (`lower/pair.rs`).
 

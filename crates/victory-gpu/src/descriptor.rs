@@ -2439,8 +2439,12 @@ pub(crate) extern "system" fn copy(
             std::ptr::copy(from as *const u8, to as *mut u8, bytes)
         };
     };
+    // The ranges as they are now: the title's arrays may lie in the slots this copy writes
+    // (`general_path_snapshots_metadata_before_overwriting_it`).
+    let dst: Vec<(u64, u32)> = (0..dst_ranges as usize).map(|i| range_at(dst_starts, dst_sizes, i)).collect();
+    let src: Vec<(u64, u32)> = (0..src_ranges as usize).map(|i| range_at(src_starts, src_sizes, i)).collect();
     let mut di = 0usize;
-    let (mut to, mut room) = range_at(dst_starts, dst_sizes, 0);
+    let (mut to, mut room) = dst[0];
     di += 1;
     #[cfg(windows)]
     let mut copied_total = 0u64;
@@ -2449,13 +2453,13 @@ pub(crate) extern "system" fn copy(
     #[cfg(windows)]
     let mut written_segments: Vec<(u64, u32)> = Vec::new();
     'outer: for si in 0..src_ranges as usize {
-        let (mut from, mut left) = range_at(src_starts, src_sizes, si);
+        let (mut from, mut left) = src[si];
         while left > 0 {
             while room == 0 {
                 if di >= dst_ranges as usize {
                     break 'outer;
                 }
-                (to, room) = range_at(dst_starts, dst_sizes, di);
+                (to, room) = dst[di];
                 di += 1;
             }
             let n = left.min(room);
@@ -2477,7 +2481,7 @@ pub(crate) extern "system" fn copy(
                         if rem == 0 {
                             break;
                         }
-                        let (d, c) = range_at(dst_starts, dst_sizes, j);
+                        let (d, c) = dst[j];
                         let take = rem.min(u64::from(c)) as u32;
                         if take > 0 && d != 0 {
                             written_segments.push((d, take));
@@ -2502,7 +2506,7 @@ pub(crate) extern "system" fn copy(
                 if rem == 0 {
                     return None;
                 }
-                let (d, c) = range_at(dst_starts, dst_sizes, j);
+                let (d, c) = dst[j];
                 let take = rem.min(u64::from(c)) as u32;
                 rem -= u64::from(take);
                 Some((d, take))

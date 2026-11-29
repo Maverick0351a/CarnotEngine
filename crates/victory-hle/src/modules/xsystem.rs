@@ -399,7 +399,7 @@ mod tests {
 
     #[test]
     fn the_system_table_has_room_after_its_last_method() {
-        crate::modules::xgameruntime::assert_room(&super::VTABLE, 6);
+        crate::modules::xgameruntime::assert_room(&super::VTABLE, 9);
     }
 
     #[test]

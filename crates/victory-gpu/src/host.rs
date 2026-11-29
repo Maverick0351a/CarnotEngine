@@ -3945,6 +3945,7 @@ impl Deferred {
         self.texture_backs.clear();
         self.budget_zeroed = false;
         self.indirect_readable = 0;
+        self.framegen_camera = Default::default();
         self.detiles.clear();
         self.placed_written.clear();
         self.placed_cbv = None;
@@ -4787,7 +4788,7 @@ const READ_KINDS: [&str; 5] = [
 
 /// Since the last frame-rate line: microseconds of `title memory read` waits, by what was read.
 ///
-/// `LATE_STATS[13..]` counts how often each kind blocks a submission 鈥?about once a frame 鈥?while the wait they cause
+/// `LATE_STATS[13..]` counts how often each kind blocks a submission —about once a frame —while the wait they cause
 /// is 226-249 ms a frame, so the count says nothing about which kind owns the time. This does.
 static READ_WAITED: [std::sync::atomic::AtomicU64; READ_KINDS.len()] =
     [const { std::sync::atomic::AtomicU64::new(0) }; READ_KINDS.len()];

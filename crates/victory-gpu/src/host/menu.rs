@@ -173,6 +173,49 @@ struct Item {
     live: bool,
 }
 
+impl Item {
+    /// Its values: [`ADAPTER`]'s are the PC's cards, found at the first look.
+    fn values(&self) -> &'static [(&'static str, &'static str)] {
+        if self.var == ADAPTER { adapters() } else { self.values }
+    }
+}
+
+/// The card the game runs on (`VICTORY_ADAPTER`, a part of its name; empty: the one the monitor
+/// is plugged into, else the one with the most memory). Read at the start: a change restarts.
+const ADAPTER: &str = "VICTORY_ADAPTER";
+
+/// AUTO, then each card of the PC's with 2 GB of its own memory or more (no virtual displays,
+/// no integrated GPUs), by its full name.
+fn adapters() -> &'static [(&'static str, &'static str)] {
+    static ALL: std::sync::OnceLock<&'static [(&'static str, &'static str)]> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let mut all: Vec<(&'static str, &'static str)> = vec![("", "AUTO")];
+        #[cfg(windows)]
+        // SAFETY: a factory of our own, adapters only described.
+        unsafe {
+            use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
+            if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+                for i in 0.. {
+                    let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+                    let Ok(desc) = adapter.GetDesc1() else { continue };
+                    if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || (desc.DedicatedVideoMemory as u64) < (2 << 30) {
+                        continue;
+                    }
+                    let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                    let name = String::from_utf16_lossy(&desc.Description[..len]).trim().to_owned();
+                    if all.iter().any(|(v, _)| *v == name) {
+                        continue;
+                    }
+                    let gb = (desc.DedicatedVideoMemory as u64 + (512 << 20)) >> 30;
+                    let shown = format!("{} {gb} GB", name.trim_start_matches("NVIDIA ").trim_start_matches("GeForce ").to_ascii_uppercase());
+                    all.push((Box::leak(name.into_boxed_str()), Box::leak(shown.into_boxed_str())));
+                }
+            }
+        }
+        Box::leak(all.into_boxed_slice())
+    })
+}
+
 const ON_UNSET: &[(&str, &str)] = &[("1", "ON"), ("", "OFF")];
 const UNSET_ON: &[(&str, &str)] = &[("", "OFF"), ("1", "ON")];
 const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
@@ -209,6 +252,8 @@ const ITEMS: &[Item] = &[
     Item { var: BINDS, label: "KEY BINDINGS", values: &[("", "ENTER OPENS")], live: false },
     Item { var: "VICTORY_VEHICLE_AUTO_CENTER", label: "VEHICLE AUTO-CENTER", values: UNSET_ON, live: true },
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
+    // The PC's cards (`adapters`): the list here is only a stand-in.
+    Item { var: ADAPTER, label: "GPU", values: &[("", "AUTO")], live: false },
     Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
     Item { var: X_RES, label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
     // In place of SERIES X PICTURE when CONSOLE is Series S.
@@ -222,7 +267,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_SHADOW_LIFT", label: "GRAY SHADOW LIFT", values: &[("0", "0% (OFF)"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "100% (MAX)")], live: true },
     Item { var: "VICTORY_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
-    Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "NONE")], live: false },
+    Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1", "1"), ("1.5", "1.5"), ("2", "2"), ("", "NONE")], live: false },
     Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING", values: UNSET_ON, live: false },
     // On unless "0": a file saved by an earlier version holds an empty value (its OFF) or "1",
     // and both start it on, so nobody keeps it off from before by accident (2026-11-27).
@@ -248,6 +293,245 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_THIN", label: "THIN LISTS", values: ON_UNSET, live: false },
     Item { var: "VICTORY_JOIN_PARTS", label: "JOIN PARTS", values: &[("8", "8"), ("", "1 (OFF)")], live: false },
     Item { var: "VICTORY_ASYNC_SUBMIT", label: "ASYNC SUBMIT (FRAME GEN WITHOUT THIN)", values: UNSET_ON, live: false },
+];
+/// What the highlighted line does, in the three lines under the list (the more particular
+/// notes, such as [`ABOUT_NO_DLSS`], go first). Every setting has one
+/// (`every_line_says_what_it_does`).
+fn about_item(var: &str) -> [&'static str; 3] {
+    match var {
+        "VICTORY_ADVISOR" => [
+            "A LINE AT THE TOP SAYS WHAT HOLDS THE FRAME RATE BACK",
+            "(THE CARD, THE CPU, SHADERS STILL BEING MADE) AND WHAT",
+            "MAY HELP. F2 TURNS IT ON OR OFF WHILE YOU PLAY.",
+        ],
+        DLSS => [
+            "NVIDIA DLSS: THE GAME DRAWS A SMALLER PICTURE AND DLSS",
+            "UPSCALES IT. QUALITY LOOKS BEST, PERFORMANCE IS FASTER.",
+            "NEEDS AN RTX CARD. OFF: THE PICTURE AS THE GAME DRAWS IT.",
+        ],
+        FRAMEGEN => [
+            "ADDS FRAMES MADE BETWEEN THE GAME FRAMES: SMOOTHER",
+            "MOTION, A LITTLE MORE DELAY ON YOUR INPUT. 2X SHOWS TWICE",
+            "THE FRAMES. 3X AND MORE NEED AN RTX 50 CARD (OR A MOD).",
+        ],
+        "VICTORY_MENU_FG_TYPE" => [
+            "WHICH FRAME GENERATION: DLSS ON RTX 40 AND LATER, OR",
+            "AMD FSR 3 ON OLDER CARDS (2X ONLY). AUTO PICKS THE ONE",
+            "YOUR CARD RUNS.",
+        ],
+        "VICTORY_MOVIE_GATE" => [
+            "ON: FRAME GENERATION PAUSES WHILE THE GAME PLAYS A MOVIE.",
+            "IN THE WORLD THE GAME WORKS ON A MOVIE NEARLY EVERY FRAME,",
+            "SO ON MAY LEAVE FRAME GENERATION OFF THE WHOLE TIME.",
+        ],
+        "VICTORY_MENU_FPS" => [
+            "THE MOST FRAMES A SECOND SHOWN. 30 IS WHAT THE GAME RUNS",
+            "AT ON THE CONSOLE. A CAP KEEPS FRAMES EVEN AND THE CARD",
+            "COOLER. NONE: AS MANY AS THE PC MAKES.",
+        ],
+        "VICTORY_FPS_LINE" => [
+            "THE LINE AT THE TOP OF THE SCREEN WITH THE FRAME RATE",
+            "AND THE TIME EACH FRAME TAKES.",
+            "",
+        ],
+        "VICTORY_PANEL" => [
+            "A PANEL OF NUMBERS: FRAME TIMES, CARD AND MEMORY USE,",
+            "WHAT WAS SKIPPED OR IS WAITED FOR. F3 TURNS IT ON OR",
+            "OFF WHILE YOU PLAY.",
+        ],
+        "VICTORY_FULLSCREEN" => [
+            "ON: THE GAME FILLS THE SCREEN IN A WINDOW WITH NO BORDER.",
+            "OFF: A NORMAL WINDOW YOU CAN MOVE AND RESIZE.",
+            "",
+        ],
+        "VICTORY_CONTROLS" => [
+            "AUTO: CONTROLLER PROMPTS, KEYBOARD ONES WHEN MOUSE AND",
+            "KEYBOARD IS ON. GAMEPAD, DUALSENSE: CONTROLLERS ONLY.",
+            "KEYBOARD: THE GAME ALWAYS SEES THE KEYBOARD AND MOUSE.",
+        ],
+        "VICTORY_MOUSE_CAPTURE" => [
+            "ON: THE MOUSE STAYS IN THE GAME WINDOW AND ITS POINTER",
+            "IS HIDDEN WHILE YOU PLAY. OFF: THE POINTER STAYS FREE.",
+            "",
+        ],
+        "VICTORY_MNK" => [
+            "ON: PLAY WITH A KEYBOARD AND MOUSE (THE KEYS ARE IN KEY",
+            "BINDINGS), AND THE GAME SHOWS KEYBOARD PROMPTS.",
+            "OFF: CONTROLLERS ONLY, WITH CONTROLLER PROMPTS.",
+        ],
+        BINDS => [
+            "ENTER OPENS THE LIST OF ACTIONS AND THEIR KEYS, TO PUT",
+            "ANOTHER KEY OR MOUSE BUTTON ON ONE. NEEDS MOUSE AND",
+            "KEYBOARD ON.",
+        ],
+        "VICTORY_VEHICLE_AUTO_CENTER" => [
+            "ON: THE GAME SWINGS THE CAMERA BACK BEHIND A VEHICLE",
+            "YOU DRIVE. OFF: THE CAMERA STAYS WHERE YOU TURNED IT.",
+            "",
+        ],
+        "VICTORY_IME_ENGLISH" => [
+            "ON: AN ENGLISH KEYBOARD LAYOUT IS USED IN THE GAME",
+            "WINDOW, SO ANOTHER LANGUAGE INPUT DOES NOT TAKE THE KEYS.",
+            "",
+        ],
+        ADAPTER => [
+            "WHICH GRAPHICS CARD RUNS THE GAME, ON A PC WITH MORE",
+            "THAN ONE. AUTO LETS WINDOWS AND THE GAME PICK.",
+            "",
+        ],
+        "VICTORY_MENU_CONSOLE" => [
+            "WHICH CONSOLE THE GAME RUNS AS. SERIES X: MORE DETAIL AT",
+            "A BIGGER SIZE. SERIES S: LESS DETAIL, SMALLER, FASTER ON",
+            "SMALLER CARDS.",
+        ],
+        X_RES => [
+            "THE SIZE THE GAME DRAWS AT AS A SERIES X. SMALLER IS",
+            "FASTER. 1080P TO 1440P: DRAWN AT 1080P, SHOWN AT 1440P.",
+            "",
+        ],
+        S_RES => ABOUT_S_RES,
+        "VICTORY_DLSS_PRESET" => [
+            "THE DLSS MODEL THAT UPSCALES. DEFAULT: THE ONE THE GAME",
+            "SHIPS WITH. AUTO: WHAT NVIDIA ADVISES FOR THE DLSS MODE.",
+            "OR PICK ONE YOURSELF.",
+        ],
+        "VICTORY_AMBIENT" => [
+            "LIGHT FOR PLACES THE GAME LIGHTS WITH ITS RAY TRACING,",
+            "MADE WITHOUT IT. HIGHER IS BRIGHTER IN SHADE.",
+            "OFF: NONE, SO ROOMS AND SHADOWS ARE DARKER.",
+        ],
+        "VICTORY_PROBE_NEUTRAL" => [
+            "ON: PLAIN GRAY LIGHT WHERE THE LIGHT ESTIMATE HAS NONE,",
+            "IN PLACE OF A COLOURED CAST. NO EFFECT WITH RAY TRACING",
+            "ON OR LIGHT ESTIMATE OFF.",
+        ],
+        "VICTORY_AMBIENT_SPECULAR" => [
+            "ON: REFLECTIONS GET A STAND-IN FOR WHAT THEY WOULD SHOW,",
+            "IN PLACE OF THE SKY. IT CAN TAKE ODD COLOURS: OFF IF",
+            "REFLECTIONS LOOK WRONG.",
+        ],
+        "VICTORY_AMBIENT_AIR" => [
+            "THE MOST LIGHT THE FOG AND HAZE MAY HAVE. LOWER KEEPS",
+            "FOG FROM GLOWING TOO BRIGHT. NONE: AS THE GAME MAKES IT.",
+            "",
+        ],
+        "VICTORY_BVH_BUILDER" => [
+            "THE RAY TRACING OF THE GAME: LIGHT, SHADOWS, REFLECTIONS.",
+            "LOOKS BEST, BUT SLOWER, AND IT NEEDS MORE CARD MEMORY.",
+            "OFF: LIGHT ESTIMATE STANDS IN.",
+        ],
+        "VICTORY_WATER_LIGHT" => [
+            "ON: THE WATER GETS THE LIGHT OF ITS OWN DEPTH. OFF: THE",
+            "WATER IS DARKER AND BLUER, A LITTLE FASTER.",
+            "",
+        ],
+        "VICTORY_LEAVE_OUT" => [
+            "LEFT OUT: TWO STEPS OF THE GAME ARE SKIPPED, THE FACE",
+            "RELOCATION AND THE HEAT HAZE. FASTER, AND THEY BROKE THE",
+            "PICTURE ON SOME CARDS. RUN: THE GAME DOES BOTH.",
+        ],
+        "VICTORY_EARLY_DEPTH" => [
+            "ON: PIXELS HIDDEN BEHIND OTHERS ARE DROPPED BEFORE THEY",
+            "ARE COLOURED, AS ON THE CONSOLE. FASTER. OFF IS FOR",
+            "TESTS.",
+        ],
+        "VICTORY_WC_NO_BACK" => [
+            "ON: WHAT SHADERS WRITE INTO BIG BUFFERS STAYS ON THE",
+            "CARD, NOT COPIED BACK TO THE PC EACH FRAME. FASTER.",
+            "OFF ONLY TO TEST A MISSING PART OF THE PICTURE.",
+        ],
+        "VICTORY_SOFT_VIEWS" => [
+            "ON: MEMORY THE GAME MAPS TWICE IS KEPT AS COPIES, NOT",
+            "AS WINDOWS VIEWS, WHICH FROZE THE GAME AT CUTS.",
+            "",
+        ],
+        "VICTORY_TEXTURE_NO_WAIT" => [
+            "ON: A TEXTURE STILL LOADING IS SHOWN WITH WHAT IS THERE,",
+            "NOT WAITED FOR. FEWER STALLS, A BLURRY TEXTURE FOR A",
+            "MOMENT.",
+        ],
+        "VICTORY_PAINTED_EVERY" => [
+            "TEXTURES THE GAME PAINTS AGAIN WITHOUT SAYING SO ARE",
+            "LOOKED AT THIS OFTEN. OFTENER SHOWS CHANGES SOONER,",
+            "BUT COSTS TIME. OFF: THE USUAL CHECKS.",
+        ],
+        "VICTORY_RELAY" => [
+            "SENDS THE DRAWING OF THE GAME TO THE CARD FROM A THREAD",
+            "OF OURS. HIGHER STAGES ARE FASTER, AND MAY SHOW BROKEN",
+            "TRIANGLES ON SOME PCS: LOWER IT IF THEY DO.",
+        ],
+        "VICTORY_CARD_STEPS" => [
+            "STEPS THAT WAITED FOR THE CARD ON THE CPU ARE DONE ON THE",
+            "CARD IN ORDER. HIGHER STAGES ARE FASTER: LOWER IT IF",
+            "THE PICTURE BREAKS.",
+        ],
+        "VICTORY_PLACED_FILLS" => [
+            "ON: A FILL THAT READS WHAT A COPY JUST WROTE TAKES IT",
+            "FROM THE CARD, NOT AFTER A WAIT. FASTER ON SOME PCS.",
+            "",
+        ],
+        "VICTORY_NARROW_BARRIERS" => [
+            "ON: THE WAITS BETWEEN GPU WORK COVER ONLY WHAT IS USED,",
+            "NOT EVERYTHING. CAN BE FASTER. A TEST: OFF IF THE",
+            "PICTURE BREAKS.",
+        ],
+        "VICTORY_INDIRECT_BATCH" => [
+            "DRAWS THE GAME HAS THE CARD WORK OUT ARE SENT IN BATCHES.",
+            "HIGHER STAGES BATCH MORE: FASTER. LOWER IT IF PARTS OF",
+            "THE PICTURE GO MISSING.",
+        ],
+        "VICTORY_CARD_BUFFERS_MIN_KB" => [
+            "THE SMALLEST GAME BUFFER CHECKED FOR CHANGES ON THE CARD",
+            "IN PLACE OF THE CPU. 64 CHECKS MORE OF THEM THERE: LESS",
+            "CPU TIME, MORE CARD MEMORY.",
+        ],
+        "VICTORY_PORT_CONSTANTS" => [
+            "ON: THE SMALL GRAPHICS HEAP OF THE GAME LIVES IN CARD",
+            "MEMORY IN PLACE, NOT AS COPIES. A TEST: OFF IF THE",
+            "PICTURE BREAKS.",
+        ],
+        "VICTORY_THIN" => [
+            "ON: THE DRAWING CALLS OF THE GAME ARE RECORDED ON OUR",
+            "THREADS. USUALLY FASTER. FRAME GENERATION NEEDS IT, OR",
+            "ASYNC SUBMIT.",
+        ],
+        "VICTORY_JOIN_PARTS" => [
+            "HOW MANY PARTS OF THE GAME WORK ARE SENT TO THE CARD AS",
+            "ONE. 8 SENDS FEWER, BIGGER PIECES: LESS CPU TIME.",
+            "",
+        ],
+        "VICTORY_ASYNC_SUBMIT" => [
+            "ON: WORK FOR THE CARD IS SENT FROM A THREAD OF OURS, IN",
+            "ORDER. LETS FRAME GENERATION RUN WITH THIN LISTS OFF.",
+            "",
+        ],
+        MFG => ABOUT_MFG,
+        FORCE_MFG => ABOUT_FORCE_MFG,
+        "VICTORY_SHADOW_LIFT" => ABOUT_SHADOW_LIFT,
+        _ => [""; 3],
+    }
+}
+
+/// What the action lines without a note of their own do.
+const ABOUT_SAVE_RESTART: [&str; 3] = [
+    "SAVES THESE SETTINGS AND STARTS THE GAME AGAIN WITH THEM.",
+    "PROGRESS SINCE YOUR LAST GAME SAVE IS LOST.",
+    "",
+];
+const ABOUT_SAVE_NEXT: [&str; 3] = [
+    "SAVES THESE SETTINGS FOR THE NEXT START. EACH CHANGE IS",
+    "SAVED AS YOU MAKE IT TOO: THIS ONLY MAKES SURE.",
+    "",
+];
+const ABOUT_RESET: [&str; 3] = [
+    "DELETES YOUR SAVED SETTINGS: THE LAUNCHER DEFAULTS COME",
+    "BACK AT THE NEXT START. YOUR GAME SAVES ARE KEPT.",
+    "",
+];
+const ABOUT_CLOSE: [&str; 3] = [
+    "CLOSES THIS MENU. CHANGES ARE SAVED AS YOU MAKE THEM.",
+    "",
+    "",
 ];
 /// The lines after the settings.
 const ACTIONS: [&str; 8] = [
@@ -428,7 +712,7 @@ fn index_of(item: &Item, value: &str) -> Option<usize> {
     if item.var == "VICTORY_SHADOW_LIFT" && value.is_empty() {
         return Some(0);
     }
-    item.values.iter().position(|(v, _)| *v == value)
+    item.values().iter().position(|(v, _)| *v == value)
 }
 
 /// What the menu shows for `value`: its label, an unknown value as itself,
@@ -436,7 +720,7 @@ fn index_of(item: &Item, value: &str) -> Option<usize> {
 /// "NOT SET" rather than a blank.
 fn shown_value(item: &Item, value: &str) -> String {
     match index_of(item, value) {
-        Some(i) => item.values[i].1.to_owned(),
+        Some(i) => item.values()[i].1.to_owned(),
         None if value.is_empty() => "NOT SET".to_owned(),
         None => value.to_ascii_uppercase(),
     }
@@ -748,8 +1032,16 @@ impl Menu {
             && !matches!(self.values[self.at].as_str(), "" | "0")
         {
             ABOUT_FRAMEGEN_RESTART
+        } else if self.at == ITEMS.len() {
+            ABOUT_SAVE_RESTART
+        } else if self.at == ITEMS.len() + 1 {
+            ABOUT_SAVE_NEXT
+        } else if self.at == ITEMS.len() + RESET {
+            ABOUT_RESET
+        } else if self.at == ITEMS.len() + ACTIONS.len() - 1 {
+            ABOUT_CLOSE
         } else {
-            [""; 3]
+            ITEMS.get(self.at).map_or([""; 3], |i| about_item(i.var))
         };
         out.extend(about.iter().map(|l| (*l).to_owned()));
         out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
@@ -826,14 +1118,14 @@ impl Menu {
     /// Changes item `i` by `step` (+1 / -1) through its values.
     fn change(&mut self, i: usize, step: isize) {
         let item = &ITEMS[i];
-        let n = item.values.len() as isize;
+        let n = item.values().len() as isize;
         let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
         let mut next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
         // No DLAA on Series S (`S_MODES`): the DLSS line goes past it.
-        if item.var == DLSS && item.values[next as usize].0 == "dlaa" && self.value(CONSOLE) == "series-s" {
+        if item.var == DLSS && item.values()[next as usize].0 == "dlaa" && self.value(CONSOLE) == "series-s" {
             next = (next + step.signum()).rem_euclid(n);
         }
-        self.values[i] = item.values[next as usize].0.to_owned();
+        self.values[i] = item.values()[next as usize].0.to_owned();
         if live(item) {
             self.apply_live(i);
         }
@@ -1495,6 +1787,29 @@ mod binds {
 mod tests {
     use super::*;
 
+    /// Every setting says what it does under the list, in lines that fit the box and that the
+    /// menu's letters can draw.
+    #[test]
+    fn every_line_says_what_it_does() {
+        use super::{
+            ABOUT_CLOSE, ABOUT_RESET, ABOUT_SAVE_NEXT, ABOUT_SAVE_RESTART, COLUMNS, ITEMS, about_item, glyph,
+        };
+        let fits = |line: &str| {
+            assert!(line.chars().count() <= COLUMNS as usize, "too long: {line}");
+            for c in line.chars() {
+                assert!(c == ' ' || (c.is_ascii() && glyph(c as u8) != glyph(b'#')), "{c:?} in {line}");
+            }
+        };
+        for item in ITEMS {
+            let about = about_item(item.var);
+            assert!(!about[0].is_empty(), "{} ({}) says nothing", item.label, item.var);
+            about.iter().for_each(|l| fits(l));
+        }
+        for about in [ABOUT_SAVE_RESTART, ABOUT_SAVE_NEXT, ABOUT_RESET, ABOUT_CLOSE] {
+            about.iter().for_each(|l| fits(l));
+        }
+    }
+
     #[test]
     fn gray_shadow_lift_is_live_and_saved_as_a_percentage() {
         struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
@@ -1705,8 +2020,19 @@ mod tests {
                     assert_eq!(about, ABOUT_FORCE_MFG);
                 } else if at < ITEMS.len() && ITEMS[at].var == "VICTORY_SHADOW_LIFT" {
                     assert_eq!(about, ABOUT_SHADOW_LIFT);
+                } else if at < ITEMS.len() {
+                    // DLSS and FRAME GENERATION may show their own notes instead.
+                    if !matches!(ITEMS[at].var, DLSS | FRAMEGEN) {
+                        assert_eq!(about, about_item(ITEMS[at].var));
+                    }
+                } else if at == ITEMS.len() {
+                    assert_eq!(about, ABOUT_SAVE_RESTART);
+                } else if at == ITEMS.len() + 1 {
+                    assert_eq!(about, ABOUT_SAVE_NEXT);
+                } else if at == ITEMS.len() + RESET {
+                    assert_eq!(about, ABOUT_RESET);
                 } else {
-                    assert!(about.iter().all(String::is_empty), "{about:?}");
+                    assert_eq!(about, ABOUT_CLOSE);
                 }
             }
         }
@@ -1734,13 +2060,14 @@ mod tests {
         let lines = menu.lines_with_streamline(false);
         assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_NO_DLSS);
 
+        // With the files there, or with DLSS off: what DLSS is.
         let lines = menu.lines_with_streamline(true);
-        assert!(lines[lines.len() - 5..lines.len() - 2].iter().all(String::is_empty));
+        assert_eq!(&lines[lines.len() - 5..lines.len() - 2], about_item(DLSS));
 
         menu.values[dlss] = "off".to_owned();
         for configured in [false, true] {
             let lines = menu.lines_with_streamline(configured);
-            assert!(lines[lines.len() - 5..lines.len() - 2].iter().all(String::is_empty));
+            assert_eq!(&lines[lines.len() - 5..lines.len() - 2], about_item(DLSS));
         }
         assert_eq!(ITEMS.iter().filter(|i| i.var == MFG).count(), 1);
         // Frame generation turned on in a run started without it (no Streamline in tests): a
@@ -1759,7 +2086,7 @@ mod tests {
         menu.change(fg, -1);
         assert!(menu.note.is_empty());
         let lines = menu.lines();
-        assert!(lines[lines.len() - 5..lines.len() - 2].iter().all(String::is_empty));
+        assert_eq!(&lines[lines.len() - 5..lines.len() - 2], about_item(FRAMEGEN));
     }
 
     #[test]
