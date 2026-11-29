@@ -1940,8 +1940,11 @@ mod tests {
                             bits: [r.u8(), r.u8()],
                             ..Default::default()
                         };
-                        r.u16();
-                        for v in &mut ix.ix.as_flattened_mut()[..31] {
+                        // Microsoft's decoder takes the word after the widths (the
+                        // widths again in all entries but the first) as pixel 0's
+                        // index, so the stored indices land one pixel late and the
+                        // last spills into set 1, which no entry uses (0 bits).
+                        for v in ix.ix.as_flattened_mut() {
                             *v = r.u16() as i16;
                         }
                         (ep, ix)
