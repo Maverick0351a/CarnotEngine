@@ -340,7 +340,8 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
     let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
-    let mut dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss);
+    let saved_dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d));
+    let mut dlss = saved_dlss.unwrap_or(&o.dlss);
     // Series S picture: the scene's size, which with DLSS on is its mode (the menu keeps the
     // two matched); not saved yet, it is the DLSS mode's.
     let s_res = saved("VICTORY_MENU_S_RES")
@@ -442,7 +443,8 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
     set("VICTORY_MENU_RES", res);
     set("VICTORY_MENU_S_RES", if dlss_on { s_res } else { "720" });
-    set("VICTORY_MENU_DLSS", if dlss_on { dlss } else { "off" });
+    // A failed SDK download disables the runtime for this start. F1 still edits the saved mode.
+    set("VICTORY_MENU_DLSS", if dlss_on { dlss } else { saved_dlss.unwrap_or("off") });
     set("VICTORY_MENU_FRAMEGEN", &framegen_x.unwrap_or(0).to_string());
     set("VICTORY_MENU_FG_TYPE", fg_type);
     set("VICTORY_MENU_FPS", &fps.to_string());
@@ -1313,6 +1315,20 @@ mod tests {
         o.framegen_ready = true;
         let (s, _) = settings(&o, &[], None);
         assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN") && !s.contains_key("VICTORY_FRAMEGEN_X"));
+    }
+
+    #[test]
+    fn saved_dlss_is_shown_even_when_the_download_failed() {
+        let mut o = options();
+        o.dlss = "off".into();
+        let menu = parse_menu("VICTORY_MENU_DLSS=quality\r\nVICTORY_MENU_DLSS=balanced\r\n");
+        let (missing, _) = settings(&o, &menu, None);
+        assert_eq!(missing["VICTORY_MENU_DLSS"], "balanced");
+        assert!(!missing.contains_key("VICTORY_DLSS"));
+        assert!(!missing.contains_key("VICTORY_DLSS_MODE"));
+        let (installed, _) = settings(&o, &menu, Some(Path::new("sdk")));
+        assert_eq!(installed["VICTORY_DLSS_MODE"], "balanced");
+        assert_eq!(installed["VICTORY_DLSS"], "1");
     }
 
     #[test]
