@@ -15,7 +15,7 @@ use super::container::SigElement;
 use super::shader::{Shader, flags};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
-use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
+use crate::io::{Attribute, Barycentric, Export, Input, Interp, Io, Target};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
@@ -356,6 +356,8 @@ struct Lower<'a> {
     readers: OnceCell<HashMap<Value, Vec<&'a Inst>>>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
+    /// Inputs declared at center that are also evaluated at centroid.
+    centroid_inputs: HashSet<usize>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     /// The title's heap index of each texture handle made from the heap,
     /// for [`Lower::mark_sampled`].
@@ -1560,6 +1562,7 @@ impl<'a> Lower<'a> {
                 }
                 m
             },
+            centroid_inputs: HashSet::new(),
             handles: HashMap::new(),
             heap_indices: HashMap::new(),
             pending_marks: Vec::new(),
@@ -2367,6 +2370,7 @@ impl<'a> Lower<'a> {
         self.cur = self.s.entry;
         self.hoist_lds_inits();
         self.find_sections();
+        self.plan_interp_modes();
         self.inputs()?;
         if self.s.pixel && PIXEL_MASK.get() {
             self.pixel_mask().map_err(|w| unsupported(0, w))?;
@@ -11715,6 +11719,111 @@ impl<'a> Lower<'a> {
         })
     }
 
+    fn plan_interp_modes(&mut self) {
+        if self.interps.is_empty() {
+            return;
+        }
+        let mut modes = vec![0u8; self.s.inputs.len()];
+        for &((b, i), ref interp) in &self.x.io.interps {
+            if self.block[b].is_none()
+                || self.sections.get(&b).is_some_and(|sections| {
+                    sections.iter().any(|(&start, s)| start < i && i < s.end)
+                })
+            {
+                continue;
+            }
+            let (attribute, mode) = match *interp {
+                Interp::Interpolated {
+                    attribute,
+                    barycentric,
+                    ..
+                } => {
+                    if self.per_vertex(attribute.row) {
+                        (attribute, 1)
+                    } else if let Some(mode) = interp_mode(barycentric) {
+                        (attribute, mode)
+                    } else {
+                        continue;
+                    }
+                }
+                Interp::Vertex {
+                    attribute,
+                    vertex: 2,
+                } => (attribute, 1),
+                Interp::Vertex { attribute, .. } if self.interpolated(attribute.row) => {
+                    (attribute, 1)
+                }
+                Interp::Weighted { attribute } => (attribute, 1),
+                Interp::Vertex { .. } => continue,
+            };
+            for (row, ch) in self
+                .interp_planned_channels(&self.x.p.blocks[b].insts[i], attribute, mode)
+                .into_iter()
+                .flatten()
+            {
+                if let Some((id, _)) = self.find_input(row, ch) {
+                    modes[id] |= 1 << mode;
+                }
+            }
+        }
+        // Declare a mixed float input at center before emitting any of its reads.
+        for (id, (e, modes)) in self.s.inputs.iter_mut().zip(modes).enumerate() {
+            if e.comp == 9 {
+                e.interp = match modes {
+                    m if m == (1 << 2 | 1 << 3) => 2,
+                    m if m == (1 << 4 | 1 << 5) => 4,
+                    _ => continue,
+                };
+                self.centroid_inputs.insert(id);
+            }
+        }
+    }
+
+    fn interp_planned_channels(
+        &self,
+        inst: &Inst,
+        attribute: Attribute,
+        mode: u8,
+    ) -> [Option<(u8, u8)>; 2] {
+        let packing = match &self.x.native.io {
+            StageIo::Ps { inputs, .. } => inputs
+                .iter()
+                .find(|i| i.row == attribute.row && i.fp16)
+                .map(|i| {
+                    let packs = if i.pack2 {
+                        input_packs(&self.x.native.io, &self.s.inputs)
+                    } else {
+                        Vec::new()
+                    };
+                    (i.pack2, packs)
+                }),
+            _ => None,
+        };
+        let f16 = inst.name().ends_with("_f16");
+        let Some((pack2, packs)) = packing else {
+            return if f16 || attribute.high {
+                [None, None]
+            } else {
+                [Some((attribute.row, attribute.channel)), None]
+            };
+        };
+        let half = |h: u8| {
+            if pack2 {
+                packed_half(&self.s.inputs, &packs, attribute.row, h)
+            } else {
+                h.is_multiple_of(2).then_some((attribute.row, h / 2))
+            }
+        };
+        let h = 2 * attribute.channel;
+        if f16 {
+            [half(h + u8::from(attribute.high)), None]
+        } else if mode == 1 {
+            [half(h), half(h + 1)]
+        } else {
+            [None, None]
+        }
+    }
+
     /// Channel `ch` of input row `row` evaluated as `eval` says, as raw bits.
     fn eval_channel(&mut self, row: u8, ch: u8, eval: Eval) -> Result<V, Why> {
         let (id, col) = self
@@ -11725,10 +11834,30 @@ impl<'a> Lower<'a> {
             Eval::Weights { .. } => 1,
         };
         let e = &mut self.s.inputs[id];
-        if e.interp != mode && e.usage != 0 {
-            return Err("one input interpolated two ways");
+        if e.interp != mode {
+            let at_centroid = self.centroid_inputs.contains(&id);
+            if at_centroid
+                && matches!(eval, Eval::Mode(_))
+                && matches!((e.interp, mode), (2, 3) | (4, 5))
+            {
+                e.usage |= 1 << col;
+                let entry = self.s.entry;
+                let args = [self.s.m.i32(id as u32), self.s.m.i32(0), self.s.m.i8(col)];
+                let v = self.s.op(
+                    entry,
+                    "evalCentroid.f32",
+                    Attr::ReadNone,
+                    self.s.t.f32,
+                    89,
+                    &args,
+                );
+                return Ok(self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.i32));
+            }
+            if e.usage != 0 || at_centroid {
+                return Err("one input interpolated two ways");
+            }
+            e.interp = mode;
         }
-        e.interp = mode;
         let Eval::Weights { p0, i, j } = eval else {
             return match self.load_any_input(id, col) {
                 Val::I32(x) => Ok(x),
