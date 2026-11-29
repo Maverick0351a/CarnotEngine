@@ -985,23 +985,63 @@ impl RemapQueue {
         }
     }
 
-    /// Coalesce consecutive pages until a heap takes a snapshot of the range.
+    /// Coalesce overlapping or touching unpublished ranges until a heap takes
+    /// a snapshot of the queue. When full, compact the unpublished suffix
+    /// before evicting published history so multi-threaded bursts over the
+    /// same texture regions do not force spurious full-heap rescans.
     fn record(&mut self, start: u64, end: u64, limit: usize) -> bool {
         self.latest += 1;
-        if let Some((sequence, (_, last_end))) = self.ranges.back_mut()
+        if limit == 0 {
+            self.evicted = self.latest;
+            return true;
+        }
+        if let Some((sequence, (last_start, last_end))) = self.ranges.back_mut()
             && *sequence > self.published
-            && *last_end == start
+            && start <= *last_end
+            && end >= *last_start
         {
             *sequence = self.latest;
-            *last_end = end;
+            *last_start = (*last_start).min(start);
+            *last_end = (*last_end).max(end);
             return false;
         }
-        let overflow = self.ranges.len() == limit;
-        if overflow {
+        if self.ranges.len() == limit {
+            let first_unpub = self.ranges.partition_point(|(seq, _)| *seq <= self.published);
+            let unpub_len = self.ranges.len() - first_unpub;
+            if unpub_len > 0 {
+                let mut unpub: Vec<(u64, u64)> = Vec::with_capacity(unpub_len + 1);
+                for (_, range) in self.ranges.drain(first_unpub..) {
+                    unpub.push(range);
+                }
+                unpub.push((start, end));
+                join(&mut unpub);
+                let needed = first_unpub + unpub.len();
+                let mut overflow = false;
+                if needed > limit {
+                    let drop_n = needed - limit;
+                    for _ in 0..drop_n.min(self.ranges.len()) {
+                        self.evicted = self.ranges.pop_front().unwrap().0;
+                        overflow = true;
+                    }
+                    let room = limit.saturating_sub(self.ranges.len());
+                    if unpub.len() > room {
+                        self.evicted = self.latest;
+                        overflow = true;
+                        let keep_from = unpub.len() - room;
+                        unpub.drain(..keep_from);
+                    }
+                }
+                for range in unpub {
+                    self.ranges.push_back((self.latest, range));
+                }
+                return overflow;
+            }
             self.evicted = self.ranges.pop_front().unwrap().0;
+            self.ranges.push_back((self.latest, (start, end)));
+            return true;
         }
         self.ranges.push_back((self.latest, (start, end)));
-        overflow
+        false
     }
 
     /// `None` means the heap missed an evicted range and must rescan.
@@ -3551,6 +3591,7 @@ impl HostHeap {
         slots.sort_unstable();
         slots.dedup();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        *cursor = latest;
         if slots.is_empty() {
             return 0;
         }
@@ -3564,7 +3605,6 @@ impl HostHeap {
                 textures.changed(slot, frame, frame + 1);
             }
         }
-        *cursor = latest;
         drop(gone);
         STALE[3].fetch_add(slots.len() as u64, Relaxed);
         slots.len()
@@ -8599,6 +8639,81 @@ void main() {
         assert_eq!(history.snapshot(captured), Some(vec![(30, 40), (60, 70)]));
         assert_eq!(history.snapshot(history.latest), Some(Vec::new()));
         assert_eq!(history.ranges.len(), 2);
+    }
+
+    #[test]
+    fn remap_history_compacts_unpublished_bursts_without_evicting() {
+        // 1. Overlapping, identical, and descending-adjacent back-to-back writes
+        //    coalesce in O(1) without growing the queue.
+        let mut history = RemapQueue::new();
+        assert!(!history.record(20, 30, 4));
+        assert!(!history.record(10, 20, 4)); // descending-adjacent
+        assert!(!history.record(15, 25, 4)); // interior duplicate
+        assert_eq!(history.ranges.len(), 1);
+        let first_snap = history.latest;
+        assert_eq!(history.snapshot(0), Some(vec![(10, 30)]));
+
+        // 2. Interleaved multi-threaded bursts over the same two spans compact
+        //    on overflow without evicting the already-published entry `(10, 30)`.
+        for _ in 0..20 {
+            assert!(!history.record(100, 200, 4));
+            assert!(!history.record(300, 400, 4));
+            assert!(!history.record(150, 250, 4));
+        }
+        assert_eq!(history.evicted, 0, "compacting unpublished tail must not evict");
+        // Earlier cursor still sees published `(10, 30)` plus compacted unpublished spans.
+        let mut from_zero = history.snapshot(0).expect("must not evict");
+        join(&mut from_zero);
+        assert_eq!(from_zero, vec![(10, 30), (100, 250), (300, 400)]);
+        // Cursor that already saw `first_snap` gets only the compacted unpublished spans.
+        let mut from_snap = history.snapshot(first_snap).expect("must not evict");
+        join(&mut from_snap);
+        assert_eq!(from_snap, vec![(100, 250), (300, 400)]);
+
+        // 3. Truly exceeding `limit` with disjoint spans still sets `evicted`
+        //    and signals overflow (`None` for lagged cursors).
+        let mut small = RemapQueue::new();
+        assert!(!small.record(10, 20, 2));
+        assert!(!small.record(30, 40, 2));
+        assert!(small.record(50, 60, 2));
+        assert_eq!(small.snapshot(0), None);
+        assert_eq!(small.ranges.len(), 2);
+    }
+
+    #[test]
+    fn refresh_remapped_advances_cursor_when_no_slots_match() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return;
+        };
+        let at = 0x7fec_0000_0000u64;
+        let mut desc = [0u32; 16];
+        (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+        let view = View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc);
+        assert!(heap.note_buffer(1, Some(&view), false).is_empty());
+        let (_, write) = heap.texture_slots_due(u64::MAX, 8).0[0];
+        heap.texture_slot_done(1, write, None);
+
+        let history = Mutex::new(RemapQueue::new());
+        *heap.remap_cursor.lock().unwrap() = 0;
+        // Record unrelated ranges that do not touch slot 1 -> `slots.is_empty()`.
+        {
+            let mut q = history.lock().unwrap();
+            assert!(!q.record(at + 0x10_0000, at + 0x10_1000, 2));
+            assert!(!q.record(at + 0x20_0000, at + 0x20_1000, 2));
+        }
+        assert_eq!(heap.refresh_remapped(&history, 10), 0);
+        // Cursor must have advanced even though 0 slots matched!
+        let cursor_after = *heap.remap_cursor.lock().unwrap();
+        assert_eq!(cursor_after, history.lock().unwrap().latest);
+        // Now push one more unrelated range so the oldest entry is evicted.
+        // Because `cursor_after` advanced past the evicted entry, `refresh_remapped`
+        // must NOT trigger a spurious full-heap rescan that marks slot 1 due.
+        {
+            let mut q = history.lock().unwrap();
+            assert!(q.record(at + 0x30_0000, at + 0x30_1000, 2));
+        }
+        assert_eq!(heap.refresh_remapped(&history, 11), 0);
+        assert!(heap.texture_slots_due(12, 8).0.is_empty(), "slot 1 must not be spuriously rescanned");
     }
 
     /// Memory the runtime maps under a slot's texture makes the slot due
