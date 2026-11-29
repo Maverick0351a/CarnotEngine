@@ -167,7 +167,7 @@ fn book() -> std::sync::MutexGuard<'static, Option<Book>> {
 
 fn say(b: &mut Book) {
     b.said += 1;
-    if b.said > 3000 && b.said % 60 != 0 {
+    if b.said > 3000 && !b.said.is_multiple_of(60) {
         return;
     }
     let in_place = b.written.iter().filter(|w| w.writer.in_place).count();
@@ -184,7 +184,7 @@ fn say(b: &mut Book) {
         behind = b.behind.join("; "),
         "face buffers: ranges the face programs write, refreshes of other copies over them, and those that differ from title memory after it (VICTORY_FACE_WATCH)"
     );
-    if b.said <= 3 || b.said % 300 == 0 {
+    if b.said <= 3 || b.said.is_multiple_of(300) {
         for (i, w) in b.written.iter().enumerate().take(32) {
             let readers: Vec<String> = b
                 .reads
