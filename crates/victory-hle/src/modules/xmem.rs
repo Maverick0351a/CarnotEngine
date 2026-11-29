@@ -1447,6 +1447,35 @@ fn arrange(base: usize, pages: &[usize]) {
     }
 }
 
+/// Whether a page mapping that shows the pages asked for already, at those
+/// addresses, is left alone (`VICTORY_REMAP_SAME`, on unless `0`). The views
+/// stay as they are, and their guards too (a guard says the title wrote the
+/// pages, and the pages are the same).
+fn remap_same() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_REMAP_SAME").is_none_or(|v| v != "0"));
+    *ON
+}
+
+/// Page mappings left alone ([`remap_same`]): calls and pages, since the start.
+static REMAP_SAVED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Counts a mapping left alone; said in the log on the first and every
+/// 4,096th.
+fn remap_saved(pages: usize) {
+    let calls = REMAP_SAVED[0].fetch_add(1, Ordering::Relaxed) + 1;
+    let all = REMAP_SAVED[1].fetch_add(pages as u64, Ordering::Relaxed) + pages as u64;
+    if calls == 1 || calls.is_multiple_of(4096) {
+        tracing::info!(calls, pages = all, "page mappings that showed the same pages already were left alone (VICTORY_REMAP_SAME=0 maps them again)");
+    }
+}
+
+impl Physical {
+    /// Whether a view shows `slice` at `at` now.
+    fn shows(&self, at: usize, slice: &Slice) -> bool {
+        self.slice_at(at).is_some_and(|shown| Arc::ptr_eq(&shown.section, &slice.section) && shown.index == slice.index)
+    }
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -1482,6 +1511,19 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     let (_changing, mut physical) = remapping_and_views(&[(base, n * PAGE)]);
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
+    }
+    // Pages that show the pages asked for already, at these addresses:
+    // nothing to do (`VICTORY_REMAP_SAME`).
+    if let Some(pages) = &pages
+        && n > 0
+        && remap_same()
+        && {
+            let table = page_table();
+            pages.iter().enumerate().all(|(i, page)| table.pages.get(page).is_some_and(|slice| physical.shows(base + i * PAGE, slice)))
+        }
+    {
+        remap_saved(n);
+        return address;
     }
     unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
@@ -1580,6 +1622,16 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
     // As in `XMemMapPhysicalPages`: no read in place meets the gap (taken
     // before the views, as there).
     let (_changing, mut physical) = remapping_and_views(&[(to, len)]);
+    // Every page of `to` shows what `from` shows there already: nothing to do
+    // (`VICTORY_REMAP_SAME`).
+    if from != 0
+        && len > 0
+        && remap_same()
+        && (0..len).step_by(PAGE).all(|k| physical.slice_at(from + k).is_some_and(|slice| physical.shows(to + k, &slice)))
+    {
+        remap_saved(len.div_ceil(PAGE));
+        return true;
+    }
     unmap(&mut physical, to, len);
     if from == 0 {
         return true;
@@ -3898,7 +3950,10 @@ mod tests {
         assert_eq!(physical().views.get(&(c as usize)).map(|v| v.0), Some(4 * PAGE));
         assert_eq!(physical().views.get(&(b as usize)).map(|v| v.0), Some(PAGE));
         // Mapped again in one view where four views of a page were: their
-        // holes are joined into one placeholder.
+        // holes are joined into one placeholder. (Pages that show what is
+        // asked already are left alone, `VICTORY_REMAP_SAME`: one page of `b`
+        // shows another first.)
+        assert!(map_alias(b as u64, at(a, 1) as u64, PAGE as u64));
         assert!(alias_as(b as u64, a as u64, 4 * PAGE as u64, true, false));
         assert_eq!(physical().views.get(&(b as usize)).map(|v| v.0), Some(4 * PAGE));
         for k in 0..4 {
@@ -3946,8 +4001,15 @@ mod tests {
         assert!(!a.is_null());
         assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
         // SAFETY: mapped read-write.
-        unsafe { a.cast::<u8>().write(1) };
+        unsafe {
+            a.cast::<u8>().write(1);
+            a.wrapping_byte_add(PAGE).cast::<u8>().write(1);
+        }
         let first = a as usize;
+        // The same pages at the same address are left alone
+        // (`VICTORY_REMAP_SAME`), so the remappings below swap two pages,
+        // which both begin with the byte the reader looks for.
+        let (swapped, swapped_again) = ([pages[1], pages[0], pages[2]], [pages[0], pages[2], pages[1]]);
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let reader = {
             let stop = stop.clone();
@@ -3967,9 +4029,9 @@ mod tests {
             })
         };
         for _ in 0..2000 {
-            // The same pages at the same address: the view goes and comes
-            // back, with the same bytes.
-            assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
+            // The view goes and comes back, with the same first byte.
+            assert_eq!(XMemMapPhysicalPages(a, 3, swapped.as_ptr()), a);
+            assert_eq!(XMemMapPhysicalPages(a, 3, swapped_again.as_ptr()), a);
         }
         stop.store(true, Ordering::Relaxed);
         assert!(reader.join().expect("the reader never faulted") > 0);
@@ -4307,6 +4369,62 @@ mod tests {
     fn page_bytes(page: usize) -> Vec<u8> {
         let slice = page_table().pages.get(&page).cloned().expect("known page");
         View::map(&slice, 1).expect("mapped").bytes().to_vec()
+    }
+
+    /// The protection of the memory at `at`, as Windows says.
+    fn protection(at: *mut c_void) -> u32 {
+        use windows_sys::Win32::System::Memory::VirtualQuery;
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        assert!(unsafe { VirtualQuery(at, &mut info, size_of_val(&info)) } != 0);
+        info.Protect
+    }
+
+    /// Mapping the pages a view shows already, at its address, is left
+    /// alone (a protection set on the view survives, which a new view would
+    /// not); other pages, or a page moved, are mapped as before.
+    #[test]
+    fn a_mapping_of_the_same_pages_is_left_alone() {
+        use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+        let pages = allocate(3);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!a.is_null());
+        let saved = REMAP_SAVED[0].load(Ordering::Relaxed);
+        assert_eq!(XMemMapPhysicalPages(a, 2, pages.as_ptr()), a);
+        assert!(REMAP_SAVED[0].load(Ordering::Relaxed) >= saved, "a first mapping is a mapping");
+        let mut old = 0;
+        // SAFETY: the view we just mapped.
+        assert!(unsafe { VirtualProtect(a, 2 * PAGE, PAGE_READONLY, &mut old) } != 0);
+        // The same call again: nothing happens, the guard stays.
+        assert_eq!(XMemMapPhysicalPages(a, 2, pages.as_ptr()), a);
+        assert_eq!(protection(a), PAGE_READONLY);
+        assert!(REMAP_SAVED[0].load(Ordering::Relaxed) > saved, "and was counted");
+        // The same page at the same address, as a scatter and as a page mapping copy.
+        assert_eq!(XMemMapPhysicalPagesScatter([a].as_ptr(), 1, pages.as_ptr()), 1);
+        assert_eq!(protection(a), PAGE_READONLY);
+        let b = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(map_alias(b as u64, a as u64, 2 * PAGE as u64));
+        // SAFETY: the views just mapped, a page each.
+        assert!(unsafe { VirtualProtect(b, PAGE, PAGE_READONLY, &mut old) } != 0);
+        assert!(map_alias(b as u64, a as u64, 2 * PAGE as u64));
+        assert_eq!(protection(b), PAGE_READONLY);
+        // Other pages at the address: mapped anew, read-write again.
+        assert_eq!(XMemMapPhysicalPages(a, 2, pages[1..].as_ptr()), a);
+        assert_eq!(protection(a), PAGE_READWRITE);
+        // One page of the call differs: the whole call maps.
+        // SAFETY: mapped.
+        assert!(unsafe { VirtualProtect(b, PAGE, PAGE_READONLY, &mut old) } != 0);
+        assert_eq!(XMemMapPhysicalPages(b, 2, [pages[0], pages[2]].as_ptr()), b);
+        assert_eq!(protection(b), PAGE_READWRITE);
+        // SAFETY: mapped.
+        assert_eq!(unsafe { b.wrapping_byte_add(PAGE).cast::<u8>().read() }, page_bytes(pages[2])[0]);
+        // A page that is not known is no mapping to leave alone.
+        assert!(XMemMapPhysicalPages(b, 1, [usize::MAX].as_ptr()).is_null());
+        for at in [a, b] {
+            assert_eq!(XMemMapPhysicalPages(at, 3, std::ptr::null()), at);
+        }
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
     }
 
     #[test]
