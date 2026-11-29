@@ -759,9 +759,14 @@ impl Hub {
             let overlay = source.overlay(&pads, &keys);
             (pads, keys, mouse, overlay)
         };
+        let routing = InputRouting {
+            one_pad: self.one_pad,
+            pads_only: pads_only(),
+            menu_open: victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed),
+        };
         let events = self
             .state()
-            .poll(&self.devices, self.one_pad, pads, keys, mouse, overlay);
+            .poll(&self.devices, routing, pads, keys, mouse, overlay);
         self.deliver(events);
     }
 
@@ -800,11 +805,17 @@ impl Hub {
     }
 }
 
+struct InputRouting {
+    one_pad: bool,
+    pads_only: bool,
+    menu_open: bool,
+}
+
 impl State {
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
-        one_pad: bool,
+        routing: InputRouting,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         mouse: Option<MouseState>,
@@ -812,22 +823,21 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
-        // CONTROLS GAMEPAD (or DUALSENSE): no keyboard nor mouse device at all, so the title
-        // shows its controller prompts (a keyboard with no keys down still turned them to keys).
-        let pads_only = pads_only();
-        let mouse = mouse.filter(|_| !pads_only);
-        let look = self.look.pad(mouse, &LOOK);
-        self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
+        // Captured mouse motion can drive the stand-in gamepad while GameInput exposes only
+        // controller devices. A missing capture or an open menu resets the look.
+        let look = self.look.pad(mouse.filter(|_| !routing.menu_open), &LOOK);
+        let visible_mouse = mouse.filter(|_| !routing.pads_only);
+        self.update(devices, MOUSE, visible_mouse.map(Value::Mouse), now, &mut events);
         // One source only: the keys' stand-in pad and that source merged.
         let base_fallback = fallback_for_seat(&keys, overlay.seat);
-        if one_pad {
+        if routing.one_pad {
             let pad = pads
                 .into_iter()
                 .flatten()
                 .fold(merged(merged(base_fallback, look), overlay.pad), merged);
             let pad = apply_trigger_overrides(pad, overlay.lt_override, overlay.rt_override);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
-            self.update(devices, KEYBOARD, (!pads_only).then(|| Value::Keys(keys)), now, &mut events);
+            self.update(devices, KEYBOARD, (!routing.pads_only).then(|| Value::Keys(keys)), now, &mut events);
             return events;
         }
         // Counted over the pads actually shown below: an all-zero pad is no
@@ -873,7 +883,7 @@ impl State {
             ))
         });
         self.update(devices, FALLBACK, fallback, now, &mut events);
-        self.update(devices, KEYBOARD, (!pads_only).then(|| Value::Keys(keys)), now, &mut events);
+        self.update(devices, KEYBOARD, (!routing.pads_only).then(|| Value::Keys(keys)), now, &mut events);
         events
     }
 
@@ -3518,6 +3528,58 @@ mod tests {
             assert!(pads_only_for(Controls::DualSense, mnk));
             assert!(!pads_only_for(Controls::Keyboard, mnk));
         }
+    }
+
+    #[test]
+    fn captured_mouse_drives_the_pad_without_exposing_a_mouse_device() {
+        let (hub, _) = fake_with(true);
+        let mut raw_mouse = MouseState::default();
+        let poll = |sample, menu_open, pads, one_pad| {
+            let routing = InputRouting { one_pad, pads_only: true, menu_open };
+            hub.state().poll(&hub.devices, routing, pads, vec![key(b'W')], sample, PadOverlay::default());
+            assert_eq!(current(hub, MOUSE_KIND, MOUSE), Err(DEVICE_DISCONNECTED));
+            assert_eq!(current(hub, KEYBOARD_KIND, KEYBOARD), Err(DEVICE_DISCONNECTED));
+            let slot = if one_pad { FALLBACK } else { 0 };
+            let reading = current(hub, GAMEPAD_KIND, slot).unwrap();
+            let state = pad(reading);
+            release(reading);
+            state
+        };
+
+        // No window capture, then the first focussed sample establishes a reference.
+        let no_pads = [None; PADS];
+        let neutral_look = |pad: PadState| {
+            assert_eq!((pad.right_x, pad.right_y, pad.left_trigger, pad.right_trigger), (0.0, 0.0, 0.0, 0.0));
+        };
+        neutral_look(poll(None, false, no_pads, true));
+        neutral_look(poll(Some(raw_mouse), false, no_pads, true));
+
+        let physical = Some(PadState { buttons: A, left_x: -0.5, ..Default::default() });
+        let pads = std::array::from_fn(|slot| if slot == 0 { physical } else { None });
+        let moved = apply_mouse_sample(&mut raw_mouse, (12, -8), 0b01, false);
+        let pad = poll(Some(moved), false, pads, true);
+        assert!(pad.right_x > 0.25 && pad.right_y > 0.25, "{pad:?}");
+        assert_eq!((pad.buttons, pad.left_x, pad.left_y, pad.right_trigger), (A, -0.5, 1.0, 1.0));
+
+        // F1 drops motion and clicks without moving the device reference.
+        let menu = apply_mouse_sample(&mut raw_mouse, (1000, 1000), 0b11, true);
+        assert_eq!((menu.position_x, menu.position_y), (moved.position_x, moved.position_y));
+        neutral_look(poll(Some(menu), true, no_pads, true));
+        neutral_look(poll(Some(menu), false, no_pads, true));
+        let resumed = apply_mouse_sample(&mut raw_mouse, (-12, 8), 0b10, false);
+        let pad = poll(Some(resumed), false, no_pads, true);
+        assert!(pad.right_x < -0.25 && pad.right_y < -0.25, "{pad:?}");
+        assert_eq!(pad.left_trigger, 1.0);
+
+        // Focus loss drops the look, and reacquiring at a different position causes no jump.
+        neutral_look(poll(None, false, no_pads, true));
+        let reacquired = apply_mouse_sample(&mut raw_mouse, (1000, 1000), 0, false);
+        neutral_look(poll(Some(reacquired), false, no_pads, true));
+
+        // When the client wants individual devices, a physical pad owns its slot.
+        let moved = apply_mouse_sample(&mut raw_mouse, (12, -8), 0b11, false);
+        assert_eq!(poll(Some(moved), false, pads, false), physical.unwrap());
+        assert_eq!(current(hub, GAMEPAD_KIND, FALLBACK), Err(DEVICE_DISCONNECTED));
     }
 
     #[test]
