@@ -48,9 +48,18 @@ unsafe impl Sync for Marks {}
 
 static MARKS: std::sync::OnceLock<Option<Marks>> = std::sync::OnceLock::new();
 
-/// Readback cadence in frames (~0.5–1.5 s, well inside slot eviction's idle
-/// window of ~300 frames).
+/// Readback cadence in frames when no texture slots are held back
+/// (~0.5–1.5 s, well inside slot eviction's idle window of ~300 frames).
 const SWEEP_EVERY: u64 = 30;
+
+/// Faster readback cadence when texture slots are held back for VRAM room so
+/// newly visible missing textures wake and upload within a few frames instead
+/// of staying black for up to [`SWEEP_EVERY`] frames.
+const HELD_SWEEP_EVERY: u64 = 4;
+
+const fn sweep_cadence(any_held: bool) -> u64 {
+    if any_held { HELD_SWEEP_EVERY } else { SWEEP_EVERY }
+}
 
 /// Last time the 5-second telemetry summary was logged (ms).
 static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
@@ -213,8 +222,9 @@ pub(crate) fn on_present(host: &crate::host::Host, list: &ID3D12GraphicsCommandL
         consume_readback(m, copy_frame);
         m.pending_fence.store(0, Release);
     }
+    let cadence = sweep_cadence(crate::descriptor::host::any_held_textures());
     let last = m.last_copy_frame.load(Relaxed);
-    if frame < last.saturating_add(SWEEP_EVERY) {
+    if frame < last.saturating_add(cadence) {
         return false;
     }
     m.last_copy_frame.store(frame, Relaxed);
@@ -255,6 +265,8 @@ fn consume_readback(m: &Marks, frame: u64) {
     // SAFETY: `readback_ptr` points to `SAMPLED_MARKS` dwords in cached RAM,
     // and the GPU copy fence has already completed.
     let words = unsafe { std::slice::from_raw_parts(m.readback_ptr, used_words()) };
+    // (The frame of the readback consumed before this one; 0: none yet.)
+    let prev = m.history.completed.load(Acquire);
     let marked = m.history.consume(frame, words, |slot| {
         if watched {
             again.push(slot);
@@ -285,8 +297,9 @@ fn consume_readback(m: &Marks, frame: u64) {
         let [blocked, cold, bytes] = COLD.each_ref().map(|c| c.load(Relaxed));
         let [noted, queued] = AGAIN.each_ref().map(|c| c.load(Relaxed));
         let waiting = EVICTED.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let span = if prev == 0 { SWEEP_EVERY } else { frame.saturating_sub(prev).max(1) };
         tracing::info!(
-            "texture slots shaders sampled (VICTORY_SAMPLED_MARKS=1, VRAM): {marked} marked over the last {SWEEP_EVERY} frames; \
+            "texture slots shaders sampled (VICTORY_SAMPLED_MARKS=1, VRAM): {marked} marked over the last {span} frames; \
              slot eviction's last pass: of {blocked} textures shown by a slot shaders pick by index, \
              {cold} were marked by no shader within its idle time ({} MB){}",
             bytes >> 20,
@@ -448,5 +461,13 @@ mod tests {
         // Across the wrap of the low 32 bits.
         assert!(seen_since(3, u64::from(u32::MAX) - 2));
         assert!(!seen_since(u32::MAX - 3, (1u64 << 32) + 2));
+    }
+
+    #[test]
+    fn sweep_cadence_accelerates_while_slots_are_held() {
+        use super::{HELD_SWEEP_EVERY, SWEEP_EVERY, sweep_cadence};
+        assert_eq!(sweep_cadence(false), SWEEP_EVERY);
+        assert_eq!(sweep_cadence(true), HELD_SWEEP_EVERY);
+        assert!(sweep_cadence(true) < sweep_cadence(false));
     }
 }
