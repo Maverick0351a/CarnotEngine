@@ -150,7 +150,7 @@ pub(crate) enum C {
     CardLateMovedBytes,
     CardLateRefused,
 }
-const COUNTERS: usize = 80;
+const COUNTERS: usize = 128;
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
