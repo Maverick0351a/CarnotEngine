@@ -5985,12 +5985,12 @@ impl Host {
     /// then, in the line's order, each flight's read-backs, its
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
-    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+    fn relay_land(&self, mut items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let landing = std::time::Instant::now();
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         {
-            let flights: Vec<&Flight> = items
-                .iter()
+            let mut flights: Vec<&mut Flight> = items
+                .iter_mut()
                 .filter_map(|l| match l {
                     Late::Run(flight) => Some(flight),
                     _ => None,
@@ -6007,6 +6007,14 @@ impl Host {
                         self.removal_data(&runs),
                         last_notes(&runs)
                     ));
+                }
+                // relay_worker only hands over flights whose host fences
+                // completed. Copy-back uses buffers owned by the flight;
+                // its dynamic descriptor slots can already be reused.
+                for flight in &mut flights {
+                    for detached in &mut flight.lists {
+                        detached.release_landed_slots();
+                    }
                 }
                 let plans: Vec<(&CardPlan, u64)> = flights.iter().filter_map(|f| Some((f.card.as_ref()?, f.fence))).collect();
                 // (Each byte once: the ranges are joined.)

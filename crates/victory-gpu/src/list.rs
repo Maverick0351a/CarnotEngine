@@ -286,6 +286,11 @@ impl Detached {
         &self.host
     }
 
+    /// Releases only dynamic descriptor slots after the host fence completes.
+    pub(crate) fn release_landed_slots(&mut self) {
+        self._state.release_landed_slots();
+    }
+
     /// Releases this list's dynamic descriptor slots once its GPU submission
     /// has completed, without waiting for the full `bury_lag` allocator delay.
     pub(crate) fn release_tables(&mut self) {
