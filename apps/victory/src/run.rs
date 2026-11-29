@@ -396,7 +396,12 @@ pub fn run(
     let pc_mode = pc_fsr && matches!(console, Console::SeriesX);
     let (upscaler, changed) = upscaler_mode(
         available.dlss || available.framegen || available.fsr_framegen || pc_mode || fsr_path,
-        available.dlss,
+        // The PC upscaler takes the title's upscalings as DLSS does, so the
+        // Series X "no DLSS" refusal is not for it. Passing `available.dlss`
+        // alone, as the combine did, left the title's FidelityFX path out
+        // and no PC upscaler was ever made (VICTORY_PC_FSR=1 run, 2026-11-29:
+        // "upscaler available", then no context created). As AwkGrep256's c2717306 had it.
+        available.dlss || pc_mode,
         asked.series_s,
         asked.mode,
     );
