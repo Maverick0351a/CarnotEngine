@@ -585,6 +585,12 @@ pub(crate) fn swap_chain(
         tracing::info!("FSR 4 frame generation: FidelityFX confirmed swap-chain provider 4.0.0");
     }
     camera::clear();
+    // Prevent DXGI's exclusive fullscreen Alt+Enter transition, which freezes
+    // FidelityFX's frame interpolation swap chain (same rule as Streamline).
+    // SAFETY: valid factory and HWND from swap chain creation.
+    unsafe {
+        let _ = factory.MakeWindowAssociation(hwnd, windows::Win32::Graphics::Dxgi::DXGI_MWA_NO_ALT_ENTER);
+    }
     *live() = Some(Live {
         swap_chain_context: context, swap_chain: swap_chain.as_raw(), framegen: None,
         frame_id: 0, refused: None, ml, missing_camera: Default::default(), reset_history: true,
