@@ -1508,6 +1508,7 @@ static PRELUDES: Mutex<Vec<(Prelude, u64)>> = Mutex::new(Vec::new());
 
 impl Drop for HostList {
     fn drop(&mut self) {
+        crate::streamline::discard_pending(*self.upscale.get_mut());
         if self.prelude.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
             PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
         }
@@ -2913,6 +2914,8 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Frame generation snapshots cannot be reused while this list can write them.
+    fg_snapshots: Vec<std::sync::Arc<crate::streamline::FgSnapshot>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -7276,7 +7279,7 @@ impl HostList {
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
-        self.upscale.store(0, Ordering::Relaxed);
+        crate::streamline::discard_pending(self.take_upscale());
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
@@ -8459,6 +8462,10 @@ impl HostList {
         }
     }
 
+    pub(crate) fn keep_fg_snapshot(&self, snapshot: std::sync::Arc<crate::streamline::FgSnapshot>) {
+        self.deferred().fg_snapshots.push(snapshot);
+    }
+
     /// Whether this is the first time since the reset that the list asks
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
@@ -8473,7 +8480,7 @@ impl HostList {
 
     /// The list recorded upscaling `id` (`crate::streamline`).
     pub(crate) fn mark_upscale(&self, id: u64) {
-        self.upscale.store(id, Ordering::Relaxed);
+        crate::streamline::discard_pending(self.upscale.swap(id, Ordering::Relaxed));
     }
 
     /// The upscaling the list recorded, taken (0 for none).
