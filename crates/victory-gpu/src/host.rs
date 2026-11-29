@@ -8985,6 +8985,11 @@ impl Host {
         };
         // (Before anything writes the copies again.)
         snapped(&mut snapping);
+        // `VICTORY_SEND_BESIDE=1` copies `Shadow::data` asynchronously in `card_take`;
+        // join it before `placed_copy` or the next submission mutates those CPU sides.
+        if let Some(own) = take.as_ref().and_then(|t| t.own.as_ref()) {
+            own.copied();
+        }
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
             let carded = card.is_some() || take.is_some();

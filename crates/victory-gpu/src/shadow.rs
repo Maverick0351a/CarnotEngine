@@ -5332,8 +5332,10 @@ impl Shadow {
         if (self.card.is_some() && wc_no_back_cutoff().is_some_and(|min| self.len >= min) || self.mapped && !self.window)
             && self.write_combined()
         {
+            let clamped = len.min(self.left(address));
+            list.note_batch_write(address, clamped);
             self.written.store(true, Ordering::Relaxed);
-            WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+            WC_LEFT.fetch_add(clamped, Ordering::Relaxed);
             return;
         }
         self.written.store(true, Ordering::Relaxed);
@@ -5349,13 +5351,16 @@ impl Shadow {
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
         let _ = pipeline;
         if self.place.is_some() {
+            list.note_batch_write(address, len);
             return;
         }
         if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
             && self.write_combined()
         {
+            let clamped = len.min(self.left(address));
+            list.note_batch_write(address, clamped);
             self.written.store(true, Ordering::Relaxed);
-            WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+            WC_LEFT.fetch_add(clamped, Ordering::Relaxed);
             return;
         }
         let len = len.min(self.left(address));
