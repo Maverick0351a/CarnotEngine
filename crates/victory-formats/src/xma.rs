@@ -105,6 +105,7 @@ impl Cursor<'_> {
 
     /// A payload byte, MSB first. At a packet edge the individual bits
     /// may be separated by a header and other streams' packets.
+    #[cfg(test)]
     fn byte(&mut self) -> Option<u8> {
         let in_packet = self.pos % PACKET_BITS;
         if in_packet == 0 || in_packet > PACKET_BITS - 8 {
@@ -133,8 +134,36 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
     }
     let mut out = Vec::with_capacity(bits.div_ceil(8));
     let mut cursor = Cursor { data, pos: start };
-    for _ in 0..bits / 8 {
-        out.push(cursor.byte()?);
+    let mut rem_bytes = bits / 8;
+    while rem_bytes > 0 {
+        let in_packet = cursor.pos % PACKET_BITS;
+        if in_packet == 0 {
+            let previous = cursor.pos / PACKET_BITS;
+            if previous > 0 {
+                let skip = packet(data, previous - 1)?.skip as usize;
+                cursor.pos = (previous + skip) * PACKET_BITS;
+            }
+            cursor.pos += HEADER_BITS;
+        }
+        let in_packet = cursor.pos % PACKET_BITS;
+        let avail_bytes = (PACKET_BITS - in_packet) / 8;
+        if avail_bytes == 0 {
+            out.push(cursor.bits(8)? as u8);
+            rem_bytes -= 1;
+            continue;
+        }
+        let n = rem_bytes.min(avail_bytes);
+        let at = cursor.pos / 8;
+        let shift = cursor.pos & 7;
+        if shift == 0 {
+            out.extend_from_slice(data.get(at..at + n)?);
+        } else {
+            let src = data.get(at..at + n + 1)?;
+            let rshift = 8 - shift;
+            out.extend(src.windows(2).map(|pair| (pair[0] << shift) | (pair[1] >> rshift)));
+        }
+        cursor.pos += n * 8;
+        rem_bytes -= n;
     }
     let tail = (bits % 8) as u32;
     if tail != 0 {
@@ -200,15 +229,31 @@ struct Bits<'a> {
 }
 
 impl Bits<'_> {
+    #[inline(always)]
     fn peek32(&self) -> u32 {
-        let mut v = 0u64;
-        let byte = self.pos / 8;
-        for i in 0..5 {
-            v = v << 8 | *self.data.get(byte + i).unwrap_or(&0) as u64;
+        let byte = self.pos >> 3;
+        let shift = self.pos & 7;
+        if let Some(chunk) = self.data.get(byte..byte + 8) {
+            let raw = u64::from_be_bytes(chunk.try_into().unwrap());
+            ((raw << shift) >> 32) as u32
+        } else {
+            self.peek32_tail(byte, shift)
         }
-        (v << (24 + self.pos % 8) >> 32) as u32
     }
 
+    #[cold]
+    #[inline(never)]
+    fn peek32_tail(&self, byte: usize, shift: usize) -> u32 {
+        let mut buf = [0u8; 8];
+        if let Some(tail) = self.data.get(byte..) {
+            let n = tail.len().min(8);
+            buf[..n].copy_from_slice(&tail[..n]);
+        }
+        let raw = u64::from_be_bytes(buf);
+        ((raw << shift) >> 32) as u32
+    }
+
+    #[inline(always)]
     fn read(&mut self, n: u32) -> u32 {
         if n == 0 {
             return 0;
@@ -218,10 +263,12 @@ impl Bits<'_> {
         v
     }
 
+    #[inline(always)]
     fn bit(&mut self) -> bool {
         self.read(1) != 0
     }
 
+    #[inline(always)]
     fn signed(&mut self, n: u32) -> i32 {
         ((self.read(n) << (32 - n)) as i32) >> (32 - n)
     }
@@ -235,10 +282,19 @@ impl Bits<'_> {
     }
 }
 
-/// A prefix code built like FFmpeg's `ff_vlc_init_from_lengths`: codes are
-/// handed out in table order, each the next free one of its length.
+/// First-level VLC lookup width in bits (2048 entries x 4 bytes = 8 KiB/table).
+const VLC_PRIMARY_BITS: usize = 11;
+const VLC_SUBTABLE_FLAG: u32 = 0x8000_0000;
+const VLC_SYM_BIAS: i32 = 128;
+
+/// A two-level O(1) prefix code table built like FFmpeg's `ff_vlc_init_from_lengths`:
+/// codes are handed out in table order, each the next free one of its length.
 struct Vlc {
-    /// Left-aligned code, length, symbol; sorted by code.
+    /// Packed primary entries: leaf `(len << 24) | ((sym + VLC_SYM_BIAS) & 0x00ff_ffff)`,
+    /// or subtable `VLC_SUBTABLE_FLAG | (sub_bits << 24) | (base & 0x00ff_ffff)`.
+    primary: [u32; 1 << VLC_PRIMARY_BITS],
+    sub: Vec<u32>,
+    #[cfg(test)]
     codes: Vec<(u32, u8, i32)>,
 }
 
@@ -250,15 +306,81 @@ impl Vlc {
             codes.push((code as u32, len, symbol));
             code += 1 << (32 - len);
         }
-        Vlc { codes }
+        let mut primary = [0u32; 1 << VLC_PRIMARY_BITS];
+        let mut sub = Vec::new();
+        let pack_leaf = |sym: i32, len: u8| -> u32 {
+            debug_assert!(len > 0 && len < 64);
+            let biased = sym + VLC_SYM_BIAS;
+            debug_assert!((0..0x0100_0000).contains(&biased));
+            (u32::from(len) << 24) | (biased as u32)
+        };
+        let n = codes.len();
+        let bucket_shift = 32 - VLC_PRIMARY_BITS;
+        let mut idx = 0usize;
+        for (p, slot) in primary.iter_mut().enumerate() {
+            let lo = (p as u64) << bucket_shift;
+            let hi = ((p + 1) as u64) << bucket_shift;
+            while idx + 1 < n && u64::from(codes[idx + 1].0) <= lo {
+                idx += 1;
+            }
+            let next_start = if idx + 1 < n {
+                u64::from(codes[idx + 1].0)
+            } else {
+                1u64 << 32
+            };
+            if next_start >= hi {
+                *slot = pack_leaf(codes[idx].2, codes[idx].1);
+                continue;
+            }
+            let mut j = idx;
+            let mut max_len = 0u8;
+            while j < n && u64::from(codes[j].0) < hi {
+                max_len = max_len.max(codes[j].1);
+                j += 1;
+            }
+            let sub_bits = usize::from(max_len) - VLC_PRIMARY_BITS;
+            let sub_len = 1usize << sub_bits;
+            let base = sub.len();
+            sub.resize(base + sub_len, 0);
+            let sub_shift = 32 - usize::from(max_len);
+            let mut k = idx;
+            while k < j {
+                let start = u64::from(codes[k].0).max(lo);
+                let end = if k + 1 < n {
+                    u64::from(codes[k + 1].0)
+                } else {
+                    1u64 << 32
+                }
+                .min(hi);
+                let a = ((start - lo) >> sub_shift) as usize;
+                let b = ((end - lo) >> sub_shift) as usize;
+                let entry = pack_leaf(codes[k].2, codes[k].1);
+                sub[base + a..base + b].fill(entry);
+                k += 1;
+            }
+            *slot = VLC_SUBTABLE_FLAG | ((sub_bits as u32) << 24) | (base as u32);
+        }
+        Vlc {
+            primary,
+            sub,
+            #[cfg(test)]
+            codes,
+        }
     }
 
+    #[inline(always)]
     fn read(&self, bits: &mut Bits) -> i32 {
         let v = bits.peek32();
-        let i = self.codes.partition_point(|c| c.0 <= v) - 1;
-        let (_, len, symbol) = self.codes[i];
-        bits.pos += len as usize;
-        symbol
+        let p = (v >> (32 - VLC_PRIMARY_BITS)) as usize;
+        let mut e = self.primary[p];
+        if e & VLC_SUBTABLE_FLAG != 0 {
+            let sub_bits = (e >> 24) & 0x7f;
+            let base = (e & 0x00ff_ffff) as usize;
+            let idx = ((v << VLC_PRIMARY_BITS) >> (32 - sub_bits)) as usize;
+            e = self.sub[base + idx];
+        }
+        bits.pos += (e >> 24) as usize;
+        (e & 0x00ff_ffff) as i32 - VLC_SYM_BIAS
     }
 }
 
@@ -490,6 +612,16 @@ fn rotations() -> &'static [Rotations; 3] {
     })
 }
 
+const QUANT_MIN: i32 = -64;
+const QUANT_LEN: usize = 320;
+
+fn quant_table() -> &'static [f32; QUANT_LEN] {
+    static QUANT: OnceLock<[f32; QUANT_LEN]> = OnceLock::new();
+    QUANT.get_or_init(|| {
+        std::array::from_fn(|i| 10f32.powf((i as i32 + QUANT_MIN) as f32 / 20.0))
+    })
+}
+
 /// `ff_sine_windows`: the rising half of a sine window of length `n`.
 fn sine_window(n: usize) -> Vec<f32> {
     (0..n)
@@ -660,9 +792,18 @@ impl Decoder {
                 self.ch[c].out = [0.0; FRAME_SAMPLES + FRAME_SAMPLES / 2];
             }
         }
-        for i in 0..FRAME_SAMPLES {
-            for c in 0..self.channels {
-                out.push(to_i16(self.ch[c].out[i]));
+        out.reserve(FRAME_SAMPLES * self.channels);
+        if self.channels == 2 {
+            for (&l, &r) in self.ch[0].out[..FRAME_SAMPLES]
+                .iter()
+                .zip(&self.ch[1].out[..FRAME_SAMPLES])
+            {
+                out.push(to_i16(l));
+                out.push(to_i16(r));
+            }
+        } else {
+            for &s in &self.ch[0].out[..FRAME_SAMPLES] {
+                out.push(to_i16(s));
             }
         }
         for c in 0..self.channels {
@@ -1085,13 +1226,17 @@ impl Decoder {
             let scale = 2.0 / subframe_len as f32 / 32768.0;
             let sfb = self.sfb_offsets[self.table_idx];
             let mut tmp = [0f32; FRAME_SAMPLES];
+            let quants = quant_table();
             for i in 0..self.channels_for_cur_subframe {
                 let ch = &mut self.ch[self.channel_indexes[i]];
                 let sf = ch.saved_scale_factors[ch.scale_factors];
                 for band in 0..self.num_bands {
                     let end = sfb[band + 1].min(subframe_len);
                     let exp = ch.quant_step - (ch.max_scale_factor - sf[band]) * ch.scale_factor_step;
-                    let quant = 10f32.powf(exp as f32 / 20.0);
+                    let quant = quants
+                        .get((exp - QUANT_MIN) as usize)
+                        .copied()
+                        .unwrap_or_else(|| 10f32.powf(exp as f32 / 20.0));
                     for (t, &c) in tmp[sfb[band]..end].iter_mut().zip(&ch.coeffs[sfb[band]..end]) {
                         *t = c * quant;
                     }
@@ -1401,6 +1546,164 @@ mod tests {
                 before / after
             );
         }
+    }
+
+    /// Every 2-level O(1) VLC table gives the exact same symbol and bit length
+    /// as prefix binary search on every code boundary and across random inputs.
+    #[test]
+    fn vlc_tables_match_prefix_binary_search() {
+        let c = codes();
+        let tables = [
+            &c.scale,
+            &c.scale_rl,
+            &c.coef[0],
+            &c.coef[1],
+            &c.vec4,
+            &c.vec2,
+            &c.vec1,
+        ];
+        let mut noise = Noise(0x9e37_79b9_7f4a_7c15);
+        for t in tables {
+            let mut probes = Vec::with_capacity(t.codes.len() * 3 + 4096);
+            for &(code, _, _) in &t.codes {
+                probes.push(code.wrapping_sub(1));
+                probes.push(code);
+                probes.push(code.wrapping_add(1));
+            }
+            for _ in 0..4096 {
+                probes.push(noise.next() as u32);
+            }
+            for v in probes {
+                let i = t.codes.partition_point(|entry| entry.0 <= v) - 1;
+                let (_, exp_len, exp_sym) = t.codes[i];
+                let data = v.to_be_bytes();
+                let mut bits = Bits {
+                    data: &data,
+                    pos: 0,
+                    end: 32,
+                };
+                let got_sym = t.read(&mut bits);
+                assert_eq!((got_sym, bits.pos), (exp_sym, exp_len as usize), "v={v:#010x}");
+            }
+        }
+    }
+
+    /// Baseline/comparison benchmark for XMA frame extraction, VLC lookups,
+    /// and valid stereo frame decoding:
+    /// `cargo test --release -p victory-formats xma_throughput -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn xma_throughput() {
+        let mut noise = Noise(0x9e37_79b9_7f4a_7c15);
+        let (stream, written) = noise_stream(&mut noise, 64, 0);
+        let first_at = HEADER_BITS + packet(&stream, 0).unwrap().first_frame_bit as usize;
+        let rounds = 400;
+        let mut best_walk = f64::MAX;
+        for _ in 0..5 {
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                let mut at = Some(first_at);
+                let mut n = 0;
+                while let Some(frame) = at.and_then(|bit| read_frame(&stream, bit)) {
+                    std::hint::black_box(frame.data.len());
+                    n += 1;
+                    at = frame.next;
+                }
+                assert_eq!(n, written);
+            }
+            best_walk = best_walk.min(started.elapsed().as_secs_f64() * 1e9 / (rounds * written) as f64);
+        }
+
+        // VLC hot loop benchmark over pseudo-random 32-bit prefixes across all 7 tables.
+        let c = codes();
+        let tables = [&c.scale, &c.scale_rl, &c.coef[0], &c.coef[1], &c.vec4, &c.vec2, &c.vec1];
+        let vlc_buf = noise.bytes(4096, 0);
+        let vlc_iters = 50_000;
+        let mut best_vlc = f64::MAX;
+        for _ in 0..5 {
+            let mut sum = 0i64;
+            let started = std::time::Instant::now();
+            for step in 0..vlc_iters {
+                let mut b = Bits {
+                    data: &vlc_buf,
+                    pos: (step * 17) % ((vlc_buf.len() - 8) * 8),
+                    end: vlc_buf.len() * 8,
+                };
+                for t in tables {
+                    sum = sum.wrapping_add(i64::from(t.read(&mut b)));
+                }
+            }
+            std::hint::black_box(sum);
+            best_vlc = best_vlc.min(started.elapsed().as_secs_f64() * 1e9 / (vlc_iters * tables.len()) as f64);
+        }
+
+        // Valid 512-sample stereo frame exercising tile header, scale factors, vec4+coef, and IMDCT.
+        let mut frame = vec![0u8; 512];
+        let mut bw = 0usize;
+        let put_at = |buf: &mut [u8], pos: &mut usize, bits: u32, n: u32| {
+            set_bits(buf, *pos, n, bits);
+            *pos += n as usize;
+        };
+        put_at(&mut frame, &mut bw, 0, LENGTH_BITS);
+        put_at(&mut frame, &mut bw, 1, 1); // fixed
+        put_at(&mut frame, &mut bw, 0, 1); // 512
+        put_at(&mut frame, &mut bw, 0, 1); // post_proc_transform=false
+        put_at(&mut frame, &mut bw, 0, 8); // drc
+        put_at(&mut frame, &mut bw, 0, 1); // trim
+        put_at(&mut frame, &mut bw, 0, 1); // ext fill
+        put_at(&mut frame, &mut bw, 0, 1); // reserved
+        put_at(&mut frame, &mut bw, 0, 1); // chan_xform outer
+        put_at(&mut frame, &mut bw, 0, 1); // transform=true
+        put_at(&mut frame, &mut bw, 1, 1); // transform_band all true
+        put_at(&mut frame, &mut bw, 1, 1); // ch0 transmit_coefs
+        put_at(&mut frame, &mut bw, 1, 1); // ch1 transmit_coefs
+        put_at(&mut frame, &mut bw, 1, 1); // transmit_num_vec_coeffs=true
+        put_at(&mut frame, &mut bw, 16, 8); // ch0 num_vec_coeffs = 64
+        put_at(&mut frame, &mut bw, 16, 8); // ch1 num_vec_coeffs = 64
+        put_at(&mut frame, &mut bw, 0, 6); // quant_step delta=0
+        put_at(&mut frame, &mut bw, 0, 3); // modifier_len=0
+        put_at(&mut frame, &mut bw, 0, 1); // ch0 mod=false
+        put_at(&mut frame, &mut bw, 0, 1); // ch1 mod=false
+        let mut decoder = Decoder::new(2, 48_000);
+        let bands = decoder.num_sfb[0];
+        // Scale factors: 2 channels x `bands` bands, code 1 is delta=0.
+        put_at(&mut frame, &mut bw, 0, 2); // ch0 sf step=1
+        put_at(&mut frame, &mut bw, 0xffff_ffff, bands as u32);
+        put_at(&mut frame, &mut bw, 0, 2); // ch1 sf step=1
+        put_at(&mut frame, &mut bw, 0xffff_ffff, bands as u32);
+        let &(c0_end, c0_end_len, _) = c.coef[0].codes.iter().find(|c| c.2 == 1).unwrap();
+        let &(c0_nz, c0_nz_len, _) = c.coef[0].codes.iter().find(|c| c.2 > 1).unwrap();
+        let &(v4_nz, v4_nz_len, v4_sym) = c.vec4.codes.iter().find(|c| c.2 > 0).unwrap();
+        let nz_v4: u32 = [0, 4, 8, 12].into_iter().filter(|sh| (v4_sym >> sh) & 0xf != 0).count() as u32;
+        for _ in 0..2 {
+            put_at(&mut frame, &mut bw, 0, 1); // table=0
+            for _ in 0..16 {
+                put_at(&mut frame, &mut bw, v4_nz >> (32 - v4_nz_len), v4_nz_len as u32);
+                put_at(&mut frame, &mut bw, 0xA & ((1 << nz_v4) - 1), nz_v4);
+            }
+            for _ in 0..16 {
+                put_at(&mut frame, &mut bw, c0_nz >> (32 - c0_nz_len), c0_nz_len as u32);
+                put_at(&mut frame, &mut bw, 1, 1);
+            }
+            put_at(&mut frame, &mut bw, c0_end >> (32 - c0_end_len), c0_end_len as u32);
+        }
+        let total_bits = bw + 8;
+        set_bits(&mut frame, 0, LENGTH_BITS, total_bits as u32);
+        let mut pcm = Vec::with_capacity(FRAME_SAMPLES * 2);
+        decoder.decode(&frame, total_bits, &mut pcm).unwrap();
+
+        let decode_rounds = 10_000;
+        let mut best_dec = f64::MAX;
+        for _ in 0..5 {
+            let started = std::time::Instant::now();
+            for _ in 0..decode_rounds {
+                pcm.clear();
+                let _ = decoder.decode(std::hint::black_box(&frame), total_bits, &mut pcm);
+                std::hint::black_box(&pcm);
+            }
+            best_dec = best_dec.min(started.elapsed().as_secs_f64() * 1e9 / decode_rounds as f64);
+        }
+        println!("xma: read_frame {best_walk:.1} ns/frame | vlc {best_vlc:.2} ns/sym | decode {best_dec:.0} ns/frame");
     }
 
     /// Windowed MDCT blocks of a signal, put back together the way the
