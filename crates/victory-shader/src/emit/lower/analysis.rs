@@ -872,8 +872,8 @@ pub(in crate::emit) fn wave64_why_reasons(
             "v_readlane"
         } else if n == "v_writelane_b32" {
             "v_writelane"
-        } else if n.starts_with("ds_permute") || n.starts_with("ds_bpermute") {
-            "ds_(b)permute"
+        } else if n.starts_with("ds_permute") {
+            "ds_permute"
         } else if reads_mask_as_data(st, i) {
             "mask as data"
         } else {
