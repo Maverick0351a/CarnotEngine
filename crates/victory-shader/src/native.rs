@@ -1,14 +1,14 @@
 //! Native GFX10 programs that the console compiler stores in a `DXIL` part.
 //!
 //! An `XDAT` index after the program header lists blobs stored around the
-//! bitcode; one or more of them hold native programs, zlib-packed (a vertex
-//! shader can carry two: compiled for use with and without a geometry
-//! shader). Layout as observed in shipped titles (index offsets are relative
-//! to the part data):
+//! bitcode. Native program blobs are either raw or zlib-packed. A vertex
+//! shader can carry two, compiled for use with and without a geometry shader.
+//! Index offsets are relative to the part data.
 //!
 //! ```text
 //! +0x18 "XDAT"  u32 entry count, u32 (0x24 seen), then per entry:
 //!               u32 kind, u32 offset, u32 size
+//! kind 0x0c     raw FSSM blob
 //! kind 0x0d     "XBCH" u32 version (3), u64 packed size, u64 unpacked size,
 //!               zlib stream
 //! unpacked      "FSSM" u32 version (0x101), u64 payload size, payload
@@ -68,11 +68,14 @@
 //! 0x12 16-byte blobs (0x10 is the shader hash).
 //! Unknown versions are rejected so a format change shows up as an error.
 
+use std::borrow::Cow;
+
 use crate::ShaderError::{self, Malformed};
 use crate::dxbc::{u32_at, u64_at};
 
 const XDAT_OFFSET: usize = 0x18;
 const MAX_XDAT_ENTRIES: usize = 64;
+const KIND_NATIVE_UNPACKED: u32 = 0x0c;
 const KIND_NATIVE: u32 = 0x0d;
 const XBCH_VERSION: u32 = 3;
 const XBCH_HEADER: usize = 0x18;
@@ -181,16 +184,29 @@ impl NativeProgram {
     /// 32-bit format, so exports carry the shader's values unconverted (as
     /// the console does at pipeline creation for that format).
     pub fn patched_code(&self) -> Vec<u8> {
+        self.code_for_ir().into_owned()
+    }
+
+    /// Borrows the stored code when there are no export words to replace.
+    pub(crate) fn code_for_ir(&self) -> Cow<'_, [u8]> {
+        let StageIo::Ps { patches, .. } = &self.io else {
+            return Cow::Borrowed(&self.code);
+        };
+        if patches.iter().all(|patch| {
+            // Keep the original checked offset arithmetic even for empty patches.
+            let _ = patch.offset as usize * 4;
+            patch.code.is_empty()
+        }) {
+            return Cow::Borrowed(&self.code);
+        }
         let mut code = self.code.clone();
-        if let StageIo::Ps { patches, .. } = &self.io {
-            for p in patches {
-                let at = p.offset as usize * 4;
-                for (i, word) in p.code.iter().enumerate() {
-                    code[at + 4 * i..at + 4 * i + 4].copy_from_slice(&word.to_le_bytes());
-                }
+        for p in patches {
+            let at = p.offset as usize * 4;
+            for (i, word) in p.code.iter().enumerate() {
+                code[at + 4 * i..at + 4 * i + 4].copy_from_slice(&word.to_le_bytes());
             }
         }
-        code
+        Cow::Owned(code)
     }
 }
 
@@ -437,13 +453,18 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     let mut out = Vec::new();
     for i in 0..count {
         let at = XDAT_OFFSET + 12 + 12 * i;
-        if u32_at(part, at)? != KIND_NATIVE {
+        let kind = u32_at(part, at)?;
+        if !matches!(kind, KIND_NATIVE_UNPACKED | KIND_NATIVE) {
             continue;
         }
         let offset = u32_at(part, at + 4)?.into();
         let size = u32_at(part, at + 8)?.into();
         let blob = bytes(part, offset, size).ok_or(Malformed("XDAT entry out of bounds"))?;
-        out.extend(programs(&unpack(blob)?)?);
+        if kind == KIND_NATIVE {
+            out.extend(programs(&unpack(blob)?)?);
+        } else {
+            out.extend(programs(blob)?);
+        }
     }
     Ok(out)
 }
@@ -501,14 +522,27 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     let granules = (u32_at(packet, PACKET_RSRC1)? & 0x3F) + 1;
     let vgprs = (granules * if wave64 { 4 } else { 8 }).min(256) as u16;
     let threads = |i: usize| u16_at(packet, PACKET_THREADS + 2 * i).map(u32::from);
+    let (layout, used) = records(meta, FSPX_RECORDS)?;
+    Ok(NativeProgram {
+        stage: HwStage::Cs,
+        wave64,
+        vgprs,
+        layout,
+        used,
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: u32_at(packet, PACKET_RSRC2)?,
+            threads: [threads(0)?, threads(1)?, threads(2)?],
+        }),
+        code: code.to_vec(),
+    })
+}
+
+/// The 0x41 records of program metadata from `from` on, as root parameters
+/// and the descriptors read; 0x42 records are skipped, a 0x43 record ends them.
+fn records(meta: &[u8], from: usize) -> Result<(Vec<RootParam>, Vec<UsedResource>), ShaderError> {
     let mut layout: Vec<RootParam> = Vec::new();
     let mut used = Vec::new();
-    for e in meta
-        .get(FSPX_RECORDS..)
-        .unwrap_or(&[])
-        .as_chunks::<FSPX_RECORD>()
-        .0
-    {
+    for e in meta.get(from..).unwrap_or(&[]).as_chunks::<FSPX_RECORD>().0 {
         match e[0] {
             0x41 => {}
             0x42 => continue,
@@ -535,6 +569,8 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         let sgprs = match root {
             RootType::Table => 1,
             RootType::Descriptor => 2,
+            // Root constants: the descriptor dwords field counts them.
+            RootType::Constants => u32::from(e[20]),
             // The code holds its words; no user data.
             RootType::ImmediateSampler => 0,
             _ => return Err(Malformed("an FSPX resource of an unknown root type")),
@@ -551,18 +587,105 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         }
         used.push(u);
     }
-    Ok(NativeProgram {
-        stage: HwStage::Cs,
-        wave64,
-        vgprs,
+    Ok((layout, used))
+}
+
+/// Program metadata handed over on its own, outside a container (device
+/// methods 0x1c8 and 0x218). The records are FSPX kind 7's; the header is
+/// shorter, as observed in one title:
+///
+/// ```text
+/// version 2  u32 2, u32 size - 0xc, u32 code dwords, u8 0x40, u8 first
+///            user-data dword, u8 count of 0x41 records, u8 0; records
+///            from +0x10 (graphics stages)
+/// version 3  u32 3, u32 size - 0x14, u32 code dwords (0 seen), u32 0,
+///            16 bytes not decoded, u32 x6 not decoded; records from +0x38
+///            (the compute stage)
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LooseMetadata {
+    pub version: u32,
+    /// 0 when the metadata does not say.
+    pub code_dwords: u32,
+    pub layout: Vec<RootParam>,
+    pub used: Vec<UsedResource>,
+    /// Where the records start.
+    records: usize,
+}
+
+pub fn loose_metadata(meta: &[u8]) -> Result<LooseMetadata, ShaderError> {
+    let version = u32_at(meta, 0)?;
+    let (head, from) = match version {
+        2 => (0xc, 0x10),
+        3 => (0x14, 0x38),
+        _ => return Err(Malformed("unknown loose metadata version")),
+    };
+    if u32_at(meta, 4)? as usize + head != meta.len() {
+        return Err(Malformed("loose metadata size disagrees"));
+    }
+    let (layout, used) = records(meta, from)?;
+    Ok(LooseMetadata {
+        version,
+        code_dwords: u32_at(meta, 8)?,
         layout,
         used,
-        io: StageIo::Cs(ComputeIo {
-            rsrc2: u32_at(packet, PACKET_RSRC2)?,
-            threads: [threads(0)?, threads(1)?, threads(2)?],
-        }),
-        code: code.to_vec(),
+        records: from,
     })
+}
+
+/// A container holding a compute program handed over as loose parts: the
+/// pipeline registers (FSPX kind 0's 0x1c bytes), the code, and the program
+/// metadata ([`loose_metadata`]). The parts go into an `ACCC` part as the
+/// FSPX layout [`fspx_program`] reads, so the program takes the path a
+/// container's does. Refused unless the registers name a thread group of
+/// at most 1024 threads and the SGPRs it starts with, since a guessed one
+/// would run the code wrong.
+pub fn loose_compute(packet: &[u8], code: &[u8], meta: &[u8]) -> Result<Vec<u8>, ShaderError> {
+    if packet.len() != 0x1c {
+        return Err(Malformed("loose pipeline registers of an unknown size"));
+    }
+    let threads: u32 = (0..3)
+        .map(|i| u16_at(packet, PACKET_THREADS + 2 * i).map(u32::from))
+        .product::<Result<u32, _>>()?;
+    if threads == 0 || threads > 1024 || u32_at(packet, PACKET_RSRC2)? == 0 {
+        return Err(Malformed("loose pipeline registers without a thread group"));
+    }
+    let m = loose_metadata(meta)?;
+    // Code blobs are padded with s_code_end to 0x40 bytes.
+    let dwords = match m.code_dwords {
+        0 => code.len() / 4,
+        n => n as usize,
+    };
+    let code = code.get(..dwords * 4).ok_or(Malformed("loose code shorter than its metadata"))?;
+    let records = &meta[m.records..];
+    let mut kind7 = Vec::with_capacity(FSPX_RECORDS + records.len());
+    kind7.extend(0x403u32.to_le_bytes());
+    kind7.extend(((FSPX_RECORDS + records.len() - 0x14) as u32).to_le_bytes());
+    kind7.extend((dwords as u32).to_le_bytes());
+    kind7.extend([0; 8]);
+    kind7.extend([0x40, 0, 0, 0]);
+    kind7.extend(records);
+    let parts: [(u32, &[u8]); 3] = [(FSPX_PACKET, packet), (FSPX_CODE, code), (FSPX_METADATA, &kind7)];
+    let mut fspx = Vec::new();
+    fspx.extend(b"FSPX");
+    fspx.extend(FSPX_VERSION.to_le_bytes());
+    fspx.extend((parts.len() as u32).to_le_bytes());
+    fspx.extend([0; 4]);
+    let mut offset = FSPX_HEADER + 16 * parts.len();
+    for (kind, data) in parts {
+        for v in [kind, offset as u32, data.len() as u32, 0] {
+            fspx.extend(v.to_le_bytes());
+        }
+        offset += data.len().next_multiple_of(4);
+    }
+    for (_, data) in parts {
+        fspx.extend(data);
+        fspx.resize(fspx.len().next_multiple_of(4), 0);
+    }
+    let size = fspx.len() as u32;
+    fspx[12..16].copy_from_slice(&size.to_le_bytes());
+    fspx_program(&fspx)?;
+    Ok(crate::dxbc::build(&[(crate::FourCC::ACCC, &fspx)]))
 }
 
 fn u16_at(data: &[u8], at: usize) -> Result<u16, ShaderError> {
@@ -951,6 +1074,117 @@ mod tests {
     }
 
     #[test]
+    fn nv06_linked_pixel_preserves_mask_metadata() {
+        use crate::dxbc::{Container, FourCC};
+        use crate::emit::{self, USER_PIXEL_MASK};
+
+        let words = [
+            0x7E00_02F2u32,
+            0x7E02_02F2,
+            0x7E04_02F2,
+            0x7E06_02F2,
+            0xF800_180F,
+            0x0302_0100,
+            0xBF81_0000,
+        ];
+
+        let code: Vec<u8> = words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+
+        let mut blob = fssm(&[(HwStage::Ps, &code)]);
+        let stage = stage_data_at(&blob, HwStage::Ps);
+
+        blob[stage + PS_INPUT_ADDR..][..4]
+            .copy_from_slice(&(1u32 << 1).to_le_bytes());
+
+        let native = part(&[(KIND_NATIVE, &xbch(&blob))]);
+
+        // One four-component float SV_Target signature row.
+        let mut output = Vec::new();
+
+        for value in [1u32, 8, 0, 40, 0, 64, 3, 0] {
+            output.extend_from_slice(&value.to_le_bytes());
+        }
+
+        output.extend_from_slice(&[15, 0, 0, 0]);
+        output.extend_from_slice(&0u32.to_le_bytes());
+        output.extend_from_slice(b"SV_Target\0");
+
+        let bytes = crate::dxbc::build(&[
+            (FourCC::DXIL, &native),
+            (FourCC::OSG1, &output),
+        ]);
+
+        let plain = emit::translate(&bytes).expect("plain pixel");
+        let linked = emit::link_pixel(&bytes).expect("linked pixel");
+
+        let masked = emit::with_pixel_mask(|| {
+            emit::translate(&bytes)
+        }).expect("masked pixel");
+
+        let linked_masked = emit::with_pixel_mask(|| {
+            emit::link_pixel(&bytes)
+        }).expect("linked masked pixel");
+
+        let has_mask = |shader: &emit::HostShader| {
+            shader.user_data.iter().any(|u| {
+                u.root == RootType::Other(USER_PIXEL_MASK)
+            })
+        };
+
+        assert!(!has_mask(&plain));
+        assert!(!has_mask(&linked));
+        assert!(has_mask(&masked));
+        assert!(has_mask(&linked_masked));
+
+        // Linking must preserve the original root-data ABI.
+        assert_eq!(plain.user_data, linked.user_data);
+        assert_eq!(masked.user_data, linked_masked.user_data);
+
+        assert_eq!(masked.root_cbvs, linked_masked.root_cbvs);
+        assert_eq!(masked.root_srvs, linked_masked.root_srvs);
+        assert_eq!(masked.root_uavs, linked_masked.root_uavs);
+        assert_eq!(masked.samplers, linked_masked.samplers);
+        assert_eq!(masked.static_samplers, linked_masked.static_samplers);
+        assert_eq!(masked.root_indexed_views, linked_masked.root_indexed_views);
+
+        assert_ne!(linked.dxil, linked_masked.dxil);
+
+        for shader in [&plain, &linked, &masked, &linked_masked] {
+            let container = Container::parse(&shader.dxil)
+                .expect("valid DXIL container");
+
+            assert!(container.part(FourCC::DXIL).is_some());
+            assert!(container.part(FourCC::PSV0).is_some());
+        }
+
+        // Scoped settings must not leak into later translations.
+        let after = emit::link_pixel(&bytes).expect("linked pixel again");
+        assert_eq!(linked, after);
+
+        #[cfg(windows)]
+        {
+            if let Ok(mut validator) = emit::validator::Validator::load(
+                emit::validator::Validator::default_path().as_deref(),
+            ) {
+                for shader in [&plain, &linked, &masked, &linked_masked] {
+                    let mut dxil = shader.dxil.clone();
+                    validator.validate(&mut dxil)
+                        .expect("DXIL validation");
+                }
+
+                eprintln!("NV06_DXIL_VALIDATOR_PASS");
+            } else {
+                eprintln!("NV06_DXIL_VALIDATOR_UNAVAILABLE");
+            }
+        }
+
+        eprintln!("NV06_TRANSLATION_COMPOSITION_PASS");
+    }
+
+    #[test]
     fn finds_graphics_programs() {
         let native = xbch(&fssm(&[(HwStage::Vs, &VS_CODE), (HwStage::Ps, &PS_CODE)]));
         let data = part(&[(0x0a, b"xbop"), (KIND_NATIVE, &native)]);
@@ -986,6 +1220,142 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn finds_unpacked_programs() {
+        let cs_code = [13, 14, 15, 16];
+        let mut blob = fssm(&[
+            (HwStage::Vs, &VS_CODE),
+            (HwStage::Ps, &PS_CODE),
+            (HwStage::Cs, &cs_code),
+        ]);
+        let cs = stage_data_at(&blob, HwStage::Cs);
+        for (i, value) in [0x9cu32, 8, 4, 1].into_iter().enumerate() {
+            let at = cs + CS_RSRC2 + 4 * i;
+            blob[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+
+        let data = part(&[(KIND_NATIVE_UNPACKED, &blob)]);
+        assert_eq!(
+            native_programs(&data).unwrap(),
+            [
+                NativeProgram {
+                    stage: HwStage::Vs,
+                    wave64: true,
+                    vgprs: 28,
+                    layout: vec![],
+                    used: vec![],
+                    io: StageIo::Vs {
+                        inputs: vec![],
+                        outputs: vec![],
+                    },
+                    code: VS_CODE.to_vec(),
+                },
+                NativeProgram {
+                    stage: HwStage::Ps,
+                    wave64: false,
+                    vgprs: 28,
+                    layout: vec![],
+                    used: vec![],
+                    io: StageIo::Ps {
+                        inputs: vec![],
+                        input_addr: 0,
+                        db_shader_control: 0,
+                        patches: vec![],
+                    },
+                    code: PS_CODE.to_vec(),
+                },
+                NativeProgram {
+                    stage: HwStage::Cs,
+                    wave64: true,
+                    vgprs: 28,
+                    layout: vec![],
+                    used: vec![],
+                    io: StageIo::Cs(ComputeIo {
+                        rsrc2: 0x9c,
+                        threads: [8, 4, 1],
+                    }),
+                    code: cs_code.to_vec(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_mixed_xdat_entries_in_order() {
+        let ps = fssm(&[(HwStage::Ps, &PS_CODE)]);
+        let cs_code = [13, 14, 15, 16];
+        let cs = xbch(&fssm(&[(HwStage::Cs, &cs_code)]));
+        let vs = fssm(&[(HwStage::Vs, &VS_CODE)]);
+        let mut data = part(&[
+            (KIND_NATIVE_UNPACKED, &ps),
+            (0xff, b"ignored"),
+            (KIND_NATIVE, &cs),
+            (KIND_NATIVE_UNPACKED, &vs),
+        ]);
+        let unknown_offset = XDAT_OFFSET + 12 + 12 + 4;
+        data[unknown_offset..unknown_offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+
+        let found = native_programs(&data).unwrap();
+        let programs: Vec<_> = found.iter().map(|p| (p.stage, p.code.as_slice())).collect();
+        assert_eq!(
+            programs,
+            [
+                (HwStage::Ps, PS_CODE.as_slice()),
+                (HwStage::Cs, cs_code.as_slice()),
+                (HwStage::Vs, VS_CODE.as_slice()),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_unpacked_headers() {
+        let good = fssm(&[(HwStage::Vs, &VS_CODE)]);
+        let parse = |blob: &[u8]| native_programs(&part(&[(KIND_NATIVE_UNPACKED, blob)]));
+        for len in 0..FSSM_HEADER {
+            assert!(
+                matches!(parse(&good[..len]), Err(Malformed(_))),
+                "header length {len}"
+            );
+        }
+
+        let mut bad = good.clone();
+        bad[..4].copy_from_slice(b"TEST");
+        assert!(matches!(parse(&bad), Err(Malformed(_))), "wrong magic");
+
+        bad = good.clone();
+        bad[4..8].copy_from_slice(&(FSSM_VERSION + 1).to_le_bytes());
+        assert!(matches!(parse(&bad), Err(Malformed(_))), "unknown version");
+
+        let payload_len = (good.len() - FSSM_HEADER) as u64;
+        bad = good;
+        for size in [payload_len - 1, payload_len + 1, u64::MAX] {
+            bad[8..FSSM_HEADER].copy_from_slice(&size.to_le_bytes());
+            assert!(
+                matches!(parse(&bad), Err(Malformed(_))),
+                "payload size {size}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_out_of_bounds_unpacked_entries() {
+        let blob = fssm(&[(HwStage::Vs, &VS_CODE)]);
+        let good = part(&[(KIND_NATIVE_UNPACKED, &blob)]);
+        let entry = XDAT_OFFSET + 12;
+        for (field, value) in [
+            (entry + 4, good.len() as u32 + 1),
+            (entry + 8, blob.len() as u32 + 1),
+            (entry + 8, u32::MAX),
+        ] {
+            let mut data = good.clone();
+            data[field..field + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(matches!(
+                native_programs(&data),
+                Err(Malformed("XDAT entry out of bounds"))
+            ));
+        }
     }
 
     #[test]
@@ -1039,6 +1409,31 @@ mod tests {
     }
 
     #[test]
+    fn code_for_ir_borrows_without_export_words() {
+        for stage in [HwStage::Cs, HwStage::Vs, HwStage::Ps] {
+            let data = part(&[(KIND_NATIVE, &xbch(&fssm(&[(stage, &VS_CODE)])))]);
+            let mut programs = native_programs(&data).unwrap();
+            let p = &mut programs[0];
+            let Cow::Borrowed(code) = p.code_for_ir() else {
+                panic!("unpatched {stage:?} code was copied");
+            };
+            assert!(std::ptr::eq(code, p.code.as_slice()));
+            let mut owned = p.patched_code();
+            owned[0] ^= 1;
+            assert_eq!(p.code, VS_CODE);
+
+            if let StageIo::Ps { patches, .. } = &mut p.io {
+                patches.push(ExportPatch {
+                    mrt: 0,
+                    offset: 0,
+                    code: Vec::new(),
+                });
+                assert!(matches!(p.code_for_ir(), Cow::Borrowed(_)));
+            }
+        }
+    }
+
+    #[test]
     fn reads_pixel_io_and_applies_the_full_export_patch() {
         let code = [0xBF80_0000u32; 4]; // s_nop
         let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -1078,7 +1473,11 @@ mod tests {
         assert_eq!((&inputs[..], *input_addr), (&[input][..], 2));
         assert_eq!(patches.len(), 1);
         assert_eq!((patches[0].mrt, patches[0].offset), (1, 1));
-        let patched = p.patched_code();
+        let Cow::Owned(patched) = p.code_for_ir() else {
+            panic!("export patches need an owned copy");
+        };
+        assert_eq!(p.patched_code(), patched);
+        assert_eq!(p.code, bytes);
         assert_eq!(patched[..4], p.code[..4]);
         assert_eq!(patched[4..12], [0x1f, 0x18, 0, 0xf8, 0, 1, 2, 3]);
         assert_eq!(patched[12..], p.code[12..]);
@@ -1250,5 +1649,80 @@ mod tests {
         let mut bad_adler = good.clone();
         *bad_adler.last_mut().unwrap() ^= 1;
         assert!(unpack(&bad_adler).is_err());
+    }
+
+    /// A 32-byte metadata record.
+    fn record(tag: u8, kind: u8, root: u8, offset: u32, register: u32, dwords: u8, user: u8, slot: u8) -> [u8; 32] {
+        let mut r = [0u8; 32];
+        r[0] = tag;
+        r[4] = kind;
+        r[5] = root;
+        r[8..12].copy_from_slice(&offset.to_le_bytes());
+        r[12..16].copy_from_slice(&register.to_le_bytes());
+        r[16..20].copy_from_slice(&4u32.to_le_bytes());
+        r[20] = dwords;
+        r[21] = user;
+        r[22] = slot;
+        r[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        r
+    }
+
+    /// Version 3 metadata shaped as the title's: an SRV table, a UAV table,
+    /// a declaration, the hash.
+    fn loose_v3() -> Vec<u8> {
+        let mut m = vec![0u8; 0x38];
+        m[0] = 3;
+        m.extend(record(0x41, 0, 3, 0, 266, 8, 4, 0));
+        m.extend(record(0x41, 3, 3, 8, 25, 8, 4, 0));
+        m.extend(record(0x42, 0, 0, 0, 266, 0, 0, 0));
+        m.extend(record(0x43, 0, 0, 0, 0, 0, 0, 0));
+        let size = (m.len() - 0x14) as u32;
+        m[4..8].copy_from_slice(&size.to_le_bytes());
+        m
+    }
+
+    fn packet(threads: [u16; 3], rsrc2: u32) -> Vec<u8> {
+        let mut p = vec![0u8; 0x1c];
+        for (i, t) in threads.iter().enumerate() {
+            p[PACKET_THREADS + 2 * i..][..2].copy_from_slice(&t.to_le_bytes());
+        }
+        p[PACKET_RSRC1..][..4].copy_from_slice(&0x402c_0345u32.to_le_bytes());
+        p[PACKET_RSRC2..][..4].copy_from_slice(&rsrc2.to_le_bytes());
+        p
+    }
+
+    #[test]
+    fn loose_metadata_reads_both_versions() {
+        let m = loose_metadata(&loose_v3()).unwrap();
+        assert_eq!((m.version, m.code_dwords), (3, 0));
+        assert_eq!(m.layout.len(), 1);
+        assert_eq!(m.used.iter().map(|u| (u.kind, u.lower_bound)).collect::<Vec<_>>(),
+            [(ResourceType::Srv, 266), (ResourceType::Uav, 25)]);
+        let mut v2 = vec![2, 0, 0, 0, 0, 0, 0, 0, 0x66, 0, 0, 0, 0x40, 8, 1, 0];
+        v2.extend(record(0x41, 2, 3, 0x10, 2, 4, 8, 2));
+        v2.extend(record(0x43, 0, 0, 0, 0, 0, 0, 0));
+        let size = (v2.len() - 0xc) as u32;
+        v2[4..8].copy_from_slice(&size.to_le_bytes());
+        let m = loose_metadata(&v2).unwrap();
+        assert_eq!((m.version, m.code_dwords, m.used[0].kind), (2, 0x66, ResourceType::Cbv));
+        v2.push(0);
+        assert!(loose_metadata(&v2).is_err());
+    }
+
+    #[test]
+    fn loose_compute_parts_make_a_container() {
+        let mut code = vec![0u8; 0x40];
+        code[0x3c..].copy_from_slice(&0xbf81_0000u32.to_le_bytes());
+        let c = loose_compute(&packet([8, 8, 1], 0x8c), &code, &loose_v3()).unwrap();
+        let c = crate::Container::parse(&c).unwrap();
+        let p = native_programs(c.part(crate::FourCC::ACCC).unwrap().data).unwrap().remove(0);
+        assert_eq!(p.stage, HwStage::Cs);
+        assert_eq!(p.code, code);
+        assert_eq!(p.io, StageIo::Cs(ComputeIo { rsrc2: 0x8c, threads: [8, 8, 1] }));
+        assert_eq!(p.used.len(), 2);
+        // The registers as read back after the title reused them: no thread
+        // group, no RSRC2.
+        assert!(loose_compute(&packet([0x49ef, 0, 1], 0), &code, &loose_v3()).is_err());
+        assert!(loose_compute(&packet([64, 32, 1], 0x8c), &code, &loose_v3()).is_err());
     }
 }

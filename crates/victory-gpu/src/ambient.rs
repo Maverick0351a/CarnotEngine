@@ -23,6 +23,18 @@
 //! mean of the last seconds, so that turning into a dark corner is not black
 //! at once). No occlusion but the creases'.
 //!
+//! With the builder running the title's rays find something and its traced
+//! diffuse light is its own; but while the structures its rays walk are
+//! partly wrong, that light flickers and goes black indoors (walls and
+//! ceilings under lit lamps). `VICTORY_AMBIENT_RT=<least>,<most>` (off by
+//! default, [`rt_band`]) keeps the diffuse stand-in on with rays too, and
+//! keeps what the resolve left between `least` and `most` times the
+//! estimate (`VICTORY_AMBIENT`'s share: without one, or with a constant,
+//! the band does nothing); reflections and the air stay the title's then,
+//! and `VICTORY_PROBE_NEUTRAL` does not replace the traced light.
+//! From avatarmanz/VIctory-7900XTX 77137b9 and 126acb3 (GPL-3.0-or-later),
+//! which ships it at 0.7,1.5.
+//!
 //! `VICTORY_AMBIENT`:
 //! - unset or `0`/`off`: the title's own output.
 //! - a number: that share of the estimate (1: all of it).
@@ -138,10 +150,102 @@ fn set() -> Set {
     *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
 }
 
-/// Whether a stand-in is on (for the diffuse light or for reflections):
-/// set, and the title's rays find nothing.
-pub(crate) fn on() -> bool {
-    (set() != Set::Off || specular().is_some()) && !crate::pipeline::builder_runs()
+/// Whether the stand-in runs after the title's program of `role`: set, and
+/// the title's rays find nothing; or, with them, the band asked for, the
+/// estimate on and the program one of the diffuse light's ([`runs`]). With
+/// no stand-in set the builder is not asked (asking it can make its
+/// pipelines).
+pub(crate) fn on(role: Role) -> bool {
+    let set = set();
+    if set == Set::Off && specular().is_none() {
+        return false;
+    }
+    let builder = crate::pipeline::builder_runs();
+    runs(role, true, matches!(set, Set::Estimate(_)), builder, builder && band_now().is_some())
+}
+
+/// [`on`] from what it depends on: `any` stand-in set, the diffuse one an
+/// `estimate`, the `builder` running, the `band` asked for. Frames where the
+/// builder rests count as frames without rays, as for `VICTORY_AMBIENT`.
+fn runs(role: Role, any: bool, estimate: bool, builder: bool, band: bool) -> bool {
+    if builder {
+        band && estimate && matches!(role, Role::Resolve | Role::Radiance)
+    } else {
+        any
+    }
+}
+
+/// With ray tracing (`VICTORY_AMBIENT_RT=<least>,<most>`; unset: off, the
+/// title's own light whenever the builder runs): the diffuse light the
+/// title's resolve leaves is kept between `least` and `most` times the
+/// estimate, its detail inside the band, its swings and black rooms not.
+/// The estimate is `VICTORY_AMBIENT`'s share (`victory play` sets 0.8): with
+/// it unset or a constant, the band does nothing, and says so once.
+/// (77137b9's third field, a share of its own, is not taken.)
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Band {
+    least: f32,
+    most: f32,
+}
+
+/// What `VICTORY_AMBIENT_RT` is when only `VICTORY_AB` names it.
+#[cfg(feature = "diagnostics")]
+const BAND: Band = Band { least: 0.7, most: 1.5 };
+
+fn parse_band(set: &str) -> Option<Band> {
+    let mut parts = set.split(',').map(|p| p.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0));
+    let least = parts.next().flatten()?;
+    // The top is never under the floor; a missing top is four times, as without rays.
+    let most = parts.next().flatten().unwrap_or(4.0).max(least).max(1e-3);
+    Some(Band { least, most })
+}
+
+fn rt_band() -> Option<Band> {
+    static SET: OnceLock<Option<Band>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let text = std::env::var("VICTORY_AMBIENT_RT").ok()?;
+        let Some(band) = parse_band(&text) else {
+            tracing::warn!(set = %text, "VICTORY_AMBIENT_RT is not <least>,<most>: no band");
+            return None;
+        };
+        if !matches!(set(), Set::Estimate(_)) {
+            tracing::warn!("VICTORY_AMBIENT_RT needs VICTORY_AMBIENT=<share> (the estimate): no band");
+            return None;
+        }
+        if text.split(',').count() > 2 {
+            tracing::warn!(set = %text, "VICTORY_AMBIENT_RT: only <least>,<most> are taken");
+        }
+        tracing::info!(least = band.least, most = band.most, "the stand-in keeps the traced indirect light in a band (VICTORY_AMBIENT_RT)");
+        Some(band)
+    })
+}
+
+/// The band now: with `VICTORY_AB` naming `VICTORY_AMBIENT_RT` (diagnostics
+/// builds), on and off while the title runs, at its value or 0.7,1.5.
+fn band_now() -> Option<Band> {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_AMBIENT_RT") {
+        return on.then(|| rt_band().unwrap_or(BAND));
+    }
+    rt_band()
+}
+
+/// The multiples of the estimate the title's leftover light is kept
+/// between ([`bounds_of`]).
+fn bounds() -> (f32, f32) {
+    match band_now() {
+        Some(band) => bounds_of(Some(band), crate::pipeline::builder_runs()),
+        None => bounds_of(None, false),
+    }
+}
+
+/// With rays and a band, the band's; else at least the estimate and at most
+/// four times it.
+fn bounds_of(band: Option<Band>, builder: bool) -> (f32, f32) {
+    match band {
+        Some(b) if builder => (b.least, b.most),
+        _ => (1.0, 4.0),
+    }
 }
 
 /// `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found
@@ -227,7 +331,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=13, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -238,6 +342,7 @@ cbuffer Set : register(b0) {
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
     uint chroma_scrub;
+    float least;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -537,7 +642,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float top = max(dot(found, LUMA) * most, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
-    float3 now = max(was, found);
+    // Never under `least` times the estimate (1 without rays; the band's with them).
+    float3 now = max(was, found * least);
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -554,6 +660,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 "#;
+
+/// The passes' root constants (the `Set` cbuffer of [`SOURCE`]), and the
+/// places in them of the band's top and floor (`most`, `least`).
+const WORDS: usize = 14;
+const MOST: usize = 9;
+const LEAST: usize = 13;
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
@@ -667,10 +779,29 @@ fn pass() -> Option<&'static Pass> {
     PASS.get()?.as_ref()
 }
 
+/// For the light of a mirror's view ([`crate::mirror`]): what the resolve's
+/// stand-in gives a room, to be given to the mirror's view too. The cells
+/// (their last one the slow mean of the light the picture sends out) and the
+/// points (each colour's light at a place of the picture, in `w`), both
+/// buffers in the unordered access state; the share of the estimate and the
+/// constant. `None` while the stand-in is off or has kept no frame yet.
+pub(crate) fn around() -> Option<(&'static ID3D12Resource, &'static ID3D12Resource, f32, f32)> {
+    let (level, constant) = match set() {
+        Set::Off => return None,
+        Set::Estimate(level) => (level, 0.0),
+        Set::Constant(level) => (0.0, level),
+    };
+    if constant == 0.0 && !KEPT.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let pass = pass()?;
+    Some((&pass.cells, &pass.points, level, constant))
+}
+
 fn uav_barrier(list: &ID3D12GraphicsCommandList) {
     let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
     // SAFETY: an open list; the barrier names no resource.
-    unsafe { list.ResourceBarrier(&[barrier]) };
+    unsafe { crate::barstat::rb(list, &[barrier]) };
 }
 
 fn parse_neutral(value: &str) -> Option<f32> {
@@ -742,6 +873,11 @@ fn make_neutral(device: &ID3D12Device) -> windows::core::Result<NeutralPass> {
 /// Called after a direct nonempty dispatch, even when no matching depth exists.
 pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_DESC, image: D3D12_GPU_DESCRIPTOR_HANDLE) -> bool {
     let Some(level) = neutral_level().filter(|_| neutral_image(role, desc)) else { return false };
+    // With rays (here only with `VICTORY_AMBIENT_RT`'s band, [`on`]) the
+    // band's keep and raise run instead: the traced light is kept, not replaced.
+    if crate::pipeline::builder_runs() {
+        return false;
+    }
     static PASS: OnceLock<Option<NeutralPass>> = OnceLock::new();
     let Some(pass) = PASS.get_or_init(|| {
         make_neutral(&host()?.device)
@@ -999,17 +1135,19 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 13];
+    let mut words = [0u32; WORDS];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
+    let (least, most) = bounds();
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
-    words[9] = 4.0f32.to_bits();
+    words[MOST] = most.to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = u32::from(chroma_scrub());
+    words[LEAST] = least.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1017,7 +1155,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -1183,7 +1321,7 @@ mod tests {
             };
             let l = &gpu.list;
             l.CopyTextureRegion(&image, 0, 0, 0, &placed(&initial), None);
-            l.ResourceBarrier(&[crate::host::transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            crate::barstat::rb(l, &[crate::host::transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
             l.SetDescriptorHeaps(&[Some(heap.clone())]);
             l.SetComputeRootSignature(&pass.root);
             let mut words = [0u32; 3];
@@ -1194,7 +1332,7 @@ mod tests {
             l.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
             l.SetPipelineState(&pass.pipeline);
             l.Dispatch(1, 1, 1);
-            l.ResourceBarrier(&[crate::host::transition(&texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            crate::barstat::rb(l, &[crate::host::transition(&texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             l.CopyTextureRegion(&placed(&readback), 0, 0, 0, &image, None);
             gpu.submit_and_wait();
             let pixels = std::slice::from_raw_parts(readback_bytes.cast::<u32>(), 8);
@@ -1232,6 +1370,60 @@ mod tests {
         assert_eq!(parse_specular("0.6, 0.25"), Some(Specular { share: 0.6, sky: 0.25 }));
         assert_eq!(parse_specular("0.6,7"), Some(Specular { share: 0.6, sky: 1.0 }));
         assert_eq!(parse_specular("0.6,x"), Some(Specular { share: 0.6, sky: 0.0 }));
+    }
+
+    #[test]
+    fn the_band_with_rays() {
+        assert_eq!(parse_band("0.7,1.5"), Some(Band { least: 0.7, most: 1.5 }));
+        assert_eq!(parse_band(" 1 , 1 "), Some(Band { least: 1.0, most: 1.0 }));
+        // The top is never under the floor; a missing top is four times.
+        assert_eq!(parse_band("2,1"), Some(Band { least: 2.0, most: 2.0 }));
+        assert_eq!(parse_band("0.7"), Some(Band { least: 0.7, most: 4.0 }));
+        assert_eq!(parse_band("0,0"), Some(Band { least: 0.0, most: 1e-3 }));
+        assert_eq!(parse_band(""), None);
+        assert_eq!(parse_band("x,1"), None);
+        assert_eq!(parse_band("-1,1"), None);
+        let band = parse_band("0.7,1.5");
+        // With rays, the band's; without (or no band), the old bounds.
+        assert_eq!(bounds_of(band, true), (0.7, 1.5));
+        assert_eq!(bounds_of(band, false), (1.0, 4.0));
+        assert_eq!(bounds_of(None, true), (1.0, 4.0));
+        assert_eq!(bounds_of(None, false), (1.0, 4.0));
+    }
+
+    /// Without rays every role as before; with them only the diffuse
+    /// light's keep and raise, and only with the band and the estimate on:
+    /// the title's reflections and air stay its own.
+    #[test]
+    fn what_runs_with_rays() {
+        let all = [Role::Resolve, Role::Radiance, Role::Air, Role::Miss];
+        for role in all {
+            for estimate in [false, true] {
+                assert!(runs(role, true, estimate, false, false), "{role:?} without rays");
+                assert!(!runs(role, false, estimate, false, false), "{role:?} not set");
+                assert!(!runs(role, true, estimate, true, false), "{role:?} with rays, no band");
+            }
+            // A constant or the reflections' stand-in alone: no band with rays.
+            assert!(!runs(role, true, false, true, true), "{role:?} with rays and band, no estimate");
+        }
+        assert!(runs(Role::Resolve, true, true, true, true));
+        assert!(runs(Role::Radiance, true, true, true, true));
+        assert!(!runs(Role::Air, true, true, true, true));
+        assert!(!runs(Role::Miss, true, true, true, true));
+    }
+
+    /// The root signature, the cbuffer and the words written agree, and the
+    /// band's top and floor go where the cbuffer has `most` and `least`.
+    #[test]
+    fn the_constants_agree() {
+        assert!(SOURCE.contains(&format!("RootConstants(num32BitConstants={WORDS}, b0)")));
+        let start = SOURCE.find("cbuffer Set").expect("the cbuffer");
+        let block = &SOURCE[start..start + SOURCE[start..].find("};").expect("its end")];
+        let block = &block[block.find('{').expect("its start") + 1..];
+        let names: Vec<&str> =
+            block.split(';').map(str::trim).filter(|d| !d.is_empty()).map(|d| d.rsplit(' ').next().unwrap_or(d)).collect();
+        assert_eq!(names.len(), WORDS, "{names:?}");
+        assert_eq!((names[MOST], names[LEAST]), ("most", "least"), "{names:?}");
     }
 
     #[test]
@@ -1588,7 +1780,7 @@ mod tests {
                 );
                 harness.list.CopyBufferRegion(&pass.cells, 0, &up_cells, 0, CELL_BYTES);
                 harness.list.CopyBufferRegion(&pass.points, 0, &up_points, 0, POINT_BYTES);
-                harness.list.ResourceBarrier(&[
+                crate::barstat::rb(&harness.list, &[
                     transition(
                         &depth,
                         D3D12_RESOURCE_STATE_COPY_DEST,
@@ -1617,14 +1809,14 @@ mod tests {
                         &placed(&up_light, DXGI_FORMAT_R32_UINT),
                         None,
                     );
-                    list.ResourceBarrier(&[transition(
+                    crate::barstat::rb(list, &[transition(
                         &light,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     )]);
 
-                    // RS: RootConstants(13, b0), SRV(t0)=depth, UAV(u0)=light, UAV(u1)=cells, UAV(u2)=points.
-                    let mut words = [0u32; 13];
+                    // RS: RootConstants(14, b0), SRV(t0)=depth, UAV(u0)=light, UAV(u1)=cells, UAV(u2)=points.
+                    let mut words = [0u32; WORDS];
                     words[0] = 1.0f32.to_bits(); // level
                     words[1] = 0.0f32.to_bits(); // constant
                     words[2] = 0.0f32.to_bits(); // strength
@@ -1638,18 +1830,19 @@ mod tests {
                     words[10] = 0.0f32.to_bits(); // air
                     words[11] = 0.0f32.to_bits(); // once
                     words[12] = u32::from(scrub_on); // chroma_scrub
+                    words[LEAST] = 1.0f32.to_bits(); // least (without rays)
 
                     list.SetDescriptorHeaps(&[Some(heap.clone())]);
                     list.SetComputeRootSignature(&pass.root);
                     list.SetPipelineState(&pass.raise);
-                    list.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
+                    list.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
                     list.SetComputeRootDescriptorTable(1, gpu0);
                     list.SetComputeRootDescriptorTable(2, gpu1);
                     list.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
                     list.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
                     list.Dispatch(2, 1, 1);
 
-                    list.ResourceBarrier(&[transition(
+                    crate::barstat::rb(list, &[transition(
                         &light,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -1662,7 +1855,7 @@ mod tests {
                         &sub(&light),
                         None,
                     );
-                    list.ResourceBarrier(&[transition(
+                    crate::barstat::rb(list, &[transition(
                         &light,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                         D3D12_RESOURCE_STATE_COPY_DEST,

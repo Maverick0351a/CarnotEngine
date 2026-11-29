@@ -70,6 +70,7 @@ static FUNCTIONS: Table<24> = {
     f[7] = object::parent_device as *const (); // 0x38
     Table(f)
 };
+const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::QUERY_HEAP);
 
 #[cfg(test)]
 mod tests {

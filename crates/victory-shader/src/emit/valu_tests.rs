@@ -440,6 +440,58 @@ fn scalar_min_max_pass_the_comparison_to_conditional_select() {
     }
 }
 
+#[test]
+fn scalar_pack_joins_two_halves() {
+    let cases = [
+        [0x1234_5678, 0x9abc_def0, 0, 0],
+        [u32::MAX, 0, 0, 0],
+        [0, u32::MAX, 0, 0],
+        [0xdead_beef, 0xcafe_f00d, 0, 0],
+    ];
+    // (opcode, expected): s_pack_ll, s_pack_lh and s_pack_hh_b32_b16 s16, s0, s1.
+    type Pack = fn(u32, u32) -> u32;
+    let packs: [(u8, Pack); 3] = [
+        (0x32, |a, b| a & 0xFFFF | b << 16),
+        (0x33, |a, b| a & 0xFFFF | b & 0xFFFF_0000),
+        (0x34, |a, b| a >> 16 | b & 0xFFFF_0000),
+    ];
+    for (opcode, expect) in packs {
+        let shader = build_valu_cs(&[
+            sop2(opcode, 16, 0, 1),
+            vop1(1, 0, sgpr(16)), // v_mov_b32 v0, s16
+        ]);
+        run_cases(&shader, &cases, |backend, _, inputs, got| {
+            assert_eq!(got, expect(inputs[0], inputs[1]), "{backend}, opcode {opcode:#x}, {inputs:x?}");
+        });
+    }
+}
+
+#[test]
+fn scalar_wide_bit_operations_fill_both_dwords() {
+    let cases = [
+        [0, 0, 0, 0],
+        [0x8000_0001, 3, 0, 0],
+        [0xdead_beef, 0x0000_0045, 0, 0],
+        [u32::MAX, 63, 0, 0],
+        [12, 35, 0, 0],
+    ];
+    let replicate = |x: u32| (0..32).filter(|i| x >> i & 1 == 1).fold(0u64, |r, i| r | 3 << (2 * i));
+    let mask = |a: u32, b: u32| (1u64 << (a & 63)).wrapping_sub(1) << (b & 63);
+    for half in 0..2u8 {
+        let take = move |v: u64| (v >> (32 * half)) as u32;
+        // s_bitreplicate_b64_b32 s[16:17], s0
+        let shader = build_valu_cs(&[0xBE90_3B00, vop1(1, 0, sgpr(16 + half))]);
+        run_cases(&shader, &cases, |backend, _, inputs, got| {
+            assert_eq!(got, take(replicate(inputs[0])), "{backend}, bitreplicate dword {half}, {inputs:x?}");
+        });
+        // s_bfm_b64 s[16:17], s0, s1
+        let shader = build_valu_cs(&[sop2(0x25, 16, 0, 1), vop1(1, 0, sgpr(16 + half))]);
+        run_cases(&shader, &cases, |backend, _, inputs, got| {
+            assert_eq!(got, take(mask(inputs[0], inputs[1])), "{backend}, bfm dword {half}, {inputs:x?}");
+        });
+    }
+}
+
 fn is_f16_nan(bits: u16) -> bool {
     (bits & 0x7FFF) > 0x7C00
 }
@@ -1794,6 +1846,71 @@ fn ds_min_max_f32_are_atomic_across_waves() {
     }
 }
 
+/// `ds_sub_u32` and `ds_sub_rtn_u32` take the data off the LDS dword. DXIL has
+/// no atomic subtraction, and the card's compiler refuses both an atomic
+/// subtraction and an atomic addition of the negated data on LDS
+/// (E_OUTOFMEMORY at pipeline creation, the pipeline then dropped), so these
+/// are a compare-exchange loop. LDS[0] = a, then the subtraction of b, then a
+/// read: a - b, wrapping. `ds_sub_rtn_u32` also returns a.
+#[test]
+fn an_lds_subtraction_takes_the_data_off_and_runs_on_the_card() {
+    const DS_SUB_U32: u8 = 0x01;
+    const DS_SUB_RTN_U32: u8 = 0x21;
+    let cases = [[10u32, 3, 0, 0], [3, 10, 0, 0], [0, 1, 0, 0], [0x8000_0000, 0xFFFF_FFFF, 0, 0]];
+    for (op, name, returns_old) in [
+        (DS_SUB_U32, "ds_sub_u32", false),
+        (DS_SUB_RTN_U32, "ds_sub_rtn_u32", false),
+        (DS_SUB_RTN_U32, "ds_sub_rtn_u32 (old value)", true),
+    ] {
+        let mut body = vec![vop1(0x001, 5, 0x80)]; // v5 = 0
+        body.extend(ds(DS_WRITE_B32, 0, 5, 1)); // LDS[0] = v1 (a)
+        if returns_old {
+            body.extend(ds(op, 0, 5, 2)); // v0 = old; LDS[0] -= v2 (b)
+        } else {
+            body.extend(ds(op, 3, 5, 2)); // LDS[0] -= v2 (b); old into v3 (rtn)
+            body.extend(ds(DS_READ_B32, 0, 5, 0)); // v0 = LDS[0]
+        }
+        // (one thread with LDS: WaveSize(32), which WARP refuses: hardware only)
+        let shader = build_cs(&body, 1, 512);
+        run_cases_on(&shader, &cases, &[("hardware", false)], |backend, _, inp, got| {
+            let want = if returns_old { inp[0] } else { inp[0].wrapping_sub(inp[1]) };
+            assert_eq!(got, want, "{backend}: {name} of {:#x} from {:#x} gave {got:#x}", inp[1], inp[0]);
+        });
+    }
+}
+/// A subtraction on a buffer (a UAV, not LDS) is an atomic addition of the
+/// negated data, as DXC writes `InterlockedAdd(x, -b)`, and unlike on LDS (see
+/// the test above) the card takes it: the program has a pipeline, and the
+/// dword is a - b, wrapping, with the old value (a) back with `glc`.
+/// (The image and global atomic subtractions are lowered the same way.)
+#[test]
+fn a_buffer_atomic_addition_of_negated_data_runs_on_the_card() {
+    const fn mubuf(op: u8, vdata: u8, glc: bool) -> [u32; 2] {
+        [
+            0x38 << 26 | (op as u32) << 18 | (glc as u32) << 14,
+            0x80 << 24 | (8 >> 2) << 16 | (vdata as u32) << 8,
+        ]
+    }
+    const BUFFER_LOAD_DWORD: u8 = 0x0C;
+    const BUFFER_ATOMIC_ADD: u8 = 0x32;
+    let cases = [[10u32, 3, 0, 0], [3, 10, 0, 0], [0, 1, 0, 0], [0x8000_0000, 0xFFFF_FFFF, 0, 0]];
+    for returns_old in [false, true] {
+        let mut body = Vec::new();
+        body.extend(buffer_store_dword(1, 8, 0)); // buffer[0] = v1 (a)
+        body.push(vop2(0x26, 2, 0x80, 2)); // v_sub_nc_u32 v2, 0, v2 (-b)
+        body.extend(mubuf(BUFFER_ATOMIC_ADD, 2, returns_old)); // buffer[0] += v2; old into v2 (glc)
+        if returns_old {
+            body.push(vop1(0x001, 0, vgpr(2))); // v0 = old
+        } else {
+            body.extend(mubuf(BUFFER_LOAD_DWORD, 0, false)); // v0 = buffer[0]
+        }
+        let shader = build_cs(&body, 1, 0);
+        run_cases(&shader, &cases, |backend, _, inp, got| {
+            let want = if returns_old { inp[0] } else { inp[0].wrapping_sub(inp[1]) };
+            assert_eq!(got, want, "{backend}: {:#x} - {:#x} (old value back: {returns_old}) gave {got:#x}", inp[0], inp[1]);
+        });
+    }
+}
 #[test]
 fn v_cmp_class_f16_matches_rdna2() {
     // v_cmp_class_f16_e64 s6, v1, v2 (VOP3 opcode 0x08f); v_cndmask_b32_e64 v0, 0, 1, s6
@@ -2708,3 +2825,5 @@ fn sdwa_16bit_dst_unused_sext_sign_extends_word0() {
         });
     }
 }
+
+mod cost_checks;

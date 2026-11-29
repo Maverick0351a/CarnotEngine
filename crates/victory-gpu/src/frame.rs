@@ -17,7 +17,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -31,9 +31,20 @@ const ORIGIN: u32 = 0;
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
 
+static TITLE_RATE_PATCH_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Leave the coupled millisecond override off when the loader could not
+/// patch all of the title's rate and simulation settings.
+pub fn decline_coupled_interval() {
+    TITLE_RATE_PATCH_FAILED.store(true, Ordering::Relaxed);
+}
+
 /// `VICTORY_FRAME_INTERVAL_MS`: the interval asked for in place of the
 /// title's (zero: no wait). Read once.
 fn asked() -> Option<Duration> {
+    if TITLE_RATE_PATCH_FAILED.load(Ordering::Relaxed) {
+        return None;
+    }
     static ASKED: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
         let spec = std::env::var("VICTORY_FRAME_INTERVAL_MS").ok()?;
@@ -221,6 +232,7 @@ pub(crate) extern "system" fn wait(
         add(C::PaceWaits, 1);
         add(C::PaceUs, wait.min(limit).as_micros() as u64);
     }
+    pace::waited(kind, timeout_ms, flags, hr, wait.min(limit));
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
@@ -247,7 +259,8 @@ pub(crate) extern "system" fn wait(
 
 /// How even the frames are (`VICTORY_TIMER_LOG=1`): the times between frame
 /// beginnings, logged every 5 s by bands, with the pairs of a short frame
-/// next to a long one (a 16/33 alternation shows as many of them).
+/// next to a long one (a 16/33 alternation shows as many of them), and
+/// the frame waits by kind, time-out and how they ended.
 mod pace {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -271,6 +284,51 @@ mod pace {
     fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("VICTORY_TIMER_LOG").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    /// Waits of the last 5 s by kind, time-out, flags and how they ended:
+    /// (kind, timeout_ms, flags, ended) with their count and sleep.
+    struct Waits {
+        since: Instant,
+        by: Vec<((u32, u32, u32, &'static str), u32, Duration)>,
+    }
+
+    static WAITS: Mutex<Option<Waits>> = Mutex::new(None);
+
+    /// A frame wait ended (`slept`: how long it slept).
+    pub(super) fn waited(kind: u32, timeout_ms: u32, flags: u32, hr: super::HRESULT, slept: Duration) {
+        if !on() {
+            return;
+        }
+        let ended = match (hr == super::TIMEOUT, slept.is_zero()) {
+            (true, _) => "timed out",
+            (false, true) => "at once",
+            (false, false) => "slept to the tick",
+        };
+        let key = (kind, timeout_ms, flags, ended);
+        let now = Instant::now();
+        let mut waits = WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        let w = waits.get_or_insert_with(|| Waits { since: now, by: Vec::new() });
+        match w.by.iter_mut().find(|(k, ..)| *k == key) {
+            Some((_, n, sum)) => {
+                *n += 1;
+                *sum += slept;
+            }
+            None => w.by.push((key, 1, slept)),
+        }
+        if now - w.since >= Duration::from_secs(5) {
+            let list = w
+                .by
+                .iter()
+                .map(|((kind, timeout_ms, flags, ended), n, sum)| {
+                    format!("kind {kind} time-out {timeout_ms} ms flags {flags:#x} {ended}: {n}, {:.1} ms slept", sum.as_secs_f64() * 1e3)
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            tracing::info!("frame waits in the last 5 s: {list}");
+            w.since = now;
+            w.by.clear();
+        }
     }
 
     pub(super) fn begun() {

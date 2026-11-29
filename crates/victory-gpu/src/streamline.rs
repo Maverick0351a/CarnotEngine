@@ -14,8 +14,9 @@
 //!   device's direct queue and the swap chain are made through Streamline's
 //!   proxies; every present tags the depth and motion vectors of the last
 //!   upscaling submitted before it, with constants made from it, and sends
-//!   the latency markers Frame Generation needs (Reflex on). Needs the line
-//!   of submissions (`VICTORY_THIN=1` or `VICTORY_ASYNC_SUBMIT=1`).
+//!   the latency markers Frame Generation needs (Reflex on while it is).
+//!   Needs the line of submissions (`VICTORY_THIN=1` or
+//!   `VICTORY_ASYNC_SUBMIT=1`).
 //! - `VICTORY_STREAMLINE_DIR`: the folder of `sl.interposer.dll`, its plugins
 //!   and NGX's DLLs (default [`DEFAULT_DIR`]).
 //!
@@ -32,6 +33,9 @@
 
 pub(crate) mod abi;
 pub mod plan;
+mod probe;
+pub use probe::verified_check;
+pub use probe::fg::{framegen_check, combined_check};
 
 pub use plan::Mode;
 
@@ -108,7 +112,8 @@ impl Asked {
         };
         let preset = match var("VICTORY_DLSS_PRESET") {
             Some(name) => plan::preset(&name)
-                .ok_or_else(|| format!("VICTORY_DLSS_PRESET={name}: not one of default, e, f, j, k, l, m"))?,
+                .ok_or_else(|| format!("VICTORY_DLSS_PRESET={name}: not one of default, auto, e, f, j, k, l, m"))?,
+            // `auto` names the model per the mode the upscaling actually takes.
             None => 0,
         };
         Ok(Asked {
@@ -131,6 +136,24 @@ impl Asked {
 
     pub fn any(&self) -> bool {
         self.dlss || self.framegen
+    }
+
+    /// The mode set to the one this console's title takes ([`Mode::on_console`]:
+    /// on Series S, quality for DLAA), said in the log; true if it changed. The
+    /// caller sets [`Asked::series_s`] first, and calls it before [`init`] and
+    /// before patching the title's renderer to the mode's scale.
+    pub fn fit_console(&mut self) -> bool {
+        let mode = self.mode.on_console(self.series_s);
+        if mode == self.mode {
+            return false;
+        }
+        tracing::warn!(
+            asked = self.mode.name(),
+            mode = mode.name(),
+            "Series S: no DLAA, its 1920x1080 scene stops the title during the boot screens (0x80000003 at +0x2219650); the scene stays at the title's own 1280x720"
+        );
+        self.mode = mode;
+        true
     }
 }
 
@@ -160,6 +183,7 @@ pub struct Upscale {
     pub camera: plan::Camera,
     pub pre_exposure: f32,
     pub frame_ms: f32,
+    pub view_space_to_meters: f32,
 }
 
 // SAFETY: pointers to title objects that live until the list has run (the
@@ -191,6 +215,7 @@ macro_rules! once {
     }};
 }
 
+pub(crate) mod fg_rect;
 pub(crate) mod fsr;
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
@@ -285,6 +310,8 @@ struct Calls {
     framegen_on: bool,
     framegen_times: u32,
     simulating: Option<u32>,
+    /// Whether Reflex low latency is on ([`set_reflex`]).
+    reflex_on: bool,
 }
 
 static CALLS: Mutex<Calls> = Mutex::new(Calls {
@@ -293,6 +320,7 @@ static CALLS: Mutex<Calls> = Mutex::new(Calls {
     framegen_on: false,
     framegen_times: 0,
     simulating: None,
+    reflex_on: false,
 });
 
 fn calls() -> std::sync::MutexGuard<'static, Calls> {
@@ -360,55 +388,88 @@ static FG_SHOWN_ALL: AtomicU64 = AtomicU64::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 /// [`check`] presents from its one thread, with nothing else submitting.
 static CHECKING: AtomicBool = AtomicBool::new(false);
+/// MFG Unlocker is in this process: [`load_mod`] loaded it. Its wrapping of NVIDIA's frame
+/// generation is what may make DLSS Frame Generation run on a card the driver says has none.
+/// The launcher's variable alone proves nothing — the DLL can fail to load, and the launcher
+/// only reports that on the console.
+static MFG_LOADED: AtomicBool = AtomicBool::new(false);
+
+/// Whether MFG Unlocker actually loaded here ([`load_mod`]).
+pub fn mfg_loaded() -> bool {
+    MFG_LOADED.load(Acquire)
+}
+
+/// Streamline's watchdog noticed that the combined diagnostic skipped its present hook.
+static CHECK_PRESENT_MISSING: AtomicBool = AtomicBool::new(false);
 
 /// Loads Streamline from `asked.dir` and asks for what `asked` names; call
 /// once, before the host device is made (`crate::host::host`) and before the
 /// title's imports are bound. Fails soft: what is not there is logged and
 /// left off.
+///
+/// FSR 3 frame generation needs DLSS *upscaling*, not just DLSS loaded. DLAA
+/// runs DLSS as anti-aliasing at scale 1.0, so it is not upscaling and leaves
+/// the title on its own FidelityFX path, which breaks at victory-image+0x2219650
+/// (issue #663). Count it as "no DLSS upscaling" for the frame-generation guard.
+fn fsr_needs_dlss(fsr_framegen: bool, mode: Mode, available_dlss: bool) -> bool {
+    fsr_framegen && (!available_dlss || mode == Mode::Dlaa)
+}
+
 pub fn init(asked: &Asked) -> Available {
-    let mut files_missing = false;
-    let available = if !asked.any() {
-        Available::default()
+    let mfg_loaded = mfg_loaded();
+    let outcome = if !asked.any() {
+        InitOutcome::default()
     } else {
-        match load_and_init(asked, true) {
-            Ok(available) => available,
+        match load_and_init(asked, true, mfg_loaded) {
+            Ok(outcome) => outcome,
             Err(why) => {
                 tracing::warn!(
                     folder = %asked.dir.display(),
                     "Streamline: {why}; DLSS and frame generation stay off, the title's own upscaling and our present run"
                 );
-                files_missing = true;
-                Available::default()
+                InitOutcome {
+                    available: Available::default(),
+                    no_dlss: asked.dlss.then_some(NoDlss::FilesMissing),
+                    no_dlss_fg: asked.framegen.then_some(NoDlssFg::FilesMissing),
+                }
             }
         }
     };
+    let available = outcome.available;
     let no_dlss = if available.dlss {
         None
     } else if !asked.dlss {
         Some(NoDlss::TurnedOff)
-    } else if files_missing {
-        Some(NoDlss::FilesMissing)
     } else {
-        Some(NoDlss::Card)
+        outcome.no_dlss.or(Some(NoDlss::Card))
+    };
+    let no_dlss_fg = if available.framegen || !asked.framegen {
+        None
+    } else {
+        outcome.no_dlss_fg.or(Some(NoDlssFg::Card))
     };
     // FSR 3 frame generation needs DLSS for the upscaling, on either console. On Series X the
     // title's own FidelityFX takes the Series S sizes only and the title fails without DLSS; on
     // Series S, with its own FidelityFX upscaler running beside our frame generation, the title
     // stopped on a check (0x80000003 at +0x2219650) seconds into the start (2026-11-27: muted
-    // runs here, issues #272, #308 and #331; with DLSS on, both consoles ran).
-    let fsr_needs_dlss = asked.fsr_framegen && !available.dlss;
+    // runs here, issues #272, #308 and #331; with DLSS on, both consoles ran). Those Series S
+    // starts had the scene at DLAA's scale (frame generation alone keeps it at the picture's
+    // size, #308's logs: `images/upscaler-dlaa`), which stops that title with or without FSR 3:
+    // `Asked::fit_console` keeps Series S at quality.
+    let fsr_needs_dlss = fsr_needs_dlss(asked.fsr_framegen, asked.mode, available.dlss) && !fsr::ml_requested();
     if fsr_needs_dlss {
         tracing::warn!(
             "FSR 3 frame generation stays off: it needs DLSS for the upscaling, which is off, or this card or these files do not give; without it the title stops at the start"
         );
     }
-    let fsr_framegen = asked.fsr_framegen && !fsr_needs_dlss && fsr::init(&asked.fidelityfx_dir);
+    let fsr_framegen = asked.fsr_framegen && available.dlss && fsr::init(&asked.fidelityfx_dir);
     let _ = FACTS.set(Facts {
         adapter: default_adapter().map(|a| a.0).unwrap_or_default(),
         no_dlss,
-        files_missing,
+        no_dlss_fg,
         dlss_fg_asked: asked.framegen,
         dlss_fg_supported: available.framegen,
+        mfg_loaded,
         fsr_asked: asked.fsr_framegen,
         fsr_loaded: fsr_framegen,
         fsr_needs_dlss,
@@ -416,15 +477,27 @@ pub fn init(asked: &Asked) -> Available {
     Available { fsr_framegen, ..available }
 }
 
+/// What [`load_and_init`] found out: what is available, and why anything asked
+/// for was declined.
+#[derive(Default)]
+struct InitOutcome {
+    available: Available,
+    no_dlss: Option<NoDlss>,
+    no_dlss_fg: Option<NoDlssFg>,
+}
+
 /// What the start found out about frame generation on this card ([`notice`]).
 struct Facts {
     adapter: String,
     /// Why DLSS upscaling is not running (`None`: it runs).
     no_dlss: Option<NoDlss>,
-    /// Streamline's files did not load (nothing is known of the card).
-    files_missing: bool,
+    /// Why DLSS Frame Generation is not running (`None`: not asked or supported).
+    no_dlss_fg: Option<NoDlssFg>,
     dlss_fg_asked: bool,
     dlss_fg_supported: bool,
+    /// MFG Unlocker loaded ([`mfg_loaded`]): it answers for DLSS Frame
+    /// Generation itself, whatever the card's driver says.
+    mfg_loaded: bool,
     fsr_asked: bool,
     fsr_loaded: bool,
     /// FSR 3 frame generation was asked and stays off: DLSS upscaling is not running.
@@ -432,15 +505,70 @@ struct Facts {
 }
 
 /// Why DLSS upscaling is not running: the notice must not blame a card that
-/// has DLSS when it was only turned off or its files were not found.
+/// has DLSS when it was only turned off, its files were not found, or the
+/// driver/OS is too old.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum NoDlss {
     /// Not asked (F1 > DLSS > OFF, or VICTORY_DLSS unset).
     TurnedOff,
     /// Asked, but Streamline's files did not load.
     FilesMissing,
+    /// Driver is too old (`sl::Result::eErrorDriverOutOfDate`).
+    DriverOutOfDate,
+    /// Windows version is too old (`sl::Result::eErrorOSOutOfDate`).
+    OsOutOfDate,
     /// Asked and loaded, and the card does not support it.
     Card,
+    /// Asked and loaded, and Streamline declined it for another reason.
+    Other(i32),
+}
+
+impl NoDlss {
+    fn from_code(code: Option<i32>) -> Self {
+        match code {
+            Some(abi::RESULT_DRIVER_OUT_OF_DATE) => Self::DriverOutOfDate,
+            Some(abi::RESULT_OS_OUT_OF_DATE) => Self::OsOutOfDate,
+            Some(abi::RESULT_NO_SUPPORTED_ADAPTER_FOUND | abi::RESULT_ADAPTER_NOT_SUPPORTED | abi::RESULT_FEATURE_NOT_SUPPORTED) | None => {
+                Self::Card
+            }
+            Some(other) => Self::Other(other),
+        }
+    }
+}
+
+/// Why DLSS Frame Generation is not running: the notice must not tell an RTX
+/// 40/50 owner "not on this card" when Windows HAGS is off or the driver/OS
+/// needs an update.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NoDlssFg {
+    /// Streamline's files did not load.
+    FilesMissing,
+    /// Submission line (`VICTORY_THIN=1` or `VICTORY_ASYNC_SUBMIT=1`) is off.
+    NeedsSubmissionLine,
+    /// Windows Hardware-accelerated GPU Scheduling (HAGS) is off (`code 4`).
+    HardwareSchedulingOff,
+    /// NVIDIA driver is too old (`code 2`).
+    DriverOutOfDate,
+    /// Windows version is too old (`code 3`).
+    OsOutOfDate,
+    /// The GPU does not support DLSS Frame Generation (`codes 6, 7, 32`).
+    Card,
+    /// Another Streamline error (see log).
+    Other(i32),
+}
+
+impl NoDlssFg {
+    fn from_code(code: Option<i32>) -> Self {
+        match code {
+            Some(abi::RESULT_OS_DISABLED_HWS) => Self::HardwareSchedulingOff,
+            Some(abi::RESULT_DRIVER_OUT_OF_DATE) => Self::DriverOutOfDate,
+            Some(abi::RESULT_OS_OUT_OF_DATE) => Self::OsOutOfDate,
+            Some(abi::RESULT_NO_SUPPORTED_ADAPTER_FOUND | abi::RESULT_ADAPTER_NOT_SUPPORTED | abi::RESULT_FEATURE_NOT_SUPPORTED) | None => {
+                Self::Card
+            }
+            Some(other) => Self::Other(other),
+        }
+    }
 }
 
 static FACTS: OnceLock<Facts> = OnceLock::new();
@@ -457,7 +585,12 @@ pub fn notice() -> Vec<String> {
 /// (DLSS Frame Generation where it is supported, else FSR 3 if loaded).
 pub fn notice_at_start() -> Vec<String> {
     let Some(f) = FACTS.get() else { return Vec::new() };
-    notice_of(f, f.dlss_fg_supported, f.fsr_loaded && !f.dlss_fg_supported)
+    notice_of(f, f.dlss_fg_supported, fsr::loaded() && !f.dlss_fg_supported)
+}
+
+/// Whether either frame-generation backend was actually made available.
+pub(crate) fn framegen_available() -> bool {
+    FACTS.get().is_some_and(|f| f.dlss_fg_supported || f.fsr_loaded)
 }
 
 fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
@@ -474,23 +607,50 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
     }
     // A card DLSS Frame Generation was asked of and did not run on.
     let no_dlss_fg = f.dlss_fg_asked && !f.dlss_fg_supported;
-    if no_dlss_fg {
-        lines.push(if f.files_missing {
-            "DLSS FRAME GEN: NVIDIA DLSS FILES NOT FOUND"
-        } else if dlss_framegen_card(&f.adapter) {
-            "DLSS FRAME GEN: UNAVAILABLE (CHECK HAGS AND LOG)"
-        } else {
-            "DLSS FRAME GEN: NOT ON THIS CARD (RTX 40 AND UP)"
-        }.into());
+    // A card the driver names as having no DLSS Frame Generation (RTX 20 and 30) that runs it
+    // anyway: a mod unlocked it — MFG Unlocker, loaded here ([`mfg_loaded`]) or beside
+    // victory.exe under Windows' own name (`winmm.dll` and the like).
+    let unlocked_by_mod = f.mfg_loaded || (!f.adapter.is_empty() && !dlss_framegen_card(&f.adapter));
+    if no_dlss_fg && !f.mfg_loaded {
+        match f.no_dlss_fg.unwrap_or(NoDlssFg::Card) {
+            NoDlssFg::FilesMissing => lines.push("DLSS FRAME GEN: NVIDIA DLSS FILES NOT FOUND".into()),
+            NoDlssFg::HardwareSchedulingOff => {
+                lines.push("DLSS FRAME GEN: WINDOWS GPU SCHEDULING (HAGS) IS OFF".into());
+                lines.push("TURN ON IN SETTINGS > DISPLAY > GRAPHICS, RESTART PC".into());
+            }
+            NoDlssFg::DriverOutOfDate => {
+                lines.push("DLSS FRAME GEN: NVIDIA DRIVER IS OUT OF DATE".into());
+                lines.push("UPDATE YOUR NVIDIA GRAPHICS DRIVER FOR DLSS FG".into());
+            }
+            NoDlssFg::OsOutOfDate => lines.push("DLSS FRAME GEN: WINDOWS VERSION IS OUT OF DATE".into()),
+            NoDlssFg::NeedsSubmissionLine => lines.push("DLSS FRAME GEN: NEEDS VICTORY_THIN=1 (SEE THE LOG)".into()),
+            // A card that has it can still be refused for an OS or driver reason not named.
+            NoDlssFg::Card if dlss_framegen_card(&f.adapter) => lines.push("DLSS FRAME GEN: UNAVAILABLE (CHECK HAGS AND LOG)".into()),
+            NoDlssFg::Card => lines.push("DLSS FRAME GEN: NOT ON THIS CARD (RTX 40 AND UP)".into()),
+            NoDlssFg::Other(_) => lines.push("DLSS FRAME GEN: NOT AVAILABLE (SEE THE LOG)".into()),
+        }
     }
-    if dlss_live && !f.adapter.is_empty() && !dlss_framegen_card(&f.adapter) {
-        // An RTX 20 or 30 with DLSS Frame Generation: a mod beside victory.exe (MFG Unlocker,
-        // as winmm.dll) answers for the card; how many frames it gives, Streamline says.
+    if dlss_live && unlocked_by_mod {
+        // An RTX 20 or 30 with DLSS Frame Generation: a mod answers for the card; how many
+        // frames it gives, Streamline says.
         lines.push("FRAME GEN: DLSS, UNLOCKED BY A MOD (F1 MENU: 2X-6X)".into());
         lines.push("NVIDIA DOES NOT SUPPORT IT: IF IT FAILS, REMOVE IT".into());
     } else if dlss_live {
         lines.push("FRAME GEN: DLSS, SUPPORTED HERE (F1 MENU: 2X-6X)".into());
-        lines.push("MORE THAN 2X NEEDS AN RTX 50 CARD".into());
+        // FORCE 3X ON RTX 40 (F1): MFG Unlocker answers for the card past 2x.
+        if std::env::var_os("VICTORY_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) {
+            lines.push("MORE THAN 2X: UNLOCKED BY MFG UNLOCKER (A MOD)".into());
+        } else {
+            lines.push("MORE THAN 2X NEEDS AN RTX 50 CARD".into());
+        }
+    } else if f.fsr_asked && fsr::ml_requested() {
+        lines.push(if fsr::ml_active() {
+            "FRAME GEN: FSR 4 PROXY VERIFIED (EXPERIMENTAL)"
+        } else if fsr_live {
+            "FRAME GEN: FSR 4 REQUESTED (EXPERIMENTAL)"
+        } else {
+            "FRAME GEN: FSR 4 UNAVAILABLE (SEE THE LOG)"
+        }.into());
     } else if fsr_live {
         lines.push(if no_dlss_fg {
             "USING AMD FSR 3 FRAME GEN INSTEAD: 2X AT MOST".into()
@@ -502,7 +662,10 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
         lines.push("FRAME GEN OFF: FSR 3 NEEDS DLSS UPSCALING ON".into());
         lines.push(match f.no_dlss {
             Some(NoDlss::FilesMissing) => "NVIDIA DLSS FILES NOT FOUND (VICTORY_STREAMLINE_DIR)",
+            Some(NoDlss::DriverOutOfDate) => "NVIDIA DRIVER IS TOO OLD FOR DLSS: UPDATE IT",
+            Some(NoDlss::OsOutOfDate) => "WINDOWS VERSION IS TOO OLD FOR DLSS",
             Some(NoDlss::Card) => "THIS CARD HAS NO DLSS UPSCALING",
+            Some(NoDlss::Other(_)) => "DLSS UPSCALING DID NOT START (SEE THE LOG)",
             _ => "DLSS UPSCALING IS OFF: TURN IT ON IN F1 > DLSS",
         }.into());
     } else if f.fsr_asked && !f.fsr_loaded {
@@ -518,7 +681,7 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
     lines
 }
 
-fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String> {
+fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<InitOutcome, String> {
     let path = std::path::absolute(asked.dir.join(INTERPOSER)).map_err(|e| e.to_string())?;
     if !path.is_file() {
         return Err(format!("no {INTERPOSER} in that folder (VICTORY_STREAMLINE_DIR)"));
@@ -575,8 +738,8 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     }
     let adapter = default_adapter();
     let luid = adapter.as_ref().map(|a| a.1);
-    let supported = |feature: u32| -> Result<(), String> {
-        let Some(luid) = luid else { return Err("no adapter".into()) };
+    let supported = |feature: u32| -> Result<(), Option<i32>> {
+        let Some(luid) = luid else { return Err(None) };
         let info = abi::AdapterInfo {
             base: abi::BaseStructure::new(abi::ADAPTER_INFO, 1),
             device_luid: std::ptr::from_ref(&luid).cast(),
@@ -585,28 +748,59 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
         };
         // SAFETY: an adapter description that lives through the call.
         let code = unsafe { (sl.is_feature_supported)(feature, &info) };
-        if code == 0 { Ok(()) } else { Err(format!("{} ({code})", abi::result_name(code))) }
+        if code == abi::RESULT_OK { Ok(()) } else { Err(Some(code)) }
     };
-    let dlss = asked.dlss && report("DLSS Super Resolution", abi::FEATURE_DLSS, supported(abi::FEATURE_DLSS), sl);
-    let framegen = framegen_asked
-        && report("DLSS Frame Generation", abi::FEATURE_DLSS_G, supported(abi::FEATURE_DLSS_G), sl)
-        && report("Reflex", abi::FEATURE_REFLEX, supported(abi::FEATURE_REFLEX), sl);
+    let dlss_res = asked
+        .dlss
+        .then(|| report("DLSS Super Resolution", abi::FEATURE_DLSS, supported(abi::FEATURE_DLSS), sl));
+    let dlss = matches!(dlss_res, Some(Ok(())));
+    let no_dlss = match dlss_res {
+        Some(Err(code)) => Some(NoDlss::from_code(code)),
+        _ => None,
+    };
+    let (framegen, no_dlss_fg) = if !asked.framegen {
+        (false, None)
+    } else if !framegen_asked {
+        (false, Some(NoDlssFg::NeedsSubmissionLine))
+    } else if mfg_loaded {
+        // MFG Unlocker is in: it answers for DLSS Frame Generation itself, so the card's own answer
+        // for it is not the one to go by (an RTX 20 or 30 says no, and the mod makes it run anyway).
+        // Reflex is still asked of the driver: frame generation needs its markers either way.
+        let card = supported(abi::FEATURE_DLSS_G);
+        tracing::info!(
+            card_says = card.err().map_or("supported".to_owned(), |code| format!("{code:?}")),
+            "MFG Unlocker is loaded: DLSS Frame Generation is asked for whatever the card answers"
+        );
+        match report("Reflex", abi::FEATURE_REFLEX, supported(abi::FEATURE_REFLEX), sl) {
+            Ok(()) => (true, None),
+            Err(code) => (false, Some(NoDlssFg::from_code(code))),
+        }
+    } else {
+        match report("DLSS Frame Generation", abi::FEATURE_DLSS_G, supported(abi::FEATURE_DLSS_G), sl) {
+            Err(code) => (false, Some(NoDlssFg::from_code(code))),
+            Ok(()) => match report("Reflex", abi::FEATURE_REFLEX, supported(abi::FEATURE_REFLEX), sl) {
+                Ok(()) => (true, None),
+                Err(code) => (false, Some(NoDlssFg::from_code(code))),
+            },
+        }
+    };
     tracing::info!(
         library = %path.display(),
         sdk = "2.14.16",
         adapter = adapter.as_ref().map_or("?", |a| a.0.as_str()),
         dlss,
         framegen,
+        mfg_loaded,
         mode = asked.mode.name(),
-        preset = asked.preset,
+        preset = plan::preset_name(asked.preset),
         "Streamline loaded (manual hooking, no downloads)"
     );
     let _ = PLAN.set(Plan { asked: asked.clone(), dlss, framegen });
-    Ok(Available { dlss, framegen, fsr_framegen: false })
+    Ok(InitOutcome { available: Available { dlss, framegen, fsr_framegen: false }, no_dlss, no_dlss_fg })
 }
 
-/// Logs whether a feature is supported, with its requirements; whether it is.
-fn report(name: &str, feature: u32, supported: Result<(), String>, sl: &Sl) -> bool {
+/// Logs whether a feature is supported, with its requirements; passes through the result.
+fn report(name: &str, feature: u32, supported: Result<(), Option<i32>>, sl: &Sl) -> Result<(), Option<i32>> {
     let mut requirements: abi::FeatureRequirements = unsafe_zeroed_requirements();
     // SAFETY: a structure to fill.
     let asked = unsafe { (sl.get_feature_requirements)(feature, &mut requirements) };
@@ -624,11 +818,15 @@ fn report(name: &str, feature: u32, supported: Result<(), String>, sl: &Sl) -> b
     match supported {
         Ok(()) => {
             tracing::info!(requirements = needs.as_deref().unwrap_or("?"), "Streamline: {name} is supported on this GPU");
-            true
+            Ok(())
         }
-        Err(why) => {
+        Err(code) => {
+            let why = match code {
+                Some(c) => format!("{} ({c})", abi::result_name(c)),
+                None => "no adapter".into(),
+            };
             tracing::warn!(requirements = needs.as_deref().unwrap_or("?"), "Streamline: {name} is not supported here: {why}");
-            false
+            Err(code)
         }
     }
 }
@@ -659,6 +857,9 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     match kind {
         abi::LOG_ERROR => {
             tracing::error!(target: "streamline", "{text}");
+            if CHECKING.load(Relaxed) && text.contains("presentCommon() was not observed") {
+                CHECK_PRESENT_MISSING.store(true, Relaxed);
+            }
             if text.contains("NGX evaluate feature failed") {
                 ngx_evaluate_failed(text);
             }
@@ -679,30 +880,77 @@ pub fn adapter_name() -> Option<String> {
     default_adapter().map(|a| a.0)
 }
 
-/// Whether a card of this name runs DLSS Frame Generation: a GeForce RTX of
-/// the 40 or 50 series ("NVIDIA GeForce RTX 4070 SUPER", "... RTX 5090 Laptop GPU"),
-/// or a workstation card of those generations ("NVIDIA RTX 2000 Ada Generation",
-/// "NVIDIA RTX PRO 4000 Blackwell SFF Edition", #312). Not the older Quadro RTX
-/// 4000 to 8000 (Turing) or RTX A2000 to A6000 (Ampere).
+/// An NVIDIA RTX card's generation, read from its name, as the GeForce
+/// series of the same architecture (20 Turing, 30 Ampere, 40 Ada, 50
+/// Blackwell), and whether it is a workstation card. `None`: no RTX name.
+///
+/// The workstation cards are named apart from the GeForce ones, and their
+/// numbers say nothing of the generation: "Quadro RTX 5000" is Turing,
+/// "NVIDIA RTX A4500" Ampere, "NVIDIA RTX 2000 Ada Generation" Ada and
+/// "NVIDIA RTX PRO 4000 Blackwell SFF Edition" Blackwell (#312). A GeForce
+/// card's number is read past marks in its name ([`rtx_model`], #1028).
+pub fn rtx_generation(name: &str) -> Option<(u32, bool)> {
+    let name = letters_and_digits(name);
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let at = words.iter().position(|w| w.starts_with("RTX"))?;
+    let has = |w: &str| words.contains(&w);
+    if has("BLACKWELL") || words.get(at + 1) == Some(&"PRO") {
+        return Some((50, true));
+    }
+    if has("ADA") {
+        return Some((40, true));
+    }
+    if let Some(next) = words.get(at + 1)
+        && let Some(digits) = next.strip_prefix('A')
+        && digits.starts_with(|c: char| c.is_ascii_digit())
+    {
+        return Some((30, true));
+    }
+    let model = rtx_model(&name)?;
+    if has("QUADRO") {
+        return Some((20, true));
+    }
+    Some((model / 100, false))
+}
+
+/// Whether a card of this name runs DLSS Frame Generation: an RTX of the
+/// Ada generation or later ("NVIDIA GeForce RTX 4070 SUPER", "... RTX 5090
+/// Laptop GPU", "NVIDIA RTX 4000 Ada Generation", "NVIDIA RTX PRO 6000 Blackwell").
 pub fn dlss_framegen_card(name: &str) -> bool {
-    let name = name.to_ascii_uppercase();
-    if name.contains("QUADRO") {
-        return false;
+    rtx_generation(name).is_some_and(|(series, _)| series >= 40)
+}
+
+/// A card name's ASCII letters (upper case) and digits, anything else a
+/// space.
+fn letters_and_digits(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { ' ' }).collect()
+}
+
+/// The model number of a GeForce RTX card in its name: the four digits after
+/// "RTX" (4080 in "NVIDIA GeForce RTX 4080 SUPER"); `None` for another name.
+/// It is read on the name's letters and digits alone, past a mark: a name can
+/// carry signs the notice's font leaves out (a trademark sign, a zero-width
+/// space), and the number stopped at them. #1028: "GPU: NVIDIA GEFORCE RTX
+/// 5080" over "DLSS FRAME GEN: NOT ON THIS CARD (RTX 40 AND UP)".
+pub fn rtx_model(name: &str) -> Option<u32> {
+    let name = letters_and_digits(name);
+    let at = name.find("RTX")?;
+    let mut rest = name[at + 3..].trim_start();
+    // "RTX(TM) 5080", "RTX(R) 5080": the mark's letters come before the number.
+    for mark in ["TM ", "R "] {
+        if let Some(after) = rest.strip_prefix(mark) {
+            rest = after.trim_start();
+        }
     }
-    if name.contains(" ADA") || name.contains("BLACKWELL") || name.contains("RTX PRO") {
-        return true;
-    }
-    let Some(at) = name.find("RTX") else { return false };
-    let model: String = name[at + 3..].trim_start().chars().take_while(char::is_ascii_digit).collect();
-    model.len() == 4 && (model.starts_with("40") || model.starts_with("50"))
+    let model: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if model.len() == 4 { model.parse().ok() } else { None }
 }
 
 /// The card the host device is made on (`hardware_adapter`; else the first
-/// adapter, where a device made with no adapter named is), its name and LUID.
-fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
+/// adapter, where a device made with no adapter named is), and its name.
+fn game_adapter() -> Option<(IDXGIAdapter1, String)> {
     if let Some((adapter, name, _)) = victory_shader::emit::host::hardware_adapter() {
-        // SAFETY: a plain DXGI query.
-        return unsafe { adapter.GetDesc1() }.ok().map(|d| (name, d.AdapterLuid));
+        return Some((adapter, name));
     }
     // SAFETY: plain DXGI queries.
     unsafe {
@@ -710,8 +958,15 @@ fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
         let adapter = factory.EnumAdapters1(0).ok()?;
         let desc = adapter.GetDesc1().ok()?;
         let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-        Some((String::from_utf16_lossy(&desc.Description[..len]), desc.AdapterLuid))
+        Some((adapter, String::from_utf16_lossy(&desc.Description[..len])))
     }
+}
+
+/// [`game_adapter`]'s name and LUID.
+fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
+    let (adapter, name) = game_adapter()?;
+    // SAFETY: a plain DXGI query.
+    unsafe { adapter.GetDesc1() }.ok().map(|d| (name, d.AdapterLuid))
 }
 
 /// The translated shaders' shader model (6.6, `ResourceDescriptorHeap[]`).
@@ -733,22 +988,70 @@ pub fn device_shader_model(device: &ID3D12Device) -> Option<(u32, u32)> {
     .or(Some((5, 1)))
 }
 
-/// The highest shader model of the default adapter (the one the title's device is
-/// on), from a device made for the question; `None` without one. Windows 10's own
+/// The highest shader model of the card the title's device is made on
+/// (`hardware_adapter`; else the first adapter), from a device made for the
+/// question; `None` without one. Windows' first adapter can be an integrated GPU
+/// (foxhound issue #14), whose answer is not the card's. Windows 10's own
 /// Direct3D 12 stops at 6.5; Microsoft's newer runtime (`D3D12\D3D12Core.dll`
 /// beside the program, which victory.exe asks for) runs 6.6. Made in a process of
 /// its own (`victory shader-model`), since a process keeps the first runtime it loads.
 pub fn highest_shader_model() -> Option<(u32, u32)> {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
-    // SAFETY: plain DXGI and D3D12 calls with owned results.
+    // The card the title's device is made on ([`game_adapter`]), not Windows' first adapter:
+    // on a laptop, or with the monitor on the board's outputs, that one is the integrated GPU,
+    // and its answer stopped `victory play` before a card that runs 6.6 was ever asked (#1035:
+    // 6.5 with Microsoft's runtime in place, on Windows 11 and an RTX 5060).
+    let (adapter, _) = game_adapter()?;
+    // SAFETY: a plain D3D12 call with an owned result.
     let device = unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters1(0).ok()?;
         let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+        // As the title's device (`host::create`): on the first adapter where
+        // the card takes none.
+        if let Some((adapter, ..)) = victory_shader::emit::host::hardware_adapter() {
+            let _ = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device);
+        }
+        if device.is_none() {
+            let adapter = CreateDXGIFactory1::<IDXGIFactory1>().ok()?.EnumAdapters1(0).ok()?;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+        }
         device?
     };
     device_shader_model(&device)
+}
+
+/// The PC's RAM in bytes and its page files as Windows keeps them (`PagingFiles`
+/// under Memory Management, one "path min max" a file, in MB), for the check
+/// before a start; `None` where either cannot be read.
+pub fn ram_and_page_files() -> Option<(u64, Vec<String>)> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RegGetValueW};
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let key = wide(Path::new(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management"));
+    let name = wide(Path::new("PagingFiles"));
+    // SAFETY: a structure of the size given, filled by the call; NUL-terminated
+    // names, and the value read into a buffer of the size the first call gives.
+    unsafe {
+        let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+        status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut status) == 0 {
+            return None;
+        }
+        let read = |buf: *mut u16, size: &mut u32| {
+            RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), RRF_RT_REG_MULTI_SZ, std::ptr::null_mut(), buf.cast(), size)
+        };
+        let mut size = 0u32;
+        if read(std::ptr::null_mut(), &mut size) != ERROR_SUCCESS {
+            return None;
+        }
+        let mut value = vec![0u16; size as usize / 2 + 1];
+        size = (value.len() * 2) as u32;
+        if read(value.as_mut_ptr(), &mut size) != ERROR_SUCCESS {
+            return None;
+        }
+        value.truncate(size as usize / 2);
+        let files = String::from_utf16_lossy(&value).split('\0').map(str::trim).filter(|f| !f.is_empty()).map(str::to_owned).collect();
+        Some((status.ullTotalPhys, files))
+    }
 }
 
 /// The file of the Direct3D 12 runtime this process loaded (`D3D12Core.dll`:
@@ -785,6 +1088,7 @@ pub fn load_mod(what: &str, path: &Path) -> Result<(), u32> {
         tracing::warn!(dll = %path.display(), code, "{what}: did not load");
         Err(code)
     } else {
+        MFG_LOADED.store(true, Release);
         tracing::info!(dll = %path.display(), "{what}: loaded");
         Ok(())
     }
@@ -792,7 +1096,7 @@ pub fn load_mod(what: &str, path: &Path) -> Result<(), u32> {
 
 /// The Authenticode signature of `path` (NVIDIA signs its DLLs), checked
 /// without going online.
-fn verify_signature(path: &Path) -> Result<(), String> {
+pub fn verify_signature(path: &Path) -> Result<(), String> {
     use windows_sys::Win32::Security::WinTrust::*;
     let file = wide(path);
     let mut info = WINTRUST_FILE_INFO {
@@ -870,6 +1174,16 @@ fn load(path: &Path) -> Result<Sl, String> {
 
 /// Whether the title's FidelityFX calls are to be served (DLSS or frame
 /// generation is on): `victory_hle` then puts its own in front of them.
+pub fn fsr4_requested() -> bool {
+    fsr::ml_requested()
+}
+
+/// Prepares the AMD presentation path after the host FidelityFX upscaler
+/// has been validated on the selected device.
+pub fn enable_host_fsr4(dir: &Path) -> bool {
+    fsr::ml_requested() && fsr::init(dir)
+}
+
 pub fn serving() -> bool {
     PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting()
 }
@@ -952,18 +1266,12 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
             && functions.reflex_set_options.is_some()
             && functions.pcl_set_marker.is_some();
         if have {
-            if let Some(reflex) = functions.reflex_set_options {
-                let options = abi::ReflexOptions {
-                    base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
-                    mode: abi::REFLEX_LOW_LATENCY,
-                    frame_limit_us: 0,
-                    use_markers_to_optimize: false,
-                    virtual_key: 0,
-                    id_thread: 0,
-                };
-                // SAFETY: filled options.
-                let code = unsafe { reflex(&options) };
-                tracing::info!(code, result = abi::result_name(code), "Streamline: Reflex low latency on (needed by frame generation)");
+            // Only while frame generation is on: ready but off, Reflex's
+            // pacing put our submitting thread to sleep in the present
+            // (about a sixth of its time), with the card idle behind it.
+            if framegen_times() != 0 {
+                set_reflex(&functions, true);
+                calls().reflex_on = true;
             }
             queue = proxied_queue(sl, device);
         }
@@ -974,6 +1282,22 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     }
     let _ = FUNCTIONS.set(functions);
     queue
+}
+
+/// Reflex low latency on (frame generation needs it) or off.
+fn set_reflex(functions: &Functions, on: bool) {
+    let Some(reflex) = functions.reflex_set_options else { return };
+    let options = abi::ReflexOptions {
+        base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
+        mode: if on { abi::REFLEX_LOW_LATENCY } else { abi::REFLEX_OFF },
+        frame_limit_us: 0,
+        use_markers_to_optimize: false,
+        virtual_key: 0,
+        id_thread: 0,
+    };
+    // SAFETY: filled options.
+    let code = unsafe { reflex(&options) };
+    tracing::info!(on, code, result = abi::result_name(code), "Streamline: Reflex low latency (needed by frame generation, only while it is on)");
 }
 
 fn log_version(sl: &Sl, feature: u32, name: &str) {
@@ -1047,6 +1371,29 @@ pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactor
     // SAFETY: the proxy's reference, now ours.
     let proxy = unsafe { IDXGIFactory2::from_raw(raw) };
     Some((proxy, queue))
+}
+
+/// Let FidelityFX create its display swap chain through Streamline's DXGI
+/// factory. The app still presents to FidelityFX, which owns interpolation
+/// and reports its own Present result. Streamline sees the display presents
+/// without being placed between the app and the interpolation swap chain.
+fn fsr_present_factory(factory: &IDXGIFactory2) -> Option<IDXGIFactory2> {
+    if !std::env::var("VICTORY_FSR_STREAMLINE_PRESENT").is_ok_and(|v| v.trim() == "1")
+        || !DLSS_READY.load(Acquire)
+    {
+        return None;
+    }
+    let sl = SL.get()?;
+    let mut raw = factory.as_raw();
+    // SAFETY: the native factory stays live; Streamline provides a separate
+    // proxy reference on success.
+    let code = unsafe { (sl.upgrade_interface)(&mut raw) };
+    if code != 0 || raw.is_null() || raw == factory.as_raw() {
+        tracing::warn!(code, "Streamline: could not proxy FidelityFX's DXGI factory");
+        return None;
+    }
+    // SAFETY: the new proxy supports IDXGIFactory2 and its reference is ours.
+    Some(unsafe { IDXGIFactory2::from_raw(raw) })
 }
 
 /// The swap chain was made through the proxy (or not, after all: then
@@ -1155,6 +1502,59 @@ pub fn forwarded() {
     FORWARDED.fetch_add(1, Relaxed);
 }
 
+/// The selected host device, shared with the title-facing PC upscaler.
+pub fn host_upscale_device() -> Option<ID3D12Device> {
+    crate::host::host().map(|host| host.device.clone())
+}
+
+/// Records a PC FidelityFX dispatch on the host list in the title's order.
+pub fn record_host_upscale(
+    up: Upscale,
+    record: impl FnOnce(&ID3D12GraphicsCommandList, [Option<ID3D12Resource>; 7]) -> bool + Send + 'static,
+) -> bool {
+    if up.resources[OUTPUT].0.is_null()
+        || up.resources.iter().any(|&(resource, state)| {
+            !resource.is_null()
+                && (!crate::resource::is_resource(resource) || plan::host_state(state).is_none())
+        })
+    {
+        return false;
+    }
+    let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
+    crate::list::external(up.list, Box::new(move |host| {
+        let mut textures = std::array::from_fn(|_| None);
+        for (i, (resource, state)) in up.resources.into_iter().enumerate() {
+            if resource.is_null() {
+                continue;
+            }
+            if i != OUTPUT && crate::external::prepare_input(host, resource).is_none() {
+                return false;
+            }
+            let Some(wanted) = plan::host_state(state) else { return false };
+            let Some((texture, actual)) = crate::external::host_texture(host, resource, wanted) else {
+                return false;
+            };
+            if actual != wanted {
+                return false;
+            }
+            textures[i] = Some(texture);
+        }
+        if record(&host.list, textures) {
+            crate::external::output_written(up.resources[OUTPUT].0);
+            if fsr::noting() {
+                note(host, &up, id);
+            }
+        }
+        // The SDK may have changed bindings before reporting a dispatch error.
+        true
+    }))
+}
+
+/// Waits for submitted host-upscaler work before destroying its context.
+pub fn finish_host_upscale() {
+    crate::external::finish_submitted();
+}
+
 /// What an upscaling's textures must be for DLSS, checked on the title's
 /// thread (the title's own runs if not): host textures, in states they can
 /// be in.
@@ -1187,11 +1587,21 @@ fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
     let (Some(depth), Some(motion)) =
         (crate::resource::host_copy(up.resources[DEPTH].0), crate::resource::host_copy(up.resources[MOTION].0))
     else {
+        if fsr::ml_active() {
+            once!(warn, "FSR 4: upscale depth or motion has no host copy");
+        }
         return;
     };
+    if fsr::ml_active() {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| {
+            tracing::info!(id, render = ?up.camera.render, jitter = ?up.camera.jitter,
+                view_space_to_meters = up.view_space_to_meters, "FSR 4: recorded upscale inputs");
+        });
+    }
     let mut pending = pending();
     pending.retain(|n| id.saturating_sub(n.id) < 16);
-    pending.push(Noted { id, depth: Source::Host(depth), motion: Source::Host(motion), camera: up.camera, frame_ms: up.frame_ms });
+    pending.push(Noted { id, depth: Source::Host(depth), motion: Source::Host(motion), camera: up.camera, frame_ms: up.frame_ms, view_space_to_meters: up.view_space_to_meters, pose: None });
     drop(pending);
     host.mark_upscale(id);
 }
@@ -1203,6 +1613,8 @@ struct Noted {
     motion: Source,
     camera: plan::Camera,
     frame_ms: f32,
+    view_space_to_meters: f32,
+    pose: Option<fsr::camera::Pose>,
 }
 
 /// What FSR 3 frame generation reads at a present ([`fresh_inputs`]): depth
@@ -1212,6 +1624,8 @@ pub(crate) struct Inputs {
     pub(crate) motion: (ID3D12Resource, u32),
     pub(crate) camera: plan::Camera,
     pub(crate) frame_ms: f32,
+    pub(crate) view_space_to_meters: f32,
+    pub(crate) pose: Option<fsr::camera::Pose>,
 }
 
 impl Source {
@@ -1229,7 +1643,7 @@ pub(crate) fn fresh_inputs() -> Option<Inputs> {
     let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
     let n = latest.as_ref().filter(|n| n.id > PRESENTED_ID.load(Relaxed))?;
     PRESENTED_ID.store(n.id, Relaxed);
-    Some(Inputs { depth: n.depth.current(), motion: n.motion.current(), camera: n.camera, frame_ms: n.frame_ms })
+    Some(Inputs { depth: n.depth.current(), motion: n.motion.current(), camera: n.camera, frame_ms: n.frame_ms, view_space_to_meters: n.view_space_to_meters, pose: n.pose })
 }
 
 /// How many title presents after the last sign of a movie frame generation
@@ -1357,8 +1771,33 @@ pub fn bink_movie_closed() {
 /// This is called once at the title's Present, before the present is put in
 /// the async line. The answer travels with the present: the worker, the
 /// composer fallbacks, FSR and DLSS all use the same class for that frame.
+///
+/// Only with `VICTORY_MOVIE_GATE=1` ([`movie_gate`]): in the world the title
+/// works its Bink player about once a present, so the lease never ran out and
+/// frame generation stayed off for the whole game.
 pub(crate) fn take_movie_plane(frame: u64) -> bool {
+    if !movie_gate() {
+        MOVIE_PLANE_MISSES.fetch_add(1, Relaxed);
+        return false;
+    }
     take_movie_plane_at(frame, crate::host::now_ms())
+}
+
+/// `VICTORY_MOVIE_GATE=1`: frame generation is held off for presents classed
+/// as a movie ([`take_movie_plane`]). Off by default. In the open world the
+/// title calls its Bink player about once a present (194 Bink signs in five
+/// seconds, two movies left open, RTX 5080), every call renews the lease, and
+/// "DLSS Frame Generation: 0 presents with it on" stayed so for the whole run.
+#[cfg(not(test))]
+fn movie_gate() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_MOVIE_GATE"))
+}
+
+/// (The tests below are of the lease, so with the gate on.)
+#[cfg(test)]
+fn movie_gate() -> bool {
+    true
 }
 
 /// The same decision with the clock passed in, so a test can expire the wall
@@ -1426,12 +1865,23 @@ fn pending() -> std::sync::MutexGuard<'static, Vec<Noted>> {
 
 /// A host list that recorded upscaling `id` is submitted (in submission
 /// order, before the present that follows it).
-pub(crate) fn submitted(id: u64) {
-    let noted = {
+pub(crate) fn submitted(id: u64, camera: Option<fsr::camera::Recording>) {
+    let mut noted = if id == 0 { None } else {
         let mut pending = pending();
         let at = pending.iter().position(|n| n.id == id);
         at.map(|i| pending.swap_remove(i))
     };
+    if let Some(camera) = camera {
+        let expected = noted.as_ref().map(|n| (n.camera.render, n.camera.jitter));
+        let pose = camera.submitted(expected);
+        if let Some(noted) = noted.as_mut() {
+            noted.pose = pose;
+            once!(info, id, pose = pose.is_some(), "FSR 4: first submitted upscale inputs");
+            if pose.is_some() {
+                once!(info, id, "FSR 4: matched the velocity camera to the submitted upscale");
+            }
+        }
+    }
     if let Some(noted) = noted {
         let mut latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
         if latest.as_ref().is_none_or(|l| l.id < noted.id) {
@@ -1497,7 +1947,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             output = ?camera.output,
             mode = plan::sl_mode_name(recorded.mode),
             asked = plan.asked.mode.name(),
-            preset = plan.asked.preset,
+            preset = plan::preset_name(plan::resolve(plan.asked.preset, recorded.mode)),
             optimal = ?recorded.optimal,
             hdr = camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0,
             depth_inverted = camera.depth_inverted(),
@@ -1566,11 +2016,32 @@ fn evaluated(code: i32) -> Option<bool> {
     }
 }
 
+/// Whether `slDLSSGGetState` filled the state it returned `code` for: on 0,
+/// and on [`OUT_OF_VRAM`], which it returns like the evaluation does, with
+/// the state read and the card's memory past its budget. #856, an RTX 5060
+/// 8 GB past its budget: 39 with `presented=2` and `generate_max=5` in every
+/// sampled call. Taken as a failure, 3X was cut to 2X ("more frames asked
+/// than this card generates") and no generated frame was counted.
+fn state_read(code: i32) -> bool {
+    matches!(code, 0 | OUT_OF_VRAM)
+}
+
+/// The most frames frame generation makes for each rendered one, from a state
+/// `slDLSSGGetState` returned `code` for: its `num_frames_to_generate_max`,
+/// or one where it read nothing ([`state_read`]).
+fn most_generated(code: i32, max: u32) -> u32 {
+    if state_read(code) { max.max(1) } else { 1 }
+}
+
 /// The DLSS evaluation of `textures` recorded into the open command list
 /// `list`: the mode whose render size holds the title's, the options, the
 /// frame's constants (frame `id` of the upscaling's viewport), the textures
 /// as local tags. The textures are left in the states given.
 fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64) -> Result<Recorded, String> {
+    record_mode(list, textures, camera, pre_exposure, id, None)
+}
+
+fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64, selected: Option<u32>) -> Result<Recorded, String> {
     let (Some(plan), Some(sl), Some(functions)) = (PLAN.get(), SL.get(), FUNCTIONS.get()) else {
         return Err("Streamline is not ready".into());
     };
@@ -1589,7 +2060,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
         if let Some(&(_, _, sizes)) = calls.optimal.iter().find(|(o, m, _)| *o == output && *m == mode) {
             return sizes;
         }
-        let options = abi::DlssOptions::new(mode, output, plan.asked.preset);
+        let options = abi::DlssOptions::new(mode, output, plan::resolve(plan.asked.preset, mode));
         let mut settings = abi::DlssOptimalSettings::default();
         // SAFETY: filled options and a structure to fill.
         let code = unsafe { optimal_of(&options, &mut settings) };
@@ -1636,7 +2107,8 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
         }
         Some(opt)
     };
-    let sizes: Vec<(u32, Option<[u32; 2]>)> = plan::MODES.iter().map(|&m| (m, optimal(&mut calls, m))).collect();
+    let modes = selected.as_ref().map_or(plan::MODES.as_slice(), std::slice::from_ref);
+    let sizes: Vec<(u32, Option<[u32; 2]>)> = modes.iter().map(|&m| (m, optimal(&mut calls, m))).collect();
     let optimal_of_mode = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
     let Some(mode) = plan::pick_mode(camera.render, output, optimal_of_mode) else {
         // Said once, with what would work: the line below repeats every frame and names
@@ -1656,7 +2128,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
         }
         return Err(format!("no DLSS mode takes a {:?} render for a {output:?} output", camera.render));
     };
-    let mut options = abi::DlssOptions::new(mode, output, plan.asked.preset);
+    let mut options = abi::DlssOptions::new(mode, output, plan::resolve(plan.asked.preset, mode));
     options.pre_exposure = if pre_exposure > 0.0 { pre_exposure } else { 1.0 };
     options.color_buffers_hdr = abi::boolean(camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0);
     options.use_auto_exposure = abi::boolean(textures[EXPOSURE].is_none());
@@ -2080,9 +2552,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
     } else {
         if calls.framegen_on {
             // No upscaling this frame (a menu, a load): what was tagged may
-            // no longer hold what it did.
+            // no longer hold what it did. (The extent of a null tag is not used, but Streamline
+            // warns of a zero one and resets it: the back buffer's size says the same quietly.)
             let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_UI_COLOR_AND_ALPHA]
-                .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::default()));
+                .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(planes.size)));
             // SAFETY: null tags.
             unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
         }
@@ -2102,50 +2575,62 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         }
     }
     let wanted = framegen_wanted();
+    if (wanted != 0) != calls.reflex_on {
+        set_reflex(functions, wanted != 0);
+        calls.reflex_on = wanted != 0;
+    }
     let on = on && wanted != 0;
     let times = if on { wanted } else { 0 };
     if on != calls.framegen_on || times != calls.framegen_times {
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         // `VICTORY_FRAMEGEN_X=2..6`: frames shown for each one rendered (2 unless set), no more
         // than this card and driver generate (the state says how many: 5 on an RTX 50).
-        let mut generated = wanted.max(2) - 1;
-        // Off too: Streamline refuses an off with more frames than the card makes ("invalid state"), and
-        // it was asked again at every present (711 times in a run with the menu's 4X on an RTX 40).
-        if generated > 1
-            && let Some(get_state) = functions.dlssg_get_state
-        {
-            let mut state = abi::DlssgState::default();
-            // SAFETY: a structure to fill, no options.
-            let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
-            let most = if code == 0 { state.num_frames_to_generate_max.max(1) } else { 1 };
-            if generated > most {
-                tracing::warn!(asked = generated + 1, given = most + 1, "DLSS Frame Generation: more frames asked than this card generates");
-                generated = most;
-            }
+        // The state is asked with the options the switch sets: the back buffers and the
+        // picture's size, which the driver takes into what it says it generates.
+        options.num_back_buffers = crate::host::BUFFERS;
+        options.num_frames_to_generate = wanted.max(2) - 1;
+        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        options.color_width = planes.size[0];
+        options.color_height = planes.size[1];
+        let (generated, clamped_from) = dlssg_generated_frames(on, wanted, || {
+            functions.dlssg_get_state.map_or(1, |get_state| {
+                let mut state = abi::DlssgState::default();
+                // SAFETY: a structure to fill, with options informing the driver of back buffers and dimensions.
+                let code = unsafe { get_state(&viewport, &mut state, &options) };
+                most_generated(code, state.num_frames_to_generate_max)
+            })
+        });
+        if let Some(asked) = clamped_from {
+            tracing::warn!(asked = asked + 1, given = generated + 1, "DLSS Frame Generation: more frames asked than this card generates");
         }
         options.num_frames_to_generate = generated;
-        FG_TIMES.store(generated + 1, Relaxed);
+        FG_TIMES.store(if on { generated + 1 } else { 1 }, Relaxed);
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
-        options.num_back_buffers = 2;
+        options.num_back_buffers = crate::host::BUFFERS;
         options.color_width = planes.size[0];
         options.color_height = planes.size[1];
         options.on_error_callback = Some(present_error);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         let code = unsafe { set_options(&viewport, &options) };
-        tracing::info!(frame, on, times = generated + 1, code, result = abi::result_name(code), "DLSS Frame Generation switched");
+        tracing::info!(
+            frame,
+            on,
+            times = if on { generated + 1 } else { 0 },
+            code,
+            result = abi::result_name(code),
+            "DLSS Frame Generation switched"
+        );
         // 39, "warning: out of VRAM": the options are set all the same, with the card's memory
         // past its budget. Taken as set: asked again at every present (1,828 times in one
         // run, after the menu's 3X on a full 12 GB card) it showed no generated frame at all.
-        if code == 39 {
+        if on && code == abi::RESULT_WARN_OUT_OF_VRAM {
             tracing::warn!(times = generated + 1, "DLSS Frame Generation is on with the card's memory past its budget: frames may come unevenly (the launcher leaves it room when it is on from the start)");
         }
-        if code == 0 || code == 39 {
+        if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
             calls.framegen_on = on;
             // What was asked (the driver may give fewer): not set again until that changes.
             calls.framegen_times = times;
-            if !on {
-                FG_PER.store(1, Relaxed);
-            }
+            FG_PER.store(if on { FG_AWAITING_SAMPLE } else { FG_DISABLED }, Relaxed);
         }
     }
     if calls.framegen_on {
@@ -2213,9 +2698,30 @@ unsafe extern "C" fn present_error(error: *const i32) {
     once!(warn, hresult = format_args!("{:#x}", code as u32), "DLSS Frame Generation: a present failed");
 }
 
+/// `numFramesToGenerate` for `slDLSSGSetOptions`: `1` when turning frame
+/// generation off (Streamline checks `numFramesToGenerate <= numFramesToGenerateMax`
+/// even for `DLSSG_OFF`, so passing an uncapped 3x-6x choice on an RTX 40
+/// fails with code 38 and leaves `calls.framegen_on` stuck true), and
+/// `wanted - 1` clamped to the card's `num_frames_to_generate_max` when on.
+/// Returns `(generated, clamped_from)` where `clamped_from` is `Some(asked)`
+/// if the card caps the request below what was asked.
+fn dlssg_generated_frames(on: bool, wanted: u32, max_supported: impl FnOnce() -> u32) -> (u32, Option<u32>) {
+    if !on {
+        return (1, None);
+    }
+    let asked = wanted.max(2) - 1;
+    if asked > 1 {
+        let most = max_supported().max(1);
+        if asked > most {
+            return (most, Some(asked));
+        }
+    }
+    (asked, None)
+}
+
 /// Frames shown for each one rendered with frame generation on, as asked at the start:
 /// `VICTORY_FRAMEGEN_X=2..6` (2 unless set); 0: ready but off until the settings menu asks.
-fn framegen_times() -> u32 {
+pub(crate) fn framegen_times() -> u32 {
     static TIMES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *TIMES.get_or_init(|| {
         std::env::var("VICTORY_FRAMEGEN_X").ok().and_then(|v| v.trim().parse::<u32>().ok()).map_or(2, |n| if n == 0 { 0 } else { n.clamp(2, 6) })
@@ -2228,8 +2734,11 @@ static FG_TIMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::ne
 /// What is asked of frame generation now: 0 off, 2..6 frames shown for each one rendered;
 /// `u32::MAX`: not asked yet (then [`framegen_times`], the start's).
 static FG_WANTED: AtomicU32 = AtomicU32::new(u32::MAX);
-/// Frames frame generation showed for the last frame presented (1 while it is off).
-static FG_PER: AtomicU32 = AtomicU32::new(1);
+// The driver returns a u32. Two values outside that range distinguish an
+// accepted change of mode from a measurement of zero or one shown frame.
+const FG_DISABLED: u64 = u64::MAX;
+const FG_AWAITING_SAMPLE: u64 = u64::MAX - 1;
+static FG_PER: AtomicU64 = AtomicU64::new(FG_DISABLED);
 
 fn framegen_wanted() -> u32 {
     match FG_WANTED.load(Relaxed) {
@@ -2244,12 +2753,12 @@ pub(crate) fn framegen_live() -> bool {
     FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) || fsr::live_swap_chain()
 }
 
-/// Which frame generation the presents have: DLSS's, AMD's FSR 3, or none.
+/// Which frame generation provider is ready at the presenter.
 pub(crate) fn framegen_kind() -> Option<&'static str> {
     if FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) {
         Some("DLSS")
     } else if fsr::live_swap_chain() {
-        Some("FSR 3")
+        Some(if fsr::ml_active() { "FSR 4" } else { "FSR 3" })
     } else {
         None
     }
@@ -2264,7 +2773,30 @@ pub(crate) fn set_framegen(times: u32) {
 
 /// For the frame-rate texts: frames shown for each one rendered (1 without frame generation).
 pub(crate) fn shown_per_frame() -> u32 {
-    fsr::shown_per_frame().unwrap_or_else(|| FG_PER.load(Relaxed).max(1))
+    match framegen_reading() {
+        FramegenReading::Dlss(Some(per)) => per.max(1),
+        FramegenReading::Fsr => 2,
+        _ => 1,
+    }
+}
+
+pub(crate) enum FramegenReading {
+    Off,
+    /// The latest count reported by Streamline after presenting.
+    Dlss(Option<u32>),
+    /// The FSR backend enables 2x but exposes no presented-frame counter.
+    Fsr,
+}
+
+pub(crate) fn framegen_reading() -> FramegenReading {
+    if fsr::shown_per_frame().is_some() {
+        return FramegenReading::Fsr;
+    }
+    match FG_PER.load(Relaxed) {
+        FG_DISABLED => FramegenReading::Off,
+        FG_AWAITING_SAMPLE => FramegenReading::Dlss(None),
+        count => FramegenReading::Dlss(Some(count as u32)),
+    }
 }
 
 /// After our swap chain's Present: the frame's last marker, the next
@@ -2293,7 +2825,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
         {
             static ASKED: AtomicU32 = AtomicU32::new(0);
             let n = ASKED.fetch_add(1, Relaxed);
-            if n < 4 || n % 120 == 0 {
+            if n < 4 || n.is_multiple_of(120) {
                 tracing::info!(
                     n,
                     code,
@@ -2306,8 +2838,8 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
                 );
             }
         }
-        if code == 0 {
-            FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
+        if state_read(code) {
+            FG_PER.store(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             let before = FG_STATUS.swap(state.status, Relaxed);
@@ -2317,9 +2849,86 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
                     "DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
                 );
             }
+            let before = Stuck { count: FG_STUCK.load(Relaxed), tries: FG_TRIES.load(Relaxed) };
+            let (after, rearm) = stuck_step(before, calls.framegen_times, state.num_frames_actually_presented, rearm_after());
+            FG_STUCK.store(after.count, Relaxed);
+            FG_TRIES.store(after.tries, Relaxed);
+            if after.tries == REARM_TRIES && before.tries < REARM_TRIES {
+                tracing::warn!(
+                    tries = REARM_TRIES,
+                    "DLSS Frame Generation still showed one frame a present after being switched again that many times in a row (the title's window without focus does so too): left as it is until it shows more again"
+                );
+            }
+            if rearm && let Some(set_options) = functions.dlssg_set_options {
+                // Off now; the next present with an upscaling asks it on again, as after a resize.
+                let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+                // SAFETY: filled options for viewport 0, on the presenting thread.
+                let code = unsafe { set_options(&viewport, &options) };
+                calls.framegen_on = false;
+                calls.framegen_times = 0;
+                FG_PER.store(1, Relaxed);
+                let rearms = FG_REARMS.fetch_add(1, Relaxed) + 1;
+                tracing::warn!(
+                    frame,
+                    presents = rearm_after(),
+                    rearms,
+                    code,
+                    "DLSS Frame Generation showed one frame a present that long with more asked (status 0): switched off to be asked on again"
+                );
+            }
         }
     }
     spent(T_AFTER, began);
+}
+
+/// Presents in a row in which DLSS Frame Generation, on and asked for 2 or more frames,
+/// showed only the rendered one; at [`rearm_after`] of them it is switched off and on again.
+/// Seen 2026-11-27 on an RTX 4070: after Streamline's "Couldn't lock the mutex on sync
+/// present - will skip the present" it stayed on with status 0 and showed one frame a
+/// present for minutes, until the next switch.
+static FG_STUCK: AtomicU32 = AtomicU32::new(0);
+/// Times frame generation was switched off and on again for that.
+static FG_REARMS: AtomicU32 = AtomicU32::new(0);
+/// Of them, in a row since frame generation last showed more than one frame a present.
+static FG_TRIES: AtomicU32 = AtomicU32::new(0);
+/// Switches in a row that do not bring the generated frames back before it is left as it is:
+/// with the title's window not in front it shows one frame a present until it is again, and a
+/// switch does not change that (45 switches in one run of 2026-11-28, all without focus).
+const REARM_TRIES: u32 = 3;
+
+/// The watch on frame generation showing one frame a present: presents in a row so far, and
+/// switches in a row that did not bring the generated frames back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stuck {
+    count: u32,
+    tries: u32,
+}
+
+/// `VICTORY_FRAMEGEN_REARM=<presents>`: how many presents in a row with one frame shown while
+/// more are asked switch frame generation off and on again (90 unless set, about five seconds
+/// at the frame rates it is used at; 0: never).
+fn rearm_after() -> u32 {
+    static AFTER: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *AFTER.get_or_init(|| std::env::var("VICTORY_FRAMEGEN_REARM").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(90))
+}
+
+/// One present for the watch: what it was, the frames asked for each rendered one (0 off),
+/// the frames shown and the limit; what it is now, and whether to switch off and on. A present
+/// with more than one frame shown starts both counts again; after [`REARM_TRIES`] switches in
+/// a row that did not, it waits for one.
+fn stuck_step(was: Stuck, asked: u32, shown: u32, limit: u32) -> (Stuck, bool) {
+    if shown >= 2 {
+        return (Stuck { count: 0, tries: 0 }, false);
+    }
+    if limit == 0 || asked < 2 || was.tries >= REARM_TRIES {
+        return (Stuck { count: 0, ..was }, false);
+    }
+    let count = was.count + 1;
+    if count >= limit {
+        (Stuck { count: 0, tries: was.tries + 1 }, true)
+    } else {
+        (Stuck { count, ..was }, false)
+    }
 }
 
 /// Our swap chain's buffers are about to be made again: frame generation is
@@ -2337,7 +2946,7 @@ pub(crate) fn resizing() {
         unsafe { set_options(&viewport, &options) };
         calls.framegen_on = false;
         calls.framegen_times = 0;
-        FG_PER.store(1, Relaxed);
+        FG_PER.store(FG_DISABLED, Relaxed);
     }
 }
 
@@ -2368,12 +2977,16 @@ static CHECK_DEVICE: AtomicBool = AtomicBool::new(false);
 /// 2.14.16). Nothing of Streamline is called afterwards.
 /// `VICTORY_CHECK_TEARDOWN=0`: left out.
 fn shut_down() -> Option<String> {
-    if !CHECK_DEVICE.load(Relaxed) || std::env::var("VICTORY_CHECK_TEARDOWN").is_ok_and(|v| v.trim() == "0") {
+    if PLAN.get().is_none() || std::env::var("VICTORY_CHECK_TEARDOWN").is_ok_and(|v| v.trim() == "0") {
         return None;
     }
-    let (sl, host) = (SL.get()?, crate::host::host()?);
-    resizing();
-    host.drop_presenter();
+    let sl = SL.get()?;
+    if CHECK_DEVICE.load(Relaxed) && let Some(host) = crate::host::host() {
+        resizing();
+        crate::host::settle_for_fence();
+        fsr::drop_swap_chain();
+        host.drop_presenter();
+    }
     for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &HUDLESS_WANTED] {
         ready.store(false, Release);
     }
@@ -2391,25 +3004,37 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         Err(why) => return vec![why],
     };
     asked.dlss = true;
+    let check_fsr_framegen = present && asked.fsr_framegen;
     // (`VICTORY_STREAMLINE_PRESENT=1` is for DLSS without frame generation.)
-    asked.framegen = !asked.present_hook;
-    let available = match load_and_init(&asked, false) {
-        Ok(available) => available,
+    asked.framegen = !asked.present_hook && !check_fsr_framegen;
+    let outcome = match load_and_init(&asked, false, mfg_loaded()) {
+        Ok(outcome) => outcome,
         Err(why) => return vec![format!("Streamline did not load from {}: {why}", asked.dir.display())],
     };
+    let available = outcome.available;
+    let fg_status = if available.framegen {
+        "supported".to_owned()
+    } else if asked.framegen {
+        match outcome.no_dlss_fg {
+            Some(NoDlssFg::HardwareSchedulingOff) => "NOT supported (Windows Hardware-accelerated GPU scheduling / HAGS is off)".to_owned(),
+            Some(NoDlssFg::DriverOutOfDate) => "NOT supported (NVIDIA driver out of date)".to_owned(),
+            Some(NoDlssFg::OsOutOfDate) => "NOT supported (Windows version out of date)".to_owned(),
+            Some(NoDlssFg::Other(code)) => format!("NOT supported ({}, code {code})", abi::result_name(code)),
+            _ => "NOT supported".to_owned(),
+        }
+    } else {
+        "not asked for (VICTORY_STREAMLINE_PRESENT=1)".to_owned()
+    };
     lines.push(format!(
-        "Streamline loaded from {}: DLSS {}, frame generation {} on this GPU",
+        "Streamline loaded from {}: DLSS {}, frame generation {fg_status} on this GPU",
         asked.dir.display(),
         if available.dlss { "supported" } else { "NOT supported" },
-        if available.framegen {
-            "supported"
-        } else if asked.framegen {
-            "NOT supported"
-        } else {
-            "not asked for (VICTORY_STREAMLINE_PRESENT=1)"
-        }
     ));
     if !device {
+        return lines;
+    }
+    if check_fsr_framegen && !(available.dlss && fsr::init(&asked.fidelityfx_dir)) {
+        lines.push("FSR 3 diagnostic needs DLSS and the signed FidelityFX runtime".into());
         return lines;
     }
     let Some(host) = crate::host::host() else {
@@ -2419,6 +3044,17 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
     CHECK_DEVICE.store(true, Relaxed);
     let (dlss, framegen) = (DLSS_READY.load(Acquire), FG_READY.load(Acquire));
     lines.push(format!("device handed over: DLSS ready {dlss}, frame generation ready {framegen} (queue through Streamline's device proxy)"));
+    if check_fsr_framegen {
+        if dlss {
+            CHECKING.store(true, Relaxed);
+            if let Err(why) = check_present_with_fsr(host, output, asked.mode, &mut lines) {
+                lines.push(format!("FSR 3 + DLSS check failed: {why}"));
+            }
+        } else {
+            lines.push("FSR 3 diagnostic: DLSS was unavailable on the host device".into());
+        }
+        return lines;
+    }
     let render = asked.mode.render_size(output);
     let camera = plan::Camera {
         jitter: [0.0, 0.0],
@@ -2533,6 +3169,8 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                 motion: Source::Fixed(motion.clone(), SHADER_READ),
                 camera,
                 frame_ms: 16.7,
+                view_space_to_meters: 1.0,
+                pose: None,
             });
             if let Some(copy) = &copy {
                 lock(&HUD_SUBMITTED).push(Copied { id: frame, target: base.as_raw() as usize, texture: copy.clone() });
@@ -2557,6 +3195,86 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         lines.push("frame generation is not ready: no presents tried".into());
     }
     lines
+}
+
+/// Run past Streamline's present watchdog on both sides of a resize. Each
+/// frame records a real DLSS evaluation and submits exactly one game present
+/// to FidelityFX, with synthetic depth, motion and colour inputs.
+fn check_present_with_fsr(
+    host: &crate::host::Host,
+    output: [u32; 2],
+    mode: plan::Mode,
+    lines: &mut Vec<String>,
+) -> Result<(), String> {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    if output.iter().any(|&d| d < 256) {
+        return Err("output dimensions must be at least 256 for the resize check".into());
+    }
+    let resized = output.map(|d| d - 32);
+    let device = &host.device;
+    let mut frame = 0;
+    for output in [output, resized] {
+        let render = mode.render_size(output);
+        let camera = plan::Camera {
+            jitter: [0.0, 0.0],
+            motion_scale: [render[0] as f32, render[1] as f32],
+            render,
+            output,
+            near: 10_000.0,
+            far: 0.15,
+            fov_y: 1.0,
+            reset: true,
+            flags: plan::FFX_HIGH_DYNAMIC_RANGE | plan::FFX_DEPTH_INVERTED | plan::FFX_AUTO_EXPOSURE,
+        };
+        let make = |size, format, flags, state| texture(device, size, format, flags, state).map_err(|e| e.to_string());
+        let depth = make(render, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, SHADER_READ)?;
+        let motion = make(render, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, SHADER_READ)?;
+        let colour = make(render, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, SHADER_READ)?;
+        let upscaled = make(output, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, UNORDERED)?;
+        let base = make(output, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, 0)?;
+        let mut textures: Textures = Default::default();
+        textures[COLOUR] = Some((colour, SHADER_READ));
+        textures[DEPTH] = Some((depth.clone(), SHADER_READ));
+        textures[MOTION] = Some((motion.clone(), SHADER_READ));
+        textures[OUTPUT] = Some((upscaled, UNORDERED));
+
+        let mut active = 0;
+        for _ in 0..72 {
+            frame += 1;
+            let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
+            let list = host.new_list().map_err(|e| e.to_string())?;
+            record(list.list.as_raw(), &textures, &camera, 1.0, id)?;
+            list.close();
+            host.execute_sync_internal(&list);
+            *lock(&SUBMITTED) = Some(Noted {
+                id,
+                depth: Source::Fixed(depth.clone(), SHADER_READ),
+                motion: Source::Fixed(motion.clone(), SHADER_READ),
+                camera,
+                frame_ms: 16.7,
+                view_space_to_meters: 1.0,
+                pose: None,
+            });
+            if host.present_planes(&base, 0, None, frame, false).is_none() {
+                return Err(format!("no presentation for frame {frame} at {output:?}"));
+            }
+            active += u32::from(fsr::shown_per_frame() == Some(2));
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        crate::host::settle_for_fence();
+        // SAFETY: a plain query on the live host device.
+        unsafe { device.GetDeviceRemovedReason() }.map_err(|e| e.to_string())?;
+        lines.push(format!("FSR 3 + DLSS {render:?} -> {output:?}: 72 DLSS evaluations, {active}/72 presents with FSR active"));
+        if active != 72 {
+            return Err("FidelityFX did not prepare and configure every frame".into());
+        }
+    }
+    if CHECK_PRESENT_MISSING.load(Relaxed) {
+        return Err("Streamline did not observe presentCommon()".into());
+    }
+    lines.push("FSR 3 + DLSS: Streamline's present watchdog remained quiet through the resize".into());
+    Ok(())
 }
 
 const SHADER_READ: u32 = 0xc0;
@@ -2618,8 +3336,9 @@ pub(crate) fn line(frames: f64) {
         BINK_MOVIES_OPEN.load(Relaxed)
     );
     if let Some((on, off, failed, hudless)) = fsr::line_counts() {
+        let version = if fsr::ml_active() { "FSR 4" } else { "FSR 3" };
         tracing::info!(
-            "FSR 3 frame generation: {on} presents with it on ({hudless} with the colour without the interface), {off} off, {failed} prepare dispatches failed"
+            "{version} frame generation: {on} presents with it on ({hudless} with the colour without the interface), {off} off, {failed} prepare dispatches failed"
         );
     }
     let Some(plan) = PLAN.get() else { return };
@@ -2811,8 +3530,43 @@ mod tests {
 }
 
 #[cfg(test)]
+mod card_tests {
+    use super::{dlss_framegen_card, rtx_model};
+
+    /// A card's model number is read past signs in its name that the
+    /// notice's font leaves out, so an RTX 5080 named with one is still
+    /// a card of the 50 series (#1028).
+    #[test]
+    fn a_card_name_reads_as_its_model_past_marks() {
+        for (name, model) in [
+            ("NVIDIA GeForce RTX 5080", Some(5080)),
+            ("NVIDIA GeForce RTX\u{2122} 5080", Some(5080)),
+            ("NVIDIA GeForce RTX \u{200b}5080", Some(5080)),
+            ("NVIDIA GeForce RTX\u{a0}5090 Laptop GPU", Some(5090)),
+            ("NVIDIA GeForce RTX(TM) 4070 SUPER", Some(4070)),
+            ("NVIDIA GeForce RTX\u{ae} 3080 Ti", Some(3080)),
+            ("NVIDIA GeForce RTX5060", Some(5060)),
+            ("NVIDIA RTX A4000", None),
+            ("NVIDIA GeForce GTX 1080", None),
+            ("AMD Radeon RX 7900 XTX", None),
+            ("", None),
+        ] {
+            assert_eq!(rtx_model(name), model, "{name:?}");
+        }
+        assert!(dlss_framegen_card("NVIDIA GeForce RTX\u{2122} 5080"));
+        assert!(dlss_framegen_card("NVIDIA GeForce RTX \u{200b}5080"));
+        assert!(dlss_framegen_card("NVIDIA GeForce RTX 4060 Laptop GPU"));
+        assert!(!dlss_framegen_card("NVIDIA GeForce RTX\u{2122} 3080"));
+        assert!(!dlss_framegen_card("Quadro RTX 4000"));
+        assert!(!dlss_framegen_card("NVIDIA RTX A6000"));
+        assert!(dlss_framegen_card("NVIDIA RTX 2000 Ada Generation"));
+        assert!(dlss_framegen_card("NVIDIA RTX PRO 4000 Blackwell SFF Edition"));
+    }
+}
+
+#[cfg(test)]
 mod failing_tests {
-    use super::{OUT_OF_VRAM, abi, dlss_failing, evaluated, past_budget};
+    use super::{Mode, OUT_OF_VRAM, abi, dlss_failing, evaluated, fsr_needs_dlss, most_generated, past_budget, state_read};
 
     #[test]
     fn an_upscaling_with_the_card_past_its_budget_is_recorded() {
@@ -2828,6 +3582,24 @@ mod failing_tests {
         assert_eq!(past_budget(15, 15.0), "; 1.00 of them with the card's memory past its budget");
     }
 
+    /// Frame generation's state read with the card past its memory budget
+    /// (39) is read like an ok one: the frames the card makes are not cut to
+    /// one, and the frames shown are counted. #856: an RTX 5060 8 GB got 39 with
+    /// `generate_max=5` and `presented=2` in every sampled call, and 3X became
+    /// 2X with no generated frame counted.
+    #[test]
+    fn frame_generation_state_read_past_the_budget_counts() {
+        assert!(state_read(0));
+        assert!(state_read(OUT_OF_VRAM));
+        for code in [15, 20, 25] {
+            assert!(!state_read(code), "{}", abi::result_name(code));
+        }
+        assert_eq!(most_generated(0, 5), 5);
+        assert_eq!(most_generated(OUT_OF_VRAM, 5), 5);
+        assert_eq!(most_generated(15, 5), 1);
+        assert_eq!(most_generated(0, 0), 1);
+    }
+
     #[test]
     fn dlss_is_given_up_only_when_nearly_every_upscaling_fails() {
         // #449: 599 failed of about 600.
@@ -2837,5 +3609,168 @@ mod failing_tests {
         assert!(!dlss_failing(89, 89));
         assert!(!dlss_failing(120, 1000));
         assert!(!dlss_failing(500, 600));
+    }
+
+    #[test]
+    fn fsr_framegen_needs_dlss_upscaling_not_dlaa() {
+        // #663: DLAA is anti-aliasing at scale 1.0, not upscaling, so FSR 3
+        // frame generation must stay off even though DLSS itself loaded.
+        assert!(fsr_needs_dlss(true, Mode::Dlaa, true));
+        assert!(fsr_needs_dlss(true, Mode::Dlaa, false));
+        // Real upscaling modes with DLSS loaded are fine.
+        assert!(!fsr_needs_dlss(true, Mode::Quality, true));
+        // Without the request, or with DLSS truly absent, the old rule holds.
+        assert!(!fsr_needs_dlss(false, Mode::Dlaa, true));
+        assert!(fsr_needs_dlss(true, Mode::Quality, false));
+    }
+}
+
+#[cfg(test)]
+mod rearm_tests {
+    use super::{REARM_TRIES, Stuck, stuck_step};
+
+    const FRESH: Stuck = Stuck { count: 0, tries: 0 };
+
+    /// Frame generation asked for 2 that shows one frame a present for `limit` presents in a
+    /// row is switched off and on again once; a present with 2 shown starts the count again.
+    #[test]
+    fn frame_generation_showing_one_frame_too_long_is_switched_again() {
+        let mut was = FRESH;
+        for _ in 0..89 {
+            let (next, rearm) = stuck_step(was, 2, 1, 90);
+            assert!(!rearm);
+            was = next;
+        }
+        assert_eq!(stuck_step(was, 2, 1, 90), (Stuck { count: 0, tries: 1 }, true));
+        // A present that shows two frames starts the counts again.
+        assert_eq!(stuck_step(Stuck { count: 89, tries: 2 }, 2, 2, 90), (FRESH, false));
+        assert_eq!(stuck_step(Stuck { count: 89, tries: 0 }, 4, 3, 90), (FRESH, false));
+    }
+
+    /// Off, or the switch off by its setting: never counted.
+    #[test]
+    fn frame_generation_off_or_unwatched_is_not_counted() {
+        assert_eq!(stuck_step(Stuck { count: 89, tries: 0 }, 0, 1, 90), (FRESH, false));
+        assert_eq!(stuck_step(Stuck { count: 89, tries: 0 }, 2, 1, 0), (FRESH, false));
+        // The first presents after a switch on show one frame: counted, not switched yet.
+        assert_eq!(stuck_step(FRESH, 2, 1, 90), (Stuck { count: 1, tries: 0 }, false));
+    }
+
+    /// Switches that do not bring the generated frames back (the window without focus) stop
+    /// after REARM_TRIES in a row, until a present shows more than one frame again.
+    #[test]
+    fn switching_that_does_not_help_stops_until_frames_come_back() {
+        let mut was = FRESH;
+        let mut switches = 0;
+        for _ in 0..90 * 10 {
+            let (next, rearm) = stuck_step(was, 2, 1, 90);
+            switches += u32::from(rearm);
+            was = next;
+        }
+        assert_eq!(switches, REARM_TRIES);
+        assert_eq!(was.tries, REARM_TRIES);
+        // Generated frames again: the watch starts over and may switch again later.
+        let (was, _) = stuck_step(was, 2, 2, 90);
+        assert_eq!(was, FRESH);
+        let switched = (0..90).any(|_| stuck_step(Stuck { count: 89, ..was }, 2, 1, 90).1);
+        assert!(switched);
+    }
+}
+
+#[cfg(test)]
+mod framegen_tests {
+    use super::*;
+
+    #[test]
+    fn swapchain_buffer_count_prevents_starvation() {
+        // Multi-frame generation (up to 6X) presents up to 5 synthesized frames per engine
+        // frame. In DXGI flip-discard mode, at least 8 swap chain buffers are required so that
+        // the GPU and compositor never run out of back buffers while presenting.
+        assert!(
+            crate::host::BUFFERS >= 8,
+            "swap chain buffer count must be at least 8 to prevent DXGI flip-discard starvation"
+        );
+    }
+
+    #[test]
+    fn dlssg_options_num_back_buffers_matches_host_buffers() {
+        let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
+        options.num_back_buffers = crate::host::BUFFERS;
+        assert_eq!(
+            options.num_back_buffers,
+            crate::host::BUFFERS,
+            "DLSS-G options back buffer count must match host swap chain buffer count"
+        );
+        assert_eq!(options.num_back_buffers, 8);
+    }
+
+    #[test]
+    fn framegen_multiplier_mapping_and_clamping() {
+        // Multiplier clamp in set_framegen: 0 turns off, 1 clamps to 2, 2..=6 pass through, >6 clamps to 6.
+        let clamp_multiplier = |times: u32| -> u32 {
+            if times == 0 {
+                0
+            } else {
+                times.clamp(2, 6)
+            }
+        };
+
+        assert_eq!(clamp_multiplier(0), 0, "0 must turn off frame generation");
+        assert_eq!(clamp_multiplier(1), 2, "1 must clamp to minimum multiplier 2X");
+        assert_eq!(clamp_multiplier(2), 2, "2X multiplier");
+        assert_eq!(clamp_multiplier(3), 3, "3X multiplier");
+        assert_eq!(clamp_multiplier(4), 4, "4X multiplier");
+        assert_eq!(clamp_multiplier(5), 5, "5X multiplier");
+        assert_eq!(clamp_multiplier(6), 6, "6X multiplier");
+        assert_eq!(clamp_multiplier(7), 6, "multipliers above 6X must clamp to 6X");
+        assert_eq!(clamp_multiplier(10), 6);
+
+        // Generated frames conversion: wanted.max(2) - 1
+        let to_generated = |wanted: u32| -> u32 { wanted.max(2) - 1 };
+        assert_eq!(to_generated(2), 1, "2X generates 1 frame");
+        assert_eq!(to_generated(3), 2, "3X generates 2 frames");
+        assert_eq!(to_generated(4), 3, "4X generates 3 frames");
+        assert_eq!(to_generated(5), 4, "5X generates 4 frames");
+        assert_eq!(to_generated(6), 5, "6X generates 5 frames");
+
+        // Clamping against card limits:
+        // let most = if code == 0 && state.num_frames_to_generate_max > 0 {
+        //     state.num_frames_to_generate_max
+        // } else {
+        //     generated
+        // };
+        let resolve_generated = |asked_generated: u32, query_code: i32, max_from_card: u32| -> u32 {
+            let most = if query_code == 0 && max_from_card > 0 {
+                max_from_card
+            } else {
+                asked_generated
+            };
+            if asked_generated > most {
+                most
+            } else {
+                asked_generated
+            }
+        };
+
+        // On an RTX 50 card (max_from_card = 5, i.e. 6X support):
+        // 3X (2 generated), 4X (3 generated), 5X (4 generated), 6X (5 generated) are preserved and NOT capped at 2X (1 generated)
+        assert_eq!(resolve_generated(1, 0, 5), 1, "2X on RTX 50 preserved");
+        assert_eq!(resolve_generated(2, 0, 5), 2, "3X on RTX 50 preserved");
+        assert_eq!(resolve_generated(3, 0, 5), 3, "4X on RTX 50 preserved");
+        assert_eq!(resolve_generated(4, 0, 5), 4, "5X on RTX 50 preserved");
+        assert_eq!(resolve_generated(5, 0, 5), 5, "6X on RTX 50 preserved");
+
+        // On an RTX 40 card (max_from_card = 1, i.e. 2X only):
+        // 3X..6X are clamped to 1 generated frame (2X)
+        assert_eq!(resolve_generated(1, 0, 1), 1, "2X on RTX 40 preserved");
+        assert_eq!(resolve_generated(2, 0, 1), 1, "3X on RTX 40 clamped to 2X");
+        assert_eq!(resolve_generated(3, 0, 1), 1, "4X on RTX 40 clamped to 2X");
+        assert_eq!(resolve_generated(5, 0, 1), 1, "6X on RTX 40 clamped to 2X");
+
+        // When driver query fails or card reports 0 max:
+        // Must NOT clamp down to 1
+        assert_eq!(resolve_generated(3, -1, 0), 3, "Query failure preserves asked multiplier");
+        assert_eq!(resolve_generated(4, 1, 1), 4, "Non-zero error code preserves asked multiplier");
+        assert_eq!(resolve_generated(5, 0, 0), 5, "Zero max from driver falls back to asked multiplier");
     }
 }

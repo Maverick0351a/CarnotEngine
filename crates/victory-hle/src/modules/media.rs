@@ -1,8 +1,13 @@
-//! Media Foundation is the host's (`mfplat.dll` passes through), except for
-//! the source resolver: the host's would fetch `http`, `rtsp` and other
-//! URLs over the network, past `modules::net`. Titles get a proxy that
-//! opens local files only, with paths on our virtual drives rewritten to
-//! their host folders, and forwards everything else to the host's resolver.
+//! Media Foundation is the host's (`mfplat.dll` and `mfreadwrite.dll` pass
+//! through), except for the calls that take a path or URL. The host's
+//! would fetch `http`, `rtsp` and other URLs over the network, past
+//! `modules::net`, and cannot open a path on one of our virtual drives,
+//! which are not host drives. Titles get a source resolver proxy, and
+//! wrappers for the source reader and sink writer made from a URL, that
+//! open local files only, with paths on a virtual drive rewritten to their
+//! host folder; everything else goes to the host as it is. `MFCreateFile`
+//! and `MFBeginCreateFile` take a file path (not a URL) and only have it
+//! rewritten, as `modules::files` does for the title's own file calls.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -12,6 +17,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use super::files;
+use super::xasync::E_NOTIMPL;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
@@ -138,19 +144,21 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The title's NUL-terminated wide string, without its NUL.
+fn units<'a>(s: *const u16) -> &'a [u16] {
+    // SAFETY: a non-null, NUL-terminated wide string from the title.
+    let len = (0..).take_while(|&i| unsafe { s.add(i).read() } != 0).count();
+    // SAFETY: as above, `len` characters before the NUL.
+    unsafe { std::slice::from_raw_parts(s, len) }
+}
+
 /// The URL to give the host, or the refusal (logged once per scheme and
 /// host).
 fn checked(url: *const u16) -> Result<Vec<u16>, HRESULT> {
     if url.is_null() {
         return Err(E_POINTER);
     }
-    // SAFETY: a NUL-terminated wide string from the title.
-    let len = (0..)
-        .take_while(|&i| unsafe { url.add(i).read() } != 0)
-        .count();
-    // SAFETY: as above, `len` characters before the NUL.
-    let wide = unsafe { std::slice::from_raw_parts(url, len) };
-    local(wide).map_err(|(scheme, host)| {
+    local(units(url)).map_err(|(scheme, host)| {
         static REFUSED: Mutex<Option<HashSet<(String, String)>>> = Mutex::new(None);
         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
         if refused
@@ -165,6 +173,56 @@ fn checked(url: *const u16) -> Result<Vec<u16>, HRESULT> {
         }
         UNSUPPORTED_SCHEME
     })
+}
+
+/// A rewritten string the host may still read after the call that took it
+/// returns (an asynchronous call's path or URL), kept for the process's
+/// life. Each distinct string is kept once.
+fn kept(s: Vec<u16>) -> *const u16 {
+    static KEPT: Mutex<Option<HashSet<Box<[u16]>>>> = Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let kept = kept.get_or_insert_with(HashSet::new);
+    if let Some(s) = kept.get(&s[..]) {
+        return s.as_ptr();
+    }
+    let s = s.into_boxed_slice();
+    // A boxed slice's characters stay where they are when the set grows.
+    let ptr = s.as_ptr();
+    kept.insert(s);
+    ptr
+}
+
+/// The host path for a title's file path: rewritten when it is on a
+/// virtual drive, else `None` (the title's own string is used).
+fn file_path(path: *const u16) -> Option<Vec<u16>> {
+    if path.is_null() {
+        return None;
+    }
+    files::translate(units(path))
+}
+
+/// What a wrapper answers when the host lacks the function it forwards to
+/// (Windows N editions without the Media Feature Pack).
+const PROC_NOT_FOUND: HRESULT = 0x8007_007F_u32 as i32;
+
+/// The host's own function, or a `PROC_NOT_FOUND` return from the caller.
+macro_rules! host_or_return {
+    ($dll:literal, $name:literal: $ty:ty) => {{
+        static ADDRESS: OnceLock<Option<usize>> = OnceLock::new();
+        match *ADDRESS.get_or_init(|| crate::host::function($dll, $name)) {
+            // SAFETY: the host exports this function with this signature.
+            Some(address) => unsafe { std::mem::transmute::<usize, $ty>(address) },
+            None => return PROC_NOT_FOUND,
+        }
+    }};
+}
+
+/// Clears a title's out parameter, as a refusing call must.
+fn clear(out: *mut Unknown) {
+    if !out.is_null() {
+        // SAFETY: the title's out parameter.
+        unsafe { out.write(std::ptr::null_mut()) };
+    }
 }
 
 // The proxy resolver.
@@ -192,6 +250,15 @@ pub struct Resolver {
 }
 
 type Unknown = *mut c_void;
+
+/// Past the methods we know: a newer title's.
+extern "system" fn beyond<const SLOT: usize>(_: *mut Resolver) -> HRESULT {
+    tracing::warn!(
+        slot = format_args!("{SLOT:#x}"),
+        "source resolver method not implemented"
+    );
+    E_NOTIMPL
+}
 
 #[repr(C)]
 struct Methods {
@@ -238,6 +305,9 @@ struct Methods {
     ) -> HRESULT,
     end_from_stream: extern "system" fn(*mut Resolver, Unknown, *mut u32, *mut Unknown) -> HRESULT,
     cancel: extern "system" fn(*mut Resolver, Unknown) -> HRESULT,
+    /// So that a method a newer title adds logs instead of jumping into
+    /// whatever follows the table.
+    spare: [extern "system" fn(*mut Resolver) -> HRESULT; 8],
 }
 
 static METHODS: Methods = Methods {
@@ -251,6 +321,16 @@ static METHODS: Methods = Methods {
     begin_from_stream,
     end_from_stream,
     cancel,
+    spare: [
+        beyond::<0x50>,
+        beyond::<0x58>,
+        beyond::<0x60>,
+        beyond::<0x68>,
+        beyond::<0x70>,
+        beyond::<0x78>,
+        beyond::<0x80>,
+        beyond::<0x88>,
+    ],
 };
 
 fn host(this: *mut Resolver) -> *mut Host {
@@ -317,10 +397,7 @@ extern "system" fn create_from_url(
     let url = match checked(url) {
         Ok(url) => url,
         Err(error) => {
-            if !object.is_null() {
-                // SAFETY: the title's out parameter.
-                unsafe { object.write(std::ptr::null_mut()) };
-            }
+            clear(object);
             return error;
         }
     };
@@ -347,11 +424,15 @@ extern "system" fn begin_from_url(
     state: Unknown,
 ) -> HRESULT {
     let url = match checked(url) {
-        Ok(url) => url,
-        Err(error) => return error,
+        Ok(url) => kept(url),
+        Err(error) => {
+            clear(cookie);
+            return error;
+        }
     };
     let host = host(this);
-    // SAFETY: slot 5 is `BeginCreateObjectFromURL`.
+    // SAFETY: slot 5 is `BeginCreateObjectFromURL`; the URL is kept, so the
+    // host may read it while the call runs.
     let f: extern "system" fn(
         *mut Host,
         *const u16,
@@ -361,7 +442,7 @@ extern "system" fn begin_from_url(
         Unknown,
         Unknown,
     ) -> HRESULT = unsafe { Host::method(host, 5) };
-    f(host, url.as_ptr(), flags, props, cookie, callback, state)
+    f(host, url, flags, props, cookie, callback, state)
 }
 
 extern "system" fn create_from_stream(
@@ -476,17 +557,188 @@ pub extern "system" fn MFCreateSourceResolver(out: *mut *mut Resolver) -> HRESUL
     S_OK
 }
 
+// The calls that open a URL or path without a resolver of ours.
+
+/// The host's source reader for a local file. Its own resolver opens the
+/// URL, so the URL is checked here.
+pub extern "system" fn MFCreateSourceReaderFromURL(
+    url: *const u16,
+    attributes: Unknown,
+    reader: *mut Unknown,
+) -> HRESULT {
+    let url = match checked(url) {
+        Ok(url) => url,
+        Err(error) => {
+            clear(reader);
+            return error;
+        }
+    };
+    let create = host_or_return!("mfreadwrite.dll", "MFCreateSourceReaderFromURL":
+        extern "system" fn(*const u16, Unknown, *mut Unknown) -> HRESULT);
+    create(url.as_ptr(), attributes, reader)
+}
+
+/// The host's sink writer. With a byte stream the URL only hints at the
+/// container and nothing is opened from it; without one it names the file
+/// written.
+pub extern "system" fn MFCreateSinkWriterFromURL(
+    url: *const u16,
+    stream: Unknown,
+    attributes: Unknown,
+    writer: *mut Unknown,
+) -> HRESULT {
+    let create = host_or_return!("mfreadwrite.dll", "MFCreateSinkWriterFromURL":
+        extern "system" fn(*const u16, Unknown, Unknown, *mut Unknown) -> HRESULT);
+    if !stream.is_null() {
+        return create(url, stream, attributes, writer);
+    }
+    let url = match checked(url) {
+        Ok(url) => url,
+        Err(error) => {
+            clear(writer);
+            return error;
+        }
+    };
+    create(url.as_ptr(), stream, attributes, writer)
+}
+
+pub extern "system" fn MFCreateFile(
+    access: u32,
+    open: u32,
+    flags: u32,
+    path: *const u16,
+    stream: *mut Unknown,
+) -> HRESULT {
+    let create = host_or_return!("mfplat.dll", "MFCreateFile":
+        extern "system" fn(u32, u32, u32, *const u16, *mut Unknown) -> HRESULT);
+    let host = file_path(path);
+    create(
+        access,
+        open,
+        flags,
+        host.as_ref().map_or(path, |p| p.as_ptr()),
+        stream,
+    )
+}
+
+/// Asynchronous `MFCreateFile`: the file is opened on a work queue, so a
+/// rewritten path is kept. `MFEndCreateFile` and `MFCancelCreateFile` are
+/// the host's.
+pub extern "system" fn MFBeginCreateFile(
+    access: u32,
+    open: u32,
+    flags: u32,
+    path: *const u16,
+    callback: Unknown,
+    state: Unknown,
+    cookie: *mut Unknown,
+) -> HRESULT {
+    let begin = host_or_return!("mfplat.dll", "MFBeginCreateFile":
+        extern "system" fn(u32, u32, u32, *const u16, Unknown, Unknown, *mut Unknown) -> HRESULT);
+    let path = file_path(path).map_or(path, kept);
+    begin(access, open, flags, path, callback, state, cookie)
+}
+
+// The console's own calls for video on the GPU, which the
+// host's Media Foundation does not have. Each gives Media Foundation the
+// title's D3D12.X device or one of its textures; ours are translated
+// objects, and the frames a host decoder makes on the host device would be
+// host textures the title cannot use in its own descriptors. Until frames
+// can be handed to the title as its own resources, both refuse with the
+// error Media Foundation gives for a device it cannot use, so the title
+// takes its own way without a GPU decoder (memory buffers, or no video)
+// instead of the reporting stub's.
+
+/// `MF_E_UNSUPPORTED_D3D_TYPE`.
+const UNSUPPORTED_D3D_TYPE: HRESULT = 0xC00D_6D76_u32 as i32;
+
+/// Says once that the title asked for video on the GPU.
+fn no_gpu_video(call: &'static str) {
+    static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.contains(&call) {
+        said.push(call);
+        tracing::warn!(
+            call,
+            "media: the title asked for video on the GPU, which is not served (its device and textures are not the host's); refused with MF_E_UNSUPPORTED_D3D_TYPE"
+        );
+    }
+}
+
+pub extern "system" fn MFResetDXGIDeviceManagerX(manager: Unknown, device: Unknown, _token: u32) -> HRESULT {
+    if manager.is_null() || device.is_null() {
+        return E_POINTER;
+    }
+    no_gpu_video("MFResetDXGIDeviceManagerX");
+    UNSUPPORTED_D3D_TYPE
+}
+
+pub extern "system" fn MFCreateDXGISurfaceBufferX(
+    iid: *const [u8; 16],
+    surface: Unknown,
+    _subresource: u32,
+    _bottom_up: i32,
+    buffer: *mut Unknown,
+) -> HRESULT {
+    clear(buffer);
+    if iid.is_null() || surface.is_null() || buffer.is_null() {
+        return E_POINTER;
+    }
+    no_gpu_video("MFCreateDXGISurfaceBufferX");
+    UNSUPPORTED_D3D_TYPE
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "media",
         dlls: &["mfplat.dll"],
-        exports: vec![hle_export!(MFCreateSourceResolver)],
+        exports: vec![
+            hle_export!(MFCreateSourceResolver),
+            hle_export!(MFCreateFile),
+            hle_export!(MFBeginCreateFile),
+            hle_export!(MFResetDXGIDeviceManagerX),
+            hle_export!(MFCreateDXGISurfaceBufferX),
+        ],
+    }
+}
+
+/// The source reader and sink writer: `mfreadwrite.dll`.
+pub(crate) fn readers() -> HleModule {
+    HleModule {
+        name: "media readers",
+        dlls: &["mfreadwrite.dll"],
+        exports: vec![
+            hle_export!(MFCreateSourceReaderFromURL),
+            hle_export!(MFCreateSinkWriterFromURL),
+        ],
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_resolver_table_has_room_after_its_last_method() {
+        let bytes = size_of::<Methods>();
+        assert!(bytes >= (10 + 8) * 8, "{bytes} bytes of table");
+        let table = std::ptr::from_ref(&METHODS).cast::<*const ()>();
+        let mut seen = Vec::new();
+        for index in 10..10 + 8 {
+            // SAFETY: a `repr(C)` table of function pointers, of at least this many.
+            let entry = unsafe { table.add(index).read() };
+            assert!(!entry.is_null(), "entry {index}");
+            assert!(!seen.contains(&entry), "entry {index} repeats");
+            seen.push(entry);
+            type Spare = extern "system" fn(*mut Resolver) -> HRESULT;
+            // SAFETY: a spare entry, which takes the object and returns a result.
+            let spare: Spare = unsafe { std::mem::transmute(entry) };
+            assert_eq!(
+                spare(std::ptr::null_mut()),
+                crate::modules::xasync::E_NOTIMPL
+            );
+        }
+    }
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
@@ -631,6 +883,184 @@ mod tests {
         );
         assert_eq!(host_path("file:////C:/Windows/a.wav"), r"C:\Windows\a.wav");
         assert_eq!(host_path("file:///movies/a.mp4"), r"\movies\a.mp4");
+    }
+
+    /// Media Foundation started once for the tests that open files, and a
+    /// virtual drive holding `clip.wav` (a tenth of a second of silence).
+    fn drive_with_a_clip() -> char {
+        static DRIVE: OnceLock<(tempfile::TempDir, char)> = OnceLock::new();
+        DRIVE
+            .get_or_init(|| {
+                let startup = files::host!("mfplat.dll", "MFStartup":
+                    extern "system" fn(u32, u32) -> HRESULT);
+                assert_eq!(startup(0x0002_0070, 0), S_OK);
+                let (rate, samples) = (8000u32, 800u32);
+                let mut wav = Vec::new();
+                wav.extend(b"RIFF");
+                wav.extend((36 + samples * 2).to_le_bytes());
+                wav.extend(b"WAVEfmt ");
+                wav.extend(16u32.to_le_bytes());
+                wav.extend(1u16.to_le_bytes()); // PCM
+                wav.extend(1u16.to_le_bytes()); // mono
+                wav.extend(rate.to_le_bytes());
+                wav.extend((rate * 2).to_le_bytes());
+                wav.extend(2u16.to_le_bytes());
+                wav.extend(16u16.to_le_bytes());
+                wav.extend(b"data");
+                wav.extend((samples * 2).to_le_bytes());
+                wav.resize(wav.len() + samples as usize * 2, 0);
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::write(dir.path().join("clip.wav"), wav).unwrap();
+                let letter = files::mount(dir.path()).expect("a free drive letter");
+                (dir, letter)
+            })
+            .1
+    }
+
+    fn release(object: Unknown) {
+        assert!(!object.is_null());
+        // SAFETY: a live COM object; slot 2 is `Release`.
+        let release: extern "system" fn(Unknown) -> u32 =
+            unsafe { std::mem::transmute(*(*object.cast::<*const usize>()).add(2)) };
+        release(object);
+    }
+
+    #[test]
+    fn readers_open_files_on_virtual_drives() {
+        let letter = drive_with_a_clip();
+        let clip = wide(&format!("{letter}:\\clip.wav\0"));
+        let mut reader = std::ptr::null_mut();
+        let hr = MFCreateSourceReaderFromURL(clip.as_ptr(), std::ptr::null_mut(), &mut reader);
+        assert_eq!(hr, S_OK, "{hr:#x}");
+        release(reader);
+
+        let url = wide(&format!("file:///{letter}:/clip.wav\0"));
+        let hr = MFCreateSourceReaderFromURL(url.as_ptr(), std::ptr::null_mut(), &mut reader);
+        assert_eq!(hr, S_OK, "{hr:#x}");
+        release(reader);
+
+        let mut stream = std::ptr::null_mut();
+        // Read access (1), fail if the file does not exist (0), no flags.
+        let hr = MFCreateFile(1, 0, 0, clip.as_ptr(), &mut stream);
+        assert_eq!(hr, S_OK, "{hr:#x}");
+        release(stream);
+        // The drive is not the host's: its own call cannot open the path.
+        let host = files::host!("mfplat.dll", "MFCreateFile":
+            extern "system" fn(u32, u32, u32, *const u16, *mut Unknown) -> HRESULT);
+        assert!(host(1, 0, 0, clip.as_ptr(), &mut stream) < 0);
+    }
+
+    #[test]
+    fn readers_refuse_the_network() {
+        let url = wide("https://cdn.example.com/intro.mp4\0");
+        let mut reader = 1usize as Unknown;
+        let hr = MFCreateSourceReaderFromURL(url.as_ptr(), std::ptr::null_mut(), &mut reader);
+        assert_eq!((hr, reader), (UNSUPPORTED_SCHEME, std::ptr::null_mut()));
+
+        let mut writer = 1usize as Unknown;
+        let hr = MFCreateSinkWriterFromURL(
+            url.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut writer,
+        );
+        assert_eq!((hr, writer), (UNSUPPORTED_SCHEME, std::ptr::null_mut()));
+    }
+
+    /// `MFBeginCreateFile` opens the file on a work queue after it returns:
+    /// the rewritten path must still be there.
+    #[test]
+    fn asynchronous_file_creation_reads_the_rewritten_path() {
+        use std::sync::mpsc;
+
+        #[repr(C)]
+        struct Callback {
+            vtable: *const usize,
+            done: Mutex<mpsc::Sender<HRESULT>>,
+        }
+        const IID_CALLBACK: [u8; 16] = guid(
+            0xA270_03CF,
+            0x2354,
+            0x4F2A,
+            [0x8D, 0x6A, 0xAB, 0x7C, 0xFF, 0x15, 0x43, 0x7E],
+        );
+        extern "system" fn qi(this: Unknown, iid: *const [u8; 16], out: *mut Unknown) -> HRESULT {
+            // SAFETY: MF's arguments.
+            let iid = unsafe { *iid };
+            let found = iid == IID_IUNKNOWN || iid == IID_CALLBACK;
+            // SAFETY: as above.
+            unsafe { out.write(if found { this } else { std::ptr::null_mut() }) };
+            if found { S_OK } else { E_NOINTERFACE }
+        }
+        // The callback lives on the test's stack until `Invoke` has run.
+        extern "system" fn one(_: Unknown) -> u32 {
+            1
+        }
+        extern "system" fn parameters(_: Unknown, _: *mut u32, _: *mut u32) -> HRESULT {
+            0x8000_4001_u32 as i32 // E_NOTIMPL: the defaults.
+        }
+        extern "system" fn invoke(this: *mut Callback, result: Unknown) -> HRESULT {
+            let end = files::host!("mfplat.dll", "MFEndCreateFile":
+                extern "system" fn(Unknown, *mut Unknown) -> HRESULT);
+            let mut stream = std::ptr::null_mut();
+            let hr = end(result, &mut stream);
+            if hr >= 0 {
+                release(stream);
+            }
+            // SAFETY: our callback, alive until this send is received.
+            let done = unsafe { &(*this).done };
+            done.lock().unwrap().send(hr).unwrap();
+            S_OK
+        }
+        let vtable: [usize; 5] = [
+            qi as *const () as usize,
+            one as *const () as usize,
+            one as *const () as usize,
+            parameters as *const () as usize,
+            invoke as *const () as usize,
+        ];
+
+        let letter = drive_with_a_clip();
+        let (tx, rx) = mpsc::channel();
+        let mut callback = Callback {
+            vtable: vtable.as_ptr(),
+            done: Mutex::new(tx),
+        };
+        // A path that is gone (overwritten) once the call returns.
+        let mut clip = wide(&format!("{letter}:\\clip.wav\0"));
+        let mut cookie = std::ptr::null_mut();
+        let hr = MFBeginCreateFile(
+            1,
+            0,
+            0,
+            clip.as_ptr(),
+            (&raw mut callback).cast(),
+            std::ptr::null_mut(),
+            &mut cookie,
+        );
+        clip.fill(0);
+        assert_eq!(hr, S_OK, "{hr:#x}");
+        let hr = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the work queue completes the call");
+        assert_eq!(hr, S_OK, "{hr:#x}");
+        if !cookie.is_null() {
+            release(cookie);
+        }
+    }
+
+    /// The console's GPU video calls are served (not the reporting stub)
+    /// and refuse with Media Foundation's code for a device it cannot use.
+    #[test]
+    fn gpu_video_calls_refuse_the_titles_device() {
+        let object = 0x1000usize as Unknown;
+        assert_eq!(MFResetDXGIDeviceManagerX(object, object, 7), UNSUPPORTED_D3D_TYPE);
+        assert_eq!(MFResetDXGIDeviceManagerX(std::ptr::null_mut(), object, 7), E_POINTER);
+        let mut buffer = 1usize as Unknown;
+        let hr = MFCreateDXGISurfaceBufferX(&IID_IUNKNOWN, object, 0, 0, &mut buffer);
+        assert_eq!((hr, buffer), (UNSUPPORTED_D3D_TYPE, std::ptr::null_mut()));
+        let names: Vec<_> = module().exports.iter().map(|e| e.name).collect();
+        assert!(names.contains(&"MFResetDXGIDeviceManagerX") && names.contains(&"MFCreateDXGISurfaceBufferX"));
     }
 
     #[test]

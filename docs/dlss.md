@@ -76,13 +76,13 @@ the logs and what to include.
 | `VICTORY_DLSS` | `1` | off | DLSS in place of the title's FidelityFX upscaling |
 | `VICTORY_FRAMEGEN` | `1` | off | DLSS Frame Generation on our present; needs `VICTORY_THIN=1` or `VICTORY_ASYNC_SUBMIT=1` (the line of submissions) |
 | `VICTORY_DLSS_MODE` | `dlaa`, `quality`, `balanced`, `performance`, `ultraperformance` | `quality` (`dlaa` with frame generation alone) | the scene's size: 1, 2/3, 0.58, 1/2, 1/3 of the output; the DLSS mode follows the sizes the title then passes |
-| `VICTORY_DLSS_PRESET` | `default`, `j`, `k`, `l`, `m` (`e`, `f` deprecated) | `default` | the DLSS model, for every mode |
+| `VICTORY_DLSS_PRESET` | `default`, `auto`, `j`, `k`, `l`, `m` (`e`, `f` deprecated) | `default` | the DLSS model: one letter for every mode, or `auto` for what NVIDIA's own override recommends per mode (`m` at performance, `l` at ultra performance, `k` elsewhere). `m`/`l` cost extra tensor work without native FP8 (RTX 20 and 30), so `default` stays the shipped default |
 | `VICTORY_STREAMLINE_DIR` | a folder | see above | where `sl.interposer.dll` and the rest are |
 | `VICTORY_STREAMLINE_LOG` | a folder | none | Streamline's own log files there, verbose |
 | `VICTORY_DLSS_JITTER` | `x,y` | `1,1` | multipliers for the jitter DLSS is given (`-1,1` flips x) |
 | `VICTORY_DLSS_MV` | `x,y` | `1,1` | multipliers for the motion-vector scale |
 | `VICTORY_DLSS_REACTIVE` | `0` | on | `0`: the title's reactive mask is not given to DLSS |
-| `VICTORY_FSR_PATH` | `1` | off | the title's FidelityFX path at `VICTORY_DLSS_MODE`'s scale with its own FidelityFX (no Streamline): the comparison for DLSS |
+| `VICTORY_FSR_PATH` | `1` | off | the title's FidelityFX path at `VICTORY_DLSS_MODE`'s scale with its own FidelityFX (no Streamline): the comparison for DLSS; Series S only, at `quality` or `dlaa` (see Frame generation alone) |
 | `VICTORY_FRAMEGEN_HUDLESS` | `0` | on (with `VICTORY_FRAMEGEN=1`) | `0`: no colour without the interface is copied or tagged on Series X (generated frames then warp the interface) |
 | `VICTORY_STREAMLINE_PRESENT` | `1` | off | DLSS without frame generation: our swap chain is Streamline's proxy of it, so Streamline sees the presents (no "presentCommon() was not observed") |
 
@@ -147,9 +147,13 @@ frame number, the latency markers (simulation, render submit, present), the
 constants and the depth and motion-vector tags in the states the submissions
 left them in (viewport 0), and frame generation is switched on; a present
 without a new upscaling (menus, loads) switches it off and clears the tags.
-Reflex low latency is on (frame generation needs it); `slReflexSleep` is not
-called. On Series S, whose interface is a second plane, the scene plane is the
-colour without the interface and the interface plane its colour and alpha
+Reflex low latency is on while frame generation is asked for (it needs it),
+and off while it is ready but off: its pacing put the submitting thread to
+sleep in the present, with the card idle behind it (first boat mission, RTX
+4080, 4K with DLSS Performance, frame generation ready but off: 25.0 frames a
+second with Reflex on, 26.8 with it off, three runs each); `slReflexSleep` is
+not called. On Series S, whose interface is a second plane, the scene plane is
+the colour without the interface and the interface plane its colour and alpha
 (premultiplied, as our composer blends them).
 
 **The colour without the interface on Series X.** There the title keeps the
@@ -177,17 +181,24 @@ colour and alpha: its size is not the back buffer's at a 1440p output.
 generation's constants get them in order (near 0.15, far 10000), and the
 projection made of them; DLSS Super Resolution's are as before.
 
-**Windowed and full screen.** With frame generation the system's Alt+Enter is
-not taken for the window (`DXGI_MWA_NO_ALT_ENTER`): Streamline wants frame
-generation off across such a change. When the presented size or format
+**Windowed and full screen.** The system's Alt+Enter is not taken for the
+window on any swap chain the host makes (`DXGI_MWA_NO_ALT_ENTER`): Streamline
+wants frame generation off across such a change, and FidelityFX's frame
+interpolation swap chain hangs in exclusive full screen. Alt+Enter toggles
+borderless full screen; exclusive full screen isn't used. The swap chain
+keeps its size and the system scales it to the window. When the presented size or format
 changes, frame generation is switched off before the swap chain's buffers are
 made again, and on again at the next present with an upscaling.
 
 **Frame generation alone** (`VICTORY_FRAMEGEN=1` without `VICTORY_DLSS=1`)
 leaves the upscaling to the title's own FidelityFX, which is made for the
-Series S sizes only (1280x720 or 1920x1080 in, 1920x1080 out): at a 1440p
-output its upscaler is not made (an error in the log says so) and the title
-fails at its first upscaling. Use both switches there.
+Series S sizes only (1280x720 or 1920x1080 in, 1920x1080 out); at other sizes
+its upscaler is not made and the title divides by zero at its first upscaling.
+So without DLSS (asked, or available on this card) the app leaves the
+FidelityFX path out on Series X, where frame generation then gets no
+upscalings and stays off, and on Series S keeps the scene at 1280x720 unless
+the mode is `dlaa` (an `upscaling` line at the start says which). The same
+holds for `VICTORY_FSR_PATH=1`. Use both switches on Series X.
 
 ## Log lines
 
@@ -237,7 +248,7 @@ Before it, once: `victory upscaler-check --present` (below, line 1).
    (Fewer than 360 shown, 291 in one run of 2026-11-27, when the PC is busy:
    frame generation drops a generated frame that comes too late.)
 2. It started: `Streamline loaded … dlss=true framegen=true`, `Streamline: DLSS
-   Frame Generation loaded`, `Streamline: Reflex low latency on … code=0`,
+   Frame Generation loaded`, `Streamline: Reflex low latency … on=true code=0`,
    `the direct queue was made through the device proxy`, `our swap chain is
    Streamline's proxy`. `frame generation stays off` or `not running (see
    above)` anywhere: it does not run; the line before says why.
@@ -294,6 +305,56 @@ Before it, once: `victory upscaler-check --present` (below, line 1).
    `0x887a0006` (hung) or `0x887a0007` (reset), the window gone with exit code
    0x887a0005. With `VICTORY_STREAMLINE_LOG=<folder>` Streamline's own log has
    the plugin's last words.
+
+For initialized synthetic inputs, output readback, nonzero failure exits and
+bounded warm-up/timing measurements, see [the deterministic SR check](upscaler-validation.md)
+(`victory upscaler-check --validate`). The existing `--device` check remains a smoke test.
+
+## RTX 20 and 30 cards: DLSS Enabler (a mod, not ours)
+
+[DLSS Enabler](https://www.nexusmods.com/site/mods/757) answers for the card in
+NVIDIA's place: Streamline then reports DLSS Frame Generation as supported, and
+the mod makes the frames itself (FSR 3.1 based), so the F1 menu's 2X to 6X run
+on an RTX 20 or 30. NVIDIA does not support this. Tried: DLSS Enabler 4.9.0 on
+an RTX 2080 8 GB, driver 621.40, Windows 11, with the script launcher
+(`PLAY_FRAMEGEN.cmd`, `scripts\play-nvidia.ps1`).
+
+1. Its `version.dll` goes beside `target\release\victory.exe` as `winmm.dll`:
+   victory.exe imports `winmm.dll`, not `version.dll`, so a `version.dll` there
+   is never loaded. The mod writes its settings and logs beside it.
+2. F1, FRAME GEN TYPE, DLSS (AUTO loads AMD's FSR 3 files into the process as
+   well).
+3. In `OptiScaler.ini`, written beside victory.exe at the first start:
+   - `Dx12Upscaler=dlss` and
+     `NvngxDlssPath=<repository>\nvidia-sdk\Streamline\bin\x64\nvngx_dlss.dll`.
+     Without them it does not find NVIDIA's DLSS and puts another upscaler in
+     its place (XeSS, else its own FSR).
+   - `DisableFlipMetering=true`. With NVIDIA's flip metering on, the PC froze
+     twice within three minutes of frame generation (6x, then 3x); the driver
+     did not recover and the PC had to be restarted. Off: 7.5 minutes over two
+     runs at 2x to 6x without a freeze.
+4. `nvidia-sdk\Streamline\bin\x64\nvngx_dlssg.dll` renamed out of the way. With
+   it there and NVIDIA's DLSS upscaling on, the mod stopped every start during
+   the device hand-over (0xC0000409, 0xC0000374). These cards do not run that
+   file anyway; `Get-NVIDIA-DLSS.cmd` puts it back.
+
+The mod stays off in a process with a console window or console output, so the
+launcher starts the layer without a window and reads its output through a pipe
+(closing the launcher's window no longer ends the game). victory.exe started
+on its own (`victory.exe play`, a double click) has a console window, and the
+mod does not run there.
+
+By Streamline's own count, frames shown for each one rendered: 2.00, 3.00,
+4.00, 5.00 and 6.00, status 0 throughout. Series S, DLSS balanced, 4x: 11.4
+frames a second rendered, 45.6 shown (306 s). Series X at 1080p upscaled: 9 to
+10 rendered, 45 to 61 shown at 5x and 6x.
+
+Known: the process crashes when it ends (0xC0000005, after Streamline has shut
+down); one start in nine stopped during the device hand-over (an access
+violation in victory.exe) and the next one ran. The runs without a freeze also
+had `VICTORY_TEXTURE_ROOM_PERCENT=65`, which was not tested apart from flip
+metering. As with NVIDIA's, frames are generated only while the window has the
+focus.
 
 ## Limits
 

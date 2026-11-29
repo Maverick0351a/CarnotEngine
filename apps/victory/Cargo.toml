@@ -21,6 +21,13 @@ memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# The main monitor's size, for the output size's default (`native_1440p::size`).
+windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
+
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
@@ -30,6 +37,8 @@ diagnostics = [
     "victory-loader/diagnostics",
     "victory-shader/diagnostics",
 ]
+# The A/B switches (`VICTORY_AB`) in a build without the rest of diagnostics.
+ab = ["victory-hle/ab"]
 
 [lints]
 workspace = true

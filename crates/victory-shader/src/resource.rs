@@ -58,6 +58,15 @@ const RAW: [&str; 5] = [
     "an address from a phi",
 ];
 
+const UNTRACKED_HIGH: &str = "an address with an untracked high half";
+
+/// With `VICTORY_RAW_HIGH=1` a compute address whose high half is not traced is also taken as
+/// it stands ([`MEMORY`]), so the program translates where it was refused.
+fn raw_high() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_HIGH").is_some_and(|v| v == "1"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     /// Dwords `first..` of what the scalar load at `load` reads (see
@@ -893,7 +902,8 @@ impl<'a> Tracer<'a> {
     /// says how it failed): title memory at the address as it stands, in a
     /// compute program or a geometry shader.
     fn by_address(&self, why: &'static str) -> Result<Address, &'static str> {
-        if matches!(self.stage, HwStage::Cs | HwStage::Gs) && RAW.contains(&why) {
+        let raw = RAW.contains(&why) || (why == UNTRACKED_HIGH && raw_high());
+        if matches!(self.stage, HwStage::Cs | HwStage::Gs) && raw {
             Ok(Address {
                 param: MEMORY,
                 offset: 0,
@@ -975,7 +985,7 @@ impl<'a> Tracer<'a> {
             // A table in the code: the base is the next instruction's offset.
             let high = pc.writes.get(1).map(|w| w.1);
             if !self.high_half(hi, high) && !high.is_some_and(|h| self.carried(hi, h)) {
-                return Err("an address with an untracked high half");
+                return Err(UNTRACKED_HIGH);
             }
             // A join of paths into tables in the code is the byte in the code
             // already: each path's `s_getpc_b64` counts as its own offset.
@@ -1006,7 +1016,7 @@ impl<'a> Tracer<'a> {
         if !self.high_half(hi, high)
             && !(dynamic.is_some() && high.is_some_and(|h| self.carried(hi, h)))
         {
-            return Err("an address with an untracked high half");
+            return Err(UNTRACKED_HIGH);
         }
         Ok(Address {
             param,
@@ -2093,7 +2103,7 @@ impl<'a> Tracer<'a> {
                         let Term::Value(x) = self.origin(inst.read(Reg::S(code + k))?) else {
                             return None;
                         };
-                        let lane = inst.read(Reg::V(reg + k))?;
+                        let lane = inst.read(Reg::V(reg + u16::from(k)))?;
                         let (_, read) = self.defs[x.0 as usize]?;
                         let same = reads.contains(&x)
                             && read < i
@@ -2238,6 +2248,7 @@ impl<'a> Tracer<'a> {
         };
         let mut out = Waterfall::default();
         let mut selected: Option<Vec<Value>> = None;
+        let mut accessed = false;
         // The lane value each first-lane read took, by the read's result.
         let mut read_from: Vec<(Value, Value)> = Vec::new();
         for (i, inst) in body.iter().enumerate() {
@@ -2269,6 +2280,11 @@ impl<'a> Tracer<'a> {
                 continue;
             }
             if name == "v_cmpx_eq_u32" || name == "v_cmpx_eq_i32" {
+                // An access before the final compare could run again for
+                // a lane the later compare leaves waiting.
+                if accessed {
+                    return None;
+                }
                 let Fields::Valu(f) = &inst.fields else {
                     return None;
                 };
@@ -2323,6 +2339,7 @@ impl<'a> Tracer<'a> {
                 || name.starts_with("image_sample")
                 || name.starts_with("image_gather");
             if accesses.contains(&i) && reads_only && exec_is(inst, sel) {
+                accessed = true;
                 continue;
             }
             return None;
@@ -2334,7 +2351,9 @@ impl<'a> Tracer<'a> {
         }
         // Every offset read is one a compare made the lane's own, and every
         // access was seen.
-        if reads.iter().any(|v| !out.reads.contains(v)) || accesses.iter().any(|&i| i >= body.len())
+        if reads.iter().any(|v| !out.reads.contains(v))
+            || read_from.iter().any(|(v, _)| !out.reads.contains(v))
+            || accesses.iter().any(|&i| i >= body.len())
         {
             return None;
         }
@@ -3895,10 +3914,13 @@ pub(crate) mod tests {
     #[test]
     fn the_console_waterfall_over_a_first_lane_offset_holds_by_its_shape() {
         for wave64 in [false, true] {
-            let shape = by_shape(&indexed_with(wave64, &[]), wave64)
-                .unwrap_or_else(|| panic!("wave64 {wave64}"));
+            let words = indexed_with(wave64, &[]);
+            let shape = by_shape(&words, wave64).unwrap_or_else(|| panic!("wave64 {wave64}"));
+            let proof = waterfall(&words, wave64).unwrap().waterfall;
             assert_eq!(shape.compares.len(), 1, "wave64 {wave64}");
             assert_eq!(shape.reads.len(), 1, "wave64 {wave64}");
+            assert_eq!(shape.compares, proof.compares, "wave64 {wave64}");
+            assert_eq!(shape.reads, proof.reads, "wave64 {wave64}");
         }
     }
 
@@ -3917,6 +3939,21 @@ pub(crate) mod tests {
             // v_cmpx_eq_u32 exec, s20, v0: the lane's index, not the offset
             // the first lane's was read from (v7).
             let words = indexed_with(wave64, &[(0x7DA4_0E14, 0x7DA4_0014)]);
+            assert!(by_shape(&words, wave64).is_none(), "wave64 {wave64}");
+        }
+    }
+
+    #[test]
+    fn a_waterfall_narrowing_after_an_access_is_none_by_shape() {
+        for wave64 in [false, true] {
+            let mut words = indexed_with(
+                wave64,
+                &[(0xBF8C_3F70, 0x7DA4_001A), (0xBF89_FFF6, 0xBF89_FFF5)],
+            );
+            // Read the lane's index at the loop head, but narrow to the
+            // lanes that share it only after the sample has already run.
+            let head = word_at(&words, 0x7E28_0507);
+            words.insert(head, 0x7E34_0500); // v_readfirstlane_b32 s26, v0
             assert!(by_shape(&words, wave64).is_none(), "wave64 {wave64}");
         }
     }

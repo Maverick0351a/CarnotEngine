@@ -7,10 +7,8 @@
 //!
 //! shortcut: the fourth vertex is computed from vertex inputs, not from
 //! vertex shader outputs as the hardware does; that is the same for vertex
-//! shaders linear in their inputs (blits, 2D quads). Inputs in formats
-//! [`components`] does not know keep the first vertex's value, and so do
-//! components past the end of the vertex (an element that reaches into the
-//! next one, which the layout allows).
+//! shaders linear in their inputs (blits, 2D quads). Unsupported formats
+//! and fields past the end of the vertex retain the first vertex's bytes.
 //!
 //! A pipeline the title makes for rectangles completes them on the GPU
 //! instead, in a geometry stage (`victory_shader::emit::rect_list_gs`):
@@ -40,6 +38,17 @@ pub(crate) fn expand_rects(src: &[u8], dst: &mut [u8], stride: usize, elements: 
         fourth.copy_from_slice(v(0));
         for &(offset, format) in elements {
             let at = offset as usize;
+            if format == 24 {
+                // DXGI_FORMAT_R10G10B10A2_UNORM. All four fields share one
+                // little-endian word. Keep the original bytes if it straddles
+                // the stride, as there is no complete packed vertex element.
+                if stride.saturating_sub(at) >= 4 {
+                    let word = |i| u32::from_le_bytes(v(i)[at..at + 4].try_into().unwrap());
+                    fourth[at..at + 4]
+                        .copy_from_slice(&fourth_rgb10a2(word(0), word(1), word(2)).to_le_bytes());
+                }
+                continue;
+            }
             let Some((n, kind)) = components(format) else {
                 continue;
             };
@@ -53,6 +62,17 @@ pub(crate) fn expand_rects(src: &[u8], dst: &mut [u8], stride: usize, elements: 
             }
         }
     }
+}
+
+/// UNORM is linear within each field, so extrapolate the codes exactly and
+/// saturate each result before packing. A carry must not cross channel boundaries.
+fn fourth_rgb10a2(a: u32, corner: u32, b: u32) -> u32 {
+    let channel = |shift: u32, mask: u32| {
+        let code = |word: u32| ((word >> shift) & mask) as i32;
+        let fourth = (code(a) + code(b) - code(corner)).clamp(0, mask as i32);
+        (fourth as u32) << shift
+    };
+    channel(0, 1023) | channel(10, 1023) | channel(20, 1023) | channel(30, 3)
 }
 
 #[derive(Clone, Copy)]
@@ -152,8 +172,13 @@ fn f32_to_half(v: f32) -> u16 {
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
     let man = bits & 0x7f_ffff;
+    // Keep NaNs distinct from infinities, including payloads whose
+    // significant bits would otherwise all disappear during narrowing.
+    if v.is_nan() {
+        return sign | 0x7e00 | (man >> 13) as u16;
+    }
     if exp >= 31 {
-        return sign | 0x7c00; // too large: infinity
+        return sign | 0x7c00; // infinity or overflow
     }
     if exp <= 0 {
         if exp < -10 {
@@ -173,7 +198,10 @@ fn f32_to_half(v: f32) -> u16 {
     // Rounded to nearest: a carry out of the mantissa is added into the
     // exponent (`2 - 2^-12` is 2.0); at most it reaches infinity, 0x7c00.
     let half = (exp as u32) << 10;
-    sign | (half + ((man + 0x1000) >> 13)) as u16
+    let q = man >> 13;
+    let r = man & 0x1fff;
+    let rounded = q + u32::from(r > 0x1000 || (r == 0x1000 && (q & 1) != 0));
+    sign | (half + rounded) as u16
 }
 
 #[cfg(test)]
@@ -207,6 +235,27 @@ mod tests {
         assert_eq!(f32_to_half(1.5), 0x3e00);
         assert_eq!(half_to_f32(0x3e00), 1.5);
         assert_eq!(half_to_f32(0xc000), -2.0);
+    }
+
+    #[test]
+    fn fourth_corner_extrapolates_packed_unorm_channels() {
+        let pack = |r: u32, g: u32, b: u32, a: u32| r | (g << 10) | (b << 20) | (a << 30);
+        let src: Vec<u8> = [
+            pack(100, 800, 300, 2),
+            pack(800, 100, 150, 0),
+            pack(200, 700, 400, 3),
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        let mut dst = [0; 24];
+        expand_rects(&src, &mut dst, 4, &[(0, 24)]);
+        // Lower and upper saturation, an interior 10-bit sum, and 2-bit alpha.
+        assert_eq!(dst[20..], pack(0, 1023, 550, 3).to_le_bytes());
+
+        // A field spanning two vertices must not borrow bytes from its neighbour.
+        expand_rects(&src, &mut dst, 4, &[(1, 24)]);
+        assert_eq!(dst[20..], src[..4]);
     }
 
     /// A rounding that carries out of the mantissa raises the exponent
@@ -283,6 +332,38 @@ mod tests {
         assert_eq!(f32_to_half(2f32.powi(-26)), 0x0000);
         assert_eq!(f32_to_half(1.5), 0x3e00);
         assert_eq!(half_to_f32(0x0001), 2f32.powi(-24));
+    }
+
+    #[test]
+    fn half_conversion_preserves_all_finite_encodings_and_special_classes() {
+        for h in 0..=u16::MAX {
+            let back = f32_to_half(half_to_f32(h));
+            if h & 0x7c00 == 0x7c00 && h & 0x03ff != 0 {
+                assert_eq!(back & 0x8000, h & 0x8000, "{h:#06x}");
+                assert_eq!(back & 0x7c00, 0x7c00);
+                assert_ne!(back & 0x03ff, 0, "NaN became infinity");
+            } else {
+                assert_eq!(back, h, "{h:#06x}");
+            }
+        }
+        for bits in [0x7f80_0001, 0xff80_0001, 0x7fc0_0000, 0xffc0_0000] {
+            assert!(half_to_f32(f32_to_half(f32::from_bits(bits))).is_nan());
+        }
+    }
+
+    #[test]
+    fn half_normal_midpoints_round_to_nearest_even() {
+        // Every adjacent positive finite half pair, including the
+        // subnormal/normal boundary. Midpoints are exact f32 values.
+        for lower in 0u16..0x7bff {
+            let upper = lower + 1;
+            let midpoint = (half_to_f32(lower) + half_to_f32(upper)) * 0.5;
+            let expected = if lower & 1 == 0 { lower } else { upper };
+            assert_eq!(f32_to_half(midpoint), expected, "{lower:#06x}");
+            assert_eq!(f32_to_half(-midpoint), expected | 0x8000);
+        }
+        assert_eq!(f32_to_half(65520.0), 0x7c00);
+        assert_eq!(f32_to_half(-65520.0), 0xfc00);
     }
 
     #[test]

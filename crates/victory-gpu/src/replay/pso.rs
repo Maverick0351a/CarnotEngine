@@ -180,6 +180,20 @@ pub(super) unsafe fn graphics(
     }
 }
 
+/// Returns the payload offset and aligned advance, if the payload fits.
+/// The aligned advance may exceed `stream_size` after a final unpadded value.
+fn subobject_bounds(
+    at: usize,
+    from: usize,
+    size: usize,
+    stream_size: usize,
+) -> Option<(usize, usize)> {
+    let value = at.checked_add(from)?;
+    let end = value.checked_add(size)?;
+    let next = end.checked_add(7)? & !7;
+    (end <= stream_size).then_some((value, next))
+}
+
 /// # Safety
 /// A valid description.
 pub(super) unsafe fn stream(
@@ -189,9 +203,9 @@ pub(super) unsafe fn stream(
     let base = d.pPipelineStateSubobjectStream.cast::<u8>().cast_const();
     let mut parts = Vec::new();
     let mut at = 0usize;
-    while at + 4 <= d.SizeInBytes {
-        // SAFETY: the caller's stream holds whole subobjects, each at a
-        // multiple of the size of a pointer.
+    while at.checked_add(4).is_some_and(|end| end <= d.SizeInBytes) {
+        // SAFETY: the caller's stream is readable for SizeInBytes; each
+        // subobject starts at a multiple of the size of a pointer.
         unsafe {
             let kind = base.add(at).cast::<i32>().read();
             let Some(h) = holds(kind) else {
@@ -206,7 +220,13 @@ pub(super) unsafe fn stream(
                 Holds::Pointers(n) => (8, n),
                 Holds::Plain(n) => (4, n),
             };
-            let value = base.add(at + from);
+            let Some((value_at, next)) = subobject_bounds(at, from, size, d.SizeInBytes) else {
+                keep.lost(&format!(
+                    "a truncated pipeline stream's subobject of type {kind}, and those after it"
+                ));
+                break;
+            };
+            let value = base.add(value_at);
             match h {
                 Holds::Root => parts.push(Part::Root {
                     root: keep.root(value.cast::<*mut c_void>().read()),
@@ -224,7 +244,7 @@ pub(super) unsafe fn stream(
                 }
                 Holds::Plain(n) => parts.push(plain(kind, value.cast(), n)),
             }
-            at += (from + size).next_multiple_of(8);
+            at = next;
         }
     }
     parts
@@ -419,6 +439,74 @@ mod tests {
                 kind: 16,
                 data: Blob(40u32.to_le_bytes().to_vec())
             }
+        );
+    }
+
+    #[test]
+    fn a_truncated_stream_subobject_is_lost() {
+        #[repr(C, align(8))]
+        struct Sub<T>(i32, T);
+        let mut s = Sub(9, 5u32);
+        let d = D3D12_PIPELINE_STATE_STREAM_DESC {
+            SizeInBytes: 4,
+            pPipelineStateSubobjectStream: (&raw mut s).cast(),
+        };
+        let mut kept = Kept::default();
+        // SAFETY: the allocation holds the payload, but the declared stream
+        // ends after the subobject's kind.
+        let parts = unsafe { stream(&d, &mut kept) };
+        assert!(parts.is_empty());
+        assert_eq!(
+            kept.lost,
+            ["a truncated pipeline stream's subobject of type 9, and those after it"]
+        );
+    }
+
+    #[test]
+    fn a_complete_unpadded_final_subobject_is_taken() {
+        #[repr(C, align(8))]
+        struct Sub<T>(i32, T);
+        let mut s = Sub(
+            17,
+            DXGI_SAMPLE_DESC {
+                Count: 4,
+                Quality: 7,
+            },
+        );
+        let d = D3D12_PIPELINE_STATE_STREAM_DESC {
+            SizeInBytes: 12,
+            pPipelineStateSubobjectStream: (&raw mut s).cast(),
+        };
+        let mut kept = Kept::default();
+        // SAFETY: the declared stream covers the kind and complete payload,
+        // but not the allocation's trailing alignment padding.
+        let parts = unsafe { stream(&d, &mut kept) };
+        assert_eq!(
+            parts,
+            [Part::Plain {
+                kind: 17,
+                data: Blob([4u32.to_le_bytes(), 7u32.to_le_bytes()].concat()),
+            }]
+        );
+        assert!(kept.lost.is_empty());
+    }
+
+    #[test]
+    fn stream_subobject_bounds_reject_truncation_and_overflow() {
+        assert_eq!(subobject_bounds(0, 4, 4, 8), Some((4, 8)));
+        assert_eq!(subobject_bounds(0, 4, 8, 12), Some((4, 16)));
+        assert_eq!(subobject_bounds(0, 4, 4, 7), None);
+        assert_eq!(
+            subobject_bounds(usize::MAX - 3, 8, 16, usize::MAX),
+            None
+        );
+        assert_eq!(
+            subobject_bounds(0, usize::MAX - 3, 16, usize::MAX),
+            None
+        );
+        assert_eq!(
+            subobject_bounds(usize::MAX - 14, 0, 8, usize::MAX),
+            None
         );
     }
 }

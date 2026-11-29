@@ -81,9 +81,20 @@ fn allocate_in_window(len: usize, kind: u32) -> Result<usize, u32> {
     use windows_sys::Win32::System::Memory::{
         MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MemExtendedParameterAddressRequirements, PAGE_READWRITE, VirtualAlloc2,
     };
+    // The directory of memory by address (`MEMORY_PAGES`, 64 KiB a page below
+    // 2^37) never fills its last entry: addresses past it read that one, so
+    // it stays empty (`crate::memory`, the shaders' clamp). Memory there is
+    // read as zeros by every shader that reads it by address. The pool is
+    // reserved from the top down (e69e39c), so its first piece ended on that
+    // page, and what the title's lists uploaded there would read as zeros.
+    // Nothing here reaches that page now. (Moving characters' trails of dots
+    // were bisected to e69e39c, 2026-11-28; with the folded wave64
+    // translator they were gone with and without this change, so this is
+    // not shown to be their cause.)
+    const TOP: usize = (1usize << 37) - (64 << 10);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: (1usize << 32) as *mut _,
-        HighestEndingAddress: ((1usize << 37) - 1) as *mut _,
+        HighestEndingAddress: (TOP - 1) as *mut _,
         Alignment: 0,
     };
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
@@ -182,6 +193,11 @@ pub fn reserve_space() {
     use windows_sys::Win32::System::Memory::MEM_RESERVE;
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        // `VICTORY_UPLOAD_SPACE=0`: no pool; every arena is a reservation of
+        // its own, as before e69e39c (a test: characters' trails, 2026-11-28).
+        if std::env::var_os("VICTORY_UPLOAD_SPACE").is_some_and(|v| v == "0") {
+            return;
+        }
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         for _ in 0..POOL_PIECES {
             let Ok(at) = allocate_in_window(EARLY_PIECE, MEM_RESERVE | MEM_WRITE_WATCH | MEM_TOP_DOWN) else {
