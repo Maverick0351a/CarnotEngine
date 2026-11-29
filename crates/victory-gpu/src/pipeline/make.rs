@@ -830,7 +830,7 @@ impl Queue {
                 unasked = p.is_some();
             }
             if p.is_none() && free && self.slow_now < slow_limit {
-                p = unclaimed(&mut self.slow);
+                p = if hits_first() { shortest(&mut self.slow, super::library::slow_ms) } else { unclaimed(&mut self.slow) };
                 if let Some(p) = &p {
                     p.was_slow.store(true, Ordering::Relaxed);
                     self.slow_now += 1;
@@ -869,6 +869,24 @@ fn newest(list: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
         Some(at) => list.remove(at),
         None => list.pop_front(),
     }
+}
+
+/// `VICTORY_PIPELINE_HITS_FIRST=1`: the slow list is taken shortest first
+/// (by the longest each took before). A cold run puts on it library loads of
+/// 0.2-0.7 s beside driver compiles of 4-13 s; taken in the order queued, the
+/// loads waited 12-21 s behind the compiles while the game clock stood still.
+/// Off by default: in the order queued.
+fn hits_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_HITS_FIRST").is_some_and(|v| v == "1"))
+}
+
+/// The unclaimed entry of `list` that took least by `ms` (the first among
+/// equals), for [`hits_first`]; claimed ones are dropped.
+fn shortest(list: &mut VecDeque<Arc<Pending>>, ms: impl Fn(&str) -> u64) -> Option<Arc<Pending>> {
+    list.retain(|p| p.queue_state.load(Ordering::Relaxed) == EARLY);
+    let at = (0..list.len()).min_by_key(|&i| (ms(&list[i].key), i))?;
+    list.remove(at)
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
@@ -1287,6 +1305,26 @@ mod tests {
         queue.slow_now -= 1;
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &longer));
         assert!(queue.pop(false, 1).is_none());
+    }
+
+    #[test]
+    fn the_shortest_unclaimed_is_taken_first() {
+        let one = |key: &str| {
+            let mut p = Pending::new(Vec::new(), None);
+            p.key = key.to_owned();
+            p.queue_state.store(EARLY, Ordering::Relaxed);
+            Arc::new(p)
+        };
+        let ms = |key: &str| match key {
+            "a" => 5_000,
+            "b" | "c" => 1_200,
+            "d" => 130_000,
+            _ => 0,
+        };
+        let mut list: VecDeque<_> = ["a", "b", "c", "d", "e"].map(one).into();
+        list[1].queue_state.store(MAKING, Ordering::Relaxed);
+        let taken: Vec<String> = std::iter::from_fn(|| shortest(&mut list, ms)).map(|p| p.key.clone()).collect();
+        assert_eq!(taken, ["e", "c", "a", "d"]);
     }
 
     /// Passes over the screen go before all others, and workers of their own
