@@ -5,7 +5,7 @@ use crate::native::{
 };
 use crate::{io, ir, resource, spill, structure};
 
-const S_ENDPGM: u32 = 0xBF81_0000;
+pub(super) const S_ENDPGM: u32 = 0xBF81_0000;
 
 thread_local! {
     pub(super) static INSPECT_OFFSETS: std::cell::Cell<Option<fn(&super::super::bitcode::Module)>> =
@@ -367,7 +367,7 @@ fn lowers(words: &[u32], rsrc2: u32) -> Result<(), crate::ShaderError> {
 
 /// Lowers a compute program with the root parameters `layout` (in user
 /// SGPRs from s0 on) and the used resources `used`.
-fn lower_with(
+pub(super) fn lower_with(
     words: &[u32],
     layout: Vec<RootParam>,
     used: Vec<UsedResource>,
@@ -833,7 +833,7 @@ fn a_descriptor_selected_by_scc_picks_its_heap_index() {
 }
 
 /// Tables of 2D textures at s0 and samplers at s1.
-fn texture_tables() -> (Vec<RootParam>, Vec<UsedResource>) {
+pub(super) fn texture_tables() -> (Vec<RootParam>, Vec<UsedResource>) {
     let range = |kind, user_data, slot| UsedResource {
         kind,
         root: RootType::Table,
