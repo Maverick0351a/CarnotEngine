@@ -10774,6 +10774,9 @@ struct Presenter {
     hwnd: HWND,
     meter: Meter,
     composer: Option<crate::compose::Composer>,
+    /// Draws a single packed-float plane into the FP16 swap chain
+    /// (R11G11B10_FLOAT, R9G9B9E5); made at the first such present.
+    single: Option<crate::compose::Composer>,
     /// The numbers panel (F3), in every build.
     panel: panel::Panel,
     /// What the card does for frame generation, for the first seconds.
@@ -11430,14 +11433,21 @@ impl Host {
                 crate::compose::view(&over_desc)?,
             ))
         });
-        let format = if planes.is_some() {
-            DXGI_FORMAT_R8G8B8A8_UNORM
-        } else {
-            let Some(format) = swap_format(desc.Format) else {
-                tracing::warn!(format = desc.Format.0, "cannot present this format");
-                return None;
-            };
-            format
+        // A single plane the swap chain cannot take as it is (a sampleable
+        // R11G11B10_FLOAT or R9G9B9E5) is drawn by the compositor, alone, in
+        // its view format.
+        let single = (planes.is_none() && swap_format(desc.Format).is_none())
+            .then(|| crate::compose::view(&desc))
+            .flatten();
+        // The scene's own format, with or without the interface over it: an
+        // 8-bit back buffer under a 10-bit or float scene bands its gradients.
+        // A scene the swap chain cannot take as it is (R9G9B9E5) still composes,
+        // into half floats.
+        let format = swap_format(desc.Format)
+            .or((planes.is_some() || single.is_some()).then_some(DXGI_FORMAT_R16G16B16A16_FLOAT));
+        let Some(format) = format else {
+            tracing::warn!(format = desc.Format.0, "cannot present this format");
+            return None;
         };
         let (width, height) = (desc.Width as u32, desc.Height);
         let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
@@ -11453,7 +11463,7 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
-        if planes.is_some() && p.composer.is_none() {
+        if planes.is_some() && p.composer.as_ref().is_none_or(|c| c.format() != format) {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
@@ -11506,6 +11516,16 @@ impl Host {
                 }
             }
         }
+        if single.is_some() && p.single.is_none() {
+            match crate::compose::Composer::single(self, format) {
+                Ok(c) => p.single = Some(c),
+                // The plane cannot be copied into this swap chain.
+                Err(e) => {
+                    tracing::warn!(error = %e, format = desc.Format.0, "cannot present this format without the compositor");
+                    return None;
+                }
+            }
+        }
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
@@ -11520,6 +11540,8 @@ impl Host {
             let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
+            #[cfg(test)]
+            let read_now = read_now || present_seen::wanted();
             let slot = if late_free_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
@@ -11593,6 +11615,32 @@ impl Host {
                 } else {
                     false
                 }
+            } else if let (Some(view), Some(composer)) = (single, p.single.as_mut()) {
+                let mut pre = Vec::with_capacity(2);
+                if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                    pre.push(transition(texture, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+                }
+                pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
+                list.ResourceBarrier(&pre);
+                if let Err(err) = composer.record(
+                    self,
+                    slot.map_or(0, |i| i + 1),
+                    list,
+                    [(texture, view), (texture, view)],
+                    &back,
+                    (width, height),
+                ) {
+                    copy.close();
+                    tracing::warn!(%err, format = desc.Format.0, "could not record the single-plane draw; frame not shown");
+                    return None;
+                }
+                let mut post = Vec::with_capacity(2);
+                if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                    post.push(transition(texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, state));
+                }
+                post.push(transition(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST));
+                list.ResourceBarrier(&post);
+                true
             } else {
                 false
             };
@@ -11642,6 +11690,8 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
+            #[cfg(test)]
+            present_seen::read(&self.device, list, &back);
             p.panel.draw(self, copy, &back, (width, height), format);
             p.notice.draw(self, copy, &back, (width, height), format);
             p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
@@ -11825,6 +11875,7 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
+                single: None,
                 panel: panel::Panel::new(),
                 notice: panel::Notice::new(),
                 advisor: panel::Advisor::new(),
@@ -11895,6 +11946,275 @@ fn title_window() -> Option<HWND> {
         );
     }
     picked.map(|hwnd| HWND(hwnd as *mut _))
+}
+
+/// Tests: what a present put into the back buffer, read back before the
+/// panel, notice and menu are drawn over it.
+#[cfg(test)]
+mod present_seen {
+    use super::*;
+
+    type Seen = Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>;
+
+    thread_local! {
+        /// `Some` while a test's present is to be read back.
+        static SEEN: std::cell::RefCell<Option<Seen>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn wanted() -> bool {
+        SEEN.with_borrow(Option::is_some)
+    }
+
+    /// Records a copy of `back` (in the copy-dest state, and left in it)
+    /// into a readback buffer, if a test asked for one.
+    pub(super) fn read(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource) {
+        if !wanted() {
+            return;
+        }
+        // SAFETY: an open list; our live back buffer in the copy-dest state;
+        // outputs for its one subresource.
+        let seen = unsafe {
+            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut total = 0;
+            device.GetCopyableFootprints(&back.GetDesc(), 0, 1, 0, Some(&mut footprint), None, None, Some(&mut total));
+            let mut buffer: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_READBACK,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: total,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut buffer,
+                )
+                .ok()
+                .and(buffer)
+                .map(|buffer| {
+                    list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    list.CopyTextureRegion(
+                        &D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&buffer),
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                        },
+                        0,
+                        0,
+                        0,
+                        &D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(back),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                        },
+                        None,
+                    );
+                    list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    (buffer, footprint)
+                })
+        };
+        SEEN.set(Some(seen));
+    }
+
+    /// [`Host::present`], and the back buffer as the present left it.
+    pub(super) fn present(host: &Host, texture: &ID3D12Resource, state: u32, frame: u64) -> (Option<bool>, Seen) {
+        SEEN.set(Some(None));
+        let shown = host.present(texture, state, frame);
+        (shown, SEEN.take().flatten())
+    }
+}
+
+#[cfg(test)]
+mod packed_present_tests {
+    use super::*;
+
+    /// A single plane in a sampleable packed RGB format no swap chain has
+    /// (R11G11B10_FLOAT, R9G9B9E5_SHAREDEXP) is shown, beside an RGBA8
+    /// control, across swap chain format changes. Every channel and
+    /// quadrant is checked, values above one included.
+    #[test]
+    fn packed_float_single_planes_are_presented() {
+        let Some(host) = host() else {
+            eprintln!("skipping packed-float present: no D3D12 device");
+            return;
+        };
+        // SAFETY: plain adapter queries.
+        let on_warp = unsafe {
+            let own = host.device.GetAdapterLuid();
+            warp_adapter()
+                .and_then(|a| a.GetDesc())
+                .is_ok_and(|d| (d.AdapterLuid.LowPart, d.AdapterLuid.HighPart) == (own.LowPart, own.HighPart))
+        };
+        eprintln!("host device on {}", if on_warp { "WARP" } else { "a hardware adapter" });
+        const SIDE: u32 = 32;
+        const BLACK: u32 = 0;
+        const RGB9E5_EXPONENT: u32 = 18 << 27;
+        // Four quadrants: (0.5, 2, 4), (4, 0.5, 2), (2, 4, 0.5), and black.
+        // R11G11B10 has a five-bit exponent biased by 15; its 11-bit
+        // channels have six fraction bits and its 10-bit channel five.
+        let r11 = |r: u32, g: u32, b: u32| (r << 6) | (g << 17) | (b << 27);
+        let rgb9e5 = |r: u32, g: u32, b: u32| r | (g << 9) | (b << 18) | RGB9E5_EXPONENT;
+        // The FP16 swap chain's halves, alpha one.
+        let expected: [[u16; 4]; 4] = [
+            [0x3800, 0x4000, 0x4400, 0x3c00],
+            [0x4400, 0x3800, 0x4000, 0x3c00],
+            [0x4000, 0x4400, 0x3800, 0x3c00],
+            [0x0000, 0x0000, 0x0000, 0x3c00],
+        ];
+        let quadrant = |x, y| usize::from(x >= SIDE / 2) + 2 * usize::from(y >= SIDE / 2);
+        let list = host.new_list().unwrap();
+        let upload = |format, quadrants: [u32; 4]| {
+            let pitch = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+            let (upload, data) = host.upload_buffer(u64::from(pitch * SIDE)).unwrap();
+            let mut texture: Option<ID3D12Resource> = None;
+            // SAFETY: a mapped upload buffer of pitch * SIDE bytes; a valid
+            // single-mip texture; an open list; live resources.
+            unsafe {
+                for y in 0..SIDE {
+                    for x in 0..SIDE {
+                        data.add((y * pitch + x * 4) as usize)
+                            .cast::<u32>()
+                            .write_unaligned(quadrants[quadrant(x, y)]);
+                    }
+                }
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: u64::from(SIDE),
+                            Height: SIDE,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: format,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            // Shader-resource use is allowed (no DENY flag).
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut texture,
+                    )
+                    .unwrap();
+                let texture = texture.unwrap();
+                list.list.CopyTextureRegion(
+                    &D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&texture),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    },
+                    0,
+                    0,
+                    0,
+                    &D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&upload),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: 0,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: format,
+                                    Width: SIDE,
+                                    Height: SIDE,
+                                    Depth: 1,
+                                    RowPitch: pitch,
+                                },
+                            },
+                        },
+                    },
+                    None,
+                );
+                (texture, upload)
+            }
+        };
+        let (rgba8, rgba8_upload) = upload(DXGI_FORMAT_R8G8B8A8_UNORM, [0xff00_00ff; 4]);
+        let (r11g11b10, r11_upload) = upload(
+            DXGI_FORMAT_R11G11B10_FLOAT,
+            [r11(14, 16, 17), r11(17, 14, 16), r11(16, 17, 14), BLACK],
+        );
+        let (rgb9e5_plane, rgb9e5_upload) = upload(
+            DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+            [rgb9e5(32, 128, 256), rgb9e5(256, 32, 128), rgb9e5(128, 256, 32), BLACK],
+        );
+        list.close();
+        host.execute(&[&list]);
+        drop((rgba8_upload, r11_upload, rgb9e5_upload));
+
+        let state = D3D12_RESOURCE_STATE_COPY_DEST.0 as u32;
+        let mut checked = 0;
+        for (frame, (name, texture, output_format)) in [
+            ("R8G8B8A8_UNORM", &rgba8, DXGI_FORMAT_R8G8B8A8_UNORM),
+            ("R11G11B10_FLOAT", &r11g11b10, DXGI_FORMAT_R16G16B16A16_FLOAT),
+            ("R9G9B9E5_SHAREDEXP", &rgb9e5_plane, DXGI_FORMAT_R16G16B16A16_FLOAT),
+            ("R8G8B8A8_UNORM", &rgba8, DXGI_FORMAT_R8G8B8A8_UNORM),
+            ("R9G9B9E5_SHAREDEXP", &rgb9e5_plane, DXGI_FORMAT_R16G16B16A16_FLOAT),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (shown, seen) = present_seen::present(host, texture, state, 100 + frame as u64);
+            eprintln!("frame {frame} ({name}): presented {shown:?}, read back {}", seen.is_some());
+            assert!(shown.is_some(), "frame {frame} ({name}) was not presented");
+            let (buffer, footprint) =
+                seen.unwrap_or_else(|| panic!("frame {frame} ({name}): nothing reached the back buffer"));
+            let layout = footprint.Footprint;
+            assert_eq!(
+                (layout.Width, layout.Height, layout.Format),
+                (SIDE, SIDE, output_format),
+                "frame {frame} ({name}): the back buffer's size and format"
+            );
+            let mut pixels = Vec::with_capacity((SIDE * SIDE) as usize);
+            let mut mapped = std::ptr::null_mut();
+            // SAFETY: the present's list has run; the footprint gives the row
+            // pitch and offset of the RGBA8 or RGBA16F image in the buffer.
+            unsafe {
+                buffer.Map(0, None, Some(&mut mapped)).unwrap();
+                let start = mapped.cast::<u8>().add(footprint.Offset as usize);
+                for y in 0..SIDE {
+                    let row = start.add((y * layout.RowPitch) as usize);
+                    for x in 0..SIDE as usize {
+                        pixels.push(if output_format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                            row.cast::<[u16; 4]>().add(x).read_unaligned()
+                        } else {
+                            row.cast::<[u8; 4]>().add(x).read().map(u16::from)
+                        });
+                    }
+                }
+                buffer.Unmap(0, None);
+            }
+            for (i, pixel) in pixels.into_iter().enumerate() {
+                let (x, y) = (i as u32 % SIDE, i as u32 / SIDE);
+                let reference = if output_format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                    expected[quadrant(x, y)]
+                } else {
+                    [255, 0, 0, 255]
+                };
+                assert_eq!(pixel, reference, "frame {frame} ({name}) at ({x}, {y})");
+                checked += 1;
+            }
+        }
+        eprintln!("checked {checked} RGBA8 or FP16 pixels across five swap chain frames");
+    }
 }
 
 #[cfg(test)]
