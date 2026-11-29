@@ -103,7 +103,8 @@ const SETTINGS: &[(&str, &str)] = &[
     // Light without the title's ray tracing
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_AMBIENT_AIR", "1.5"),
-    ("VICTORY_AMBIENT_SPECULAR", "1"),
+    // (VICTORY_AMBIENT_SPECULAR off: its stand-in reflections took garbage colours, whole
+    // vehicles green or purple, 2026-11-28; F1 REFLECTION ESTIMATE turns it on)
     // Rays miss every node while the structure builder is off (no garbage
     // light from unbuilt structures: purple/magenta plants)
     ("VICTORY_BVH_MISS", "1"),
