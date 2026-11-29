@@ -147,6 +147,11 @@ const KEPT: &[&str] = &[
     "VICTORY_LOG",
 ];
 
+/// A `VICTORY_...` variable (in any case, as Windows reads the names) that is not a kept path.
+fn stale_switch(name: &str) -> bool {
+    name.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("VICTORY_")) && !KEPT.iter().any(|kept| name.eq_ignore_ascii_case(kept))
+}
+
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
 /// The default mouse and keyboard bindings, written beside the settings on first use.
 const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
@@ -220,6 +225,54 @@ pub(crate) fn explain_preload() {
     println!();
 }
 
+/// The cache's folders `clear_shaders` deletes: the translated shaders, and the
+/// pipelines made of them with what was written down of them (the pipeline
+/// book, the library, the warm-up's progress). The translated title (`images`)
+/// is left: it is not made of shaders, and making it again takes a while.
+const SHADER_FOLDERS: [&str; 2] = ["shaders", "pipelines"];
+
+/// The F1 menu's "CLEAR SHADER CACHE" (`VICTORY_CLEAR_SHADERS=1` at the start
+/// it asks for, #496) and `victory clear-shaders`: deletes what the title's
+/// shaders were made into so far, so the next start makes them again (as the
+/// game goes, or all at once with a preload). Settings, saves and logs are not
+/// in the cache and stay; the graphics driver's own copies are in its shader
+/// cache, which Windows' Disk Cleanup (DirectX Shader Cache) clears.
+pub(crate) fn clear_shaders() -> Result<()> {
+    let cfg = victory_core::Config::load()?;
+    println!("Clearing the shader cache in {} ...", cfg.cache_dir.display());
+    let freed = clear_shaders_in(&cfg.cache_dir)
+        .with_context(|| format!("clearing the shader cache in {} (is the game still running?)", cfg.cache_dir.display()))?;
+    println!("Shader cache cleared: {:.0} MB freed. Shaders are made again as you play, or all at once with a preload.", freed as f64 / 1e6);
+    Ok(())
+}
+
+/// Deletes `SHADER_FOLDERS` in `cache` and returns how many bytes their files
+/// held. A folder that is not there is not an error.
+fn clear_shaders_in(cache: &Path) -> std::io::Result<u64> {
+    fn size(dir: &Path) -> u64 {
+        let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+        entries
+            .flatten()
+            .map(|e| match e.file_type() {
+                Ok(t) if t.is_dir() => size(&e.path()),
+                Ok(t) if t.is_file() => e.metadata().map_or(0, |m| m.len()),
+                _ => 0,
+            })
+            .sum()
+    }
+    let mut freed = 0;
+    for folder in SHADER_FOLDERS {
+        let dir = cache.join(folder);
+        if !dir.is_dir() {
+            continue;
+        }
+        let held = size(&dir);
+        std::fs::remove_dir_all(&dir)?;
+        freed += held;
+    }
+    Ok(freed)
+}
+
 /// Runs `victory preload` over the title's folder with this start's settings
 /// (the translations depend on them), then lets the start go on, whatever came of it.
 pub(crate) fn preload(exe: &Path) {
@@ -261,6 +314,22 @@ fn home() -> Result<PathBuf> {
     }
     let base = std::env::var_os("LOCALAPPDATA").context("no %LOCALAPPDATA% to keep settings and logs in")?;
     Ok(PathBuf::from(base).join("victory"))
+}
+
+/// `victory pads`: the pad settings `victory-settings.txt` holds (`VICTORY_PAD_BUTTONS`,
+/// `VICTORY_GENERIC_PADS`, `VICTORY_DUALSENSE`) put into the environment, as a start puts them,
+/// so it shows what the game will read. One already in the environment is kept.
+pub fn pad_settings() {
+    let Ok(home) = home() else { return };
+    let text = std::fs::read_to_string(home.join("victory-settings.txt")).unwrap_or_default();
+    // The last line of a setting wins, as at a start.
+    for (k, v) in parse_menu(&text).into_iter().rev() {
+        let pads = k.starts_with("VICTORY_PAD_") || k == "VICTORY_GENERIC_PADS" || k == "VICTORY_DUALSENSE";
+        if pads && std::env::var_os(&k).is_none() {
+            // SAFETY: called before any other thread is started.
+            unsafe { std::env::set_var(k, v) };
+        }
+    }
 }
 
 /// Where `victory get-dlss` puts NVIDIA's files.
@@ -319,7 +388,8 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
     let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
-    let mut dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss);
+    let saved_dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d));
+    let mut dlss = saved_dlss.unwrap_or(&o.dlss);
     // Series S picture: the scene's size, which with DLSS on is its mode (the menu keeps the
     // two matched); not saved yet, it is the DLSS mode's.
     let s_res = saved("VICTORY_MENU_S_RES")
@@ -376,15 +446,17 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             // otherwise fills with textures: on from the start it is left a fifth of the
             // budget; ready but off, a little less is held back.
             set("VICTORY_TEXTURE_ROOM_PERCENT", if framegen { "80" } else { "86" });
+            set("VICTORY_FRAMEGEN_ROOM_RESERVE", "1");
         }
     }
     // AMD FSR 3 frame generation, made ready as DLSS frame generation is: auto, the layer uses
     // it only where DLSS frame generation does not run; fsr, DLSS frame generation is not asked.
     // The layer checks the files and the card and says at the start what runs and why not.
-    // Only with DLSS on: it never runs without DLSS's upscaling, and made ready without it (the
+    // Only with DLSS upscaling on (not DLAA, which runs at native resolution): it never runs
+    // without DLSS's upscaling, and made ready without it (the
     // title's FidelityFX then left with AMD's files) the title stopped during the boot screens
     // (0x80000003 at +0x2219650, or exit code 3; #331, #459: --no-framegen-ready avoided it).
-    if dlss_on && fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
+    if dlss_on && dlss != "dlaa" && fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
         set("VICTORY_FSR_FRAMEGEN", "1");
         if fg_type == "fsr" {
             s.remove("VICTORY_FRAMEGEN");
@@ -394,11 +466,15 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         set("VICTORY_FRAMEGEN_X", &x.to_string());
         if !s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT") {
             s.insert("VICTORY_TEXTURE_ROOM_PERCENT".to_owned(), if framegen { "80" } else { "86" }.to_owned());
+            s.insert("VICTORY_FRAMEGEN_ROOM_RESERVE".to_owned(), "1".to_owned());
         }
     }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
+        if k == "VICTORY_TEXTURE_ROOM_PERCENT" {
+            s.remove("VICTORY_FRAMEGEN_ROOM_RESERVE");
+        }
         if v.is_empty() {
             s.remove(k);
         } else {
@@ -406,6 +482,9 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
     }
     for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
+        if k.trim() == "VICTORY_TEXTURE_ROOM_PERCENT" {
+            s.remove("VICTORY_FRAMEGEN_ROOM_RESERVE");
+        }
         s.insert(k.trim().to_owned(), v.trim().to_owned());
     }
     // For the menu: what it shows as the current choices.
@@ -413,7 +492,8 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
     set("VICTORY_MENU_RES", res);
     set("VICTORY_MENU_S_RES", if dlss_on { s_res } else { "720" });
-    set("VICTORY_MENU_DLSS", if dlss_on { dlss } else { "off" });
+    // A failed SDK download disables the runtime for this start. F1 still edits the saved mode.
+    set("VICTORY_MENU_DLSS", if dlss_on { dlss } else { saved_dlss.unwrap_or("off") });
     set("VICTORY_MENU_FRAMEGEN", &framegen_x.unwrap_or(0).to_string());
     set("VICTORY_MENU_FG_TYPE", fg_type);
     set("VICTORY_MENU_FPS", &fps.to_string());
@@ -593,12 +673,10 @@ fn mfg_home() -> Result<PathBuf> {
 }
 
 /// A GeForce RTX of the 20 or 30 series ("NVIDIA GeForce RTX 3080", "... RTX 2060 SUPER"): DLSS
-/// runs, DLSS Frame Generation only with MFG Unlocker.
+/// runs, DLSS Frame Generation only with MFG Unlocker. Not the workstation cards: an "RTX 2000
+/// Ada Generation" runs DLSS Frame Generation itself (#312).
 fn older_rtx(name: &str) -> bool {
-    let name = name.to_ascii_uppercase();
-    let Some(at) = name.find("RTX") else { return false };
-    let model: String = name[at + 3..].trim_start().chars().take_while(char::is_ascii_digit).collect();
-    model.len() == 4 && (model.starts_with("20") || model.starts_with("30"))
+    victory_hle::streamline::rtx_generation(name).is_some_and(|(series, workstation)| !workstation && matches!(series, 20 | 30))
 }
 
 /// Runs the fetcher: MFG Unlocker from its author's GitHub release into `to`.
@@ -701,7 +779,7 @@ fn d3d12_dir() -> Result<PathBuf> {
     Ok(program.parent().map(Path::to_path_buf).unwrap_or_default().join("D3D12"))
 }
 
-/// The highest shader model the default GPU runs, asked by a process of our
+/// The highest shader model the card the game runs on runs, asked by a process of our
 /// own (`victory shader-model`: a process keeps the first Direct3D 12 runtime
 /// it loads, and this one is yet to choose). `None`: no answer.
 fn shader_model() -> Option<(u32, u32)> {
@@ -765,22 +843,31 @@ fn check_shader_model() -> Result<()> {
         return Ok(());
     }
     let needed = victory_hle::streamline::SHADER_MODEL_NEEDED;
-    let Some(found) = shader_model() else { return Ok(()) };
+    // None: no device was made at all (Windows 10 22H2 with main.rs's D3D12SDKVersion and no
+    // D3D12\ beside victory.exe), so there is no shader model to answer: fetch as below 6.6.
+    let found = shader_model();
     let to = d3d12_dir()?;
     let had = to.join("D3D12Core.dll").is_file();
     let windows_10 = !had && crate::windows_build().is_some_and(|build| build < 22000);
-    if found >= needed && !windows_10 {
+    if found.is_some_and(|found| found >= needed) && !windows_10 {
         return Ok(());
     }
     if !had {
-        if found < needed {
-            println!("This PC's Direct3D 12 runs shader model {}.{}, and the game's translated shaders need 6.6.", found.0, found.1);
-            println!("Windows 10's own Direct3D 12 stops at 6.5; Microsoft's newer runtime (the D3D12 Agility SDK)");
-            println!("runs 6.6.");
-        } else {
-            println!("This is Windows 10: its own Direct3D 12 refuses root signatures the game's translated shaders");
-            println!("need, and the game would close at the start. Microsoft's newer runtime (the D3D12 Agility SDK)");
-            println!("takes them.");
+        match found {
+            Some(found) if found < needed => {
+                println!("This PC's Direct3D 12 runs shader model {}.{}, and the game's translated shaders need 6.6.", found.0, found.1);
+                println!("Windows 10's own Direct3D 12 stops at 6.5; Microsoft's newer runtime (the D3D12 Agility SDK)");
+                println!("runs 6.6.");
+            }
+            Some(_) => {
+                println!("This is Windows 10: its own Direct3D 12 refuses root signatures the game's translated shaders");
+                println!("need, and the game would close at the start. Microsoft's newer runtime (the D3D12 Agility SDK)");
+                println!("takes them.");
+            }
+            None => {
+                println!("No Direct3D 12 device could be made with this PC's own runtime, and the game's translated");
+                println!("shaders need shader model 6.6. Microsoft's newer runtime (the D3D12 Agility SDK) runs 6.6.");
+            }
         }
         println!("It is Microsoft's own, under Microsoft's licence, from nuget.org (about 22 MB, once),");
         println!("and goes into {}.", to.display());
@@ -803,22 +890,26 @@ fn check_shader_model() -> Result<()> {
                             println!("Shader model {}.{} with Microsoft's runtime. Starting the game.", now.0, now.1);
                             return Ok(());
                         }
-                        now => {
-                            let now = now.unwrap_or(found);
+                        Some(now) => {
                             println!("With Microsoft's runtime the GPU still runs shader model {}.{}.", now.0, now.1);
                         }
+                        None => println!("With Microsoft's runtime still no Direct3D 12 device could be made."),
                     }
                 }
                 Err(e) => println!("{e:#}"),
             }
         }
     }
-    if found >= needed {
+    if found.is_some_and(|found| found >= needed) {
         println!("Starting with Windows 10's own Direct3D 12: the game may close at the start.");
         println!("`victory get-d3d12` fetches Microsoft's newer runtime later.");
         return Ok(());
     }
-    let now = shader_model().unwrap_or(found);
+    // No answer either way: the start goes on, as it always did, and the host's log says why.
+    let Some(now) = shader_model().or(found) else { return Ok(()) };
+    if now >= needed {
+        return Ok(());
+    }
     anyhow::bail!(
         "this PC's Direct3D 12 runs shader model {}.{}, and the game needs 6.6: every shader would be \
          refused and the game would close at once. {}",
@@ -842,6 +933,57 @@ fn mod_dlls(here: &Path) -> Vec<String> {
     NAMES.iter().filter(|n| here.join(n).is_file()).map(|n| (*n).to_owned()).collect()
 }
 
+/// RAM and page file together, in GB, that the game needs at least: while it runs
+/// foxhound's test PC commits about 48 GB in all (31 GB of RAM, the rest in its page
+/// file), and past Windows' limit allocations fail and the title stops ("Failed to
+/// allocate ...").
+const MEMORY_NEEDED_GB: u64 = 52;
+
+/// The most the page files may grow to, in MB, from `PagingFiles` ("path min max"
+/// a file, in MB): `None` where Windows manages a size (it grows as needed:
+/// `?:\pagefile.sys`, a path alone, or `0 0`) or an entry cannot be read; 0 with no
+/// page file.
+fn page_files_most_mb(files: &[String]) -> Option<u64> {
+    let mut most = 0;
+    for file in files {
+        if file.starts_with('?') {
+            return None;
+        }
+        // From the end: a path may hold spaces.
+        let mut words = file.split_whitespace().rev();
+        let (Some(max), Some(min), Some(_path)) = (words.next(), words.next(), words.next()) else { return None };
+        let (Ok(min), Ok(max)) = (min.parse::<u64>(), max.parse::<u64>()) else { return None };
+        if min == 0 && max == 0 {
+            return None;
+        }
+        most += max;
+    }
+    Some(most)
+}
+
+/// The warning before a start where Windows can give programs less memory than
+/// [`MEMORY_NEEDED_GB`] (`ram` bytes, the page files as [`page_files_most_mb`]
+/// reads them); `None` where there is enough or Windows manages the page file's size.
+/// (foxhound 0.2.0-pre.4's launcher asks before Play; this one says so and starts,
+/// since its restarts open a console of their own where a question would wait.)
+fn memory_warning(ram: u64, files: &[String]) -> Option<String> {
+    let most_mb = page_files_most_mb(files)?;
+    let ram_gb = ram as f64 / (1u64 << 30) as f64;
+    let total_gb = ram_gb + most_mb as f64 / 1024.0;
+    if total_gb >= MEMORY_NEEDED_GB as f64 {
+        return None;
+    }
+    let file = if most_mb == 0 { "no page file".to_owned() } else { format!("a page file of at most {:.0} GB", most_mb as f64 / 1024.0) };
+    let needed_mb = (MEMORY_NEEDED_GB as f64 - ram_gb).ceil() * 1024.0;
+    Some(format!(
+        "Windows can give programs at most {total_gb:.0} GB of memory on this PC: {ram_gb:.0} GB of RAM and {file}.\n\
+         While the game runs it can take about 48 GB; when Windows runs out, the game stops, often with \"Failed to allocate\".\n\
+         Fix: Start, type \"View advanced system settings\", then Performance: Settings, Advanced, Virtual memory: Change.\n\
+         Tick \"Automatically manage paging file size for all drives\" (or set a maximum of at least {needed_mb:.0} MB),\n\
+         then restart Windows."
+    ))
+}
+
 /// How long the first start of a new victory.exe plays before it restarts,
 /// counted from the first frame of the game's world (100 draws or more).
 const WARMUP_SECONDS: u32 = 10;
@@ -852,6 +994,32 @@ fn warmup_mark(home: &Path, program: &Path) -> Option<PathBuf> {
     let bytes = std::fs::read(program).ok()?;
     let hash = blake3::hash(&bytes).to_hex();
     Some(home.join("warmed").join(&hash.as_str()[..16]))
+}
+
+/// Keep paths as environment values when PowerShell starts the launcher again.
+fn set_restart(
+    settings: &mut BTreeMap<String, String>,
+    program: &Path,
+    exe: &Path,
+    options: &Play,
+) {
+    settings.insert(
+        "VICTORY_MENU_PLAY".to_owned(),
+        program.to_string_lossy().into_owned(),
+    );
+    settings.insert(
+        "VICTORY_MENU_EXE".to_owned(),
+        exe.to_string_lossy().into_owned(),
+    );
+    // The title can change the process directory. Relative config paths must still
+    // resolve from the directory in which the launcher was started.
+    if let Ok(cwd) = std::env::current_dir() {
+        settings.insert(
+            "VICTORY_MENU_CWD".to_owned(),
+            cwd.to_string_lossy().into_owned(),
+        );
+    }
+    settings.insert("VICTORY_MENU_ARGS".to_owned(), restart_args(options));
 }
 
 /// What a start needs once its settings are in the environment.
@@ -881,6 +1049,11 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         std::fs::canonicalize(&exe).map_or(exe, |canonical| without_verbatim_prefix(&canonical));
 
     check_shader_model()?;
+    if let Some((ram, files)) = victory_hle::streamline::ram_and_page_files()
+        && let Some(warning) = memory_warning(ram, &files)
+    {
+        println!("{warning}");
+    }
 
     let home = home()?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
@@ -953,8 +1126,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     // Where the menu saves, and how it starts the title again: with this start's options.
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
-    s.insert("VICTORY_MENU_PLAY".to_owned(), program.to_string_lossy().into_owned());
-    s.insert("VICTORY_MENU_ARGS".to_owned(), restart_args(o, &exe));
+    set_restart(&mut s, &program, &exe, o);
     let log = log_file(&home.join("logs"))?;
     let console = if series_s { "series-s" } else { "series-x" };
     let line: Vec<String> = s.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -969,10 +1141,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     println!("Log: {}", log.display());
     s.insert("VICTORY_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
 
-    let leftover: Vec<String> = std::env::vars_os()
-        .filter_map(|(k, _)| k.into_string().ok())
-        .filter(|k| k.starts_with("VICTORY_") && !KEPT.contains(&k.as_str()))
-        .collect();
+    let leftover = leftovers(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()));
     // SAFETY: the first thing this process does: no other thread of ours runs yet.
     unsafe {
         for k in leftover {
@@ -982,7 +1151,44 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
             std::env::set_var(k, v);
         }
     }
+    keep_ram();
     Ok(Ready { exe, series_s })
+}
+
+/// `VICTORY_KEEP_RAM_GB=<n>` (unset: nothing): a hard minimum of `n` GB for
+/// this process's working set, so that Windows does not trim the game's
+/// memory out to the page file under pressure. On a 32 GB PC the game
+/// commits about 28 GB; when the PC ran low, Windows cut its working set
+/// from 15 GB to 2 GB at once and the game ran at half speed for minutes
+/// while it read its memory back from disk. Other programs are paged out
+/// instead. Too large a number for the PC, and Windows refuses it (logged).
+fn keep_ram() {
+    let Some(gb) = std::env::var("VICTORY_KEEP_RAM_GB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|gb| *gb > 0)
+    else {
+        return;
+    };
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetProcessWorkingSetSizeEx(process: isize, min: usize, max: usize, flags: u32) -> i32;
+        fn GetLastError() -> u32;
+    }
+    // QUOTA_LIMITS_HARDWS_MIN_ENABLE: the minimum is kept even under
+    // pressure; QUOTA_LIMITS_HARDWS_MAX_DISABLE: the maximum is only a hint.
+    const FLAGS: u32 = 0x1 | 0x8;
+    let min = gb << 30;
+    // SAFETY: our own process's pseudo handle and plain sizes.
+    let (ok, error) = unsafe {
+        let ok = SetProcessWorkingSetSizeEx(GetCurrentProcess(), min, min.saturating_mul(2), FLAGS) != 0;
+        (ok, if ok { 0 } else { GetLastError() })
+    };
+    if ok {
+        println!("Memory: at least {gb} GB of the game's memory is kept in RAM (VICTORY_KEEP_RAM_GB).");
+    } else {
+        println!("Memory: Windows refused to keep {gb} GB in RAM (error {error}); running without it.");
+    }
 }
 
 /// A PowerShell word holding `text` as it is.
@@ -991,12 +1197,12 @@ fn quoted(text: &str) -> String {
 }
 
 /// The arguments the warm-up and the F1 menu's restarts start the title
-/// again with (`VICTORY_MENU_ARGS`, after `& '<victory.exe>'` in PowerShell):
+/// again with (`VICTORY_MENU_ARGS`, after `& $env:VICTORY_MENU_PLAY` in PowerShell):
 /// this start's own options, so those given on the command line (`--series-s`,
 /// `--dlss`, `--framegen`, `--set` ...) are kept. Values saved in the F1 menu
 /// still win over them, as at every start. A preload is not asked again.
-fn restart_args(o: &Play, exe: &Path) -> String {
-    let mut args = vec!["play".to_owned(), quoted(&exe.to_string_lossy())];
+fn restart_args(o: &Play) -> String {
+    let mut args = vec!["play".to_owned(), "$env:VICTORY_MENU_EXE".to_owned()];
     if o.series_s {
         args.push("--series-s".to_owned());
     }
@@ -1014,6 +1220,14 @@ fn restart_args(o: &Play, exe: &Path) -> String {
     args.join(" ")
 }
 
+/// The `VICTORY_...` variables to clear: every one but the kept paths.
+/// Names compare without case, as Windows reads them: a differently cased
+/// leftover would survive the clearing and still answer the settings'
+/// lookups.
+fn leftovers(names: impl Iterator<Item = String>) -> Vec<String> {
+    names.filter(|k| stale_switch(k)).collect()
+}
+
 /// After a start that went wrong in a window of its own (a double click):
 /// the text stays until a key is pressed.
 pub(crate) fn hold_window() {
@@ -1027,6 +1241,24 @@ pub(crate) fn hold_window() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_the_shader_cache_leaves_the_translated_title() {
+        let cache = std::env::temp_dir().join(format!("victory-clear-shaders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        for (file, bytes) in [("shaders/00/a.bin", 3), ("shaders/01/b.bin", 4), ("pipelines/known-pipelines.bin", 5), ("images/title.dll", 7)] {
+            let path = cache.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, vec![0u8; bytes]).unwrap();
+        }
+        assert_eq!(clear_shaders_in(&cache).unwrap(), 12);
+        assert!(!cache.join("shaders").exists());
+        assert!(!cache.join("pipelines").exists());
+        assert!(cache.join("images/title.dll").is_file());
+        // Again, with nothing left to clear.
+        assert_eq!(clear_shaders_in(&cache).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&cache);
+    }
 
     fn options() -> Play {
         Play {
@@ -1044,6 +1276,53 @@ mod tests {
         }
     }
 
+    /// The clearing takes every `VICTORY_...` variable however it is
+    /// cased, and leaves the kept paths: Windows reads the names without
+    /// case, so `victory_framegen` would answer a `VICTORY_FRAMEGEN`
+    /// lookup and survive the settings.
+    #[test]
+    fn a_differently_cased_victory_leftover_is_cleared_too() {
+        let names = [
+            "victory_framegen",
+            "Victory_Fps",
+            "VICTORY_GAME_DIR",
+            "OTHER_VICTORY",
+            "victory_lowercase",
+        ];
+        let gone = leftovers(names.into_iter().map(String::from));
+        assert_eq!(
+            gone,
+            ["victory_framegen", "Victory_Fps", "victory_lowercase"]
+        );
+    }
+
+    #[test]
+    fn restart_arguments_keep_the_title_path_out_of_powershell_source() {
+        let launcher = Path::new(r"C:\Player’s files\victory.exe");
+        let title = Path::new(r"D:\Jeux 雪\Player's game.exe");
+        let mut settings = BTreeMap::new();
+        for (ready, disabled) in [(false, false), (true, false), (true, true)] {
+            let o = Play {
+                framegen_ready: ready,
+                no_framegen_ready: disabled,
+                ..options()
+            };
+            set_restart(&mut settings, launcher, title, &o);
+            assert_eq!(Path::new(&settings["VICTORY_MENU_PLAY"]), launcher);
+            assert_eq!(Path::new(&settings["VICTORY_MENU_EXE"]), title);
+            assert_eq!(
+                Path::new(&settings["VICTORY_MENU_CWD"]),
+                std::env::current_dir().unwrap()
+            );
+            let args = &settings["VICTORY_MENU_ARGS"];
+            assert!(args.starts_with("play $env:VICTORY_MENU_EXE "));
+            assert_eq!(
+                args.split_whitespace().any(|arg| arg == "--framegen-ready"),
+                ready && !disabled
+            );
+        }
+    }
+
     #[test]
     fn a_restart_keeps_the_options_of_the_command_line() {
         use clap::Parser;
@@ -1052,16 +1331,15 @@ mod tests {
             #[command(flatten)]
             play: Play,
         }
-        let exe = Path::new(r"C:\Games\GTA VI's\game_scarlett_master.exe");
         let first = [
             "x", "--series-s", "--dlss", "performance", "--framegen", "2", "--fg-type", "dlss", "--set", "VICTORY_MFG_UNLOCKER=1", "--set",
-            "VICTORY_X=a b", "--preload",
+            "VICTORY_X=a b's", "--preload",
         ];
         let o = Line::try_parse_from(first).unwrap().play;
-        let args = restart_args(&o, exe);
+        let args = restart_args(&o);
         assert_eq!(
             args,
-            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --series-s --res '1440' --dlss 'performance' --framegen 2 --fg-type 'dlss' --fps 1000 --set 'VICTORY_MFG_UNLOCKER=1' --set 'VICTORY_X=a b'"
+            r"play $env:VICTORY_MENU_EXE --series-s --res '1440' --dlss 'performance' --framegen 2 --fg-type 'dlss' --fps 1000 --set 'VICTORY_MFG_UNLOCKER=1' --set 'VICTORY_X=a b''s'"
         );
         // Read back as PowerShell reads it: the same options again, and no preload.
         let mut words: Vec<String> = Vec::new();
@@ -1078,14 +1356,14 @@ mod tests {
             }
         }
         words.push(word);
-        assert_eq!(words[1], exe.to_string_lossy());
+        assert_eq!(words[1], "$env:VICTORY_MENU_EXE");
         let again = Line::try_parse_from(std::iter::once("x".to_owned()).chain(words.into_iter().skip(2))).unwrap().play;
-        assert_eq!(restart_args(&again, exe), args);
+        assert_eq!(restart_args(&again), args);
         assert!(o.preload && !again.preload);
         let plain = Line::try_parse_from(["x"]).unwrap().play;
         assert_eq!(
-            restart_args(&plain, exe),
-            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --res '1440' --dlss 'quality' --fg-type 'auto' --fps 1000"
+            restart_args(&plain),
+            r"play $env:VICTORY_MENU_EXE --res '1440' --dlss 'quality' --fg-type 'auto' --fps 1000"
         );
     }
 
@@ -1105,6 +1383,15 @@ mod tests {
             plain(r"D:\dump\game_scarlett_master.exe"),
             Path::new(r"D:\dump\game_scarlett_master.exe")
         );
+    }
+
+    #[test]
+    fn play_keeps_the_storage_paths_when_resetting_switches() {
+        for name in ["VICTORY_HOME", "VICTORY_Home", "VICTORY_CACHE_DIR", "VICTORY_DATA_DIR"] {
+            assert!(!stale_switch(name), "{name}");
+        }
+        assert!(stale_switch("VICTORY_PRELOAD"));
+        assert!(stale_switch("VICTORY_LOG_FILE"));
     }
 
     #[test]
@@ -1129,6 +1416,7 @@ mod tests {
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!((get("VICTORY_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("0")));
         assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("86"));
+        assert_eq!(get("VICTORY_FRAMEGEN_ROOM_RESERVE"), Some("1"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
         assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
         assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
@@ -1153,6 +1441,20 @@ mod tests {
     }
 
     #[test]
+    fn saved_dlss_is_shown_even_when_the_download_failed() {
+        let mut o = options();
+        o.dlss = "off".into();
+        let menu = parse_menu("VICTORY_MENU_DLSS=quality\r\nVICTORY_MENU_DLSS=balanced\r\n");
+        let (missing, _) = settings(&o, &menu, None);
+        assert_eq!(missing["VICTORY_MENU_DLSS"], "balanced");
+        assert!(!missing.contains_key("VICTORY_DLSS"));
+        assert!(!missing.contains_key("VICTORY_DLSS_MODE"));
+        let (installed, _) = settings(&o, &menu, Some(Path::new("sdk")));
+        assert_eq!(installed["VICTORY_DLSS_MODE"], "balanced");
+        assert_eq!(installed["VICTORY_DLSS"], "1");
+    }
+
+    #[test]
     fn fsr_chosen_leaves_dlss_frame_generation_unasked() {
         let mut o = options();
         o.framegen = Some(3);
@@ -1166,6 +1468,23 @@ mod tests {
         o.fg_type = "dlss".to_owned();
         let (s, _) = settings(&o, &[], Some(Path::new("x")));
         assert_eq!((s.get("VICTORY_FRAMEGEN").map(String::as_str), s.get("VICTORY_FSR_FRAMEGEN")), (Some("1"), None));
+    }
+
+    #[test]
+    fn dlaa_does_not_enable_fsr_frame_generation() {
+        // DLAA runs at native resolution (scale 1.0), not upscaling; FSR 3 frame generation
+        // crashes without DLSS upscaling (0x80000003 at +0x2219650, #663).
+        let mut o = options();
+        o.dlss = "dlaa".to_owned();
+        o.framegen = Some(3);
+        let (s, _) = settings(&o, &[], Some(Path::new("x")));
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!(get("VICTORY_DLSS"), Some("1"));
+        assert_eq!(get("VICTORY_DLSS_MODE"), Some("dlaa"));
+        // FSR 3 must not be set: DLAA is not upscaling
+        assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN"));
+        // DLSS frame generation itself is fine with DLAA
+        assert_eq!(get("VICTORY_FRAMEGEN"), Some("1"));
     }
 
     #[test]
@@ -1240,6 +1559,15 @@ VICTORY_MENU_S_RES=360
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_NEW")), (Some("0"), Some("2")));
     }
 
+    #[test]
+    fn an_explicit_texture_room_limit_is_not_marked_as_a_frame_generation_reserve() {
+        let mut o = options();
+        o.more = vec!["VICTORY_TEXTURE_ROOM_PERCENT=92".to_owned()];
+        let (s, _) = settings(&o, &[], Some(Path::new(r"C:\nvidia")));
+        assert_eq!(s.get("VICTORY_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("92"));
+        assert!(!s.contains_key("VICTORY_FRAMEGEN_ROOM_RESERVE"));
+    }
+
     /// AMD's files are offered only to cards without DLSS Frame Generation (or FSR 3 chosen).
     #[test]
     fn cards_with_dlss_frame_generation() {
@@ -1247,9 +1575,22 @@ VICTORY_MENU_S_RES=360
         assert!(fg("NVIDIA GeForce RTX 5070") && fg("NVIDIA GeForce RTX 4070 SUPER") && fg("NVIDIA GeForce RTX 5090 Laptop GPU"));
         assert!(!fg("NVIDIA GeForce RTX 3080 Ti") && !fg("NVIDIA GeForce RTX 2060") && !fg("NVIDIA GeForce GTX 1080"));
         assert!(!fg("AMD Radeon RX 7900 XTX") && !fg("Intel(R) Arc(TM) A770 Graphics") && !fg(""));
-        // Workstation cards (#312): Ada and Blackwell have it, Turing and Ampere not.
-        assert!(fg("NVIDIA RTX PRO 4000 Blackwell SFF Edition") && fg("NVIDIA RTX 2000 Ada Generation") && fg("NVIDIA RTX 6000 Ada Generation"));
-        assert!(!fg("Quadro RTX 5000") && !fg("NVIDIA Quadro RTX 4000") && !fg("NVIDIA RTX A4500") && !fg("NVIDIA RTX A2000 12GB"));
+        // Workstation cards: the name says the generation, not the number (#312).
+        assert!(fg("NVIDIA RTX PRO 4000 Blackwell SFF Edition") && fg("NVIDIA RTX PRO 6000 Blackwell Workstation Edition"));
+        assert!(fg("NVIDIA RTX 2000 Ada Generation") && fg("NVIDIA RTX 6000 Ada Generation") && fg("NVIDIA RTX 3500 Ada Generation Laptop GPU"));
+        assert!(!fg("Quadro RTX 5000") && !fg("NVIDIA Quadro RTX 4000") && !fg("NVIDIA RTX A4500") && !fg("NVIDIA RTX A500 Laptop GPU"));
+    }
+
+    #[test]
+    fn rtx_generations_from_names() {
+        use victory_hle::streamline::rtx_generation as rg;
+        assert_eq!(rg("NVIDIA GeForce RTX 3070"), Some((30, false)));
+        assert_eq!(rg("NVIDIA GeForce RTX 5090 Laptop GPU"), Some((50, false)));
+        assert_eq!(rg("NVIDIA RTX PRO 4000 Blackwell SFF Edition"), Some((50, true)));
+        assert_eq!(rg("NVIDIA RTX 2000E Ada Generation"), Some((40, true)));
+        assert_eq!(rg("NVIDIA RTX A2000 12GB"), Some((30, true)));
+        assert_eq!(rg("Quadro RTX 8000"), Some((20, true)));
+        assert_eq!((rg("NVIDIA GeForce GTX 1080"), rg("AMD Radeon RX 7900 XTX"), rg("")), (None, None, None));
     }
 
     /// MFG Unlocker is offered only to RTX 20 and 30 cards.
@@ -1258,6 +1599,8 @@ VICTORY_MENU_S_RES=360
         assert!(older_rtx("NVIDIA GeForce RTX 3080 Ti") && older_rtx("NVIDIA GeForce RTX 2060 SUPER") && older_rtx("NVIDIA GeForce RTX 3050 Laptop GPU"));
         assert!(!older_rtx("NVIDIA GeForce RTX 5070") && !older_rtx("NVIDIA GeForce RTX 4090") && !older_rtx("NVIDIA GeForce GTX 1080"));
         assert!(!older_rtx("NVIDIA RTX A2000") && !older_rtx("AMD Radeon RX 7900 XTX") && !older_rtx(""));
+        assert!(!older_rtx("NVIDIA RTX 2000 Ada Generation") && !older_rtx("NVIDIA RTX 3500 Ada Generation Laptop GPU"));
+        assert!(!older_rtx("NVIDIA RTX PRO 2000 Blackwell") && !older_rtx("Quadro RTX 5000"));
     }
 
     /// Settings read again after `prepare` clears the others survive it.
@@ -1273,5 +1616,35 @@ VICTORY_MENU_S_RES=360
         assert_eq!(stamp(0), "19700101-000000");
         assert_eq!(stamp(1_795_753_200), "20261127-042000");
         assert_eq!(stamp(951_782_400), "20000229-000000");
+    }
+
+    /// The page files' most, as Windows keeps them; a size Windows manages is none.
+    #[test]
+    fn page_files_as_windows_keeps_them() {
+        let files = |f: &[&str]| f.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(page_files_most_mb(&[]), Some(0), "no page file");
+        assert_eq!(page_files_most_mb(&files(&[r"C:\pagefile.sys 16384 32768"])), Some(32768));
+        assert_eq!(page_files_most_mb(&files(&[r"C:\pagefile.sys 1024 2048", r"D:\page files\pagefile.sys 4096 8192"])), Some(10240));
+        // Managed by Windows: on every drive, for a drive, or "System managed size".
+        assert_eq!(page_files_most_mb(&files(&[r"?:\pagefile.sys"])), None);
+        assert_eq!(page_files_most_mb(&files(&[r"C:\pagefile.sys"])), None);
+        assert_eq!(page_files_most_mb(&files(&[r"C:\pagefile.sys 0 0"])), None);
+        assert_eq!(page_files_most_mb(&files(&[r"C:\pagefile.sys 1024 2048", r"D:\pagefile.sys 0 0"])), None);
+        // Not read: no warning.
+        assert_eq!(page_files_most_mb(&files(&[r"C:\pagefile.sys some 2048"])), None);
+    }
+
+    /// The warning before a start: RAM and page file under 52 GB, a size Windows manages never.
+    #[test]
+    fn memory_warned_under_52_gb() {
+        const GB: u64 = 1 << 30;
+        let files = |f: &[&str]| f.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let warning = memory_warning(32 * GB, &files(&[r"C:\pagefile.sys 4096 8192"])).expect("40 GB in all");
+        assert!(warning.contains("at most 40 GB") && warning.contains("32 GB of RAM and a page file of at most 8 GB"), "{warning}");
+        assert!(warning.contains("at least 20480 MB"), "{warning}");
+        assert!(memory_warning(16 * GB, &[]).expect("16 GB in all").contains("no page file"));
+        assert_eq!(memory_warning(32 * GB, &files(&[r"C:\pagefile.sys 16384 20480"])), None, "52 GB");
+        assert_eq!(memory_warning(64 * GB, &[]), None);
+        assert_eq!(memory_warning(16 * GB, &files(&[r"?:\pagefile.sys"])), None);
     }
 }

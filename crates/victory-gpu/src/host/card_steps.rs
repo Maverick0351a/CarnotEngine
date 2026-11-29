@@ -93,7 +93,7 @@ pub(super) fn stage() -> u32 {
 /// place in a list. The whole submission was refused for it, and stood 40 to
 /// 60 ms until the flights had landed (run n19).
 fn placed_order() -> bool {
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(on) = crate::ab::pick("VICTORY_PLACED_ORDER") {
         return on;
     }
@@ -670,7 +670,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     if first + 1 == runs.len() {
         return None;
     }
-    let written = line().written.clone();
+    let written = line().blocking().clone();
     blocked_by(&written, runs, false)?;
     let (does, steps) = does_of(&written, runs);
     let mut behind = None;
@@ -921,10 +921,10 @@ impl Host {
         }
         let (written, copies) = {
             let line = line();
-            if line.written.is_empty() {
+            if line.blocking().is_empty() {
                 return None;
             }
-            (line.written.clone(), copies(&line))
+            (line.blocking().clone(), copies(&line))
         };
         blocked_by(&written, runs, false)?;
         let taken = if copied_read(&copies, runs) {

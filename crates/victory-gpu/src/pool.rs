@@ -93,6 +93,7 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
 /// pools: a texture block and a staging block are the PC's memory alike).
 static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn let_go() -> [u64; 2] {
     [LET_GO[0].load(Ordering::Relaxed), LET_GO[1].load(Ordering::Relaxed)]
 }
@@ -560,7 +561,7 @@ pub(crate) fn texture_widest_free() -> u64 {
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
-#[cfg(feature = "diagnostics")]
+#[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn memory() -> [u64; 2] {
     [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
 }
@@ -776,7 +777,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 /// 64 KiB multiples have none of that, for some memory (at most 60 KiB a
 /// small texture).
 fn small_placement() -> bool {
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(on) = crate::ab::pick("VICTORY_POOL_SMALL") {
         return on;
     }

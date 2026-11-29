@@ -109,7 +109,6 @@ fn pass(host: &Host) -> Option<&'static Pass> {
 pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
-    gpu: u64,
     size: u64,
 }
 
@@ -133,7 +132,11 @@ fn kept() -> u64 {
 /// default.
 fn on_card() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
+    // Unset: on when the shared budget is small.
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_SEND_BAR") {
+        Some(v) => v == "1",
+        None => crate::residency::shared_is_small(),
+    })
 }
 
 /// Whether submission send buffers use CPU write-back (`L0`) memory instead of
@@ -165,12 +168,9 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         }
     };
     name(&buffer, || "bytes a submission sends up".into());
-    // SAFETY: a live upload/card buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     Some(Memory {
         buffer,
         data: data as usize,
-        gpu,
         size,
     })
 }

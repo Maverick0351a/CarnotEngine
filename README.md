@@ -2,7 +2,8 @@
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
-> bar of File Explorer to get there.
+> bar of File Explorer for the default paths below. With `VICTORY_HOME` set,
+> look for `logs` there. `victory.exe config` shows the active `data_dir` for crash logs.
 >
 > 1. **The play log**, in `%LOCALAPPDATA%\victory\logs\`: the newest
 >    `victory-nvidia-play-<date>-<time>-<number>.log` (from `victory.exe`) or
@@ -13,6 +14,9 @@
 >    in `%LOCALAPPDATA%\VIctory\data\7952987A\temp\`.
 >
 > Also say which GPU, Windows version (10 or 11) and release you used.
+>
+> Many errors already have an answer in
+> [docs/troubleshooting.md](docs/troubleshooting.md): look there first.
 
 ## Frame generation: what your card supports
 
@@ -59,18 +63,27 @@
   6.6 the game shows a black screen and closes within seconds. So the first start
   there offers to fetch Microsoft's newer Direct3D 12 runtime (the D3D12 Agility
   SDK, `D3D12Core.dll`, about 22 MB from nuget.org). It goes into a `D3D12`
-  folder beside `victory.exe`. `victory.exe get-d3d12` does the same by hand.
+  folder beside `victory.exe`. `victory.exe get-d3d12` does the same by hand,
+  and `scripts\play-foxhound.ps1` (with `play-nvidia.ps1` and `PLAY_FRAMEGEN.cmd`)
+  runs it when that folder is missing and no device runs shader model 6.6.
   The file is checked against Microsoft's signature and the tested SHA-256.
   Windows 11 keeps using its own runtime. A `D3D12` folder that is already
   there, for example from a repack or another guide (1.618, 1.620), is used
   at the version of its `D3D12Core.dll`. Before v2026.11.27.6 that version
   had to be 1.614, or Windows refused Direct3D 12 with `0x887E0003` (the
   fix in .4 and .5 did not take effect).
-- C: drive full? Set `VICTORY_HOME` to another folder, once, in a command
-  prompt: `setx VICTORY_HOME D:\victory`. Then start victory.exe from a new
-  window. Settings, saves, caches, logs and the downloads all go there
-  instead of `%LOCALAPPDATA%\victory`. To keep what you have, move that
-  folder's contents there first.
+- To use another drive, set `$env:VICTORY_HOME = 'E:\VIctory Data'` in
+  PowerShell, then run `.\victory.exe config` in that window to check the cache
+  and save directories. For future launches, run `setx VICTORY_HOME "E:\VIctory Data"`
+  and open a fresh terminal from Start. Use an absolute path outside the repository.
+  VIctory creates missing directories. Existing files stay in their original location.
+  To keep using existing saves, copy the `data` folder with the game closed or
+  point `VICTORY_DATA_DIR` at the existing folder.
+- `VICTORY_CACHE_DIR` and `VICTORY_DATA_DIR` each override the corresponding
+  `[paths]` entry in `victory.toml`. Those entries take precedence over the
+  `cache` and `data` defaults under `VICTORY_HOME`. The Pareto launcher uses
+  `cache-pareto` unless `VICTORY_CACHE_DIR` is set. GPU drivers and third-party
+  SDKs manage their own internal caches separately.
 - You need Windows 10 or 11, 32 GB of RAM or more, an SSD and an NVIDIA
   GeForce RTX card with a recent driver. This repository and its releases
   contain no game files.
@@ -100,10 +113,27 @@
 
 **In the game**
 
+In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save and restart to apply it. Auto keeps the mixed input behavior. Keyboard uses keyboard gamepad emulation. Mouse capture remains a separate setting for Auto and Keyboard. Gamepad accepts XInput and uses native Sony HID when XInput is unavailable. DualSense (Native) reads the original DualSense and DualSense Edge over USB or Bluetooth, even if a virtual XInput pad is present.
+
 - **F1** brings up the settings menu (arrow keys pick and change, Enter does
   it): DLSS, frame generation, frame rate cap and more.
 - **F3** shows the stats panel (frame rate, frame generation, draws, GPU and
   memory numbers).
+- **Pads**: Xbox (XInput) pads, PlayStation 4 and 5 pads, and generic HID
+  pads (DirectInput pads), such as the no-name USB pads sold as "PC
+  Controller" or "USB Gamepad" (tested with a DragonRise "PC Controller",
+  0079:0126). An Xbox pad, while one is connected, is read instead of them.
+  Generic pads do not rumble. Their buttons follow the PlayStation
+  look-alike layout (Logitech and Nintendo pads get those makers' usual
+  numbering, not tested here). A flight stick or a wheel is read as a pad
+  too; if one moves the camera by itself, turn generic pads off (below). If
+  yours comes out wrong, run `victory.exe pads` in a command prompt and
+  press each button: it shows the number each one sends. Then add a line
+  `VICTORY_PAD_BUTTONS=` to `%LOCALAPPDATA%\victory\victory-settings.txt`,
+  with the numbers for A,B,X,Y,LB,RB,LT,RT,View,Menu,LS,RS (A is the bottom
+  button). The default is `VICTORY_PAD_BUTTONS=3,2,4,1,5,6,7,8,9,10,11,12`.
+  `VICTORY_GENERIC_PADS=0` turns generic pads off (`VICTORY_DUALSENSE=0`
+  turns off only the PlayStation pads).
 
 **Building it yourself instead**
 
@@ -344,10 +374,11 @@ fork has always had; its options:
 | `-Build diag` | the diagnostics build (slower; captures, timelines, recording time in the F3 panel) |
 | `-More @{VICTORY_X='1'}` | add or override any switch |
 
-What the F1 menu saved (`victory-settings.txt`) goes over these at every start;
-delete that file to go back to them. Full screen: start the game, then run
-`.\scripts\fullscreen.ps1` in another window. Logs go to
-`%LOCALAPPDATA%\victory\logs`, saves to `%LOCALAPPDATA%\victory\data`.
+The script reads F1 settings from `victory-settings.txt` in `VICTORY_HOME`
+when set, or in the repository folder by default. Rename that file to restore
+the script defaults. To switch to full screen, start the game and run
+`.\scripts\fullscreen.ps1` in another window. The launcher prints its
+log path at startup. Run `victory.exe config` to see the active save directory.
 
 If the menu works but loading a scene closes the game, see the
 [Windows memory troubleshooting guide](docs/windows-memory.md). It shows how
@@ -357,6 +388,8 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 
 - [docs/README-foxhound.md](docs/README-foxhound.md): foxhound's own README
   (set-up by hand, warming up, its switches).
+- [docs/troubleshooting.md](docs/troubleshooting.md): common errors and what
+  to do about them.
 - [docs/architecture.md](docs/architecture.md): the layer's parts.
 - [docs/findings.md](docs/findings.md): measurements behind the choices.
 - [docs/dlss.md](docs/dlss.md): DLSS and Frame Generation.

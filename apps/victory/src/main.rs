@@ -326,6 +326,12 @@ enum Command {
         #[arg(long)]
         jobs: Option<usize>,
     },
+    /// Delete the shaders and pipelines made so far from the cache (the F1
+    /// menu's "CLEAR SHADER CACHE" has the launcher do this before the title
+    /// starts again). The translated title, settings, saves and logs stay;
+    /// shaders are made again as the game goes, or with `preload`.
+    #[cfg(windows)]
+    ClearShaders,
     /// Play: the title with this fork's settings, as a start with no
     /// command at all does (a double click on the program beside the
     /// title's `game_scarlett_master.exe`). F1 in the game is the settings
@@ -353,8 +359,18 @@ enum Command {
     /// it by itself then.
     #[cfg(windows)]
     GetMfg,
-    /// Print the highest shader model the default GPU runs here (`play`
-    /// asks it in a process of its own).
+    /// Show the pads the game would read and, live, what each generic HID
+    /// pad (a no-name USB pad and the like) sends: its button numbers, for
+    /// `VICTORY_PAD_BUTTONS` in `victory-settings.txt`, its sticks and hat,
+    /// and the console pad's buttons they make.
+    #[cfg(windows)]
+    Pads {
+        /// How long to watch, in seconds.
+        #[arg(long, default_value_t = 60)]
+        seconds: u64,
+    },
+    /// Print the highest shader model the card the game runs on runs here
+    /// (`play` asks it in a process of its own).
     #[cfg(windows)]
     #[command(hide = true)]
     ShaderModel,
@@ -392,6 +408,28 @@ enum Command {
     /// frame generation in a window of ours.
     #[cfg(windows)]
     UpscalerCheck {
+        /// Validate deterministic SR input/output and measure synchronized host latency.
+        #[arg(long, conflicts_with_all = ["present", "validate_framegen"])]
+        validate: bool,
+        /// Strict initialized FG probe; checks SDK frame counts, not physical scanout.
+        #[arg(long, conflicts_with = "present")]
+        validate_framegen: bool,
+        /// Feed actual SR output into the FG probe (static synthetic fixture).
+        #[arg(long, requires = "validate_framegen")]
+        combined: bool,
+        /// Exercise off/on, resize and swap-chain recreation in the FG probe.
+        #[arg(long, requires = "validate_framegen")]
+        lifecycle: bool,
+        /// Base presents per FG phase, including 10 warm-up frames.
+        #[arg(long, default_value_t = 90, requires = "validate_framegen", value_parser = clap::value_parser!(u32).range(30..=18000))]
+        frames: u32,
+        /// Seconds the FG probe keeps warming up for its window to be focused
+        /// (DLSS-G makes no frames otherwise; click the window if Windows keeps it behind).
+        #[arg(long, default_value_t = 20, requires = "validate_framegen", value_parser = clap::value_parser!(u32).range(0..=300))]
+        focus_wait: u32,
+        /// Evaluation count for --validate (3 warm-up evaluations, then measurements).
+        #[arg(long, default_value_t = 12, requires = "validate", value_parser = clap::value_parser!(u32).range(4..=48))]
+        iterations: u32,
         /// The output size, `<width>x<height>`.
         #[arg(long, default_value = "2560x1440")]
         output: String,
@@ -439,7 +477,12 @@ fn main() -> Result<()> {
     if let Command::Play(options) = &cli.command {
         // (Read before `prepare` clears the `VICTORY_...` variables: the menu's restart sets it.)
         let preload = options.preload || std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
+        let clear = std::env::var_os("VICTORY_CLEAR_SHADERS").is_some_and(|v| v == "1");
         let done = play::prepare(options).and_then(|ready| {
+            // Not clearing is said and the start goes on: the game makes what it finds missing.
+            if clear && let Err(e) = play::clear_shaders() {
+                println!("The shader cache was not cleared: {e:#}. Starting the game.");
+            }
             if preload {
                 play::preload(&ready.exe);
             }
@@ -514,6 +557,8 @@ fn main() -> Result<()> {
             warm::into_library(jobs)
         }
         #[cfg(windows)]
+        Command::ClearShaders => play::clear_shaders(),
+        #[cfg(windows)]
         Command::Play(_) => unreachable!("handled above"),
         #[cfg(windows)]
         Command::GetDlss => play::get_dlss(),
@@ -523,6 +568,12 @@ fn main() -> Result<()> {
         Command::GetD3d12 => play::get_d3d12(),
         #[cfg(windows)]
         Command::GetMfg => play::get_mfg(),
+        #[cfg(windows)]
+        Command::Pads { seconds } => {
+            play::pad_settings();
+            victory_hle::modules::gameinput::monitor_pads(seconds);
+            Ok(())
+        }
         #[cfg(windows)]
         Command::ShaderModel => {
             let model = victory_hle::streamline::highest_shader_model();
@@ -550,12 +601,21 @@ fn main() -> Result<()> {
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
         #[cfg(windows)]
-        Command::UpscalerCheck { output, device, present } => {
+        Command::UpscalerCheck { output, device, present, validate, iterations, validate_framegen, lifecycle, frames, focus_wait, combined } => {
             let size = output
                 .split_once(['x', 'X'])
                 .and_then(|(w, h)| Some([w.trim().parse().ok()?, h.trim().parse().ok()?]))
                 .ok_or_else(|| anyhow::anyhow!("--output {output}: not <width>x<height>"))?;
-            for line in victory_hle::streamline::check(size, device || present, present) {
+            let lines = if combined {
+                victory_hle::streamline::combined_check(size, frames, lifecycle, focus_wait).map_err(anyhow::Error::msg)?
+            } else if validate_framegen {
+                victory_hle::streamline::framegen_check(size, frames, lifecycle, focus_wait).map_err(anyhow::Error::msg)?
+            } else if validate {
+                victory_hle::streamline::verified_check(size, iterations).map_err(anyhow::Error::msg)?
+            } else {
+                victory_hle::streamline::check(size, device || present, present)
+            };
+            for line in lines {
                 println!("{line}");
             }
             Ok(())

@@ -47,8 +47,9 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 33] = [
+const KEYED: [&str; 35] = [
     "VICTORY_WAVE_WIDE",
+    "VICTORY_SCALAR_SPLITS",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
     "VICTORY_WAVE_OWN_BITS",
@@ -81,6 +82,7 @@ const KEYED: [&str; 33] = [
     "VICTORY_HDR_CLAMP",
     "VICTORY_SAMPLED_MARKS",
     "VICTORY_DEFRAG",
+    "VICTORY_CODE_TABLE_AFTER",
 ];
 
 /// What identifies a translation beside its container: the translator
@@ -135,6 +137,12 @@ fn build() -> [u8; 32] {
         // Keyed only when active so default full-traversal caches stay valid.
         if victory_shader::emit::bvh_no_hit() {
             bytes.extend_from_slice(b"VICTORY_BVH_NO_HIT=1\0");
+        }
+        // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
+        // bytes. Only when on, so the translations cached without it keep
+        // their key.
+        if victory_shader::emit::constants_raw() {
+            bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
         bytes
     });
@@ -617,6 +625,8 @@ mod tests {
             "VICTORY_BVH_NO_HIT",
             "VICTORY_BVH_BUILDER",
             "VICTORY_RDNA_FLOAT",
+            // #404: keyed only when on, beside VICTORY_BVH_NO_HIT.
+            "VICTORY_PORT_CBV",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,
@@ -639,6 +649,12 @@ mod tests {
             "VICTORY_SHADER_SOURCE_HASH",
             "VICTORY_SHADER_SWITCHES",
             "VICTORY_REQUIRE_HW_GPU",
+            // The differential fuzzer's (oracle_tests.rs): how many programs, from
+            // which seed, which shapes it leaves out, where it writes its cases.
+            "VICTORY_ORACLE_RUNS",
+            "VICTORY_ORACLE_SEED",
+            "VICTORY_ORACLE_AVOID",
+            "VICTORY_ORACLE_OUT",
         ];
         let read: Vec<&str> = victory_shader::emit::SWITCHES.split(',').filter(|s| !s.is_empty()).collect();
         assert!(read.contains(&"VICTORY_WAVE_WIDE"), "the translator's switches are listed: {read:?}");

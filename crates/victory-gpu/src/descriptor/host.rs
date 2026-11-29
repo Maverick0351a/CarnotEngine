@@ -132,6 +132,7 @@ pub(crate) struct HostHeap {
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
+    gpu: u64,
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
     count: u32,
@@ -174,8 +175,8 @@ pub(crate) struct HostHeap {
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
     /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    /// (by lists not yet reset), 64 slots per `u64` word.
+    next: Mutex<(u32, Vec<u64>)>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -257,7 +258,7 @@ pub(crate) static SPANS_QUICK: [std::sync::atomic::AtomicU64; 2] = [const { std:
 /// 113). What is done is the same: forgetting a slot that is not there does
 /// nothing.
 fn spans_quick() -> bool {
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(on) = crate::ab::pick("VICTORY_SPANS_QUICK") {
         return on;
     }
@@ -359,7 +360,7 @@ pub(crate) fn show_after() -> bool {
 /// it showed (or the neutral texture) and flips it when every submission
 /// begun before the texture was made has finished.
 pub(crate) fn show_new_later() -> bool {
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(on) = crate::ab::pick("VICTORY_SHOW_NEW_LATER") {
         return on;
     }
@@ -2132,7 +2133,11 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize).copied();
+            let taken = {
+                let guard = host.next.lock().unwrap_or_else(|e| e.into_inner());
+                let bit = (index - host.count) as usize;
+                guard.1.get(bit / 64).map(|w| (w >> (bit % 64)) & 1 != 0)
+            };
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -2365,6 +2370,107 @@ fn dynamic_slots(count: u32, null: u32, requested: Option<u32>) -> u32 {
     extra
 }
 
+/// Finds the first contiguous run of `n` zero bits in `words` within `[lo, hi)`.
+fn find_free_run(words: &[u64], lo: usize, hi: usize, n: usize) -> Option<usize> {
+    if lo >= hi || hi - lo < n {
+        return None;
+    }
+    let first_word = lo / 64;
+    let last_word = (hi - 1) / 64;
+    let lo_bit = lo % 64;
+    let hi_bit = hi % 64;
+    let mut run = 0usize;
+    for (w, &raw) in words.iter().enumerate().take(last_word + 1).skip(first_word) {
+        let mut taken = raw;
+        if w == first_word && lo_bit != 0 {
+            taken |= (1u64 << lo_bit) - 1;
+        }
+        if w == last_word && hi_bit != 0 {
+            taken |= !0u64 << hi_bit;
+        }
+        if taken == u64::MAX {
+            run = 0;
+            continue;
+        }
+        if taken == 0 {
+            if n <= 64 {
+                return Some(w * 64 - run);
+            }
+            run += 64;
+            if run >= n {
+                return Some((w + 1) * 64 - run);
+            }
+            continue;
+        }
+        let mut free = !taken;
+        if run > 0 {
+            let prefix = taken.trailing_zeros() as usize;
+            if run + prefix >= n {
+                return Some(w * 64 - run);
+            }
+            if prefix > 0 {
+                free &= !((1u64 << prefix) - 1);
+            }
+            run = 0;
+        }
+        while free != 0 {
+            let b = free.trailing_zeros() as usize;
+            let len = (free >> b).trailing_ones() as usize;
+            if len >= n {
+                return Some(w * 64 + b);
+            }
+            if b + len == 64 {
+                run = len;
+                break;
+            }
+            free &= !(((1u64 << len) - 1) << b);
+        }
+    }
+    None
+}
+
+/// Sets `n` bits starting at `first` in `words`.
+fn set_bits(words: &mut [u64], first: usize, n: usize) {
+    let end = first + n;
+    let first_word = first / 64;
+    let last_word = (end - 1) / 64;
+    let lo_mask = !0u64 << (first % 64);
+    let hi_bit = end % 64;
+    let hi_mask = if hi_bit == 0 { !0u64 } else { (1u64 << hi_bit) - 1 };
+    if first_word == last_word {
+        words[first_word] |= lo_mask & hi_mask;
+    } else {
+        words[first_word] |= lo_mask;
+        words[first_word + 1..last_word].fill(!0u64);
+        words[last_word] |= hi_mask;
+    }
+}
+
+/// Clears bits in `[start, end)` in `words` and returns how many were set.
+fn clear_and_count_bits(words: &mut [u64], start: usize, end: usize) -> u32 {
+    let first_word = start / 64;
+    let last_word = (end - 1) / 64;
+    let lo_mask = !0u64 << (start % 64);
+    let hi_bit = end % 64;
+    let hi_mask = if hi_bit == 0 { !0u64 } else { (1u64 << hi_bit) - 1 };
+    if first_word == last_word {
+        let mask = lo_mask & hi_mask;
+        let given = (words[first_word] & mask).count_ones();
+        words[first_word] &= !mask;
+        given
+    } else {
+        let mut given = (words[first_word] & lo_mask).count_ones();
+        words[first_word] &= !lo_mask;
+        for w in &mut words[first_word + 1..last_word] {
+            given += w.count_ones();
+            *w = 0;
+        }
+        given += (words[last_word] & hi_mask).count_ones();
+        words[last_word] &= !hi_mask;
+        given
+    }
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         Self::new_with(sampler, count, None, dynamic_slots_override())
@@ -2483,6 +2589,7 @@ impl HostHeap {
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
             cpu,
+            gpu,
             step,
             count,
             dynamic: extra,
@@ -2499,7 +2606,16 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
-            next: Mutex::new((0, vec![false; extra as usize])),
+            next: {
+                let mut words = vec![0u64; (extra as usize).div_ceil(64)];
+                let rem = (extra as usize) % 64;
+                if rem != 0
+                    && let Some(last) = words.last_mut()
+                {
+                    *last = !0u64 << rem;
+                }
+                Mutex::new((0, words))
+            },
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -2688,22 +2804,12 @@ impl HostHeap {
         let cursor = *next as usize;
         let end = self.dynamic as usize;
         let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-        let starts = (cursor..end).chain(0..second_end);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { usize::MAX } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        let found = if enough {
+            find_free_run(taken, cursor, end, n)
+                .or_else(|| find_free_run(taken, 0, second_end, n))
+        } else {
+            None
+        };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -2720,7 +2826,7 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
+        set_bits(taken, first, n);
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % end) as u32;
         Some(self.count + first as u32)
@@ -4021,12 +4127,12 @@ impl HostHeap {
             return;
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let start = at as usize;
         let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
+        if start < end {
+            let given = clear_and_count_bits(&mut guard.1, start, end);
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
         }
     }
 
@@ -4317,10 +4423,8 @@ impl HostHeap {
 
     /// The shader-visible handle of slot `index`.
     pub(crate) fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
-        // SAFETY: a live shader-visible heap.
-        let start = unsafe { self.heap.GetGPUDescriptorHandleForHeapStart().ptr };
         D3D12_GPU_DESCRIPTOR_HANDLE {
-            ptr: start + u64::from(index) * u64::from(self.step),
+            ptr: self.gpu + u64::from(index) * u64::from(self.step),
         }
     }
 
@@ -4373,6 +4477,34 @@ impl HostHeap {
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
         self.keep_ref(index, holds.then_some(buffer));
+    }
+
+    /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
+    /// one) show the constant buffer of `size` bytes at `gpu` of `buffer`
+    /// (title memory in place) with nothing copied: its raw twin a raw view
+    /// of those bytes, which translated shaders read; the slot itself a
+    /// constant buffer view of them where that can be (on 256 bytes), else a
+    /// null one. Whether the twin was made (`false`: the caller copies the
+    /// bytes as before).
+    pub(crate) fn constant_raw_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) -> bool {
+        let Some(host) = host() else { return false };
+        let Some(twin) = self.twin(index) else { return false };
+        // SAFETY: a live buffer.
+        let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
+        let Some((cbv, Some(raw))) = constant_descs(base, width, gpu, size) else {
+            return false;
+        };
+        // SAFETY: slots of our heaps; the ranges lie in the live buffer (a
+        // zero location makes a null constant buffer view).
+        unsafe {
+            host.device.CreateConstantBufferView(Some(&cbv), self.at(index));
+            host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
+        }
+        self.put(index);
+        self.twin_made(index, true);
+        self.write_stride(index, 0);
+        self.keep(index, Some(buffer.clone()));
+        true
     }
 
     /// Where a descriptor for slot `index` is made, then [`HostHeap::put`]:
@@ -4692,12 +4824,39 @@ impl HostHeap {
     }
 
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
-    /// resource (diagnostics: a buffer view's slot must show the host copy
-    /// that is brought up to date for it).
-    #[cfg(feature = "diagnostics")]
+    /// resource (a buffer view's slot must show the host copy that is
+    /// brought up to date for it: with growing windows the pass over the
+    /// heap makes it again when it does not).
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
-        let shown = self.kept_in(index)?;
-        Some(windows::core::Interface::as_raw(&shown) == windows::core::Interface::as_raw(buffer))
+        use windows::core::Interface;
+        let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
+        Some(kept.as_ref()?.as_raw() == buffer.as_raw())
+    }
+
+    /// What slot `index` views (diagnostics).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn shown(&self, index: u32) -> Option<ID3D12Resource> {
+        self.kept_in(index)
+    }
+
+    /// Whether host slot `index` shows a window of title memory that a longer
+    /// one took the place of (`crate::shadow::grow`).
+    pub(crate) fn shows_taken_over(&self, index: u32) -> bool {
+        crate::shadow::grow()
+            && crate::shadow::any_taken_over()
+            && self.kept_in(index).is_some_and(|shown| crate::shadow::taken_over(&shown))
+    }
+
+    /// Host slot `index` is made again by the next [`HostHeap::mirror`] of
+    /// it, as if the title had written it: what it showed is retired when
+    /// the new view is kept.
+    pub(crate) fn make_again(&self, index: u32) {
+        if index >= self.count {
+            return;
+        }
+        let _held = self.made.lock(index);
+        self.quick_is(index, 0);
+        self.made.set(index, 0);
     }
 
     /// What the queue of textures picked by index knows of title slot
@@ -4961,6 +5120,16 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
     }
     let shadow = crate::shadow::find(address, len)?;
     Some((view_home(shadow, address, len, view_elements(view)?), address, len))
+}
+
+/// Whether buffer view `view` begins outside the buffer it is of: [`make`]
+/// and [`buffer_copy`] then look the copy up differently (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn view_outside_buffer(view: &View) -> bool {
+    match (buffer_range(view), buffer_extent(view)) {
+        (Some((address, _)), Some((base, width))) => address < base || address - base >= width.max(1),
+        _ => false,
+    }
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -5520,6 +5689,73 @@ fn constant_bytes(size: u32) -> u32 {
     size.min(LARGEST).next_multiple_of(256)
 }
 
+/// Host CBV and raw-SRV descriptions for a constant buffer of `size` bytes at
+/// `gpu` inside a buffer starting at `base` of `width` bytes (`None`: `gpu` is
+/// out of `[base, base + width)` or not 16-byte aligned).
+fn constant_descs(
+    base: u64,
+    width: u64,
+    gpu: u64,
+    size: u32,
+) -> Option<(D3D12_CONSTANT_BUFFER_VIEW_DESC, Option<D3D12_SHADER_RESOURCE_VIEW_DESC>)> {
+    let offset = gpu.checked_sub(base).filter(|&o| o < width && crate::port_cbv::raw_ok(o))?;
+    let room = width - offset;
+    let want = u64::from(constant_bytes(size));
+    let cbv_size = want.min(room & !255) as u32;
+    let cbv = if gpu.is_multiple_of(256) && cbv_size > 0 {
+        D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            BufferLocation: gpu,
+            SizeInBytes: cbv_size,
+        }
+    } else {
+        D3D12_CONSTANT_BUFFER_VIEW_DESC::default()
+    };
+    let bytes = want.min(room) & !3;
+    let raw = (bytes > 0).then_some(D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: offset / 4,
+                NumElements: (bytes / 4) as u32,
+                StructureByteStride: 0,
+                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+            },
+        },
+    });
+    Some((cbv, raw))
+}
+
+/// Renderer port 5 ([`crate::port_cbv`]): the constant buffer of `size` bytes
+/// at `gpu` of `buffer` as a constant buffer view at `at` where it can be (on
+/// 256 bytes; else a null one) and a raw view of its bytes at `twin`, which
+/// translated shaders read. `false` (nothing made): not on 16 bytes.
+fn constant_twinned(
+    buffer: &ID3D12Resource,
+    gpu: u64,
+    size: u32,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    let Some(host) = host() else { return false };
+    // SAFETY: a live buffer.
+    let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
+    let Some((cbv, raw)) = constant_descs(base, width, gpu, size) else {
+        return false;
+    };
+    // SAFETY: slots of our heaps; the ranges lie in the live buffer.
+    unsafe {
+        host.device.CreateConstantBufferView(Some(&cbv), at);
+        match raw {
+            Some(raw) => host.device.CreateShaderResourceView(buffer, Some(&raw), twin),
+            None => null_buffer_view(twin),
+        }
+    }
+    crate::port_cbv::twinned();
+    true
+}
+
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
@@ -5540,6 +5776,13 @@ fn make_twinned(
         &View::Constant(address, size) => {
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
+            if let Some(twin) = twin.filter(|_| crate::port_cbv::on()) {
+                // Renderer port 5: shaders read constant buffers as raw bytes
+                // through the twin; a constant buffer view there would be read
+                // raw, with no end on AMD.
+                return constant_twinned(&shadow.buffer, gpu, size, at, twin)
+                    .then(|| Some(shadow.buffer.clone()));
+            }
             if gpu % 256 != 0 {
                 once!(
                     address = format_args!("{address:#x}"),
@@ -5859,7 +6102,7 @@ fn kin(old: &View, new: &View) -> Kin {
 /// description placed elsewhere ([`Kin::Moved`]) is kept only when both
 /// memories begin and end with the same 4 KiB.
 fn keep_shown() -> u8 {
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(on) = crate::ab::pick("VICTORY_KEEP_SHOWN") {
         return if on { 2 } else { 0 };
     }
@@ -6829,6 +7072,40 @@ mod tests {
         assert_eq!(twin_window(none, 1, 3, 24, false, 4096), Some((4, 20, 8)));
         assert_eq!(twin_window(u32s, 1, 10, 0, false, 4096), Some((0, 11, 4)));
         assert_eq!(twin_window(u32s, 1, 10, 0, false, 4), None);
+    }
+
+    /// Renderer port 5 (`port_cbv`): constant buffer twins require 16-byte
+    /// alignment, keep a null CBV when not 256-byte aligned (or under 256
+    /// bytes of room), and clamp without overflowing 32-bit width.
+    #[test]
+    fn constant_buffer_raw_twins_respect_alignment_and_bounds() {
+        let base = 0x1_0000_0000u64;
+        // Not 16-byte aligned or outside the buffer -> rejected.
+        assert!(constant_descs(base, 4096, base + 8, 64).is_none());
+        assert!(constant_descs(base, 4096, base + 4096, 64).is_none());
+        assert!(constant_descs(base, 4096, base - 16, 64).is_none());
+        // 16-byte aligned (not 256): null CBV, raw SRV covers rounded CB bytes.
+        let (cbv, raw) = constant_descs(base, 4096, base + 16, 64).unwrap();
+        assert_eq!((cbv.BufferLocation, cbv.SizeInBytes), (0, 0));
+        // SAFETY: `raw` is a buffer SRV initialized above.
+        let buf = unsafe { raw.unwrap().Anonymous.Buffer };
+        assert_eq!((buf.FirstElement, buf.NumElements, buf.Flags), (4, 64, D3D12_BUFFER_SRV_FLAG_RAW));
+        // 256-byte aligned with >4 GiB remaining width: CBV is not truncated.
+        let (cbv, raw) = constant_descs(base, 0x1_0000_1000, base + 256, 300).unwrap();
+        assert_eq!((cbv.BufferLocation, cbv.SizeInBytes), (base + 256, 512));
+        // SAFETY: `raw` is a buffer SRV initialized above.
+        let buf = unsafe { raw.unwrap().Anonymous.Buffer };
+        assert_eq!((buf.FirstElement, buf.NumElements), (64, 128));
+        // 256-byte aligned with <256 bytes of room: null CBV, raw SRV clamped.
+        let (cbv, raw) = constant_descs(base, 320, base + 256, 64).unwrap();
+        assert_eq!((cbv.BufferLocation, cbv.SizeInBytes), (0, 0));
+        // SAFETY: `raw` is a buffer SRV initialized above.
+        let buf = unsafe { raw.unwrap().Anonymous.Buffer };
+        assert_eq!((buf.FirstElement, buf.NumElements), (64, 16));
+        // Zero-size CBV: null CBV, no raw SRV.
+        let (cbv, raw) = constant_descs(base, 4096, base, 0).unwrap();
+        assert_eq!((cbv.BufferLocation, cbv.SizeInBytes), (0, 0));
+        assert!(raw.is_none());
     }
 
     /// What a slot is made as is made beside the heap and copied in whole: the

@@ -196,11 +196,16 @@ fn process_memory() -> (u64, u64) {
     (c.WorkingSetSize as u64, c.PagefileUsage as u64)
 }
 
-/// The frame generation line: `per` frames shown for each one rendered.
-fn generated(fps: f64, per: u32) -> String {
-    match per {
-        0 | 1 => "FRAME GEN OFF".to_owned(),
-        per => format!("FRAME GEN {per}X  SHOWN {:.1} FPS", fps * f64::from(per)),
+/// Show the applied mode and, when the backend reports it, the last present count.
+fn generated(fps: f64, reading: crate::streamline::FramegenReading) -> String {
+    use crate::streamline::FramegenReading;
+    match reading {
+        FramegenReading::Off => "FRAME GEN OFF".to_owned(),
+        FramegenReading::Dlss(None) => "FRAME GEN ON  WAITING FOR PRESENT".to_owned(),
+        FramegenReading::Dlss(Some(per)) => {
+            format!("FRAME GEN ON {per}X  SHOWN {:.1} FPS", fps * f64::from(per))
+        }
+        FramegenReading::Fsr => "FSR 3 FRAME GEN ON  TARGET 2X".to_owned(),
     }
 }
 
@@ -238,7 +243,7 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, output: (u32, u32), host: &Hos
         format!("{console}  BUILD {}", env!("VICTORY_BUILD")).to_uppercase(),
         picture,
         upscaler(dlss.map(|(mode, _, _, preset)| (mode, preset))),
-        generated(fps, crate::streamline::shown_per_frame()),
+        generated(fps, crate::streamline::framegen_reading()),
         rays.to_owned(),
         format!("GPU BUSY {:.1} MS  WAITS FOR GPU {:.1}", ms - idle, c[3] / 1e3),
         format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
@@ -471,8 +476,13 @@ impl Notice {
     pub(super) fn new() -> Notice {
         // The first start of a new victory.exe says first that it restarts by itself (menu.rs).
         let warmup = super::menu::warmup_seconds().map(super::menu::warmup_notice).unwrap_or_default();
+        // What the start itself has to say comes before both, with an empty line after it.
+        let mut start = crate::start_notice::lines();
+        if !start.is_empty() {
+            start.push(String::new());
+        }
         let lines: Vec<String> =
-            warmup.into_iter().chain(crate::streamline::notice()).map(|l| l.to_ascii_uppercase()).collect();
+            start.into_iter().chain(warmup).chain(crate::streamline::notice()).map(|l| l.to_ascii_uppercase()).collect();
         let columns = lines.iter().map(|l| l.len() as u32).max().unwrap_or(0).min(NOTICE_COLUMNS);
         let shape = Shape { columns, lines: lines.len() as u32 };
         Notice { done: lines.is_empty(), lines, shape, since: None, buffers: None, written: false }
@@ -811,9 +821,14 @@ mod tests {
     /// The frame generation line fits the box and says what is shown.
     #[test]
     fn generated_frames_are_told() {
-        assert_eq!(generated(27.5, 1), "FRAME GEN OFF");
-        assert_eq!(generated(27.5, 6), "FRAME GEN 6X  SHOWN 165.0 FPS");
-        assert!(generated(999.9, 6).len() <= COLUMNS as usize);
+        use crate::streamline::FramegenReading::*;
+        assert_eq!(generated(27.5, Off), "FRAME GEN OFF");
+        assert_eq!(generated(27.5, Dlss(None)), "FRAME GEN ON  WAITING FOR PRESENT");
+        assert_eq!(generated(27.5, Dlss(Some(0))), "FRAME GEN ON 0X  SHOWN 0.0 FPS");
+        assert_eq!(generated(27.5, Dlss(Some(1))), "FRAME GEN ON 1X  SHOWN 27.5 FPS");
+        assert_eq!(generated(27.5, Dlss(Some(2))), "FRAME GEN ON 2X  SHOWN 55.0 FPS");
+        assert_eq!(generated(27.5, Fsr), "FSR 3 FRAME GEN ON  TARGET 2X");
+        assert!(generated(999.9, Dlss(Some(6))).len() <= COLUMNS as usize);
     }
 
     /// The upscaling line names DLSS's mode and preset, and fits the box.

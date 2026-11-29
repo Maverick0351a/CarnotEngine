@@ -32,6 +32,9 @@ pub use victory_gpu::dxr;
 #[cfg(windows)]
 pub use victory_gpu::streamline;
 pub use victory_gpu::save_share;
+/// Lines the start adds to the notice at the top of the picture.
+#[cfg(windows)]
+pub use victory_gpu::start_notice;
 #[cfg(windows)]
 pub use victory_gpu::reserve_upload_space;
 #[cfg(all(windows, feature = "diagnostics"))]

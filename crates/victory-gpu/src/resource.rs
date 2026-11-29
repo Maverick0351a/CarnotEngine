@@ -1591,12 +1591,12 @@ pub(crate) fn alias_of(this: This) -> Option<Held> {
     alias_with(this, |other| crate::object::add_ref_alive(other).then(|| Held(other))).flatten()
 }
 
-/// Whether [`alias_of`] would find a texture for `this`, for callers that
-/// only ask: nothing is pinned, so none of them can end up dropping the
-/// texture's last reference.
+/// Whether [`alias_of`] would find a live texture for `this`, for callers
+/// that only ask: checks liveness under the table lock without bumping or
+/// dropping the texture's reference count.
 #[cfg(windows)]
 pub(crate) fn is_aliased(this: This) -> bool {
-    alias_with(this, |_| ()).is_some()
+    alias_with(this, crate::object::is_alive).unwrap_or(false)
 }
 
 /// The lookup behind [`alias_of`]: `found` runs on the texture while the
@@ -2106,6 +2106,7 @@ pub(crate) static FIRST_UPLOAD_REASONS: [std::sync::atomic::AtomicU64; 6] =
 /// The decision [`room_for_first_upload`] makes, with every input passed in
 /// so it can be replayed against a log line in a test.
 #[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments)]
 fn first_upload_decision(
     memory: Option<[u64; 4]>,
     reserve: u64,
@@ -2438,15 +2439,26 @@ fn face_headroom_bytes() -> u64 {
 
 /// The line [`room`] weighs the card's use against, in bytes of a budget
 /// of `budget`: `VICTORY_TEXTURE_ROOM_PERCENT`'s share of it if set, else
-/// [`line_for`] it.
+/// [`line_for`] it. An automatic frame-generation setting without an
+/// available backend caps this at 80 % to leave more room for other GPU work.
 #[cfg(windows)]
 pub(crate) fn room_line(budget: u64) -> u64 {
     static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_some()) {
-        budget / 100 * room_percent()
+    let percent = if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_some()) {
+        Some(room_percent())
     } else {
-        line_for(budget)
+        None
+    };
+    let framegen_reserve = std::env::var_os("VICTORY_FRAMEGEN_ROOM_RESERVE").is_some();
+    room_line_for(budget, percent, framegen_reserve, crate::streamline::framegen_available())
+}
+
+#[cfg(any(windows, test))]
+fn room_line_for(budget: u64, percent: Option<u64>, framegen_reserve: bool, framegen_available: bool) -> u64 {
+    if framegen_reserve && !framegen_available {
+        return budget / 100 * percent.unwrap_or(80).min(80);
     }
+    percent.map_or_else(|| line_for(budget), |p| budget / 100 * p.clamp(50, 97))
 }
 
 /// The budget less what is left free for the host's own needs that are
@@ -3273,7 +3285,7 @@ pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sy
 #[cfg(windows)]
 static HOST_PRESSURE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn host_pressure_reclaimed() -> [u64; 2] {
     [
         HOST_PRESSURE[0].load(std::sync::atomic::Ordering::Relaxed),
@@ -5986,6 +5998,15 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(!under_line(0, 0, 1));
     }
 
+    #[test]
+    fn unsupported_frame_generation_uses_the_conservative_texture_limit() {
+        const MIB: u64 = 1 << 20;
+        let budget = 5_221 * MIB;
+        assert_eq!(room_line_for(budget, Some(86), true, false), budget / 100 * 80);
+        assert_eq!(room_line_for(budget, Some(86), true, true), budget / 100 * 86);
+        assert_eq!(room_line_for(budget, Some(86), false, false), budget / 100 * 86);
+    }
+
     /// The room kept for render targets goes once the world's targets are
     /// made and have stopped growing, and comes back when they grow again.
     #[test]
@@ -6118,7 +6139,7 @@ float4 lit() : SV_Target { return 1.0; }
         let blocks = 468 * MIB;
         let buffers = 158 * MIB;
         let filled = 1707 * MIB;
-        let reserve = 1 * MIB;
+        let reserve = MIB;
         let old_targets = 1532 * MIB;
         let counted_old = used - blocks + buffers + old_targets;
         let counted_new = used - blocks + buffers + super::targets_kept(
@@ -6190,7 +6211,7 @@ float4 lit() : SV_Target { return 1.0; }
         let buffers = 59 * MIB;
         let targets = 407 * MIB;
         let filled = 1922 * MIB;
-        let reserve = 1 * MIB;
+        let reserve = MIB;
         let counted = used - free_blocks + buffers + targets;
         assert!(used >= budget && free_blocks >= reserve);
         assert_eq!(
@@ -6263,13 +6284,13 @@ float4 lit() : SV_Target { return 1.0; }
         let budget = 7029 * MIB;
         let used = 6072 * MIB;
         let filled = 1831 * MIB;
-        let reserve = 1 * MIB;
+        let reserve = MIB;
         assert_eq!(
             super::first_upload_headroom_from(Some([budget, used, 0, 0]), reserve, 128, filled, used, 0),
             957 * MIB - reserve
         );
         // The old flat cap would have let only 128 MiB through, 87% less.
-        assert!(128 * MIB * 7 < 957 * MIB);
+        const { assert!(128 * MIB * 7 < 957 * MIB) };
     }
 
     /// Each guard that can refuse a never-uploaded slot is named, so a log
@@ -6312,41 +6333,117 @@ float4 lit() : SV_Target { return 1.0; }
     /// is held while the caller copies it: the title may let go of its own
     /// reference between the lookup and the copy (or a recording thread
     /// may), and the copy still needs it.
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     #[test]
     fn an_alias_source_is_held_after_the_title_releases_it() {
         use std::sync::atomic::Ordering::Relaxed;
+
+        struct ResourceGuard(This);
+        impl ResourceGuard {
+            fn release_now(&mut self) -> u32 {
+                let ptr = std::mem::replace(&mut self.0, std::ptr::null());
+                if ptr.is_null() { 0 } else { resource_release(ptr) }
+            }
+        }
+        impl Drop for ResourceGuard {
+            fn drop(&mut self) {
+                let _ = self.release_now();
+            }
+        }
 
         let Some(_host) = crate::host::host() else {
             return;
         };
         let null = std::ptr::null();
-        let mut source = null;
-        let mut view = null;
+        let mut raw_source = null;
+        let mut raw_view = null;
         let source_desc = ResourceDesc {
             flags: 4,
             ..texture(4, 4, 42, 1)
         };
         assert_eq!(
-            create_committed(null, &PROPERTIES, 0, &source_desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut source),
+            create_committed(null, &PROPERTIES, 0, &source_desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut raw_source),
             S_OK
         );
+        let mut source = ResourceGuard(raw_source);
         assert_eq!(
-            create_at_address(null, resource(source).data() as u64, &texture(4, 4, 67, 1), 0, null.cast(), &RESOURCE_IIDS[0], &mut view),
+            create_at_address(null, resource(source.0).data() as u64, &texture(4, 4, 67, 1), 0, null.cast(), &RESOURCE_IIDS[0], &mut raw_view),
             S_OK
         );
-        resource(view).host.placed.store(true, Relaxed);
-        assert!(is_aliased(view), "the lookup alone finds it too");
-        let held = alias_of(view).expect("an alias source");
-        assert_eq!(held.get(), source);
+        let mut view = ResourceGuard(raw_view);
+        resource(view.0).host.placed.store(true, Relaxed);
+        assert!(is_aliased(view.0), "the lookup alone finds it too");
+        let held = alias_of(view.0).expect("an alias source");
+        assert_eq!(held.get(), source.0);
+        let source_addr = source.0 as usize;
         // The title lets go: the pin, not the title's reference, keeps the
         // source (and the copy about to be made from it) alive.
-        resource_release(source);
+        assert_eq!(source.release_now(), 1);
+        assert!(is_aliased(view.0), "the pinned source is still live");
         assert!(host_resource(held.get()).is_some(), "a held source is still copyable");
-        assert!(textures().contains(&(source as usize)), "the held source is not freed");
+        assert!(textures().contains(&source_addr), "the held source is not freed");
         drop(held);
-        assert!(!textures().contains(&(source as usize)), "the last reference frees it");
-        resource_release(view);
+        assert!(!textures().contains(&source_addr), "the last reference frees it");
+        assert!(!is_aliased(view.0));
+        assert!(alias_of(view.0).is_none());
+        assert_eq!(view.release_now(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn is_aliased_ignores_dying_target_with_zero_refcount() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        struct ResourceGuard(This);
+        impl ResourceGuard {
+            fn release_now(&mut self) -> u32 {
+                let ptr = std::mem::replace(&mut self.0, std::ptr::null());
+                if ptr.is_null() { 0 } else { resource_release(ptr) }
+            }
+        }
+        impl Drop for ResourceGuard {
+            fn drop(&mut self) {
+                let _ = self.release_now();
+            }
+        }
+
+        struct RefRestore(This);
+        impl Drop for RefRestore {
+            fn drop(&mut self) {
+                crate::object::add_ref(self.0);
+            }
+        }
+
+        let null = std::ptr::null();
+        let mut raw_source = null;
+        let mut raw_view = null;
+        let source_desc = ResourceDesc {
+            flags: 4,
+            ..texture(4, 4, 42, 1)
+        };
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &source_desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut raw_source),
+            S_OK
+        );
+        let mut source = ResourceGuard(raw_source);
+        assert_eq!(
+            create_at_address(null, resource(source.0).data() as u64, &texture(4, 4, 67, 1), 0, null.cast(), &RESOURCE_IIDS[0], &mut raw_view),
+            S_OK
+        );
+        let mut view = ResourceGuard(raw_view);
+        resource(view.0).host.placed.store(true, Relaxed);
+        assert!(is_aliased(view.0));
+        {
+            // Simulate the window between `release_boxed` dropping `refs` to 0
+            // and `Resource::drop` removing the entry from `TARGETS_AT`.
+            assert_eq!(crate::object::release(source.0), 0);
+            let _restore = RefRestore(source.0);
+            assert!(!is_aliased(view.0), "dying target must not appear aliased");
+            assert!(alias_of(view.0).is_none(), "dying target must not be pinned");
+        }
+        assert!(is_aliased(view.0));
+        assert_eq!(source.release_now(), 0);
+        assert_eq!(view.release_now(), 0);
     }
 
     /// A target the title made another target at the same memory after is

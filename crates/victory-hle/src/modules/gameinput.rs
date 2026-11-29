@@ -1,6 +1,8 @@
 //! `gameinput.dll`: input devices from the host. Gamepads come from XInput
-//! (host slots 0-3) and, in the slots XInput leaves empty, from HID
-//! ([`playstation`]: DualShock 4, DualSense, DualSense Edge); while none is
+//! (host slots 0-3) and, while XInput lists none (or, with
+//! `VICTORY_DUALSENSE=1`, in the slots it leaves empty), from HID
+//! ([`playstation`]: DualShock 4, DualSense, DualSense Edge; [`generic`]:
+//! any other HID joystick or gamepad); while none is
 //! connected, the keyboard drives one
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
@@ -27,6 +29,34 @@ use crate::{HleExport, HleModule};
 // PS4 pads (DualShock 4) and rumble from FrancescoGelosoEterea/VIscosity (d8db7a0).
 #[cfg(any(windows, test))]
 mod playstation;
+// Any other HID pad (no-name USB pads and the like), after VIscosity (d8db7a0).
+#[cfg(any(windows, test))]
+mod generic;
+
+/// `victory pads`: the pads XInput lists, then what each generic HID pad
+/// sends for `seconds` (its button numbers, for `VICTORY_PAD_BUTTONS`).
+#[cfg(windows)]
+pub fn monitor_pads(seconds: u64) {
+    use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+    let xinput: Vec<String> = (0..PADS as u32)
+        .filter(|&slot| {
+            let mut state = XINPUT_STATE::default();
+            // SAFETY: room for the state.
+            unsafe { XInputGetState(slot, &mut state) == 0 }
+        })
+        .map(|slot| slot.to_string())
+        .collect();
+    if xinput.is_empty() {
+        println!("XInput pads: none.");
+    } else {
+        println!("XInput pads (read first) in slots {}.", xinput.join(", "));
+    }
+    if !generic::enabled() {
+        println!("Generic HID pads: off (VICTORY_GENERIC_PADS=0).");
+        return;
+    }
+    generic::monitor(seconds);
+}
 
 /// Stops the motors of the PlayStation pads read over HID, before the
 /// process ends (XInput pads stop by themselves when it does).
@@ -235,6 +265,68 @@ fn fallback(keys: &[KeyState]) -> PadState {
         left_y: on(b'W') - on(b'S'),
         right_x: on(b'L') - on(b'J'),
         right_y: on(b'I') - on(b'K'),
+    }
+}
+
+/// Mouse look for a title that reads only the gamepad: the captured mouse's
+/// motion becomes the stand-in pad's right stick, its left and right buttons
+/// the right and left triggers. Needs `VICTORY_MOUSE_CAPTURE=1`.
+/// `VICTORY_MOUSE_STICK=0` turns it off; `VICTORY_MOUSE_SENS` is the stick
+/// per pixel moved in one poll (default 0.06), `VICTORY_MOUSE_FLOOR` the
+/// least push once the mouse moves, above the title's dead zone (default
+/// 0.25); `VICTORY_MOUSE_INVERT_Y=1` inverts up and down.
+struct LookConfig {
+    on: bool,
+    sens: f32,
+    floor: f32,
+    invert_y: bool,
+}
+
+static LOOK: LazyLock<LookConfig> = LazyLock::new(|| {
+    let num = |name: &str, default: f32| {
+        std::env::var(name).ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(default)
+    };
+    LookConfig {
+        on: std::env::var_os("VICTORY_MOUSE_STICK").is_none_or(|v| v != "0"),
+        sens: num("VICTORY_MOUSE_SENS", 0.06).max(0.0),
+        floor: num("VICTORY_MOUSE_FLOOR", 0.25).clamp(0.0, 0.95),
+        invert_y: std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v == "1"),
+    }
+});
+
+#[derive(Default)]
+struct MouseLook {
+    last: Option<(i64, i64)>,
+    x: f32,
+    y: f32,
+}
+
+impl MouseLook {
+    fn pad(&mut self, mouse: Option<MouseState>, config: &LookConfig) -> PadState {
+        let Some(m) = mouse.filter(|_| config.on) else {
+            *self = Self::default();
+            return PadState::default();
+        };
+        let (dx, dy) = self.last.map_or((0, 0), |(x, y)| (m.position_x - x, m.position_y - y));
+        self.last = Some((m.position_x, m.position_y));
+        // Polls come every 8 ms and the host's samples do not line up with
+        // them: eased, a poll without motion between two with it does not
+        // drop the stick to the middle.
+        let ease = |held: f32, wanted: f32| held * 0.6 + wanted * 0.4;
+        let up = if config.invert_y { 1.0 } else { -1.0 };
+        self.x = ease(self.x, dx as f32 * config.sens);
+        self.y = ease(self.y, dy as f32 * config.sens * up);
+        let shape = |v: f32| {
+            if v.abs() < 0.01 { 0.0 } else { v.signum() * (config.floor + (1.0 - config.floor) * v.abs().min(1.0)) }
+        };
+        let held = |bit: u32| if m.buttons & bit != 0 { 1.0 } else { 0.0 };
+        PadState {
+            right_x: shape(self.x),
+            right_y: shape(self.y),
+            right_trigger: held(0b01),
+            left_trigger: held(0b10),
+            ..Default::default()
+        }
     }
 }
 
@@ -467,6 +559,7 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    look: MouseLook,
 }
 
 pub struct Hub {
@@ -514,6 +607,7 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                look: MouseLook::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -601,9 +695,10 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        let look = self.look.pad(mouse, &LOOK);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(merged(fallback(&keys), look), merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -612,7 +707,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then(|| Value::Pad(merged(fallback(&keys), look)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -662,6 +757,26 @@ impl State {
             );
         }
     }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Controls {
+    Auto,
+    Keyboard,
+    Gamepad,
+    DualSense,
+}
+
+#[cfg(windows)]
+pub(super) fn controls() -> Controls {
+    static MODE: LazyLock<Controls> = LazyLock::new(|| match std::env::var("VICTORY_CONTROLS").as_deref() {
+        Ok("keyboard") => Controls::Keyboard,
+        Ok("gamepad") => Controls::Gamepad,
+        Ok("dualsense") => Controls::DualSense,
+        _ => Controls::Auto,
+    });
+    *MODE
 }
 
 #[cfg(windows)]
@@ -1408,16 +1523,28 @@ mod host {
             Some(super::apply_mouse_sample(&mut self.mouse, delta, buttons, menu_open))
         }
         fn pad(&mut self, slot: usize) -> Option<PadState> {
-            // XInput first; HID PlayStation pads (PS4 and PS5) take the slots XInput leaves free
-            // (`VICTORY_DUALSENSE`: 0 off, 1 both).
+            if controls() == Controls::Keyboard {
+                return None;
+            }
+            // XInput first; HID pads take the slots XInput leaves free: PlayStation pads (PS4
+            // and PS5; `VICTORY_DUALSENSE`: 0 off, 1 both) and generic ones (no-name USB pads
+            // and the like; `VICTORY_GENERIC_PADS=0` off), which follow `VICTORY_DUALSENSE`'s
+            // 1 too. The F1 menu's DualSense source: both, no XInput.
             if slot == 0 {
-                let xinput = std::array::from_fn(|slot| self.xinput(slot));
-                self.pads = super::playstation::slots(
-                    super::playstation::mode(),
-                    xinput,
-                    &mut self.hid_slots,
-                    super::playstation::pads,
-                );
+                use super::playstation::Mode;
+                let dualsense_only = controls() == Controls::DualSense;
+                let xinput = if dualsense_only { [None; PADS] } else { std::array::from_fn(|slot| self.xinput(slot)) };
+                let sony = if dualsense_only { Mode::Both } else { super::playstation::mode() };
+                let generic = super::generic::enabled();
+                let mode = if sony == Mode::Off && generic { Mode::Auto } else { sony };
+                self.pads = super::playstation::slots(mode, xinput, &mut self.hid_slots, || {
+                    let mut pads =
+                        if sony == Mode::Off { Vec::new() } else { super::playstation::pads() };
+                    if generic {
+                        pads.extend(super::generic::pads());
+                    }
+                    pads
+                });
             }
             #[allow(unused_mut)]
             let mut pad = self.pads[slot]?;
@@ -1437,7 +1564,9 @@ mod host {
 
         fn keys(&mut self) -> Vec<KeyState> {
             // The F1 settings menu takes the keyboard while it is shown.
-            if victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+            if matches!(controls(), Controls::Gamepad | Controls::DualSense)
+                || victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+            {
                 return Vec::new();
             }
             let mut down = scripted();
@@ -1470,9 +1599,14 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            // A slot a HID pad has is one XInput left empty.
+            // A slot a HID pad has is one XInput left empty. Generic pads do not rumble.
             if let Some(id) = self.hid_slots[slot] {
-                super::playstation::rumble(id, low, high);
+                if id & super::generic::ID == 0 {
+                    super::playstation::rumble(id, low, high);
+                }
+                return;
+            }
+            if matches!(controls(), Controls::Keyboard | Controls::DualSense) {
                 return;
             }
             let speeds = XINPUT_VIBRATION {
@@ -1849,6 +1983,29 @@ mod tests {
             assert_eq!(current(hub, MOUSE_KIND, MOUSE), Err(DEVICE_DISCONNECTED));
             assert_eq!(*log.lock().unwrap(), [(MOUSE, STATUS_CONNECTED, 0), (MOUSE, 0, STATUS_CONNECTED)]);
         }
+    }
+
+    #[test]
+    fn mouse_motion_turns_the_right_stick() {
+        let config = LookConfig { on: true, sens: 0.1, floor: 0.25, invert_y: false };
+        let mut look = MouseLook::default();
+        let at = |x, y, buttons| Some(MouseState { position_x: x, position_y: y, buttons, ..Default::default() });
+        // The first sample only sets the reference.
+        assert_eq!(look.pad(at(100, 100, 0), &config), PadState::default());
+        // Right and up: stick right and up, past the floor; left button: right trigger.
+        let p = look.pad(at(120, 90, 0b01), &config);
+        assert!(p.right_x > 0.25 && p.right_y > 0.25, "{p:?}");
+        assert_eq!((p.right_trigger, p.left_trigger), (1.0, 0.0));
+        // The mouse at rest: the stick eases back to the middle.
+        for _ in 0..20 { look.pad(at(120, 90, 0), &config); }
+        let p = look.pad(at(120, 90, 0b10), &config);
+        assert_eq!((p.right_x, p.right_y, p.left_trigger), (0.0, 0.0, 1.0));
+        // No mouse (window not focused): nothing, and no jump when it comes back.
+        assert_eq!(look.pad(None, &config), PadState::default());
+        assert_eq!(look.pad(at(500, 500, 0), &config), PadState::default());
+        // Switched off.
+        let off = LookConfig { on: false, ..config };
+        assert_eq!(MouseLook::default().pad(at(0, 0, 1), &off), PadState::default());
     }
 
     #[test]

@@ -1,9 +1,12 @@
 //! The F1 settings menu. F1 shows and hides it while our window has the
 //! focus; Up/Down pick a setting, Left/Right change it, Enter runs the line
-//! picked (save, save and restart, preload shaders, reset, close), Esc
-//! closes. Preloading saves, ends this run and has the launcher make every
-//! shader before the title starts again (`VICTORY_PRELOAD=1`, `victory
-//! preload`); it asks for a second Enter first. While it is
+//! picked (save, save and restart, preload shaders, clear the shader cache,
+//! reset, close), Esc closes. Preloading saves, ends this run and has the
+//! launcher make every shader before the title starts again
+//! (`VICTORY_PRELOAD=1`, `victory preload`); clearing does the same but has it
+//! delete the shaders and pipelines made so far instead
+//! (`VICTORY_CLEAR_SHADERS=1`, `victory clear-shaders`). Both ask for a second
+//! Enter first. While it is
 //! shown the title sees no keyboard (`crate::SETTINGS_MENU_OPEN`, read by the
 //! input module); a pad still works.
 //!
@@ -37,6 +40,9 @@ use super::{Host, HostList, transition};
 
 const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
+const SELECTION_MARKER: [u8; GLYPH.1 as usize] = [
+    0b10000, 0b11000, 0b11110, 0b11111, 0b11110, 0b11000, 0b10000,
+];
 const COLUMNS: u32 = 60;
 /// Lines of the box: a title, a help line, a blank, the settings shown, a
 /// blank, what the line picked does (`ABOUT`, else blank), a note and the
@@ -50,10 +56,25 @@ const ABOUT_PRELOAD: [&str; 3] = [
     "TAKES A WHILE: MAYBE A LONG TIME, DEPENDING ON HARDWARE.",
     "A LATER UPDATE OF THIS BUILD MAY NEED A NEW PRELOAD.",
 ];
+/// The action that deletes the shaders and pipelines made so far (`VICTORY_CLEAR_SHADERS=1` at
+/// the start it asks for, `victory clear-shaders`), and what is said of it while it is picked.
+const CLEAR: usize = 3;
+// The first start after a clear may draw without parts of the picture (a head, in a
+// test of the same clear on an RTX 4070: pipelines not made yet, as on a fresh
+// install); the next start, or a preload, has them (#629).
+const ABOUT_CLEAR: [&str; 3] = [
+    "DELETES THE SHADERS AND PIPELINES MADE SO FAR AND RESTARTS.",
+    "THE FIRST START AFTER IT MAY MISS PARTS OF THE PICTURE:",
+    "START ONCE MORE, OR PRELOAD SHADERS. SAVES ARE KEPT.",
+];
+/// The note after the first Enter on it: the second one does it.
+const CONFIRM_CLEAR: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND CLEAR SHADERS";
+/// The line that sets every setting back to the play defaults.
+const RESET: usize = 4;
 /// The actions that export and import the game's save (`crate::save_share`), and what is said
 /// of them while they are picked.
-const EXPORT: usize = 4;
-const IMPORT: usize = 5;
+const EXPORT: usize = 5;
+const IMPORT: usize = 6;
 const ABOUT_EXPORT: [&str; 3] = [
     "MAKES A ZIP OF YOUR SAVE IN SAVES, IN THE FOLDER OF",
     "GAME_SCARLETT_MASTER.EXE. SEND THAT ZIP TO SHARE IT.",
@@ -98,9 +119,9 @@ const ABOUT_MFG: [&str; 3] = [
 /// The DLSS setting, and what is said while it is picked on in a start without NVIDIA's files.
 const DLSS: &str = "VICTORY_MENU_DLSS";
 const ABOUT_NO_DLSS: [&str; 3] = [
-    "THE NVIDIA DLSS FILES ARE NOT ON THIS PC YET: THEY ARE",
-    "DOWNLOADED FROM NVIDIA ON GITHUB AT THE NEXT START",
-    "(ABOUT 70 MB, ONCE). SAVE AND RESTART NOW DOES IT.",
+    "NVIDIA DLSS FILES MISSING (ABOUT 70 MB FROM NVIDIA).",
+    "IN VICTORY PLAY, SAVE AND RESTART NOW TO DOWNLOAD.",
+    "FOR THE SCRIPT LAUNCHER, RUN GET-NVIDIA-DLSS.CMD.",
 ];
 /// Frame generation that this run did not start with: it is made ready only at a start with it
 /// on (a start with it ready but off held some PCs at 14 fps, #515, #574), so turning it on takes
@@ -161,6 +182,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_CONTROLS", label: "CONTROLS", values: &[("", "AUTO"), ("keyboard", "KEYBOARD"), ("gamepad", "GAMEPAD"), ("dualsense", "DUALSENSE (NATIVE)")], live: false },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
     Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: UNSET_ON, live: false },
@@ -201,10 +223,11 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_ASYNC_SUBMIT", label: "ASYNC SUBMIT (FRAME GEN WITHOUT THIN)", values: UNSET_ON, live: false },
 ];
 /// The lines after the settings.
-const ACTIONS: [&str; 7] = [
+const ACTIONS: [&str; 8] = [
     "SAVE AND RESTART NOW",
     "SAVE FOR NEXT START",
     "PRELOAD SHADERS (RESTARTS THE GAME)",
+    "CLEAR SHADER CACHE (RESTARTS THE GAME)",
     "RESET ALL TO PLAY DEFAULTS",
     "EXPORT SAVE (TO SAVES IN THE GAME FOLDER)",
     "IMPORT SAVE (PICK FROM SAVES)",
@@ -222,6 +245,29 @@ const ABOUT_BINDS: [&str; 3] = [
     "ESC CANCELS. LEFT/RIGHT CHANGES THE SENSITIVITY.",
     "SAVED TO BINDINGS.INI AND USED AT ONCE.",
 ];
+
+/// What the start a restart asks for does before the game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Then {
+    /// Nothing: the game at once.
+    Play,
+    /// Makes every shader first (`VICTORY_PRELOAD=1`, for that start alone).
+    Preload,
+    /// Deletes the shaders and pipelines made so far first (`VICTORY_CLEAR_SHADERS=1`, for that
+    /// start alone).
+    ClearShaders,
+}
+
+impl Then {
+    /// The PowerShell that sets the start's variable, before the launcher's command.
+    fn switch(self) -> &'static str {
+        match self {
+            Then::Play => "",
+            Then::Preload => "$env:VICTORY_PRELOAD='1'; ",
+            Then::ClearShaders => "$env:VICTORY_CLEAR_SHADERS='1'; ",
+        }
+    }
+}
 
 fn get(var: &str) -> String {
     std::env::var(var).unwrap_or_default()
@@ -280,16 +326,18 @@ pub(crate) fn warmup_notice(seconds: u64) -> Vec<String> {
 /// (`std::process::Command` always hands its child this process's standard handles: the restarted
 /// launcher then wrote into the old launcher's pipe and log, not its own window, and kept the old
 /// launcher waiting on that pipe.)
-fn new_console(command_line: &str) -> std::io::Result<()> {
+fn new_console(command_line: &str, cwd: Option<&std::ffi::OsStr>) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
     let mut line: Vec<u16> = command_line.encode_utf16().chain(Some(0)).collect();
+    let cwd = cwd.map(|p| p.encode_wide().chain(Some(0)).collect::<Vec<_>>());
     // SAFETY: plain structs, zero is their empty value.
     let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
     startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
     let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: `line` is a writable, terminated UTF-16 string; no handles inherited; this
-    // process's environment and folder.
+    // process's environment. The optional directory stays alive through the call.
     let made = unsafe {
         CreateProcessW(
             std::ptr::null(),
@@ -299,7 +347,7 @@ fn new_console(command_line: &str) -> std::io::Result<()> {
             0,
             CREATE_NEW_CONSOLE,
             std::ptr::null(),
-            std::ptr::null(),
+            cwd.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
             &startup,
             &mut process,
         )
@@ -407,7 +455,9 @@ fn lit(lines: &[String], x: u32, y: u32) -> bool {
     let Some(&c) = lines.get((y / CELL.1) as usize).and_then(|l| l.as_bytes().get((x / CELL.0) as usize)) else {
         return false;
     };
-    (glyph(c.to_ascii_uppercase())[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
+    // Only the leading `>` is a selection marker. The value brackets keep their normal glyphs.
+    let bitmap = if x < CELL.0 && c == b'>' { SELECTION_MARKER } else { glyph(c.to_ascii_uppercase()) };
+    (bitmap[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
 }
 
 fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
@@ -549,6 +599,10 @@ impl Menu {
     }
 
     fn lines(&self) -> Vec<String> {
+        self.lines_with_streamline(std::env::var_os("VICTORY_STREAMLINE_DIR").is_some())
+    }
+
+    fn lines_with_streamline(&self, streamline_configured: bool) -> Vec<String> {
         if self.picking {
             return self.pick_lines();
         }
@@ -582,6 +636,8 @@ impl Menu {
         out.push(String::new());
         let about = if self.at == ITEMS.len() + PRELOAD {
             ABOUT_PRELOAD
+        } else if self.at == ITEMS.len() + CLEAR {
+            ABOUT_CLEAR
         } else if self.at == ITEMS.len() + EXPORT {
             ABOUT_EXPORT
         } else if self.at == ITEMS.len() + IMPORT {
@@ -592,7 +648,7 @@ impl Menu {
             ABOUT_S_RES
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == DLSS)
             && !matches!(self.values[self.at].as_str(), "" | "off")
-            && std::env::var_os("VICTORY_STREAMLINE_DIR").is_none()
+            && !streamline_configured
         {
             ABOUT_NO_DLSS
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == FRAMEGEN && !live(i))
@@ -779,38 +835,45 @@ impl Menu {
     }
 
     /// Starts the launcher again in a new console, a few seconds on, and ends this run.
-    /// `preload`: the launcher makes every shader first (`VICTORY_PRELOAD=1`, for that start alone).
-    fn restart(&mut self, preload: bool) {
-        self.restart_as(preload, false);
+    /// `then` says what that start does before the game ([`Then::switch`]).
+    fn restart(&mut self, then: Then) {
+        self.restart_as(then, false);
     }
 
     /// [`Menu::restart`]; `own_command`: without the launcher's line (a start of victory.exe by
     /// hand), with the command this process was started with (a save import, which must not
     /// leave the game running; the settings' restarts keep asking for the launcher).
-    fn restart_as(&mut self, preload: bool, own_command: bool) {
+    fn restart_as(&mut self, then: Then, own_command: bool) {
         let quoted = |s: &std::ffi::OsStr| format!("'{}'", s.to_string_lossy().replace('\'', "''"));
         let (play, args) = match std::env::var_os("VICTORY_MENU_PLAY") {
-            Some(play) => (play.to_string_lossy().replace('\'', "''"), get("VICTORY_MENU_ARGS")),
+            // By its variable, not its text: PowerShell also reads typographic quotes as quotes,
+            // and a launcher's path with one broke the quoted command (#563).
+            Some(_) => ("$env:VICTORY_MENU_PLAY".to_owned(), get("VICTORY_MENU_ARGS")),
             None => {
                 let Some(exe) = std::env::current_exe().ok().filter(|_| own_command) else {
                     self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
                     return;
                 };
                 let args: Vec<String> = std::env::args_os().skip(1).map(|a| quoted(&a)).collect();
-                (exe.to_string_lossy().replace('\'', "''"), args.join(" "))
+                (quoted(exe.as_os_str()), args.join(" "))
             }
         };
-        // The preload is asked by VICTORY_PRELOAD=1, which both launchers read (victory.exe's is
-        // `--preload`, the script's `-Preload`: the script's flag given to victory.exe was refused,
-        // and the window closed before it could be read, 2026-11-27). A launcher that fails keeps
-        // its window until Enter.
+        let cwd = std::env::var_os("VICTORY_MENU_CWD").filter(|p| !p.is_empty());
+        // What that start does first is asked by a variable both launchers read (victory.exe's
+        // preload is `--preload`, the script's `-Preload`: the script's flag given to victory.exe
+        // was refused, and the window closed before it could be read, 2026-11-27). A launcher that
+        // fails keeps its window until Enter.
         let command = format!(
-            "Start-Sleep 3; {}& '{play}' {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}",
-            if preload { "$env:VICTORY_PRELOAD='1'; " } else { "" }
+            "Start-Sleep 3; {}& {play} {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}",
+            then.switch()
         );
-        match new_console(&format!("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"{}\"", command.replace('"', "\\\""))) {
+        let shell = format!(
+            "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"{}\"",
+            command.replace('"', "\\\"")
+        );
+        match new_console(&shell, cwd.as_deref()) {
             Ok(()) => {
-                tracing::info!(command, preload, "settings menu: restarting");
+                tracing::info!(command, ?then, "settings menu: restarting");
                 // Ended at once: std::process::exit runs the DLLs' unloading, which with
                 // Streamline loaded did not come back (a windowless leftover process).
                 // SAFETY: this process, with nothing of its own left to save.
@@ -855,7 +918,7 @@ impl Menu {
         let marked = mark.as_os_str().is_empty() || mark_written(&mark);
         if marked {
             tracing::info!(seconds, mark = %mark.display(), "first start of this victory.exe: warmed up; the game starts again");
-            self.restart(false);
+            self.restart(Then::Play);
         } else {
             // The launcher arms a warm-up whenever no mark exists: one the
             // host could not write would have the game come back here for
@@ -921,7 +984,7 @@ impl Menu {
         // At once, before an autosave of this run (the staged save replaces the live one at
         // the start, so the import itself is safe either way). Back here only if it failed.
         self.note.clear();
-        self.restart_as(false, true);
+        self.restart_as(Then::Play, true);
         if !self.note.is_empty() {
             self.note = "IMPORTED, BUT THE RESTART FAILED: CLOSE THE GAME NOW".to_owned();
         }
@@ -984,8 +1047,9 @@ impl Menu {
             if !open {
                 continue;
             }
-            // Only an Enter right after the first one starts a preload or an import.
-            let confirmed = self.note == CONFIRM_PRELOAD || self.note == CONFIRM_IMPORT;
+            // Only an Enter right after the first one starts a preload, a clearing or an import
+            // (any other key clears the note, so the line picked is the one the note is about).
+            let confirmed = [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT].contains(&self.note.as_str());
             if confirmed {
                 self.note.clear();
             }
@@ -1043,7 +1107,7 @@ impl Menu {
                 VK_RETURN => match self.at - ITEMS.len() {
                     0 => {
                         if self.save() {
-                            self.restart(false);
+                            self.restart(Then::Play);
                         }
                     }
                     1 => {
@@ -1052,10 +1116,16 @@ impl Menu {
                     PRELOAD if !confirmed => self.note = CONFIRM_PRELOAD.to_owned(),
                     PRELOAD => {
                         if self.save() {
-                            self.restart(true);
+                            self.restart(Then::Preload);
                         }
                     }
-                    3 => self.reset(),
+                    CLEAR if !confirmed => self.note = CONFIRM_CLEAR.to_owned(),
+                    CLEAR => {
+                        if self.save() {
+                            self.restart(Then::ClearShaders);
+                        }
+                    }
+                    RESET => self.reset(),
                     EXPORT => self.export_save(),
                     IMPORT => {
                         self.read_imports();
@@ -1316,6 +1386,77 @@ mod tests {
     }
 
     #[test]
+    fn preload_restart_preserves_paths_and_working_directory() {
+        // A successful menu restart exits its process. Only the child takes that path.
+        const RESULT: &str = "VICTORY_TEST_PRELOAD_RESTART_RESULT";
+        if std::env::var_os(RESULT).is_some() {
+            let mut menu = Menu::new();
+            menu.restart(Then::Preload);
+            panic!("restart returned: {}", menu.note);
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let original = tmp.path().join("Launcher 雪");
+        let game_dir = tmp.path().join("Game directory");
+        std::fs::create_dir(&original).unwrap();
+        std::fs::create_dir(&game_dir).unwrap();
+        let play = original.join("Player’s launcher.ps1");
+        let title = game_dir.join("Player’s game.exe");
+        let result = tmp.path().join("result.txt");
+        std::fs::write(original.join("launcher.txt"), "").unwrap();
+        std::fs::write(
+            &play,
+            r#"param([string]$Exe)
+[IO.File]::WriteAllLines($env:VICTORY_TEST_PRELOAD_RESTART_RESULT, [string[]]@(
+    $Exe, $env:VICTORY_PRELOAD, (Test-Path -LiteralPath '.\launcher.txt')
+))
+"#,
+        )
+        .unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
+            .current_dir(game_dir)
+            .env(RESULT, &result)
+            .env("VICTORY_MENU_PLAY", play)
+            .env("VICTORY_MENU_EXE", &title)
+            .env("VICTORY_MENU_ARGS", "-Exe $env:VICTORY_MENU_EXE")
+            .env("VICTORY_MENU_CWD", original)
+            .env_remove("VICTORY_PRELOAD")
+            .status()
+            .unwrap();
+        assert!(status.success(), "menu process exited with {status}");
+        let began = std::time::Instant::now();
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&result)
+                && text.ends_with('\n')
+            {
+                assert_eq!(
+                    text.lines().collect::<Vec<_>>(),
+                    [title.to_str().unwrap(), "1", "True"]
+                );
+                break;
+            }
+            assert!(
+                began.elapsed() < std::time::Duration::from_secs(30),
+                "the restarted launcher did not report"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn selection_marker_is_filled_without_changing_value_brackets() {
+        let lines = ["> >".to_owned(), "  >".to_owned()];
+        let center_y = RIM + GLYPH.1 / 2;
+        for x in 0..GLYPH.0 {
+            assert!(lit(&lines, RIM + x, center_y));
+            assert_eq!(lit(&lines, RIM + 2 * CELL.0 + x, center_y), x == GLYPH.0 - 1);
+            assert!(!lit(&lines, RIM + x, center_y + CELL.1));
+        }
+    }
+
+    #[test]
     fn a_change_is_saved_at_once_however_the_game_was_started() {
         let home = std::env::temp_dir().join(format!("victory-menu-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
@@ -1331,6 +1472,17 @@ mod tests {
         let text = std::fs::read_to_string(home.join("victory-settings.txt")).expect("saved without a save line");
         assert!(text.contains("VICTORY_MENU_DLSS=quality"), "{text}");
         assert_eq!(menu.note, "SAVED. APPLIES WHEN VICTORY.EXE STARTS THE GAME");
+        // A later start may have no NVIDIA files. An unrelated F1 edit must merge with
+        // the settings on disk, even if that launcher showed DLSS as off.
+        menu.values[dlss] = "off".to_owned();
+        let fps = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_FPS").expect("in the menu");
+        menu.values[fps] = "120".to_owned();
+        menu.started = menu.values.clone();
+        menu.change_and_save(fps, 1);
+        let text = std::fs::read_to_string(home.join("victory-settings.txt")).unwrap();
+        assert!(text.lines().any(|line| line == "VICTORY_MENU_DLSS=quality"));
+        assert!(text.lines().any(|line| line == "VICTORY_MENU_FPS=60"));
+
         // Every note fits the box and has its letters.
         for note in [menu.note.as_str(), "SAVED. ON NOW", "SAVED. APPLIES AT THE NEXT START", "NO FOLDER FOR THE SETTINGS FILE"] {
             assert!(note.len() <= COLUMNS as usize, "{note}");
@@ -1371,6 +1523,8 @@ mod tests {
                 let about = &lines[n - 5..n - 2];
                 if at == ITEMS.len() + PRELOAD {
                     assert_eq!(about, ABOUT_PRELOAD);
+                } else if at == ITEMS.len() + CLEAR {
+                    assert_eq!(about, ABOUT_CLEAR);
                 } else if at == ITEMS.len() + EXPORT {
                     assert_eq!(about, ABOUT_EXPORT);
                 } else if at == ITEMS.len() + IMPORT {
@@ -1386,10 +1540,12 @@ mod tests {
         }
         assert_eq!(ACTIONS[PRELOAD], "PRELOAD SHADERS (RESTARTS THE GAME)");
         assert!(CONFIRM_PRELOAD.len() <= COLUMNS as usize);
+        assert_eq!(ACTIONS[CLEAR], "CLEAR SHADER CACHE (RESTARTS THE GAME)");
+        assert_eq!(ACTIONS[RESET], "RESET ALL TO PLAY DEFAULTS");
         assert_eq!(ACTIONS[EXPORT], "EXPORT SAVE (TO SAVES IN THE GAME FOLDER)");
         assert_eq!(ACTIONS[IMPORT], "IMPORT SAVE (PICK FROM SAVES)");
         let pick = [PICK_TITLE, PICK_HELP, PICK_NONE, PICK_BACK, CONFIRM_IMPORT, "IMPORT FAILED: THAT ZIP IS DAMAGED OR NOT A SAVE"];
-        for line in ABOUT_EXPORT.iter().chain(&ABOUT_IMPORT).chain(&ABOUT_PICK).chain(&pick) {
+        for line in ABOUT_EXPORT.iter().chain(&ABOUT_IMPORT).chain(&ABOUT_PICK).chain(&ABOUT_CLEAR).chain(&pick).chain(&[CONFIRM_CLEAR]) {
             assert!(line.len() <= COLUMNS as usize, "{line}");
             assert!(line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
         }
@@ -1397,15 +1553,22 @@ mod tests {
         for line in ABOUT_NO_DLSS {
             assert!(line.len() <= COLUMNS as usize && line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
         }
-        // DLSS picked on where NVIDIA's files are missing (no VICTORY_STREAMLINE_DIR in tests): said so.
+        // DLSS download instructions must not depend on the test process environment.
         let dlss = ITEMS.iter().position(|i| i.var == DLSS).expect("in the menu");
         menu.at = dlss;
         menu.values[dlss] = "quality".to_owned();
-        let lines = menu.lines();
+
+        let lines = menu.lines_with_streamline(false);
         assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_NO_DLSS);
-        menu.values[dlss] = "off".to_owned();
-        let lines = menu.lines();
+
+        let lines = menu.lines_with_streamline(true);
         assert!(lines[lines.len() - 5..lines.len() - 2].iter().all(String::is_empty));
+
+        menu.values[dlss] = "off".to_owned();
+        for configured in [false, true] {
+            let lines = menu.lines_with_streamline(configured);
+            assert!(lines[lines.len() - 5..lines.len() - 2].iter().all(String::is_empty));
+        }
         assert_eq!(ITEMS.iter().filter(|i| i.var == MFG).count(), 1);
         // Frame generation turned on in a run started without it (no Streamline in tests): a
         // restart is required, and the menu says so; OFF needs no word.
@@ -1548,5 +1711,12 @@ mod tests {
         let lines = check(&menu);
         assert!(lines.iter().any(|l| l == PICK_NONE));
         assert!(lines.iter().any(|l| l == &format!("> {PICK_BACK}")));
+    }
+
+    #[test]
+    fn a_restart_asks_its_start_for_what_it_was_picked_for() {
+        assert_eq!(Then::Play.switch(), "");
+        assert_eq!(Then::Preload.switch(), "$env:VICTORY_PRELOAD='1'; ");
+        assert_eq!(Then::ClearShaders.switch(), "$env:VICTORY_CLEAR_SHADERS='1'; ");
     }
 }

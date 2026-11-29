@@ -1330,14 +1330,24 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
-    unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
+        unmap(&mut physical, base, n * PAGE);
         return address;
     };
+    // Every page is looked at before the destination is touched: a title
+    // keeps what its buffer showed on a remap that failed (it returns
+    // null), and a page number its list kept after XMemFreePhysicalPages,
+    // or one whose allocation was late, must not leave that buffer a hole
+    // its next access faults on.
     let slices: Vec<Option<Slice>> = {
         let table = page_table();
         pages.iter().map(|page| table.pages.get(page).cloned()).collect()
     };
+    if let Some(i) = (0..n).find(|&i| slices[i].is_none()) {
+        tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page, nothing changed");
+        return std::ptr::null_mut();
+    }
+    unmap(&mut physical, base, n * PAGE);
     let mut i = 0;
     while i < n {
         let Some(first) = slices[i].clone() else {
@@ -1428,35 +1438,33 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
     // before the views, as there).
     let _changing = victory_gpu::title_memory_remapping();
     let mut physical = physical();
-    unmap(&mut physical, to, len);
-    if from == 0 {
-        return true;
-    }
-    // A range mapped onto itself (shifted) is looked up page by page as it
-    // changes, as before.
-    if to < from + len && from < to + len {
+    // Every source page is looked at before the destination is touched:
+    // `unmap` takes whole views away, so a source range that overlaps the
+    // destination lost its pages with it, and a source page that is not
+    // mapped physical memory left the destination a hole. The slices keep
+    // their sections alive meanwhile.
+    let mut slices = Vec::with_capacity(len / PAGE);
+    if from != 0 {
         for k in (0..len).step_by(PAGE) {
             let Some(slice) = physical.slice_at(from + k) else {
                 return false;
             };
-            if !place(&mut physical, to + k, PAGE, slice, lazy) {
+            slices.push(slice);
+        }
+    }
+    unmap(&mut physical, to, len);
+    if from == 0 {
+        return true;
+    }
+    // A range mapped onto itself (shifted): page by page, from the pages
+    // looked at above.
+    if to < from + len && from < to + len {
+        for (k, slice) in slices.into_iter().enumerate() {
+            if !place(&mut physical, to + k * PAGE, PAGE, slice, lazy) {
                 return false;
             }
         }
         return true;
-    }
-    // The pages to show, up to the first that is not mapped physical
-    // memory (those before it are mapped all the same, as before).
-    let mut slices = Vec::with_capacity(len / PAGE);
-    let mut found = true;
-    for k in (0..len).step_by(PAGE) {
-        match physical.slice_at(from + k) {
-            Some(slice) => slices.push(slice),
-            None => {
-                found = false;
-                break;
-            }
-        }
     }
     let runs = runs_of(&slices);
     if super::dstorage::stream_log::on() {
@@ -1493,14 +1501,14 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
             }
             k += run;
         }
-        return found;
+        return true;
     }
     for (k, slice) in slices.into_iter().enumerate() {
         if !place(&mut physical, to + k * PAGE, PAGE, slice, lazy) {
             return false;
         }
     }
-    found
+    true
 }
 
 /// Whether `[base, base + len)`, all placeholders after an unmapping, is
@@ -1593,6 +1601,19 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     if pages.iter().any(|p| p.0 % PAGE != 0 || p.1.is_some_and(|from| from % PAGE != 0)) {
         return ranges.iter().all(|&(to, from, len)| alias(to, from, len));
     }
+    // Every source page is looked at before the first destination is
+    // changed, as one copy alone does (`alias_as`): a copy that cannot serve
+    // one leaves every destination as it showed it. A page an earlier range
+    // of the call maps (or unmaps) counts as it will be then.
+    {
+        let _busy = Busy::begin();
+        let _changing = victory_gpu::title_memory_remapping();
+        let physical = physical();
+        if let Some(from) = missing_source(&pages, |page| physical.slice_at(page).is_some()) {
+            tracing::warn!(from = format_args!("{from:#x}"), "a page-mapping copy from a page that is not mapped: nothing changed");
+            return false;
+        }
+    }
     let mut ok = true;
     let mut at = 0;
     while at < pages.len() {
@@ -1608,14 +1629,38 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
                 break;
             }
             let slice = from.map(|from| physical.slice_at(from));
-            ok &= !matches!(slice, Some(None));
+            at += 1;
+            // A source unmapped since the look above (the locks are given
+            // back between groups): its destination stays as it is, not a
+            // hole.
+            if matches!(slice, Some(None)) {
+                ok = false;
+                continue;
+            }
             touched.insert(to);
             ops.push(Op::new(to, slice.flatten()));
-            at += 1;
         }
         ok &= change(&mut physical, ops);
     }
     ok
+}
+
+/// Of `pages` (each address, and the address whose page it is to show, or
+/// `None` to unmap), done in order: the first source that will not be
+/// mapped physical memory when its turn comes. `mapped` says whether an
+/// address shows a page now; one an earlier entry changes shows what that
+/// entry left.
+fn missing_source(pages: &[(usize, Option<usize>)], mapped: impl Fn(usize) -> bool) -> Option<usize> {
+    let mut will: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
+    for &(to, from) in pages {
+        if let Some(from) = from
+            && !will.get(&from).copied().unwrap_or_else(|| mapped(from))
+        {
+            return Some(from);
+        }
+        will.insert(to, from.is_some());
+    }
+    None
 }
 
 /// Maps (page number not 0) or unmaps each address; false if a page is not
@@ -2088,21 +2133,35 @@ fn commit(base: usize, len: usize) -> bool {
 /// gets; otherwise as a warning.
 fn commit_refused(len: usize, what: &str, error: std::io::Error) {
     if error.raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32) {
-        let mut info = PERFORMANCE_INFORMATION {
-            cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
-        let queried = unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0;
         victory_loader::log_crash(&commit_limit_message(
             len,
             what,
             &error,
-            queried.then_some(&info),
+            system_commit().as_ref(),
         ));
     } else {
         tracing::warn!(len, %error, "committing {what} failed");
     }
+}
+
+/// Reports to `crashes.log` that the host allocator refused `len_bytes` of
+/// APU heap memory. There is no Windows error code to give: `std::alloc`
+/// allocates with `HeapAlloc`, which does not set one when it fails.
+pub(crate) fn report_allocator_refusal(len_bytes: usize) {
+    victory_loader::log_crash(&allocator_refusal_message(
+        len_bytes,
+        system_commit().as_ref(),
+    ));
+}
+
+/// The system commit, if Windows reports it.
+fn system_commit() -> Option<PERFORMANCE_INFORMATION> {
+    let mut info = PERFORMANCE_INFORMATION {
+        cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
+    (unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0).then_some(info)
 }
 
 fn commit_limit_message(
@@ -2111,9 +2170,27 @@ fn commit_limit_message(
     error: &std::io::Error,
     info: Option<&PERFORMANCE_INFORMATION>,
 ) -> String {
-    let mut message = format!(
-        "VIctory: Windows commit limit reached while committing {len} bytes of {what}: {error}.\n"
-    );
+    refusal_message(
+        format_args!(
+            "Windows commit limit reached while committing {len} bytes of {what}: {error}"
+        ),
+        info,
+    )
+}
+
+fn allocator_refusal_message(len_bytes: usize, info: Option<&PERFORMANCE_INFORMATION>) -> String {
+    refusal_message(
+        format_args!("the host allocator refused {len_bytes} bytes of APU heap memory"),
+        info,
+    )
+}
+
+/// What the host refused, then the system commit and what the user can do.
+fn refusal_message(
+    refusal: std::fmt::Arguments<'_>,
+    info: Option<&PERFORMANCE_INFORMATION>,
+) -> String {
+    let mut message = format!("VIctory: {refusal}.\n");
     if let Some(info) = info {
         use std::fmt::Write;
 
@@ -3026,6 +3103,23 @@ mod tests {
     }
 
     #[test]
+    fn allocator_refusal_report_names_apu_heap_and_system_commit() {
+        let info = PERFORMANCE_INFORMATION {
+            CommitTotal: 512,
+            CommitLimit: 768,
+            PageSize: 4096,
+            ..Default::default()
+        };
+        let report = allocator_refusal_message(4 * MIB, Some(&info));
+        assert!(report.contains("host allocator refused 4194304 bytes of APU heap memory"));
+        assert!(report.contains("System commit: 2 MiB of 3 MiB in use"));
+        assert!(report.contains("Windows paging file size"));
+        let fallback = allocator_refusal_message(4 * MIB, None);
+        assert!(fallback.contains("4194304 bytes of APU heap memory"));
+        assert!(!fallback.contains("System commit:"));
+    }
+
+    #[test]
     fn physical_pages_map_alias_and_unmap() {
         let mut pages = [0usize; 3];
         let mut n = 3;
@@ -3100,6 +3194,99 @@ mod tests {
         assert!(!map_alias(b as u64, at(a, 1) as u64, PAGE as u64));
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
         assert_eq!(XMemIsToolsMemAvailable(), 0);
+    }
+
+    /// A remap that cannot be served (a page number not in the table, as one
+    /// a list kept after `XMemFreePhysicalPages`) changes nothing: the
+    /// buffer goes on showing what it showed, readable. A page-mapping copy
+    /// whose source is not all mapped leaves its destination as it was too,
+    /// and one whose source overlaps its destination keeps the source's pages.
+    #[test]
+    fn a_remap_that_cannot_be_served_changes_nothing() {
+        let mut pages = [0usize; 3];
+        let mut n = 3;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let b = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!a.is_null() && !b.is_null());
+        let at = |p: *mut c_void, page: usize| p.wrapping_byte_add(page * PAGE);
+        assert_eq!(XMemMapPhysicalPages(a, 2, pages.as_ptr()), a);
+        // SAFETY: both pages are mapped read-write.
+        unsafe {
+            a.cast::<u8>().write(11);
+            at(a, 1).cast::<u8>().write(22);
+        }
+        // The second number is unknown: null, and `a` shows what it showed.
+        let unknown = 0x7ff_fff0usize;
+        let bad = [pages[2], unknown];
+        assert!(XMemMapPhysicalPages(a, 2, bad.as_ptr()).is_null());
+        assert_eq!(query(a).host.State, MEM_COMMIT);
+        assert_eq!(query(at(a, 1)).host.State, MEM_COMMIT);
+        // SAFETY: still mapped, as before the call.
+        assert_eq!(unsafe { (a.cast::<u8>().read(), at(a, 1).cast::<u8>().read()) }, (11, 22));
+        // A copy from a source with a hole (page 2 of `a` is not mapped):
+        // false, and what `b` showed stays.
+        assert_eq!(XMemMapPhysicalPages(b, 1, pages[2..].as_ptr()), b);
+        // SAFETY: mapped read-write.
+        unsafe { b.cast::<u8>().write(33) };
+        assert!(!map_alias(b as u64, at(a, 1) as u64, 2 * PAGE as u64));
+        assert_eq!(query(b).host.State, MEM_COMMIT);
+        // SAFETY: still mapped.
+        assert_eq!(unsafe { b.cast::<u8>().read() }, 33);
+        // A copy onto itself, two pages shifted by one: the source's second
+        // page lies in the destination, and survives its unmapping.
+        assert!(map_alias(at(a, 1) as u64, a as u64, 2 * PAGE as u64));
+        // SAFETY: mapped read-write.
+        let shown = unsafe { (a.cast::<u8>().read(), at(a, 1).cast::<u8>().read(), at(a, 2).cast::<u8>().read()) };
+        assert_eq!(shown, (11, 11, 22));
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    /// A source is there when its turn comes if it is mapped now or an
+    /// earlier entry maps it, and not if an earlier entry unmaps it.
+    #[test]
+    fn a_source_counts_as_the_entries_before_it_leave_it() {
+        let mapped = |page: usize| page == 0x10000;
+        assert_eq!(missing_source(&[(0x30000, Some(0x10000))], mapped), None);
+        assert_eq!(missing_source(&[(0x30000, Some(0x20000))], mapped), Some(0x20000));
+        assert_eq!(missing_source(&[(0x20000, Some(0x10000)), (0x30000, Some(0x20000))], mapped), None);
+        assert_eq!(missing_source(&[(0x10000, None), (0x30000, Some(0x10000))], mapped), Some(0x10000));
+    }
+
+    /// The batched page-mapping copies (`VICTORY_MAP_THREADS` above 1): one
+    /// whose source is not all mapped changes no destination; one whose
+    /// source an earlier range of the same call maps is served.
+    #[test]
+    fn batched_copies_that_cannot_be_served_change_nothing() {
+        if side_by_side() <= 1 {
+            return;
+        }
+        let mut pages = [0usize; 2];
+        let mut n = 2;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let b = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!a.is_null() && !b.is_null());
+        let at = |p: *mut c_void, page: usize| p.wrapping_byte_add(page * PAGE) as u64;
+        assert_eq!(XMemMapPhysicalPages(a, 1, pages.as_ptr()), a);
+        assert_eq!(XMemMapPhysicalPages(b, 1, pages[1..].as_ptr()), b);
+        // SAFETY: both pages are mapped read-write.
+        unsafe {
+            a.cast::<u8>().write(44);
+            b.cast::<u8>().write(55);
+        }
+        // `a`'s second page is not mapped: neither range is done.
+        assert!(!map_aliases(&[(at(b, 1), at(a, 0), PAGE as u64), (at(b, 0), at(a, 1), PAGE as u64)]));
+        assert_eq!(query(b).host.State, MEM_COMMIT);
+        assert_eq!(query(at(b, 1) as *mut c_void).host.State, MEM_RESERVE);
+        // SAFETY: still mapped.
+        assert_eq!(unsafe { b.cast::<u8>().read() }, 55);
+        // The second range's source is what the first one maps.
+        assert!(map_aliases(&[(at(b, 1), at(a, 0), PAGE as u64), (at(b, 2), at(b, 1), PAGE as u64)]));
+        // SAFETY: mapped read-write.
+        let shown = unsafe { ((at(b, 1) as *const u8).read(), (at(b, 2) as *const u8).read()) };
+        assert_eq!(shown, (44, 44));
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
     }
 
     /// Lazy views (`VICTORY_LAZY_VIEWS`): mapped in the books, told of, a
@@ -3378,12 +3565,16 @@ mod tests {
             // SAFETY: still mapped.
             assert_eq!(unsafe { at(c, k).cast::<u8>().read() }, 10 + k as u8);
         }
-        // A source page not mapped: the pages before it are mapped all the same.
+        // A source page not mapped: nothing is changed, the destination
+        // shows what it showed (before, the pages ahead of the missing one
+        // were mapped and the rest left a hole).
         assert!(XMemMapPhysicalPages(at(a, 2), 1, std::ptr::null()) == at(a, 2));
         assert!(!alias_as(c as u64, a as u64, 4 * PAGE as u64, true, false));
-        // SAFETY: mapped.
-        assert_eq!(unsafe { at(c, 1).cast::<u8>().read() }, 11);
-        assert_eq!(query(at(c, 2)).host.State, MEM_RESERVE);
+        assert_eq!(query(at(c, 1)).host.State, MEM_RESERVE);
+        for k in [0, 2, 3] {
+            // SAFETY: still mapped, as before the call.
+            assert_eq!(unsafe { at(c, k).cast::<u8>().read() }, 10 + k as u8);
+        }
         for p in [a, b, c] {
             XMemMapPhysicalPages(p, 4, std::ptr::null());
         }
