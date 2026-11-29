@@ -3169,6 +3169,28 @@ fn build_cube_cs(body: &[u32], uav_dwords: u8) -> HostShader {
         words.extend_from_slice(&buffer_store_dword(k, 20, 4 * u16::from(k)));
     }
     words.push(S_ENDPGM);
+/// Three-XOR swaps on a descriptor table SGPR (via `vcc_lo`, then `s_xor_b64`)
+/// preserve its root origin across lowering and run on hardware and WARP.
+#[test]
+fn three_xor_swap_tracks_table_through_vcc_and_64bit_pair() {
+    let mut words = vec![
+        s_mov_b32(12, 4),         // s12 = s4 (descriptor table)
+        s_mov_b32(106, 193),      // vcc_lo = -1
+        sop2(0x12, 12, 12, 106),  // s_xor_b32 s12, s12, vcc_lo
+        sop2(0x12, 106, 12, 106), // s_xor_b32 vcc_lo, s12, vcc_lo
+        sop2(0x12, 12, 12, 106),  // s_xor_b32 s12, s12, vcc_lo
+        s_mov_b32(14, 106),       // s14 = vcc_lo (descriptor table)
+        s_mov_b32(15, 0x80),      // s15 = 0
+        s_mov_b32(16, 0x80),      // s16 = 0
+        s_mov_b32(17, 0x80),      // s17 = 0
+        sop2(0x13, 14, 14, 16),   // s_xor_b64 s[14:15], s[14:15], s[16:17]
+        sop2(0x13, 16, 14, 16),   // s_xor_b64 s[16:17], s[14:15], s[16:17]
+        sop2(0x13, 14, 14, 16),   // s_xor_b64 s[14:15], s[14:15], s[16:17]
+    ];
+    words.extend_from_slice(&s_load_dwordx4(8, 16));
+    words.push(vop1(0x001, 0, sgpr(0))); // v_mov_b32 v0, s0
+    words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+    words.push(S_ENDPGM);
 
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let native = NativeProgram {
@@ -3252,6 +3274,7 @@ fn build_cube_cs(body: &[u32], uav_dwords: u8) -> HostShader {
         }),
         code,
     };
+
     let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
     let st = structure::structure(&p).unwrap();
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
@@ -3552,6 +3575,10 @@ fn cube_array_gather_and_resinfo_match_rdna2() {
             assert_eq!(&got[..4], &[4, 4, 12, 1], "{backend}: 2-cube resinfo");
         },
     );
+
+    run_cases(&shader, &[[0xCAFE_BEEF, 0, 0, 0]], |backend, _, _, got| {
+        assert_eq!(got, 0xCAFE_BEEF, "{backend}");
+    });
 }
 
 mod cost_checks;
