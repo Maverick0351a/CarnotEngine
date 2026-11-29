@@ -2227,12 +2227,16 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let mut mark = crate::copystat::stage_mark();
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::stage("bind.early_textures", &mut mark);
         // A list without a view heap: one of the title's for the views the
         // host itself puts into heap slots.
         if self.heaps[0] == 0
@@ -2323,6 +2327,8 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::stage("bind.heaps_root_pso", &mut mark);
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
@@ -2331,6 +2337,8 @@ impl State {
             }
             let made = self.tables(list, &t.tables, compute);
             STORES.set(true);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::stage("bind.tables", &mut mark);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 TABLE_SLOT_DROPS.fetch_add(1, Ordering::Relaxed);
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -2361,6 +2369,8 @@ impl State {
             } else {
                 None
             };
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::stage("bind.memory_ready", &mut mark);
             if let Some((param, dwords)) = stage.user_data {
                 // (A root signature holds 64 dwords.)
                 let mut room = [0u32; 64];
@@ -2564,6 +2574,8 @@ impl State {
                     return false;
                 }
             }
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::stage("bind.roots", &mut mark);
         }
         true
     }
@@ -5062,6 +5074,8 @@ impl State {
         plan: &TablePlan,
         compute: bool,
     ) -> Few<(u8, u32), 16> {
+        #[cfg(feature = "diagnostics")]
+        let mut mark = crate::copystat::stage_mark();
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
@@ -5078,12 +5092,16 @@ impl State {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::stage("tables.check", &mut mark);
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
                 self.table_entry(list, &group.entries[e], compute);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::stage("tables.direct", &mut mark);
         let mut made = Few::default();
         for group in &plan.groups {
             let slot = group.slot;
@@ -5144,6 +5162,8 @@ impl State {
                 stores: STORES.get(),
                 depth: false,
             };
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::stage("tables.key", &mut mark);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
@@ -5153,6 +5173,8 @@ impl State {
                     if depth {
                         TESTED_DEPTH.set((reader.tested_depth, true));
                     }
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::stage("tables.hit", &mut mark);
                     made.push((slot, first * 32));
                     continue;
                 }
@@ -5182,6 +5204,8 @@ impl State {
                     // need not do again.)
                     known.note_ready(list.epoch(), reader, depth);
                 }
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::stage("tables.hit", &mut mark);
                 made.push((slot, first * 32));
                 continue;
             }
@@ -5312,6 +5336,8 @@ impl State {
                     }
                 }
             }
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::stage("tables.new", &mut mark);
             made.push((slot, first * 32));
         }
         made
@@ -5711,6 +5737,8 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let mut mark = crate::copystat::stage_mark();
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -5786,6 +5814,8 @@ impl State {
             },
             None => None,
         };
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::stage("ei.lookup", &mut mark);
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
             .flatten()
@@ -5941,6 +5971,8 @@ impl State {
             joined
         };
         merge::count(verdict, joined);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::stage("ei.window_bound", &mut mark);
         if !joined {
             let ran = match kind {
                 DRAW | INDEXED => self.prepare(list, kind == INDEXED),
@@ -5958,6 +5990,8 @@ impl State {
                 why("prepare failed");
                 return false;
             }
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::stage("ei.prepare_bind", &mut mark);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| {
                 self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -6030,6 +6064,8 @@ impl State {
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::stage("ei.after", &mut mark);
         true
     }
 }
@@ -6342,6 +6378,8 @@ impl RecordHash {
 }
 
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
+    #[cfg(feature = "diagnostics")]
+    let mut mark = crate::copystat::stage_mark();
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
@@ -6365,6 +6403,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             }
         }
     }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::stage("rd.buffer", &mut mark);
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
             // A view the title placed, in another format, in the memory of
@@ -6386,6 +6426,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 };
                 crate::texture::upload_from(list, *resource as This, first);
             }
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::stage("rd.texture", &mut mark);
             // A depth texture shaders also write: what they wrote, first.
             list.twin_use(*resource as This, false, false);
             // The depth target the draw only tests is read in both ways at
@@ -6398,6 +6440,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 SHADER_RESOURCE
             };
             crate::list::ensure_state(list, *resource as This, state);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::stage("rd.state", &mut mark);
             // `VICTORY_DUMP_READS=1`: textures shaders read are dumped with the targets too
             // (a pass's input written in an earlier frame, which no pass of the frame writes).
             #[cfg(feature = "diagnostics")]
@@ -6434,6 +6478,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             if !list.twin_use(*resource as This, true, true) {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
             }
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::stage("rd.uav", &mut mark);
         }
         _ => {}
     }

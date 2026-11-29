@@ -49,7 +49,7 @@ pub(crate) fn listed(n: u64) -> bool {
     let after = n.wrapping_sub(first);
     named
         || n == F9_FRAME.load(std::sync::atomic::Ordering::Relaxed)
-        || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+        || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after) || by_time(n))
 }
 
 /// The frame F9 asked for (with a capture folder): treated as listed.
@@ -151,6 +151,36 @@ fn world_on() -> bool {
 
 /// The first frame that ran 500 draws or more (`VICTORY_CAPTURE_WORLD`).
 static WORLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+/// When that frame was presented.
+static WORLD_AT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// `VICTORY_CAPTURE_WORLD_SECONDS=<from>,<to>[,<every>]` (with
+/// `VICTORY_CAPTURE_WORLD`): also every `every`th frame (1) presented from
+/// `from` to `to` seconds after the first frame of 500 draws or more. A
+/// cutscene's shot comes at the same time in every run, not at the same
+/// frame (the frame count follows the frame rate): the phone in the
+/// prologue's cafe, 332 to 334 s after it in runs f-pb and f-m2, at frames
+/// 27845 and 25174.
+fn by_time(n: u64) -> bool {
+    static SPEC: std::sync::OnceLock<Option<(f64, f64, u64)>> = std::sync::OnceLock::new();
+    let spec = *SPEC.get_or_init(|| parse_seconds(&std::env::var("VICTORY_CAPTURE_WORLD_SECONDS").ok()?));
+    let (Some(spec), Some(at)) = (spec, WORLD_AT.get()) else {
+        return false;
+    };
+    in_window(at.elapsed().as_secs_f64(), n, spec)
+}
+
+fn parse_seconds(v: &str) -> Option<(f64, f64, u64)> {
+    let mut it = v.split(',');
+    let from = it.next()?.trim().parse().ok()?;
+    let to = it.next()?.trim().parse().ok()?;
+    let every = it.next().and_then(|e| e.trim().parse().ok()).unwrap_or(1u64).max(1);
+    Some((from, to, every))
+}
+
+fn in_window(seconds: f64, n: u64, (from, to, every): (f64, f64, u64)) -> bool {
+    (from..=to).contains(&seconds) && n.is_multiple_of(every)
+}
 
 /// At the present of `frame`: the draws run on the host so far.
 pub(crate) fn frame_drew(frame: u64, drawn: u64) {
@@ -162,6 +192,7 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
         && drawn.saturating_sub(before) >= 500
         && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
     {
+        let _ = WORLD_AT.set(std::time::Instant::now());
         tracing::info!(frame, "the first frame of 500 draws or more: frames {} and {} are captured", frame + 2, frame + 6);
         #[cfg(feature = "diagnostics")]
         if let Some(folder) = folder() {
@@ -788,6 +819,18 @@ pub(crate) fn recent_levels() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    /// A time window lists every `every`th frame inside it, and none outside.
+    #[test]
+    fn frames_are_listed_by_their_time_after_the_world() {
+        let spec = super::parse_seconds("328, 338, 40").unwrap();
+        assert_eq!(spec, (328.0, 338.0, 40));
+        assert!(super::in_window(330.0, 27840, spec));
+        assert!(!super::in_window(330.0, 27845, spec));
+        assert!(!super::in_window(339.0, 27840, spec));
+        assert_eq!(super::parse_seconds("1,2"), Some((1.0, 2.0, 1)));
+        assert_eq!(super::parse_seconds("x"), None);
+    }
+
     /// R16G16B16A16_UNORM is integers, not half floats; 89 is 10:10:10:2,
     /// not B8G8R8A8.
     #[test]

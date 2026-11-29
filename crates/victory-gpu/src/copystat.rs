@@ -1182,6 +1182,91 @@ fn submitter(all: &mut Vec<(u32, Submitter)>, id: u32) -> &mut Submitter {
     &mut all[at].1
 }
 
+/// Whether list calls are counted by the method that made them
+/// (`VICTORY_CALL_STATS=1`; off by default): in the open world the title's
+/// recording threads spend ~100 ms a frame each in some 79,000 list calls
+/// (~10 us each, run f-dl1), and which methods those are was not known.
+fn call_stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CALL_STATS").is_some_and(|v| v == "1"))
+}
+
+/// [`by_method`]'s counts of all threads: method, calls, nanoseconds.
+static BY_METHOD: Mutex<Vec<(&'static str, u64, u64)>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// This thread's counts since it last gave them to [`BY_METHOD`], and
+    /// how many calls that is.
+    static MINE: std::cell::RefCell<(u32, Vec<(&'static str, u64, u64)>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
+/// A list call of `method` that began at `started` has returned
+/// ([`call_stats_on`]). Counted on the thread and given to the others' every
+/// 1,024 calls, so the count adds no lock of its own to each call.
+pub(crate) fn by_method(method: &'static str, started: std::time::Instant) {
+    if !call_stats_on() {
+        return;
+    }
+    let ns = started.elapsed().as_nanos() as u64;
+    MINE.with(|mine| {
+        let mut mine = mine.borrow_mut();
+        let (calls, counts) = &mut *mine;
+        match counts.iter_mut().find(|c| std::ptr::eq(c.0, method)) {
+            Some(c) => {
+                c.1 += 1;
+                c.2 += ns;
+            }
+            None => counts.push((method, 1, ns)),
+        }
+        *calls += 1;
+        if *calls >= 1024 {
+            *calls = 0;
+            let mut all = BY_METHOD.lock().unwrap_or_else(|e| e.into_inner());
+            for (m, n, t) in counts.drain(..) {
+                match all.iter_mut().find(|c| c.0 == m) {
+                    Some(c) => {
+                        c.1 += n;
+                        c.2 += t;
+                    }
+                    None => all.push((m, n, t)),
+                }
+            }
+        }
+    });
+}
+
+/// With [`call_stats_on`]: now, the start of a call's first stage
+/// ([`stage`]).
+pub(crate) fn stage_mark() -> Option<std::time::Instant> {
+    call_stats_on().then(std::time::Instant::now)
+}
+
+/// With [`call_stats_on`]: the time since `mark` is counted as `stage` (as a
+/// method of [`by_method`]), and the next stage begins now.
+pub(crate) fn stage(stage: &'static str, mark: &mut Option<std::time::Instant>) {
+    if let Some(at) = *mark {
+        by_method(stage, at);
+        *mark = Some(std::time::Instant::now());
+    }
+}
+
+/// `victory_gpu::list::state::draw_indexed::{{closure}}` as `draw_indexed`.
+fn method_name(full: &str) -> &str {
+    let full = full.split('<').next().unwrap_or(full);
+    let full = full.trim_end_matches("::{{closure}}");
+    full.rsplit("::").next().unwrap_or(full)
+}
+
+#[cfg(test)]
+mod method_name_tests {
+    #[test]
+    fn a_closure_type_name_is_cut_to_its_method() {
+        assert_eq!(super::method_name("victory_gpu::list::state::draw_indexed::{{closure}}"), "draw_indexed");
+        assert_eq!(super::method_name("victory_gpu::list::with_binding<victory_gpu::list::state::topology::{{closure}}>::{{closure}}"), "with_binding");
+        assert_eq!(super::method_name("execute_indirect"), "execute_indirect");
+    }
+}
+
 /// A list call on this thread that began at `started` has returned.
 pub(crate) fn recorded(started: std::time::Instant) {
     let took = started.elapsed();
@@ -1569,6 +1654,24 @@ pub(crate) fn log(frames: f64) {
         .map(|r| format!("thread {} {:.0} ms in {:.0} calls", r.0, r.1 as f64 / 1e6 / frames, r.2 as f64 / frames))
         .collect();
     tracing::info!("  list calls by thread: {} threads; {}", recorders.len(), busiest.join(", "));
+    if call_stats_on() {
+        let mut all = std::mem::take(&mut *BY_METHOD.lock().unwrap_or_else(|e| e.into_inner()));
+        all.sort_by_key(|c| std::cmp::Reverse(c.2));
+        let top: Vec<String> = all
+            .iter()
+            .take(26)
+            .map(|&(m, n, t)| {
+                format!(
+                    "{} {:.0}/frame {:.1} us {:.1} ms",
+                    method_name(m),
+                    n as f64 / frames,
+                    t as f64 / 1e3 / n.max(1) as f64,
+                    t as f64 / 1e6 / frames
+                )
+            })
+            .collect();
+        tracing::info!("  list calls by method, all threads (VICTORY_CALL_STATS=1): {}", top.join(", "));
+    }
     log_memory();
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
