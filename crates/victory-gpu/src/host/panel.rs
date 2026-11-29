@@ -10,7 +10,7 @@
 //! buffer, behind the title's picture: saved frames and the frame recorder
 //! see the title's own.
 
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -68,6 +68,22 @@ fn pressed() -> bool {
     // SAFETY: plain queries; room for the answer.
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
     process == std::process::id()
+}
+
+/// The F3 key, gathered on a thread of its own every 10 ms: a frame lasts
+/// 50 ms and more, and a short press would fall between two presents and
+/// never toggle the panel (the settings menu's keys run on one for the
+/// same reason).
+fn watch_f3() {
+    static WATCH: Once = Once::new();
+    WATCH.call_once(|| {
+        let _ = std::thread::Builder::new().name("panel keys".into()).spawn(|| loop {
+            std::thread::sleep(Duration::from_millis(10));
+            if pressed() {
+                shown().fetch_xor(true, Ordering::Relaxed);
+            }
+        });
+    });
 }
 
 /// F8 or F7 was pressed since the last call, with one of our windows in
@@ -479,6 +495,7 @@ pub(super) struct Panel {
 
 impl Panel {
     pub(super) fn new() -> Panel {
+        watch_f3();
         let now = Instant::now();
         Panel {
             since: now,
@@ -525,9 +542,6 @@ impl Panel {
     pub(super) fn frame(&mut self, line: bool) {
         if let Some(kind) = flush_pressed() {
             crate::resource::ask_flush(kind);
-        }
-        if pressed() {
-            shown().fetch_xor(true, Ordering::Relaxed);
         }
         if !shown().load(Ordering::Relaxed) {
             self.frames = 0;
