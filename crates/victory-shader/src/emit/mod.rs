@@ -98,6 +98,8 @@ mod lds;
 #[cfg(test)]
 mod lds_loop_tests;
 mod lower;
+#[cfg(all(test, windows))]
+mod oracle_tests;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -704,6 +706,34 @@ fn emit_strict(
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
+    // A scalar a per-lane branch's region writes and a join after it reads
+    // (`lower::scalar_splits`): the console's wave runs that region once for every lane, so
+    // those branches are taken wave-wide, as the console takes them. A console wave run as
+    // two host waves needs group barriers inside them: automatic for one complete
+    // guest-wave group, otherwise `VICTORY_WAVE_WIDE=1` (see below);
+    // without it, and wherever the branches cannot be widened, the per-lane form stays.
+    // `VICTORY_SCALAR_SPLITS=0`: not looked for. (Found by the RDNA2 oracle, `oracle_tests`.)
+    if native.stage == HwStage::Cs && lower::scalar_splits_on() {
+        let splits = lower::scalar_splits(p, st).unwrap_or_default();
+        let halves = native.wave64 && lower::host_max_wave() == 32;
+        let wide_on = lower::wave_wide_on();
+        if !splits.is_empty() && (!halves || lower::wave_state_wide_on(native)) {
+            let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+            match widen(c, native, p, Some(&splits), why, false, wide_on) {
+                Ok((shader, wave)) if !(halves && wave == Some(64)) => {
+                    if why {
+                        eprintln!("SCALAR-SPLITS {} branches taken wave-wide", splits.len());
+                    }
+                    return Ok(shader);
+                }
+                other => {
+                    if why {
+                        eprintln!("SCALAR-SPLITS not widened: {:?}", other.err());
+                    }
+                }
+            }
+        }
+    }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -911,12 +941,13 @@ fn emit_strict(
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
+                        let splits = lower::scalar_splits_on().then_some(&[][..]);
                         let again = if defrag {
                             lower::with_half_meets(|| {
-                                widen(c, native, base, why, driver_loop, wide_on)
+                                widen(c, native, base, splits, why, driver_loop, wide_on)
                             })
                         } else {
-                            widen(c, native, base, why, driver_loop, wide_on)
+                            widen(c, native, base, splits, why, driver_loop, wide_on)
                         };
                         report("wave-wide branches", &again);
                         if done(&again) {
@@ -971,18 +1002,22 @@ fn emit_strict(
         }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
-    // trace programs): right once the wave takes that skip together ([`widen`]; the
-    // lowering has named the skipped blocks).
+    // trace programs), and a compare's mask joined with the old one behind a per-lane branch
+    // (`lower::CompareJoins::skipped`): right once the wave takes that branch together ([`widen`];
+    // the lowering has named the blocks). Where it cannot, the compare's joins per lane, as
+    // before.
     let original = match original {
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs
                 && what == lower::LANE_MASK
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, false);
+            let again = widen(c, native, p, lower::scalar_splits_on().then_some(&[]), std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, false);
             match again {
                 Ok(_) => again,
-                Err(_) => emit_program(c, native, p, st, io, res),
+                Err(_) => {
+                    lower::with_per_lane_compare_joins(|| emit_program(c, native, p, st, io, res))
+                }
             }
         }
         other => other,
@@ -1022,10 +1057,14 @@ fn emit_strict(
 /// waves, those decide differently and a group barrier inside such a branch would wait for
 /// threads that never come: the host waves of each console wave meet on their own there
 /// ([`lower::with_pair_meetings`]; whole console waves only), when `groups` allows it.
+/// `scalar_splits`: `Some(branches)` takes those wave-wide from the start and, each round, the
+/// branches around scalars a lane branch writes ([`lower::scalar_splits`]); `None`
+/// (`VICTORY_SCALAR_SPLITS=0`) neither.
 fn widen(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
+    scalar_splits: Option<&[usize]>,
     why: bool,
     active_loop_only: bool,
     groups: bool,
@@ -1054,9 +1093,20 @@ fn widen(
         && lower::host_max_wave() == 32
         && !lower::half_meets()
         && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 64);
-    let mut wide = std::collections::HashSet::new();
+    let mut wide: std::collections::HashSet<usize> = scalar_splits.unwrap_or_default().iter().copied().collect();
     loop {
         let st = structure::structure_wide(p, &wide)?;
+        // Branches around scalars the wave writes once (`lower::scalar_splits`) that this
+        // round's structure still has per lane: wave-wide too, unless `VICTORY_SCALAR_SPLITS=0`
+        // (`scalar_splits` None, in every caller).
+        if scalar_splits.is_some() {
+            let scalars: Vec<usize> =
+                lower::scalar_splits(p, &st).unwrap_or_default().into_iter().filter(|b| !wide.contains(b)).collect();
+            if !scalars.is_empty() {
+                wide.extend(scalars);
+                continue;
+            }
+        }
         let io = io::raise(p, native)?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
