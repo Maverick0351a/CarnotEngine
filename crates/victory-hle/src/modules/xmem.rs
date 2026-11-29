@@ -1445,6 +1445,15 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
         }
         return true;
     }
+    // A single page cannot join another into a run. CopyPageMappingsBatchX
+    // sends constant-source mappings a page at a time.
+    if len == PAGE {
+        let slice = physical.slice_at(from);
+        if super::dstorage::stream_log::on() && slice.is_some() {
+            MAPPING[15].fetch_add(1, Ordering::Relaxed);
+        }
+        return slice.is_some_and(|slice| place(&mut physical, to, PAGE, slice, lazy));
+    }
     // The pages to show, up to the first that is not mapped physical
     // memory (those before it are mapped all the same, as before).
     let mut slices = Vec::with_capacity(len / PAGE);
