@@ -12011,22 +12011,36 @@ fn front_sift() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_FRONT_SIFT"))
 }
 
-/// [`front_sift`]: the spans that may copy something, in their order.
-fn sift_front(spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+/// [`front_sift`] / [`flush_sift`]: filters out unchanged spans in parallel
+/// using 64-item scoped chunks and a pre-snapshotted `ahead` list (zero
+/// journal locks per span), preserving order and reusing `spans`'s capacity.
+fn sift_spans(
+    mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    ahead: &[(usize, usize)],
+) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
     use std::sync::atomic::AtomicBool;
-    let spans = std::sync::Arc::new(spans);
-    let keep: std::sync::Arc<Vec<AtomicBool>> = std::sync::Arc::new((0..spans.len()).map(|_| AtomicBool::new(false)).collect());
-    let (s, k) = (spans.clone(), keep.clone());
-    crate::shadow::wide_each(spans.len(), move |i| {
-        let (shadow, from, to) = &s[i];
-        if !shadow.nothing_new(*from, *to - *from) {
-            k[i].store(true, Ordering::Relaxed);
+    const SIFT_CHUNK: usize = 64;
+    let keep: Vec<AtomicBool> = (0..spans.len()).map(|_| AtomicBool::new(false)).collect();
+    crate::shadow::wide_each_scoped(spans.len(), SIFT_CHUNK, &|lo, hi| {
+        for i in lo..hi {
+            let (shadow, from, to) = &spans[i];
+            if !shadow.nothing_new_with(ahead, *from, *to - *from) {
+                keep[i].store(true, Ordering::Relaxed);
+            }
         }
     });
-    let spans = std::sync::Arc::try_unwrap(spans).unwrap_or_else(|a| (*a).clone());
-    let left: Vec<_> = spans.into_iter().zip(keep.iter()).filter(|(_, k)| k.load(Ordering::Relaxed)).map(|(s, _)| s).collect();
-    FLUSHES[2].fetch_add((keep.len() - left.len()) as u64, Ordering::Relaxed);
-    left
+    let all = spans.len();
+    let mut idx = 0usize;
+    spans.retain(|_| {
+        let dirty = keep[idx].load(Ordering::Relaxed);
+        idx += 1;
+        dirty
+    });
+    let skipped = (all - spans.len()) as u64;
+    if skipped != 0 {
+        FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+    }
+    spans
 }
 
 /// Start the largest texture first in this CPU worker batch, leaving every
@@ -12487,15 +12501,19 @@ impl Batch {
         let mut lap = std::time::Instant::now();
         // Very many are sifted on all threads with `VICTORY_FRONT_SIFT`.
         const FEW: usize = 256;
+        if !batch && !spans.is_empty() {
+            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+        }
         if front_sift() && !batch && spans.len() > FEW {
-            spans = sift_front(spans);
+            spans = sift_spans(spans, &self.ahead_snap);
         } else {
             let all = spans.len();
             if batch {
                 let mut same = crate::shadow::nothing_new_all(spans.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
                 spans.retain(|_| !same.next().unwrap_or(false));
             } else {
-                spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+                let ahead_snap = &self.ahead_snap;
+                spans.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
             }
             let skipped = (all - spans.len()) as u64;
             if skipped != 0 {
@@ -12521,10 +12539,6 @@ impl Batch {
         if due.len() > 1 && !spans.is_empty() && crate::asked_for!("VICTORY_LARGE_TEXTURE_FIRST") {
             largest_first(&mut due, |staging| staging.memory().1);
         }
-        if ahead {
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-        }
-        let ahead_snap = &self.ahead_snap;
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
         crate::shadow::wide_each_scoped(spans.len() + due.len(), 1, &|lo, hi| {
@@ -12579,7 +12593,11 @@ impl Batch {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
         let started = std::time::Instant::now();
-        due.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+        if !due.is_empty() {
+            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+            let ahead_snap = &self.ahead_snap;
+            due.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
+        }
         if due.is_empty() {
             let ns = started.elapsed().as_nanos() as u64;
             SPLIT[6].fetch_add(ns, Ordering::Relaxed);
@@ -12665,30 +12683,40 @@ impl Batch {
         // and any thread woken. (Thousands of them, the heap's buffer views
         // once a frame: on the threads, below.)
         const FEW: usize = 256;
-        const MANY_CHUNK: usize = 8;
+        const MANY_CHUNK: usize = 64;
         let light = crate::watch::light();
         let batch = crate::shadow::new_batch();
         let kept = crate::watch::is_kept();
+        let mut snapped = false;
         if light && (self.refreshes.len() <= FEW || batch) {
             let started = std::time::Instant::now();
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
             let all = self.refreshes.len();
             if batch {
                 let mut same = crate::shadow::nothing_new_all(self.refreshes.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
                 self.refreshes.retain(|_| !same.next().unwrap_or(false));
             } else {
-                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+                crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+                snapped = true;
+                let ahead_snap = &self.ahead_snap;
+                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
             }
             crate::cores::log::note(crate::cores::log::COPIES, started.elapsed().as_micros() as u64);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-            FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
+            let skipped = (all - self.refreshes.len()) as u64;
+            if skipped != 0 {
+                FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+            }
         }
         let many = light && self.refreshes.len() > FEW;
         let mut lap = std::time::Instant::now();
         let sifted = many && flush_sift();
         if sifted {
             let started = std::time::Instant::now();
-            self.refreshes = sift_refreshes(std::mem::take(&mut self.refreshes));
+            if !snapped {
+                crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+                snapped = true;
+            }
+            self.refreshes = sift_spans(std::mem::take(&mut self.refreshes), &self.ahead_snap);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if many {
@@ -12709,13 +12737,17 @@ impl Batch {
             if many {
                 AMONG[3].fetch_add(ranges.len() as u64, Ordering::Relaxed);
             }
-            crate::watch::ask_ahead(&ranges);
+            if !ranges.is_empty() {
+                crate::watch::ask_ahead(&ranges);
+                snapped = false;
+            }
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if many {
             AMONG[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
             lap = std::time::Instant::now();
         }
+        let check_noop = light && self.refreshes.len() > FEW && !sifted && !batch;
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
@@ -12724,12 +12756,18 @@ impl Batch {
             let before = PREPARING[0].load(Ordering::Relaxed);
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
-                // A number to a free thread, not a job to each copy.
-                let check_noop = self.refreshes.len() > FEW && !sifted && !batch;
-                crate::shadow::wide_each_scoped(self.refreshes.len(), if check_noop { 8 } else { 1 }, &|lo, hi| {
+                // Zero-alloc scoped pass: grain 1 when no-ops were already
+                // filtered out, grain 64 when checking thousands of no-ops in
+                // parallel using the lock-free `ahead` snapshot.
+                if check_noop && !snapped {
+                    crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+                }
+                let ahead_snap = &self.ahead_snap;
+                let grain = if check_noop { MANY_CHUNK } else { 1 };
+                crate::shadow::wide_each_scoped(self.refreshes.len(), grain, &|lo, hi| {
                     let mut noops = 0u64;
                     for (shadow, from, to) in &self.refreshes[lo..hi] {
-                        if check_noop && shadow.nothing_new(*from, *to - *from) {
+                        if check_noop && shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
                             noops += 1;
                             continue;
                         }
@@ -12750,6 +12788,23 @@ impl Batch {
             }
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
+        } else if check_noop {
+            if !snapped {
+                crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+            }
+            let ahead_snap = &self.ahead_snap;
+            let mut noops = 0u64;
+            for (shadow, from, to) in &self.refreshes {
+                if shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
+                    noops += 1;
+                    continue;
+                }
+                Self::update(shadow, *from, *to);
+            }
+            if noops > 0 {
+                FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
+            }
+            self.refreshes.clear();
         } else {
             for (shadow, from, to) in self.refreshes.drain(..) {
                 Self::update(&shadow, from, to);
@@ -12772,24 +12827,6 @@ impl Batch {
 fn flush_sift() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_FLUSH_SIFT"))
-}
-
-/// [`flush_sift`]: the refreshes that may copy something, in their order.
-fn sift_refreshes(refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-    use std::sync::atomic::AtomicBool;
-    let refreshes = std::sync::Arc::new(refreshes);
-    let keep: std::sync::Arc<Vec<AtomicBool>> = std::sync::Arc::new((0..refreshes.len()).map(|_| AtomicBool::new(false)).collect());
-    let (r, k) = (refreshes.clone(), keep.clone());
-    crate::shadow::wide_each(refreshes.len(), move |i| {
-        let (shadow, from, to) = &r[i];
-        if !shadow.nothing_new(*from, *to - *from) {
-            k[i].store(true, Ordering::Relaxed);
-        }
-    });
-    let refreshes = std::sync::Arc::try_unwrap(refreshes).unwrap_or_else(|a| (*a).clone());
-    let left: Vec<_> = refreshes.into_iter().zip(keep.iter()).filter(|(_, k)| k.load(Ordering::Relaxed)).map(|(r, _)| r).collect();
-    FLUSHES[2].fetch_add((keep.len() - left.len()) as u64, Ordering::Relaxed);
-    left
 }
 
 /// Copies title memory at submission. The ranges were checked against their
@@ -17168,6 +17205,124 @@ mod refresh_tests {
         );
         #[cfg(feature = "diagnostics")]
         println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
+    }
+
+    /// Snapshot-backed `Shadow::nothing_new_with`, `sift_spans`, and large
+    /// `Batch::flush` (`> 256` chunked path) agree with `Shadow::nothing_new`
+    /// across mixed watched, guarded, dirty, partial-page (`ranged`),
+    /// never-updated, and empty-clamped buffers, while reusing `Batch`
+    /// storage capacity.
+    #[test]
+    fn chunked_nothing_new_with_matches_individual() {
+        let _view = crate::watch::one_view_test();
+        let _one = one_submission();
+        const STRIDE: usize = 3 * PAGE;
+        let watched = title(4 * STRIDE, false);
+        let views = title(4 * STRIDE, true);
+        // SAFETY: fresh committed test allocations of 4 * STRIDE bytes each.
+        unsafe {
+            std::ptr::write_bytes(watched as *mut u8, 0x11, 4 * STRIDE);
+            std::ptr::write_bytes(views as *mut u8, 0x22, 4 * STRIDE);
+        }
+
+        // 0: watched clean whole-page
+        // 1: watched clean partial-page (exercises folded `ranged`)
+        // 2: watched dirty
+        // 3: watched never-updated (`watched == 0`)
+        // 4: guarded clean whole-page (`published` bits)
+        // 5: guarded clean partial-page (`published` + folded `ranged`)
+        // 6: guarded dirty
+        // 7: watched empty clamped range (`from >= to`)
+        let make = |base: usize, slot: usize| {
+            let start = base + slot * STRIDE;
+            let data = memory(STRIDE);
+            (Shadow::unbacked(start as u64, data, STRIDE as u64, false), start, data)
+        };
+        let (w_clean, w_clean_at, _) = make(watched, 0);
+        let (w_part, w_part_at, _) = make(watched, 1);
+        let (w_dirty, w_dirty_at, w_dirty_data) = make(watched, 2);
+        let (w_fresh, w_fresh_at, _) = make(watched, 3);
+        let (g_clean, g_clean_at, _) = make(views, 0);
+        let (g_part, g_part_at, _) = make(views, 1);
+        let (g_dirty, g_dirty_at, g_dirty_data) = make(views, 2);
+        let (w_empty, w_empty_at, _) = make(watched, 0);
+
+        let entries: Vec<(Arc<Shadow>, usize, usize)> = vec![
+            (w_clean.clone(), w_clean_at, w_clean_at + 2 * PAGE),
+            (w_part.clone(), w_part_at + 1234, w_part_at + 2 * PAGE + 567),
+            (w_dirty.clone(), w_dirty_at, w_dirty_at + 2 * PAGE),
+            (w_fresh.clone(), w_fresh_at, w_fresh_at + PAGE),
+            (g_clean.clone(), g_clean_at, g_clean_at + 2 * PAGE),
+            (g_part.clone(), g_part_at + 4000, g_part_at + 2 * PAGE + 123),
+            (g_dirty.clone(), g_dirty_at, g_dirty_at + 2 * PAGE),
+            (w_empty.clone(), w_empty_at + STRIDE, w_empty_at + STRIDE + 64),
+        ];
+
+        // Establish initial clean/partial/guarded states except `w_fresh`.
+        for (i, (shadow, from, to)) in entries.iter().enumerate() {
+            if i != 3 {
+                shadow.update(*from, *to - *from);
+            }
+        }
+        // Second pass on guarded copies so their pages are published after first guard.
+        for &i in &[4, 5, 6] {
+            let (shadow, from, to) = &entries[i];
+            shadow.update(*from, *to - *from);
+        }
+
+        // Dirty one watched buffer and one guarded buffer after initial copy.
+        // SAFETY: committed test memory owned by this test.
+        unsafe {
+            ((w_dirty_at + PAGE + 16) as *mut u32).write_volatile(0xCAFE_BABE);
+            ((g_dirty_at + PAGE + 32) as *mut u32).write_volatile(0xDEAD_BEEF);
+        }
+
+        let ask_ranges: Vec<(usize, usize)> = entries.iter().map(|&(_, from, to)| (from, to)).collect();
+        crate::watch::ask_once(&ask_ranges);
+
+        let expected: Vec<bool> = entries.iter().map(|(s, from, to)| s.nothing_new(*from, *to - *from)).collect();
+        assert_eq!(
+            expected,
+            [true, true, false, false, true, true, false, true],
+            "unexpected baseline nothing_new classification: {expected:?}"
+        );
+
+        let mut ahead_snap = Vec::new();
+        crate::watch::ahead_snapshot_into(&mut ahead_snap);
+        let with_snap: Vec<bool> =
+            entries.iter().map(|(s, from, to)| s.nothing_new_with(&ahead_snap, *from, *to - *from)).collect();
+        assert_eq!(with_snap, expected, "nothing_new_with diverged from Shadow::nothing_new");
+
+        // Verify `sift_spans` keeps the exact same dirty subset in order.
+        let sifted = super::sift_spans(entries.clone(), &ahead_snap);
+        let kept_ptrs: Vec<usize> = sifted.iter().map(|e| Arc::as_ptr(&e.0) as usize).collect();
+        let expected_dirty_ptrs: Vec<usize> = entries
+            .iter()
+            .zip(&expected)
+            .filter(|(_, same)| !**same)
+            .map(|(e, _)| Arc::as_ptr(&e.0) as usize)
+            .collect();
+        assert_eq!(kept_ptrs, expected_dirty_ptrs);
+
+        // Verify `Batch::flush` across > 256 items (64-item chunked path) updates
+        // both dirty buffers cleanly and keeps `self.refreshes` capacity.
+        let mut batch = Batch::default();
+        for _ in 0..40 {
+            batch.refreshes.extend(entries.iter().cloned());
+        }
+        assert!(batch.refreshes.len() > 256);
+        let cap_before = batch.refreshes.capacity();
+        batch.flush();
+        assert!(batch.refreshes.is_empty());
+        assert!(batch.refreshes.capacity() >= cap_before, "Batch::flush dropped refreshes capacity");
+
+        // SAFETY: reading host copy memory allocated for this test.
+        let got_watched = unsafe { (w_dirty_data.add(PAGE + 16) as *const u32).read() };
+        let got_guarded = unsafe { (g_dirty_data.add(PAGE + 32) as *const u32).read() };
+        assert_eq!(got_watched, 0xCAFE_BABE, "chunked flush did not update dirty watched copy");
+        assert_eq!(got_guarded, 0xDEAD_BEEF, "chunked flush did not update dirty guarded copy");
+
+        crate::watch::ask_once_end();
     }
 }
 

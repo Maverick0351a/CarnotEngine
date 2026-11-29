@@ -630,6 +630,11 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    // The submission's one asking stands ([`ask_once`]): skip work before
+    // checking bits, allocating, or touching the journal lock.
+    if is_kept() {
+        return;
+    }
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
@@ -820,6 +825,9 @@ fn ask_early(every: std::time::Duration) {
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
+    if is_kept() {
+        return;
+    }
     let mut j = journal_mut();
     if !j.kept {
         j.ahead.clear();
@@ -1140,7 +1148,7 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// asking of some of it (a submission's holds everything).
 pub(crate) fn would_wait(start: usize, end: usize, guarded: bool) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let ahead = journal().ahead.iter().any(|&(a, b)| a <= first && last <= b);
+    let ahead = ahead_contains(&journal().ahead, first, last);
     if ahead || guarded && published(start, end) {
         return false;
     }
@@ -6491,9 +6499,62 @@ mod many_askers_tests {
 
 #[cfg(test)]
 mod ask_holds {
-    use super::{Askings, merged, overlaps};
+    use super::{
+        Askings, PAGE, ask_ahead, ask_ahead_done, ask_once, ask_once_end, asked, is_kept, merged, one_view_test,
+        overlaps,
+    };
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use std::time::Duration;
+
+    #[test]
+    fn asking_kept_fast_path_guards_ask_ahead_and_done() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        let _one = one_view_test();
+        let alloc = || {
+            // SAFETY: fresh write-watched test allocation, freed before returning.
+            let p = unsafe {
+                VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+            } as usize;
+            assert_ne!(p, 0);
+            p
+        };
+        let (p, q) = (alloc(), alloc());
+        ask_once_end();
+        assert!(!is_kept());
+
+        ask_once(&[(p, p + 2 * PAGE)]);
+        assert!(is_kept());
+        assert!(asked(p, p + 2 * PAGE).is_some());
+
+        // While `ask_once` stands, `ask_ahead` and `ask_ahead_done` are no-ops.
+        ask_ahead(&[(q, q + PAGE), (q + PAGE, q + 2 * PAGE)]);
+        assert!(asked(q, q + 2 * PAGE).is_none(), "ask_ahead overwrote kept asking");
+        assert!(asked(p, p + 2 * PAGE).is_some(), "ask_ahead disturbed kept asking");
+
+        ask_ahead_done();
+        assert!(is_kept(), "ask_ahead_done cleared kept flag");
+        assert!(asked(p, p + 2 * PAGE).is_some(), "ask_ahead_done cleared kept ranges");
+
+        // Ending the kept asking re-enables `ask_ahead` and `ask_ahead_done`.
+        ask_once_end();
+        assert!(!is_kept());
+        assert!(asked(p, p + 2 * PAGE).is_none());
+
+        ask_ahead(&[(q, q + PAGE), (q + PAGE, q + 2 * PAGE)]);
+        assert!(!is_kept());
+        assert!(asked(q, q + 2 * PAGE).is_some(), "ask_ahead did not populate merged ranges");
+        ask_ahead_done();
+        assert!(asked(q, q + 2 * PAGE).is_none(), "ask_ahead_done did not clear unkept ranges");
+
+        // SAFETY: freeing allocations created above.
+        unsafe {
+            VirtualFree(p as *mut _, 0, MEM_RELEASE);
+            VirtualFree(q as *mut _, 0, MEM_RELEASE);
+        }
+    }
 
     #[test]
     fn ranges_are_merged_in_order_and_told_apart() {
