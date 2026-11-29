@@ -3414,6 +3414,71 @@ impl HostHeap {
         current.then_some(claim)
     }
 
+    /// Batched form of [`HostHeap::claim_texture_recheck`]: claims up to
+    /// `candidates.len()` recheck slots under a single `checking` lock and a
+    /// single [`TextureQueue`] (`DUE`) lock acquisition.
+    pub(crate) fn claim_texture_rechecks(
+        &self,
+        candidates: &[(u32, u64, Checked)],
+        frame: u64,
+    ) -> Vec<Option<TextureRecheck<'_>>> {
+        struct ReleaseRejected<'a> {
+            checking: &'a Mutex<std::collections::HashSet<u32>>,
+            slots: Vec<u32>,
+        }
+        impl Drop for ReleaseRejected<'_> {
+            fn drop(&mut self) {
+                if !self.slots.is_empty() {
+                    let mut checking = self.checking.lock().unwrap_or_else(|e| e.into_inner());
+                    for index in self.slots.drain(..) {
+                        checking.remove(&index);
+                    }
+                }
+            }
+        }
+
+        let mut out: Vec<Option<TextureRecheck<'_>>> = (0..candidates.len()).map(|_| None).collect();
+        if candidates.is_empty() {
+            return out;
+        }
+        let mut inserted: Vec<(usize, u32, u64, Checked)> = Vec::with_capacity(candidates.len());
+        {
+            let mut checking = self.checking.lock().unwrap_or_else(|e| e.into_inner());
+            for (pos, &(index, write, expected)) in candidates.iter().enumerate() {
+                if checking.insert(index) {
+                    inserted.push((pos, index, write, expected));
+                }
+            }
+        }
+        if inserted.is_empty() {
+            return out;
+        }
+        // Declared before `textures` so rejected indices release only after
+        // the `TextureQueue` mutex is dropped (preserving lock order).
+        let mut rejected = ReleaseRejected { checking: &self.checking, slots: Vec::new() };
+        let mut pending: Vec<(usize, TextureRecheck<'_>, u64, Checked)> = inserted
+            .into_iter()
+            .map(|(pos, index, write, expected)| (pos, TextureRecheck { checking: &self.checking, index }, write, expected))
+            .collect();
+        {
+            let textures = self.queue(super::queue_site::DUE);
+            for (pos, claim, write, expected) in pending.drain(..) {
+                let current = textures
+                    .entry(claim.index)
+                    .filter(|e| e.write == write)
+                    .is_some_and(|e| e.due <= frame && textures.checked(claim.index) == Some(expected));
+                if current {
+                    out[pos] = Some(claim);
+                } else {
+                    rejected.slots.push(claim.index);
+                    std::mem::forget(claim);
+                }
+            }
+        }
+        drop(rejected);
+        out
+    }
+
     /// What the pass found of slots it took, each with the write it was
     /// handed and the frame it was found in, told under one take of the
     /// lock, as [`HostHeap::texture_slot_done`], `_recheck`, `_later` and
@@ -8862,6 +8927,55 @@ void main() {
         assert_eq!(history.snapshot(captured), Some(vec![(30, 40), (60, 70)]));
         assert_eq!(history.snapshot(history.latest), Some(Vec::new()));
         assert_eq!(history.ranges.len(), 2);
+    }
+
+    #[test]
+    fn claim_texture_rechecks_batches_valid_busy_and_stale_slots() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        for slot in [1u32, 2, 3, 4] {
+            heap.queue_texture(slot, true, false, 1);
+        }
+        let handed = heap.texture_slots_due(u64::MAX, 8).0;
+        let write_of = |slot: u32| handed.iter().find(|d| d.0 == slot).unwrap().1;
+        let w1 = write_of(1);
+        let w2 = write_of(2);
+        let w3 = write_of(3);
+        let w4 = write_of(4);
+        let e1 = (0x1000, 64, 11, 0, 1);
+        let e2 = (0x2000, 64, 22, 0, 1);
+        let e3 = (0x3000, 64, 33, 0, 1);
+        let e4 = (0x4000, 64, 44, 0, 1);
+        heap.texture_slot_recheck(1, w1, 2, (e1.0, e1.1), e1.2, e1.3, e1.4);
+        heap.texture_slot_recheck(2, w2, 2, (e2.0, e2.1), e2.2, e2.3, e2.4);
+        heap.texture_slot_recheck(3, w3, 5, (e3.0, e3.1), e3.2, e3.3, e3.4); // not due at frame 2
+        heap.texture_slot_recheck(4, w4, 2, (e4.0, e4.1), e4.2, e4.3, e4.4);
+
+        let held2 = heap.claim_texture_recheck(2, w2, 2, e2).expect("slot 2 busy");
+        let claims = heap.claim_texture_rechecks(
+            &[
+                (1, w1, e1),              // valid
+                (2, w2, e2),              // already claimed
+                (3, w3, e3),              // due in future (rejected & released)
+                (4, w4 + 1, e4),          // wrong write (rejected & released)
+            ],
+            2,
+        );
+        assert!(claims[0].is_some());
+        assert!(claims[1].is_none());
+        assert!(claims[2].is_none());
+        assert!(claims[3].is_none());
+
+        // Rejected slots (3, 4) must not remain stuck in `checking`.
+        assert!(heap.claim_texture_recheck(3, w3, 5, e3).is_some());
+        assert!(heap.claim_texture_recheck(4, w4, 2, e4).is_some());
+        // Slot 1 is still claimed until `claims` drops.
+        assert!(heap.claim_texture_recheck(1, w1, 2, e1).is_none());
+        drop(claims);
+        drop(held2);
+        assert!(heap.claim_texture_recheck(1, w1, 2, e1).is_some());
+        assert!(heap.claim_texture_recheck(2, w2, 2, e2).is_some());
     }
 
     /// Memory the runtime maps under a slot's texture makes the slot due
