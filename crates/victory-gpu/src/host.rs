@@ -1421,6 +1421,9 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    /// Physical-page ownership tracker for aliased transient RTs (`crate::alias_rt`),
+    /// so aliasing barriers are emitted only on cross-resource write handoffs.
+    alias_tracker: Mutex<crate::alias_rt::ListAliasTracker>,
     /// Set once `deferred.prelude_uploads` is non-empty so `prelude_uploads`
     /// skips locking `deferred` on lists with none.
     has_prelude_uploads: std::sync::atomic::AtomicBool,
@@ -4891,6 +4894,7 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                alias_tracker: Mutex::default(),
                 has_prelude_uploads: std::sync::atomic::AtomicBool::new(false),
                 prelude,
                 pipelines,
@@ -7282,6 +7286,7 @@ impl HostList {
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.alias_tracker.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -7441,7 +7446,7 @@ impl HostList {
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
-        let aliased_rt = copy.aliased_rt;
+        let aliased = copy.aliased_rt.is_some().then(|| copy.clone());
         let wanted = legal_for(copy.flags(), wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let out = match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
@@ -7459,21 +7464,18 @@ impl HostList {
             }
         };
         drop(states);
-        // An aliased transient RT/DS/UAV transitioning into a write state
-        // requires an aliasing barrier to flush/invalidate prior tile metadata.
-        const WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x400;
-        if aliased_rt && out.is_some() && wanted & WRITE_STATES != 0 {
-            let barrier = D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
-                        pResourceBefore: std::mem::ManuallyDrop::new(None),
-                        // SAFETY: borrowed pointer held alive by `self.states`.
-                        pResourceAfter: unsafe { std::mem::transmute_copy(texture) },
-                    }),
-                },
-            };
+        // Track physical-page ownership for aliased transient RTs so an
+        // intra-list aliasing barrier is emitted only when a write takes over
+        // pages previously touched by a different aliased resource in this list.
+        if let Some(copy) = aliased
+            && let Some(ref fp) = copy.aliased_rt
+            && self
+                .alias_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_touch(copy.serial, &copy, fp, wanted)
+        {
+            let barrier = crate::alias_rt::aliasing_barrier(texture);
             // SAFETY: open command list and live aliased reserved texture.
             unsafe { self.list.ResourceBarrier(&[barrier]) };
         }
@@ -7839,20 +7841,12 @@ impl HostList {
             }
             copying.insert(key, COPY_DEST);
         }
-        for (_, _, copy) in states.values() {
-            if copy.aliased_rt {
-                aliasing.push(D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                        Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
-                            pResourceBefore: std::mem::ManuallyDrop::new(None),
-                            // SAFETY: borrowed pointer held alive by `states`.
-                            pResourceAfter: unsafe { std::mem::transmute_copy(&copy.texture) },
-                        }),
-                    },
-                });
-            }
+        let aliased_prelude = {
+            let tracker = self.alias_tracker.lock().unwrap_or_else(|e| e.into_inner());
+            crate::alias_rt::resolve_prelude(&tracker)
+        };
+        for copy in &aliased_prelude {
+            aliasing.push(crate::alias_rt::aliasing_barrier(&copy.texture));
         }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
