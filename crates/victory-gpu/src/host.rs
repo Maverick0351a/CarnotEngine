@@ -2242,7 +2242,7 @@ impl PlanePass {
     /// `VICTORY_PLANE_ASIDE=1` (off without it): made on a thread of ours at
     /// the first ask, such planes stay as they are until it is made, and the
     /// list thread asking never waits in the driver.
-    fn pipeline(&self, steps: bool, format: DXGI_FORMAT) -> Option<PlanePipeline> {
+    fn pipeline(&'static self, steps: bool, format: DXGI_FORMAT) -> Option<PlanePipeline> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (steps, format.0)) {
             return pipeline.clone();
@@ -2252,11 +2252,9 @@ impl PlanePass {
             drop(made);
             let _ = std::thread::Builder::new().name("victory-plane-pipeline".into()).spawn(move || {
                 let pipeline = Self::made_now(steps, format);
-                if let Some(pass) = plane_pass() {
-                    let mut made = pass.made.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(kept) = made.iter_mut().find(|m| (m.0, m.1) == (steps, format.0)) {
-                        kept.2 = pipeline;
-                    }
+                let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(kept) = made.iter_mut().find(|m| (m.0, m.1) == (steps, format.0)) {
+                    kept.2 = pipeline;
                 }
             });
             return None;
