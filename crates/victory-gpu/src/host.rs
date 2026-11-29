@@ -5069,20 +5069,23 @@ impl Host {
     }
 
     /// Whether the host has what copies in the card's memory need (three
-    /// lists and the compare); made at the first ask. A copy goes to the
-    /// card's memory only if it has.
+    /// lists and the compare); made aside ([`made_aside`]) at the first ask.
+    /// A copy goes to the card's memory only if it has: a buffer made before
+    /// then keeps its copy in the PC's memory.
     pub(crate) fn card_ready(&self) -> bool {
-        static READY: OnceLock<bool> = OnceLock::new();
-        *READY.get_or_init(|| match self.make_card_work() {
+        static READY: OnceLock<Option<()>> = OnceLock::new();
+        static ASKED: std::sync::Once = std::sync::Once::new();
+        made_aside(&READY, &ASKED, "victory-card-compare", || match host()?.make_card_work() {
             Ok(work) => {
                 *CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()) = Some(work);
-                true
+                Some(())
             }
             Err(e) => {
                 tracing::warn!(error = %e, "no host copies in the card's memory: the compare could not be made");
-                false
+                None
             }
         })
+        .is_some()
     }
 
     fn make_card_work(&self) -> windows::core::Result<CardWork> {
