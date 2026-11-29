@@ -28,6 +28,7 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// Bytes of a block; pieces of more than half of one are not pooled (with
 /// blocks made ahead, [`ahead`]: of more than one).
 const BLOCK: u64 = 64 << 20;
+const GROWTH_BACKOFF_MS: u64 = 500;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
@@ -283,6 +284,7 @@ pub(crate) struct Piece {
 struct Block<B> {
     memory: B,
     free: Ranges,
+    size: u64,
     /// The end of the highest piece ever taken: above it the memory is as
     /// it was made (zeros).
     used_to: u64,
@@ -341,23 +343,35 @@ impl<B: Clone> Pool<B> {
         ripe: Ripe,
         mut make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
+        self.take_sized(len, align, now, ripe, || make().map(|memory| (memory, BLOCK)))
+    }
+
+    #[cfg(test)]
+    fn take_sized(
+        &mut self,
+        len: u64,
+        align: u64,
+        now: u64,
+        ripe: Ripe,
+        mut make: impl FnMut() -> Option<(B, u64)>,
+    ) -> Option<(Piece, B, bool)> {
         let (i, start) = match self.cut(len, align, now, ripe)? {
             Some(found) => found,
             None => {
                 if !self.may_grow(now) {
                     return None;
                 }
-                let Some(memory) = make() else {
+                let Some((memory, size)) = make() else {
                     self.failed_growth(now);
                     return None;
                 };
-                self.add_and_cut(memory, ripe.started, len, align)?
+                self.add_and_cut(memory, size, ripe.started, len, align)?
             }
         };
         if self.short_ahead(now, ripe) {
             match make() {
-                Some(memory) => {
-                    self.add(memory, ripe.started);
+                Some((memory, size)) => {
+                    self.add(memory, size, ripe.started);
                 }
                 None => self.failed_growth(now),
             }
@@ -411,12 +425,12 @@ impl<B: Clone> Pool<B> {
     }
 
     fn failed_growth(&mut self, now: u64) {
-        self.retry_growth_at = now.saturating_add(500);
+        self.retry_growth_at = now.saturating_add(GROWTH_BACKOFF_MS);
     }
 
     /// Adds a block just made and cuts the piece from it.
-    fn add_and_cut(&mut self, memory: B, made: u64, len: u64, align: u64) -> Option<(usize, u64)> {
-        let i = self.add(memory, made);
+    fn add_and_cut(&mut self, memory: B, size: u64, made: u64, len: u64, align: u64) -> Option<(usize, u64)> {
+        let i = self.add(memory, size, made);
         let start = self.blocks[i].as_mut()?.free.take(len, align)?;
         self.free_bytes -= len;
         Some((i, start))
@@ -427,7 +441,7 @@ impl<B: Clone> Pool<B> {
     fn short_ahead(&self, now: u64, ripe: Ripe) -> bool {
         ripe.ahead > 0
             && self.may_grow(now)
-            && self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count() + self.making_ahead < ripe.ahead
+            && self.blocks.iter().flatten().filter(|b| b.free.whole(b.size)).count() + self.making_ahead < ripe.ahead
     }
 
     /// The piece cut at `start` of block `i`, its memory, and whether it was
@@ -446,7 +460,7 @@ impl<B: Clone> Pool<B> {
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
     }
 
-    fn add(&mut self, memory: B, made: u64) -> usize {
+    fn add(&mut self, memory: B, size: u64, made: u64) -> usize {
         let i = match self.blocks.iter().position(Option::is_none) {
             Some(i) => i,
             None => {
@@ -454,8 +468,8 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms(), held: 0 });
-        self.free_bytes += BLOCK;
+        self.blocks[i] = Some(Block { memory, free: Ranges::new(size), size, used_to: 0, made, since: crate::host::now_ms(), held: 0 });
+        self.free_bytes += size;
         i
     }
 
@@ -479,7 +493,7 @@ impl<B: Clone> Pool<B> {
                 block.free.give(piece.start, piece.len);
                 self.free_bytes += piece.len;
                 block.held = block.held.saturating_sub(piece.len);
-                any |= block.free.whole(BLOCK);
+                any |= block.free.whole(block.size);
             }
         }
         // (Without a piece given back too, once there is less room.)
@@ -488,13 +502,13 @@ impl<B: Clone> Pool<B> {
         if sweep || any || most < previous {
             let mut spare = 0;
             for block in &mut self.blocks {
-                if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
+                if let Some(empty) = block.as_ref().filter(|b| b.free.whole(b.size)) {
                     spare += 1;
                     if spare > most {
-                        *block = None;
-                        self.free_bytes -= BLOCK;
+                        self.free_bytes -= empty.size;
                         LET_GO[0].fetch_add(1, Ordering::Relaxed);
-                        LET_GO[1].fetch_add(BLOCK, Ordering::Relaxed);
+                        LET_GO[1].fetch_add(empty.size, Ordering::Relaxed);
+                        *block = None;
                     }
                 }
             }
@@ -511,7 +525,7 @@ impl<B: Clone> Pool<B> {
         let mut c = Census::default();
         for block in self.blocks.iter().flatten() {
             c.blocks += 1;
-            c.empty += u64::from(block.free.whole(BLOCK));
+            c.empty += u64::from(block.free.whole(block.size));
             let mut free = 0;
             for &len in block.free.0.values() {
                 free += len;
@@ -523,7 +537,7 @@ impl<B: Clone> Pool<B> {
             }
             c.free += free;
             // (Pieces that rest count as taken: they are not free yet.)
-            c.full[((BLOCK - free) * 4 / BLOCK).min(3) as usize] += 1;
+            c.full[((block.size - free) * 4 / block.size).min(3) as usize] += 1;
         }
         c.resting = self.resting.iter().map(|(_, piece)| piece.len).sum();
         c
@@ -535,7 +549,7 @@ impl<B: Clone> Pool<B> {
     fn fullness(&self) -> [u64; 4] {
         let mut n = [0u64; 4];
         for block in self.blocks.iter().flatten() {
-            n[((block.held * 4 / BLOCK) as usize).min(3)] += 1;
+            n[((block.held * 4 / block.size) as usize).min(3)] += 1;
         }
         n
     }
@@ -614,7 +628,7 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 /// an allocation actually tried and refused starts the growth backoff.
 enum BlockGrowth<B> {
     Deferred,
-    Attempted(Option<B>),
+    Attempted(Option<(B, u64)>),
 }
 
 /// [`Pool::take_ripe`] of a pool behind a lock, with blocks made while the
@@ -638,7 +652,7 @@ fn take_from<B: Clone + 'static>(
     ripe: impl Fn() -> Ripe,
     mut make: impl FnMut() -> Option<B>,
 ) -> Option<(Piece, B, bool)> {
-    take_from_with_growth(pool, len, align, ripe, || BlockGrowth::Attempted(make()))
+    take_from_with_growth(pool, len, align, ripe, || BlockGrowth::Attempted(make().map(|memory| (memory, BLOCK))))
 }
 
 fn take_from_with_growth<B: Clone + 'static>(
@@ -660,7 +674,7 @@ fn take_from_with_growth<B: Clone + 'static>(
             let made = make();
             let mark = ripe().started;
             p = lock(pool);
-            let memory = match made {
+            let (memory, size) = match made {
                 BlockGrowth::Deferred => return None,
                 BlockGrowth::Attempted(Some(memory)) => memory,
                 BlockGrowth::Attempted(None) => {
@@ -668,7 +682,7 @@ fn take_from_with_growth<B: Clone + 'static>(
                     return None;
                 }
             };
-            p.add_and_cut(memory, mark, len, align)?
+            p.add_and_cut(memory, size, mark, len, align)?
         }
     };
     let ahead = p.short_ahead(now(), first);
@@ -695,8 +709,8 @@ fn take_from_with_growth<B: Clone + 'static>(
         p.making_ahead = p.making_ahead.saturating_sub(1);
         match made {
             BlockGrowth::Deferred => {}
-            BlockGrowth::Attempted(Some(memory)) => {
-                p.add(memory, mark);
+            BlockGrowth::Attempted(Some((memory, size))) => {
+                p.add(memory, size, mark);
             }
             BlockGrowth::Attempted(None) => p.failed_growth(now()),
         }
@@ -724,10 +738,9 @@ pub(crate) fn texture_widest_free() -> u64 {
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn memory() -> [u64; 2] {
-    [
-        (lock(&TEXTURES).blocks() + lock(&SMALL).blocks()) as u64 * (BLOCK >> 20),
-        lock(&STAGING).blocks() as u64 * (BLOCK >> 20),
-    ]
+    let textures = (lock(&TEXTURES).blocks() + lock(&SMALL).blocks()) as u64 * BLOCK;
+    let staging = lock(&STAGING).blocks.iter().flatten().map(|block| block.size).sum::<u64>();
+    [textures >> 20, staging >> 20]
 }
 
 /// Whether the texture blocks are counted in the log every five seconds
@@ -842,6 +855,50 @@ impl Drop for StagingPiece {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StagingGrowth {
+    preferred: u64,
+    retry_full_at: u64,
+}
+
+impl StagingGrowth {
+    /// Reuse a successful smaller size during the pool's backoff interval.
+    /// Below 16 MiB, try just the rounded request to bound driver calls.
+    fn make<T>(
+        &mut self,
+        bytes: u64,
+        now: u64,
+        mut make: impl FnMut(u64) -> windows::core::Result<T>,
+    ) -> Result<(T, u64), (u64, windows::core::Error)> {
+        let minimum = bytes.next_multiple_of(64 << 10);
+        let mut size = if now >= self.retry_full_at {
+            BLOCK
+        } else if self.preferred >= minimum {
+            self.preferred
+        } else {
+            minimum.next_power_of_two()
+        };
+        let starting_size = size;
+        loop {
+            match make(size) {
+                Ok(memory) => {
+                    if size < starting_size {
+                        self.preferred = size;
+                        self.retry_full_at = now.saturating_add(GROWTH_BACKOFF_MS);
+                    }
+                    return Ok((memory, size));
+                }
+                Err(error) if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY && size > minimum => {
+                    size = if size > (16 << 20) { (size / 2).max(minimum) } else { minimum };
+                }
+                Err(error) => return Err((size, error)),
+            }
+        }
+    }
+}
+
+static STAGING_GROWTH: Mutex<StagingGrowth> = Mutex::new(StagingGrowth { preferred: BLOCK, retry_full_at: 0 });
+
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
 /// that buffer, and its mapping. `None`: not pooled.
 pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
@@ -849,7 +906,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         return None;
     }
     // Copies from a buffer begin at multiples of 512.
-    let bytes = bytes.next_multiple_of(512);
+    let bytes = bytes.checked_next_multiple_of(512)?;
     let (piece, memory, again) = take_from_with_growth(&STAGING, bytes, 512, || Ripe::ALL, || {
         // Only gate speculative bindless prefetch on staging-pool growth
         // headroom; table-bound textures and decoration bakes are sampled
@@ -858,11 +915,23 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         if speculative && !crate::residency::allow_staging_growth(false) {
             return BlockGrowth::Deferred;
         }
-        let made = host.upload_buffer(BLOCK).map(|(buffer, data)| {
-            crate::host::name(&buffer, || "staging of textures (a block)".into());
-            Upload(buffer, data)
-        });
-        BlockGrowth::Attempted(made)
+        // Copy the growth preference so neither lock is held across D3D12 calls.
+        let previous = *lock(&STAGING_GROWTH);
+        let mut growth = previous;
+        BlockGrowth::Attempted(match growth.make(bytes, now(), |size| host.try_upload_buffer_own(size)) {
+            Ok(((buffer, data), size)) => {
+                if growth != previous {
+                    growth.retry_full_at = now().saturating_add(GROWTH_BACKOFF_MS);
+                    *lock(&STAGING_GROWTH) = growth;
+                }
+                crate::host::name(&buffer, || "staging of textures (a block)".into());
+                Some((Upload(buffer, data), size))
+            }
+            Err((size, error)) => {
+                crate::host::Host::report_upload_error(size, &error);
+                None
+            }
+        })
     })?;
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
@@ -1739,7 +1808,7 @@ mod tests {
         for (most, expected) in [(SPARE_KEPT, scaled), (STAGING_KEPT, STAGING_KEPT), (BUFFERS_KEPT, BUFFERS_KEPT)] {
             let mut pool = Pool::new(most);
             for i in 0..SPARE_KEPT {
-                pool.add(i, 0);
+                pool.add(i, BLOCK, 0);
             }
             pool.reclaim(0, limit, true);
             assert_eq!(pool.blocks(), most);
@@ -1759,6 +1828,60 @@ mod tests {
         }
         assert_eq!(calls.get(), 1);
         assert!(pool.take(24080, 512, 1012, || Some(1)).is_some());
+    }
+
+    #[test]
+    fn staging_reuses_a_smaller_block_after_out_of_memory() {
+        use windows::Win32::Foundation::E_OUTOFMEMORY;
+
+        let mib = 1 << 20;
+        let mut attempts = Vec::new();
+        let mut pool = Pool::new(0);
+        let mut growth = StagingGrowth { preferred: BLOCK, retry_full_at: 0 };
+        let (first, size, _) = pool.take_sized(8 * mib, 512, 0, Ripe::ALL, || {
+            growth.make(8 * mib, 0, |size| {
+                attempts.push(size);
+                if size > 16 * mib { Err(E_OUTOFMEMORY.into()) } else { Ok(size) }
+            }).ok()
+        }).unwrap();
+        assert_eq!(attempts, [64 * mib, 32 * mib, 16 * mib]);
+        assert_eq!(size, 16 * mib);
+        let (second, _, _) = pool.take_sized(8 * mib, 512, 0, Ripe::ALL, || panic!("reuse the smaller block")).unwrap();
+        assert_eq!(first.block, second.block);
+        assert_eq!(second.start, 8 * mib);
+        assert_eq!(pool.census().full, [0, 0, 0, 1]);
+        assert_eq!(pool.fullness(), [0, 0, 0, 1]);
+        assert_eq!(pool.free_bytes, 0);
+        pool.give(first, 0);
+        pool.give(second, 0);
+        pool.reclaim(REST, 0, true);
+        assert_eq!(pool.blocks(), 0);
+        assert_eq!(pool.free_bytes, 0);
+        assert_eq!(growth.make(8 * mib, 100, Ok).unwrap().1, 16 * mib);
+        assert_eq!(growth.make(8 * mib, 500, Ok).unwrap().1, BLOCK);
+    }
+
+    #[test]
+    fn staging_only_retries_out_of_memory_and_keeps_room_for_the_request() {
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+
+        let mib = 1 << 20;
+        let mut attempts = Vec::new();
+        let mut growth = StagingGrowth { preferred: BLOCK, retry_full_at: 0 };
+        let (size, error) = growth.make::<()>(17 * mib, 0, |size| {
+            attempts.push(size);
+            Err(E_OUTOFMEMORY.into())
+        }).unwrap_err();
+        assert_eq!((size, error.code()), (17 * mib, E_OUTOFMEMORY));
+        assert_eq!(attempts, [64 * mib, 32 * mib, 17 * mib]);
+
+        attempts.clear();
+        let (size, error) = growth.make::<()>(mib, 0, |size| {
+            attempts.push(size);
+            Err(E_INVALIDARG.into())
+        }).unwrap_err();
+        assert_eq!((size, error.code()), (64 * mib, E_INVALIDARG));
+        assert_eq!(attempts, [64 * mib]);
     }
 
     #[test]
@@ -1803,7 +1926,7 @@ mod tests {
         // Recovery restores a bounded spare budget on the allocation path.
         BUDGET.store(2, Ordering::Relaxed);
         for i in 0..4 {
-            pool.add(i, 0);
+            pool.add(i, BLOCK, 0);
         }
         pool.reclaim(1_000_000, BUDGET.load(Ordering::Relaxed), true);
         assert_eq!(pool.census().empty, 2);
@@ -1820,7 +1943,7 @@ mod tests {
         let (resting, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(2)).unwrap();
         pool.give(resting, 0);
         for i in 0..12 {
-            pool.add(i, 0);
+            pool.add(i, BLOCK, 0);
         }
         pool.reclaim(0, SPARE_KEPT, true);
         assert_eq!(pool.blocks(), STAGING_KEPT + 1);
