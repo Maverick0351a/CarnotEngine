@@ -4262,10 +4262,22 @@ impl HostHeap {
     /// twice (2026-11-28, `VICTORY_SAMPLED_EVICT=1`; the stacks of the second
     /// had `victory-submit` here and `victory-views-1` in `hand_out_resource`).
     /// A slot being made is in use, so it is not one to let go.
-    pub(crate) fn texture_slot_evicted(&self, index: u32) -> Option<bool> {
+    /// When `expected_raw` is `Some(raw)`, the slot is only unmade if it still
+    /// holds that exact `ID3D12Resource` pointer, preventing eviction of a new
+    /// texture that concurrently reused the descriptor slot.
+    pub(crate) fn texture_slot_evicted(&self, index: u32, expected_raw: Option<usize>) -> Option<bool> {
         let _made = self.made.try_lock(index)?;
         if self.made.get(index).is_none_or(|key| key == 0) {
             return Some(false);
+        }
+        if let Some(expected) = expected_raw {
+            let matches = self.kept.get(index as usize).is_some_and(|slot| {
+                let r = slot.lock().unwrap_or_else(|e| e.into_inner());
+                r.as_ref().map(|res| windows::core::Interface::as_raw(res) as usize) == Some(expected)
+            });
+            if !matches {
+                return Some(false);
+            }
         }
         // (A wait of `texture_slot_gone` begun for this slot is over.)
         self.texture_slot_here(index);

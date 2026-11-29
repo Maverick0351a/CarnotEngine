@@ -2059,7 +2059,7 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> (u64
         let (Some(handle), Some(Some(host))) = (heap.handle(index), heap.host.get()) else {
             continue;
         };
-        let Some(evicted) = host.texture_slot_evicted(index) else {
+        let Some(evicted) = host.texture_slot_evicted(index, None) else {
             busy = true;
             continue;
         };
@@ -2068,6 +2068,87 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> (u64
             if indexed {
                 crate::sampled::evicted(at, index);
             }
+            let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+            let handles = waiting.entry(resource).or_default();
+            if !handles.contains(&handle) {
+                handles.push(handle);
+            }
+            n += 1;
+        }
+    }
+    (n, busy)
+}
+
+/// For `crate::resource::reclaim_dead_render_targets`: of the idle dead
+/// (superseded or unmapped) render-target copies in `raws` (raw `ID3D12Resource`
+/// pointer -> title `Resource` address), returns those shown solely by title
+/// non-sampler slots that no draw table showed and (when sampled marks are
+/// active) no shader sampled since `cutoff`.
+#[cfg(windows)]
+pub(crate) fn evictable_dead_rt_slots(
+    raws: &std::collections::HashMap<usize, usize>,
+    frame: u64,
+    cutoff: u64,
+) -> std::collections::HashMap<usize, Vec<(usize, u32)>> {
+    let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
+    let mut by_texture: std::collections::HashMap<usize, Vec<(usize, u32)>> = std::collections::HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut other = std::collections::HashSet::new();
+    {
+        // (The heaps stay while the lock is held: `mirror`.)
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        for &(_, _, at) in heaps.iter() {
+            // SAFETY: a registered heap, live while the lock is held.
+            let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
+                continue;
+            };
+            for (index, raw, ok, lately, indexed) in host.slots_showing(&set, frame, cutoff) {
+                if lately || crate::sampled::sampled_since(index, cutoff) == Some(true) {
+                    seen.insert(raw);
+                }
+                if ok || indexed {
+                    by_texture.entry(raw).or_default().push((at, index));
+                } else {
+                    other.insert(raw);
+                }
+            }
+        }
+    }
+    by_texture.retain(|raw, _| !seen.contains(raw) && !other.contains(raw));
+    by_texture
+        .into_iter()
+        .filter_map(|(raw, slots)| Some((*raws.get(&raw)?, slots)))
+        .collect()
+}
+
+/// Resets title descriptor slots still pinning a dead render-target host copy
+/// (`expected_raw`) back to null and records them in `WAITING` (so a rare reuse
+/// remakes them via [`texture_made`]), without re-queuing them into the sampled
+/// texture pass. Returns `(reset_count, busy)`.
+#[cfg(windows)]
+pub(crate) fn evict_dead_rt_slots(
+    resource: usize,
+    expected_raw: usize,
+    slots: &[(usize, u32)],
+) -> (u64, bool) {
+    let (mut n, mut busy) = (0, false);
+    for &(at, index) in slots {
+        // (The heap stays while the lock is held: `mirror`.)
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        if !heaps.iter().any(|&(_, _, h)| h == at) {
+            continue;
+        }
+        // SAFETY: a registered heap, live while the lock is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        let (Some(handle), Some(Some(host))) = (heap.handle(index), heap.host.get()) else {
+            continue;
+        };
+        let Some(evicted) = host.texture_slot_evicted(index, Some(expected_raw)) else {
+            busy = true;
+            continue;
+        };
+        if evicted {
+            drop(heaps);
             let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
             let handles = waiting.entry(resource).or_default();
             if !handles.contains(&handle) {
