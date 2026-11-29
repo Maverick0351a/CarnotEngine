@@ -1,18 +1,20 @@
-# Answers posts asking where to get the game: a dump, its files, the 200+ GB download, CyberLeak,
-# torrents. It says this cannot be discussed here (GitHub can take the repository down over it).
-# An issue or discussion that asks is closed and locked; a comment that asks (on either) gets a reply. The rules below
+# Removes posts asking where to get the game: a dump, its files, the game's exe, the 200+ GB download,
+# CyberLeak, torrents, and says why (GitHub can take the repository down over it).
+# A comment that asks (on an issue or a discussion) is deleted and its poster told why. A discussion that asks is
+# deleted, or, if that is refused, emptied, closed and locked. An issue that asks is emptied, closed and locked
+# (only admins can delete issues). The rules below
 # were tested on every issue, discussion and comment of this repository. The repository's owner, members and
 # collaborators are never answered.
 name: game-requests
 on:
   issues:
-    types: [opened]
+    types: [opened, edited]
   issue_comment:
-    types: [created]
+    types: [created, edited]
   discussion:
-    types: [created]
+    types: [created, edited]
   discussion_comment:
-    types: [created]
+    types: [created, edited]
 permissions:
   issues: write
   discussions: write
@@ -25,16 +27,22 @@ jobs:
           script: |
             // RULES-START
             // What the game itself is called in a request: a dump, its files, the 200+ GB download, the leak.
-            const GAME = String.raw`(?:(?:my |your |the |a |an |own |game |full |whole )*(?:dump|dumps|dumped files)\b|game ?files?\b|game ?build\b|the game\b(?! (?:to|running|working|started|launch|start|run|work))|gta ?(?:vi|6)\b(?! (?:to|running|working|started|launch|start|run|work))|torrents?\b|magnet\b|cyber ?le[ae]ks?\b|\b\d{3} ?gb\b|game_scarlett_master|scarlett exe|official exe(?:cutable)?\b|xvc\b|the (?:iso|rom)\b)`;
+            const GAME = String.raw`(?:(?:my |your |the |a |an |own |game |full |whole )*(?:dump|dumps|dumped files)\b|game ?files?\b|game ?build\b|the game\b(?! (?:to|running|working|started|launch|start|run|work))|gta ?(?:vi|6)\b(?! (?:to|running|working|started|launch|start|run|work))|torrents?\b|magnet\b|cyber ?le[ae]ks?\b|\b\d{3} ?gb\b|game_scarlett_master|scarlett exe|(?:main|retail|original|xbox|console|real) (?:game )?exe(?:cutable)?\b|game ?exe(?:cutable)?\b|official exe(?:cutable)?\b|xvc\b|the (?:iso|rom)\b)`;
             const ASKS = [
               // where/how ... get/find/download ... <game>
               new RegExp(String.raw`\b(?:where|how)\b[^.?!\n]{0,25}?\b(?:get|find|download|obtain|grab|buy|acquire)\b[^.?!\n]{0,15}?` + GAME, 'i'),
               // anyone have / send me / share ... <game> link
-              new RegExp(String.raw`\b(?:any ?one|anybody|someone|somebody|pls|please|can (?:you|u|someone))\b[^.?!\n]{0,30}?\b(?:have|has|got|send|share|give|upload|post|dm)\b[^.?!\n]{0,20}?(?:(?:a |the )?(?:link|links|source|mirror|download)\s+(?:to|for|of)\s+)?` + GAME, 'i'),
+              new RegExp(String.raw`\b(?:any ?one|anybody|someone|somebody|pls|please|can (?:you|u|someone))\b[^.?!\n]{0,30}?\b(?:have|has|got|send|share|give|upload|post|dm)\b[^.?!\n]{0,20}?(?:(?:a |the )?(?:link|links|source|mirror|download|down ?link|dl)\s+(?:to|for|of)\s+)?` + GAME, 'i'),
               // link/source for <game>
-              new RegExp(String.raw`\b(?:link|links|source|mirror|download)\s+(?:to|for|of)\s+` + GAME, 'i'),
+              new RegExp(String.raw`\b(?:link|links|source|mirror|download|down ?link|dl)\s+(?:to|for|of)\s+` + GAME, 'i'),
+              // do you have the main exe (for the game) / does anyone have the dump
+              new RegExp(String.raw`\b(?:do|does|did)\s+(?:you|u|ya|any ?one|anybody|someone|somebody|you guys)\s+(?:still\s+)?(?:have|got|has)\s+(?:a\s+|the\s+|your\s+)?(?:(?:main|retail|original|xbox|console|real|game|official)\s+)+(?:game\s+)?(?:exe|executable|dump|files?)\b`, 'i'),
+              // i have all the files except the exe
+              new RegExp(String.raw`\bi (?:have|got) (?:all|every|the rest)\b[^.?!\n]{0,25}?\bfiles?\b[^.?!\n]{0,10}?\b(?:except|but|apart from|besides|without)\b[^.?!\n]{0,15}?\b(?:exe|executable)\b`, 'i'),
+              // a post that is only the game, its files or its exe, with filler words: "help game exe?", "game files pls"
+              new RegExp(String.raw`^\W*(?:(?:hi|hello|hey|yo|help|pls|please|plz|bro|guys|sir|any ?one|anybody|someone|need|want|i|the|a|for|me|my|main)\W+)*` + GAME + String.raw`\W*(?:(?:file|files|pls|please|plz|link|links|anyone|help|bro|guys|for me|here|\?)\W*)*$`, 'i'),
               // i need the dump
-              new RegExp(String.raw`\b(?:i|we)\s+(?:need|want|dont have|don't have|do not have)\s+` + GAME, 'i'),
+              new RegExp(String.raw`\b(?:i|we)\s+(?:need|want)\s+` + GAME, 'i'),
             ];
             // Quoted replies, code and logs are not the poster's own question.
             const plain = (text) => (text || '')
@@ -44,11 +52,20 @@ jobs:
             // A short post that names the game or its files anywhere (the title "game_scarlett_master.exe")
             // and asks where or how to get or find something anywhere else ("where can i find this file?").
             const NAMES = new RegExp(GAME, 'i');
-            const WHERE = /\b(?:where|how)\b[^.?!\n]{0,25}?\b(?:get|find|download|obtain|grab|buy|acquire)\b/i;
+            const WHERE = /\b(?:where\b[^.?!\n]{0,25}?|how\s+(?:do|can|could|to|did|would|should)\s+(?:i|we|u|you|one|people)?\s*)\b(?:get|find|download|obtain|grab|buy|acquire)\b/i;
+            // A warning ("sharing links to the game files would get the repo removed", "this repo does
+            // not share game files") is not a request: a match right after one of these words is skipped.
+            const NOT = /(?:sharing|posting|\bno\b|\bnot\b|n't|\bnever\b|without)\W+(?:\w+\W+){0,2}$/i;
+            const asks = (re, text) => {
+              for (const m of text.matchAll(new RegExp(re.source, re.flags + 'g'))) {
+                if (!NOT.test(text.slice(Math.max(0, m.index - 30), m.index))) return true;
+              }
+              return false;
+            };
             const asksForGame = (title, body) => {
               const text = `${plain(title)}\n${plain(body)}`;
-              if (ASKS.some((re) => re.test(text))) return true;
-              return text.length < 400 && NAMES.test(text) && WHERE.test(text);
+              if (ASKS.some((re) => asks(re, text))) return true;
+              return text.length < 400 && asks(NAMES, text) && WHERE.test(text);
             };
             // RULES-END
             const { owner, repo } = context.repo;
@@ -68,12 +85,23 @@ jobs:
                 { id: d.node_id, body });
               if (p.comment) {
                 if (!asksForGame('', p.comment.body)) return;
-                core.notice(`Answering comment ${p.comment.id} by ${p.comment.user.login} on discussion ${d.number}`);
-                await reply(`${who} ${why}`);
+                core.notice(`Deleting comment ${p.comment.id} by ${p.comment.user.login} on discussion ${d.number}`);
+                await github.graphql('mutation($id: ID!) { deleteDiscussionComment(input: {id: $id}) { comment { id } } }',
+                  { id: p.comment.node_id });
+                await reply(`${who} your comment was removed: ${why}`);
                 return;
               }
               if (!asksForGame(d.title, d.body)) return;
-              core.notice(`Closing discussion ${d.number} by ${d.user.login}: ${d.title}`);
+              try {
+                await github.graphql('mutation($id: ID!) { deleteDiscussion(input: {id: $id}) { discussion { id } } }',
+                  { id: d.node_id });
+                core.notice(`Deleted discussion ${d.number} by ${d.user.login}: ${d.title}`);
+                return;
+              } catch (e) {
+                core.warning(`Could not delete discussion ${d.number}, emptying it instead: ${e.message}`);
+              }
+              await github.graphql('mutation($id: ID!, $title: String!, $body: String!) { updateDiscussion(input: {discussionId: $id, title: $title, body: $body}) { discussion { id } } }',
+                { id: d.node_id, title: 'Removed: asked where to get the game', body: 'Removed: this post asked where to get the game or its files.' });
               await reply(`Hi ${who}, ${why}\n\nThis discussion is closed and locked. If you already have your own copy and ` +
                 'VIctory has a problem with it, please open an issue with your logs.');
               await github.graphql('mutation($id: ID!) { closeDiscussion(input: {discussionId: $id, reason: OUTDATED}) { discussion { id } } }',
@@ -89,12 +117,15 @@ jobs:
             const issue_number = p.issue.number;
             if (p.comment) {
               if (!asksForGame('', p.comment.body)) return;
-              core.notice(`Answering comment ${p.comment.id} by ${p.comment.user.login} on #${issue_number}`);
-              await github.rest.issues.createComment({ owner, repo, issue_number, body: `${who} ${why}` });
+              core.notice(`Deleting comment ${p.comment.id} by ${p.comment.user.login} on #${issue_number}`);
+              await github.rest.issues.deleteComment({ owner, repo, comment_id: p.comment.id });
+              await github.rest.issues.createComment({ owner, repo, issue_number, body: `${who} your comment was removed: ${why}` });
               return;
             }
             if (!asksForGame(p.issue.title, p.issue.body)) return;
-            core.notice(`Closing #${issue_number} by ${p.issue.user.login}: ${p.issue.title}`);
+            core.notice(`Emptying and closing #${issue_number} by ${p.issue.user.login}: ${p.issue.title}`);
+            await github.rest.issues.update({ owner, repo, issue_number, title: 'Removed: asked where to get the game',
+              body: 'Removed: this post asked where to get the game or its files.' });
             await github.rest.issues.createComment({
               owner, repo, issue_number,
               body: `Hi ${who}, ${why}\n\nThis issue is closed and locked. If you already have your own copy and VIctory has ` +
