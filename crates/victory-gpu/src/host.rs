@@ -2409,6 +2409,25 @@ impl<T> Spare<T> {
         out
     }
 
+    /// Release the oldest prefix down to the pressure limit. Preserve the
+    /// most recently returned chunks and their order for exact-size reuse.
+    fn trim_to(&mut self, most: u64) -> Vec<(T, u64)> {
+        if self.bytes <= most { return Vec::new(); }
+        if most == 0 {
+            self.bytes = 0;
+            self.low = 0;
+            return std::mem::take(&mut self.kept);
+        }
+        let mut count = 0;
+        for (_, size) in &self.kept {
+            self.bytes -= size;
+            count += 1;
+            if self.bytes <= most { break; }
+        }
+        self.low = self.low.min(self.bytes);
+        self.kept.drain(..count).collect()
+    }
+
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
     /// `most`: then it comes back.
     fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
@@ -2565,17 +2584,10 @@ fn give_uploads(pooled: Vec<(Chunk, u64, bool)>) {
 /// free ([`keeps_under_pressure`]); else all of them.
 fn trim_spare_uploads() {
     let most = if keeps_under_pressure() { SPARE_MOST } else { 0 };
-    let mut freed = Vec::new();
     for spare in &UPLOAD_SPARE {
-        let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
-        while spare.bytes > most && !spare.kept.is_empty() {
-            let (chunk, size) = spare.kept.remove(0);
-            spare.bytes -= size;
-            freed.push(chunk);
-        }
-        spare.low = spare.low.min(spare.bytes);
+        let freed = spare.lock().unwrap_or_else(|e| e.into_inner()).trim_to(most);
+        drop(freed); // Release D3D12 objects outside the lock.
     }
-    drop(freed);
 }
 
 /// Whether spares are kept, down to [`SPARE_MOST`], under memory pressure:
@@ -2599,27 +2611,8 @@ pub(crate) fn drop_spare_chunks() {
 /// Drops spare scratch chunks kept idle when host memory is pressured (down
 /// to [`SPARE_MOST`] with [`keeps_under_pressure`]).
 fn trim_spare_chunks() {
-    let freed: Vec<(Chunk, u64)> = {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
-            return;
-        }
-        if !keeps_under_pressure() {
-            spare.bytes = 0;
-            spare.low = 0;
-            std::mem::take(&mut spare.kept)
-        } else {
-            // The chunks given last are kept.
-            let mut freed = Vec::new();
-            while spare.bytes > SPARE_MOST && !spare.kept.is_empty() {
-                let (chunk, size) = spare.kept.remove(0);
-                spare.bytes -= size;
-                freed.push((chunk, size));
-            }
-            spare.low = spare.low.min(spare.bytes);
-            freed
-        }
-    };
+    let most = if keeps_under_pressure() { SPARE_MOST } else { 0 };
+    let freed = SPARE.lock().unwrap_or_else(|e| e.into_inner()).trim_to(most);
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
     ALIVE[1].fetch_sub(count, Ordering::Relaxed);
@@ -12853,6 +12846,56 @@ mod trail {
 
 #[cfg(test)]
 mod spare {
+    fn legacy<T>(pool: &mut super::Spare<T>, most: u64) -> Vec<(T, u64)> {
+        let mut out = Vec::new();
+        while pool.bytes > most {
+            let entry = pool.kept.remove(0);
+            pool.bytes -= entry.1;
+            out.push(entry);
+        }
+        pool.low = pool.low.min(pool.bytes);
+        out
+    }
+
+    #[test]
+    fn pressure_trim_preserves_eviction_order_and_low_watermark() {
+        for n in 0..24 {
+            for most in 0..80 {
+                let make = || {
+                    let mut p = super::Spare::new();
+                    for i in 0..n { p.give(i, 1 << (i % 4), u64::MAX); }
+                    p.low = p.bytes / 2;
+                    p
+                };
+                let (mut a, mut b) = (make(), make());
+                assert_eq!(legacy(&mut a, most), b.trim_to(most));
+                assert_eq!((a.bytes, a.low, a.kept), (b.bytes, b.low, b.kept));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "timing comparison of pressure-sweep bookkeeping, not driver release"]
+    fn time_pressure_sweep() {
+        for n in [64, 1024, 8192] {
+            for most in [0, (n/4) << 16] {
+                for optimized in [false, true] {
+                    let mut timings = Vec::new();
+                    for _ in 0..17 {
+                        let mut p = super::Spare::new();
+                        for i in 0..n { p.give([i;2], 1<<16, u64::MAX); }
+                        let now = std::time::Instant::now();
+                        let freed = if optimized {p.trim_to(most)} else {legacy(&mut p,most)};
+                        std::hint::black_box((&freed,&p));
+                        timings.push(now.elapsed().as_nanos());
+                    }
+                    timings.sort_unstable();
+                    eprintln!("n={n} keep={most} optimized={optimized} median_ns={}", timings[8]);
+                }
+            }
+        }
+    }
+
     use super::Spare;
 
     /// Kept things come back by size, the last given first, and nothing is
