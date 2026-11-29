@@ -1399,6 +1399,12 @@ mod tests {
     }
 }
 
+/// Scratch buffers of batched clamps that lists which have run gave back
+/// ([`HostList::reset`]), in the common state, for the next list to batch.
+static BATCH_SPARES: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+/// How many of them are kept (64 KiB each; the system counts 256 KiB).
+const BATCH_SPARES_KEPT: usize = 512;
+
 /// The batches of clamped records in one scratch buffer
 /// ([`HostList::batch_place`]).
 const BATCHES: u32 = 8;
@@ -7786,6 +7792,28 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        // Nor reads the scratch buffers of its batched clamps, which its
+        // last recording left in the common state (`batches_common`): the
+        // next list to batch takes them. A list kept its own for good, those
+        // of its busiest recording: with some 1,500 lists alive that was
+        // 12,719 buffers, 3.2 GB of the card by the system's count (256 KiB
+        // each), in eight minutes of play on a 16 GB card (2026-11-27,
+        // `VICTORY_INDIRECT_BATCH=1`), past its budget and 200 ms a frame on
+        // the card from there. (Letting a list's own go after 128 recordings
+        // without use still had the card 1.5 GB over its budget for a minute
+        // where every list was busy in turn.)
+        {
+            let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+            args.1 = 0;
+            let mut given = std::mem::take(&mut args.0);
+            drop(args);
+            let mut spares = BATCH_SPARES.lock().unwrap_or_else(|e| e.into_inner());
+            let room = BATCH_SPARES_KEPT.saturating_sub(spares.len());
+            let gone = given.split_off(room.min(given.len()));
+            spares.append(&mut given);
+            drop(spares);
+            gone.into_iter().for_each(retire_resource);
+        }
         // Nor runs its prelude: the next submission to need one takes it.
         self.give_prelude();
         // Open and empty since it was made or last reset: the allocator holds
@@ -8869,9 +8897,18 @@ impl HostList {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
         if buffer == args.0.len() {
-            let size = u64::from(BATCHES * JOBS * SLOT);
-            let made = host()?.uav_buffer(size)?;
-            name(&made, || format!("indirect batches {size:#x}"));
+            // One a list that has run gave back ([`HostList::reset`]), else a
+            // new one.
+            let spare = BATCH_SPARES.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let made = match spare {
+                Some(spare) => spare,
+                None => {
+                    let size = u64::from(BATCHES * JOBS * SLOT);
+                    let made = host()?.uav_buffer(size)?;
+                    name(&made, || format!("indirect batches {size:#x}"));
+                    made
+                }
+            };
             args.0.push(made);
         }
         args.1 += 1;
