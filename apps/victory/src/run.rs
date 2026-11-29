@@ -126,6 +126,11 @@ pub fn run(
     // FidelityFX path, which DLSS takes over (`native_1440p::prepare_upscaler`).
     let mut asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
     asked.series_s = matches!(console, Console::SeriesS);
+    // No DLAA on Series S (`Mode::on_console`): the scene stays the title's own 1280x720,
+    // also when frame generation alone would keep it at the picture's size.
+    if asked.fit_console() {
+        println!("upscaling      no DLAA on Series S: its 1920x1080 scene stops the game at the start; the game's 1280x720 (quality) instead");
+    }
     // A full-size scene fits only where it is no larger than the title's own:
     // Series X with the 1440p output (below), not its 2160p one nor Series S.
     let output_1440p = ["VICTORY_RENDER_1080P", "VICTORY_NATIVE_1440P"].iter().any(|v| std::env::var(v).as_deref() == Ok("1"));
