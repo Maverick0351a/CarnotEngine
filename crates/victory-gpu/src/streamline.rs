@@ -309,6 +309,11 @@ static FG_ON: AtomicU64 = AtomicU64::new(0);
 static FG_OFF: AtomicU64 = AtomicU64::new(0);
 static FG_SHOWN: AtomicU64 = AtomicU64::new(0);
 static EVALUATED_ALL: AtomicU64 = AtomicU64::new(0);
+/// Of the upscalings done by DLSS, those Streamline recorded with the card's
+/// memory past its budget ([`evaluated`]): since the last frame-rate line,
+/// and in all.
+static OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
+static OVER_BUDGET_ALL: AtomicU64 = AtomicU64::new(0);
 
 /// The driver's DLSS refused the evaluations Streamline gave it ("NGX
 /// evaluate feature failed", reported through [`log_message`]), and how
@@ -871,6 +876,21 @@ pub fn serving() -> bool {
 
 /// Whether DLSS is to take the title's upscale dispatches (`VICTORY_DLSS=1`
 /// and Streamline loaded).
+/// The last frame DLSS upscaled: its mode, the scene's size, the output's,
+/// the preset and when (for the F3 panel).
+static LAST_UPSCALE: std::sync::Mutex<Option<(u32, [u32; 2], [u32; 2], u32, std::time::Instant)>> = std::sync::Mutex::new(None);
+
+/// What DLSS upscaled in the last two seconds: the mode's name, the scene's
+/// size, the output's and the preset's letter (`None` for the default).
+pub(crate) fn upscaled_lately() -> Option<(&'static str, [u32; 2], [u32; 2], Option<char>)> {
+    let last = *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner());
+    let (mode, render, output, preset, at) = last?;
+    (at.elapsed() < std::time::Duration::from_secs(2)).then(|| {
+        let letter = (preset > 0 && preset <= 26).then(|| char::from(b'A' + (preset - 1) as u8));
+        (plan::sl_mode_name(mode), render, output, letter)
+    })
+}
+
 pub fn upscaling() -> bool {
     PLAN.get().is_some_and(|p| p.dlss)
 }
@@ -1345,9 +1365,10 @@ pub(crate) fn take_movie_plane(frame: u64) -> bool {
 /// part without waiting. The caller at the title's Present passes its own
 /// `now_ms`; the async worker uses the result already taken.
 fn take_movie_plane_at(frame: u64, now_ms: u64) -> bool {
-    let active = frame <= MOVIE_PLANE_UNTIL_FRAME.load(Acquire)
+    let active = (frame <= MOVIE_PLANE_UNTIL_FRAME.load(Acquire)
         || (frame <= BINK_IDLE_UNTIL_FRAME.load(Acquire)
-            && now_ms <= BINK_IDLE_UNTIL_MS.load(Acquire));
+            && now_ms <= BINK_IDLE_UNTIL_MS.load(Acquire)))
+        && !scene_upscaled_lately();
     if active {
         MOVIE_PLANE_TAKES.fetch_add(1, Relaxed);
     } else {
@@ -1355,6 +1376,23 @@ fn take_movie_plane_at(frame: u64, now_ms: u64) -> bool {
     }
     active
 }
+
+/// The title's 3D scene was upscaled in the last [`SCENE_UPSCALED_MS`]: it is playing, not
+/// showing a full-screen movie, whatever Bink handles it holds open. A looping in-world video
+/// (a television, a screen behind the menu) decodes every frame and held frame generation off
+/// for whole sessions (#1579, #1600). `VICTORY_MOVIE_GATE_SCENE=0`: the gate ignores the scene.
+fn scene_upscaled_lately() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_MOVIE_GATE_SCENE").is_none_or(|v| v != "0")) {
+        return false;
+    }
+    let last = LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()).map(|l| l.4);
+    last.is_some_and(|at| at.elapsed() <= std::time::Duration::from_millis(SCENE_UPSCALED_MS))
+}
+
+/// How recent an upscaling of the scene keeps the movie gate open ([`scene_upscaled_lately`]):
+/// a few frames at the slowest rates the title plays at.
+const SCENE_UPSCALED_MS: u64 = 250;
 
 /// A texture frame generation reads at the present, and the state it is in
 /// then: a title texture's host copy (in the state the lists submitted so
@@ -1444,6 +1482,15 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
+    if recorded.over_budget {
+        OVER_BUDGET.fetch_add(1, Relaxed);
+        if OVER_BUDGET_ALL.fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(
+                id,
+                "DLSS: Streamline recorded an upscaling with the card's memory past its budget (warning: out of VRAM, 39): DLSS goes on, and the frame-rate lines count them. Frame generation with fewer frames, or a smaller DLSS mode, leaves the card room"
+            );
+        }
+    }
     if all == 1 || recorded.changed {
         tracing::info!(
             render = ?camera.render,
@@ -1493,6 +1540,30 @@ struct Recorded {
     changed: bool,
     jitter: [f32; 2],
     mvec_scale: [f32; 2],
+    /// Recorded with the card's memory past its budget ([`evaluated`]).
+    over_budget: bool,
+}
+
+/// Streamline's "warning: out of VRAM" (`sl::Result::eWarnOutOfVRAM`).
+const OUT_OF_VRAM: i32 = 39;
+
+/// Whether an evaluation that `slEvaluateFeature` returned `code` for is in
+/// the list: `Some(false)` for ok, `Some(true)` for [`OUT_OF_VRAM`], `None`
+/// for an error. 39 is a warning: Streamline asks for the card's memory
+/// budget only once the evaluation went through, and turns only an ok into
+/// it (`slEvaluateFeatureInternal`, in sl.common's `commonInterface.cpp`).
+/// Taken as a failure, the evaluation ran all the same, but the title's state
+/// was not set again after it ([`crate::list::external`] replays it only for
+/// work that recorded): the rest of the title's list ran on the pipeline,
+/// root signature and heaps Streamline's passes left, which manual hooking
+/// leaves to us to restore. Nor was the output told as written. #788: an
+/// RTX 5060 8 GB, 281 upscalings by DLSS, then 6,985 in a row with 39.
+fn evaluated(code: i32) -> Option<bool> {
+    match code {
+        0 => Some(false),
+        OUT_OF_VRAM => Some(true),
+        _ => None,
+    }
 }
 
 /// The DLSS evaluation of `textures` recorded into the open command list
@@ -1597,6 +1668,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     }
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
+    *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, camera.render, output, plan.asked.preset, std::time::Instant::now()));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
     let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
     // SAFETY: constants for this frame and viewport.
@@ -1626,13 +1698,20 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
     // SAFETY: an open command list; inputs that live through the call.
     let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
-    if code != 0 {
+    let Some(over_budget) = evaluated(code) else {
         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
-    }
+    };
     if let Some(began) = began {
         spent(T_UPSCALE, began);
     }
-    Ok(Recorded { mode, optimal: optimal_of_mode(mode), changed, jitter: constants.jitter_offset, mvec_scale: constants.mvec_scale })
+    Ok(Recorded {
+        mode,
+        optimal: optimal_of_mode(mode),
+        changed,
+        jitter: constants.jitter_offset,
+        mvec_scale: constants.mvec_scale,
+        over_budget,
+    })
 }
 
 /// The title's FidelityFX upscaler `context` is destroyed: what DLSS made
@@ -2513,6 +2592,15 @@ fn texture(
     made.ok_or_else(windows::core::Error::empty)
 }
 
+/// The end of the DLSS line for the upscalings recorded with the card's
+/// memory past its budget, per frame: nothing while there were none.
+fn past_budget(count: u64, frames: f64) -> String {
+    if count == 0 {
+        return String::new();
+    }
+    format!("; {:.2} of them with the card's memory past its budget", count as f64 / frames)
+}
+
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
     let [notes, bink, takes, misses] = [
@@ -2535,15 +2623,16 @@ pub(crate) fn line(frames: f64) {
         );
     }
     let Some(plan) = PLAN.get() else { return };
-    let [done, failed, forwarded, on, off, shown] =
-        [&EVALUATED, &FAILED, &FORWARDED, &FG_ON, &FG_OFF, &FG_SHOWN].map(|c| c.swap(0, Relaxed));
+    let [done, failed, forwarded, on, off, shown, over_budget] =
+        [&EVALUATED, &FAILED, &FORWARDED, &FG_ON, &FG_OFF, &FG_SHOWN, &OVER_BUDGET].map(|c| c.swap(0, Relaxed));
     if plan.dlss || forwarded > 0 {
         tracing::info!(
-            "DLSS per frame: {:.2} upscalings by DLSS, {:.2} failed, {:.2} left to the title's FidelityFX ({} by DLSS so far)",
+            "DLSS per frame: {:.2} upscalings by DLSS, {:.2} failed, {:.2} left to the title's FidelityFX ({} by DLSS so far){}",
             done as f64 / frames,
             failed as f64 / frames,
             forwarded as f64 / frames,
-            EVALUATED_ALL.load(Relaxed)
+            EVALUATED_ALL.load(Relaxed),
+            past_budget(over_budget, frames)
         );
     }
     if plan.framegen {
@@ -2592,6 +2681,26 @@ mod tests {
         BINK_IDLE_UNTIL_FRAME.store(0, Relaxed);
         BINK_IDLE_UNTIL_MS.store(0, Relaxed);
         BINK_MOVIES_OPEN.store(0, Relaxed);
+        *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// An in-world Bink video decodes every frame while the 3D scene is upscaled: that is
+    /// play, and frame generation stays on (#1579). Once the scene stops (a full-screen
+    /// movie), the gate holds it off again.
+    #[test]
+    fn an_upscaled_scene_keeps_frame_generation_on_through_in_world_bink() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_gate();
+        bink_movie_opened();
+        note_bink_movie();
+        let until = BINK_IDLE_UNTIL_FRAME.load(Acquire);
+        let now = crate::host::now_ms();
+        *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((0, [1280, 720], [2560, 1440], 0, std::time::Instant::now()));
+        assert!(!take_movie_plane_at(until - 1, now));
+        let long_ago = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(SCENE_UPSCALED_MS + 50));
+        *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = long_ago.map(|at| (0, [1280, 720], [2560, 1440], 0, at));
+        assert!(take_movie_plane_at(until - 1, now));
+        reset_gate();
     }
 
     #[test]
@@ -2703,7 +2812,21 @@ mod tests {
 
 #[cfg(test)]
 mod failing_tests {
-    use super::dlss_failing;
+    use super::{OUT_OF_VRAM, abi, dlss_failing, evaluated, past_budget};
+
+    #[test]
+    fn an_upscaling_with_the_card_past_its_budget_is_recorded() {
+        // #788: 39 for each of 6,985 upscalings in a row.
+        assert_eq!(abi::result_name(OUT_OF_VRAM), "warning: out of VRAM");
+        assert_eq!(evaluated(0), Some(false));
+        assert_eq!(evaluated(OUT_OF_VRAM), Some(true));
+        // Errors: NGX failed, missing input parameter, invalid parameter.
+        for code in [15, 20, 25] {
+            assert_eq!(evaluated(code), None, "{}", abi::result_name(code));
+        }
+        assert_eq!(past_budget(0, 15.0), "");
+        assert_eq!(past_budget(15, 15.0), "; 1.00 of them with the card's memory past its budget");
+    }
 
     #[test]
     fn dlss_is_given_up_only_when_nearly_every_upscaling_fails() {

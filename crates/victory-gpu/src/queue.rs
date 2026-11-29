@@ -851,12 +851,29 @@ pub(crate) enum Written {
     GpuTimestamp,
     /// The CPU's performance counter.
     SystemTimestamp,
+    /// The bytes title memory holds at this address then (a buffer copy put
+    /// behind the list, `crate::host::place::late_size_copy`).
+    From(u64),
 }
 
 impl Written {
-    /// Stores the low `bytes` (4 or 8) of the value at `at`.
+    /// Stores the low `bytes` (4 or 8) of the value at `at` (for
+    /// [`Written::From`], `bytes` bytes from there).
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
         let value = match self {
+            Written::From(src) => {
+                // As a copy at submission is done (`Step::Copy`): pages that
+                // are not there are skipped, written pages are told.
+                #[cfg(windows)]
+                crate::host::copy_mapped(at, src as *const u8, bytes, true);
+                // SAFETY: without a host GPU nothing else maps title memory;
+                // both ranges were checked against their buffers when recorded.
+                #[cfg(not(windows))]
+                unsafe {
+                    std::ptr::copy(src as *const u8, at, bytes)
+                };
+                return;
+            }
             Written::Value(v) => v,
             Written::GpuTimestamp => {
                 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -880,6 +897,8 @@ impl Written {
             #[cfg(windows)]
             windows_sys::Win32::System::Threading::WakeByAddressAll(at.cast());
         }
+        // A fence's value: the events waiting for it are set.
+        crate::fence::written(at as usize, bytes);
     }
 }
 
@@ -1465,6 +1484,14 @@ mod tests {
         assert_eq!(as_loaded(5_000_000, end, 4_000_000) - as_loaded(5_000_000, start, 4_000_000), 4_000_000);
         assert_eq!(as_loaded(5_000_000, start, 0), 5_000_000);
         assert_eq!(as_loaded(5, start, 100), 1);
+    }
+
+    #[test]
+    fn a_copy_behind_the_list_takes_its_source() {
+        let src = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let mut dst = [0u8; 8];
+        Written::From(src.as_ptr() as u64).write(dst.as_mut_ptr(), 8);
+        assert_eq!(dst, src);
     }
 
     #[test]
