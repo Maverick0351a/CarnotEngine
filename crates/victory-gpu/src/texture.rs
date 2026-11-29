@@ -2715,14 +2715,11 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
     Some((s.read as u64, whole))
 }
 
-/// Whether all of `[at, at + len)` is mapped: by the runtime's views of
-/// physical pages where any lies there (as [`mapped_bytes`] asks), else by
-/// asking Windows ([`committed`]).
+/// Physical views can prove full coverage. Check ordinary committed
+/// memory as well when the views do not cover the range.
 fn all_there(at: *const u8, len: usize) -> bool {
-    match by_views().then(|| crate::inplace::shown_bytes(at as usize, len)).flatten() {
-        Some(there) => there >= len as u64,
-        None => committed(at, len),
-    }
+    (by_views() && crate::inplace::shown_bytes(at as usize, len).is_some_and(|there| there >= len as u64))
+        || committed(at, len)
 }
 
 /// Whether how much of title memory is mapped is asked of the runtime's
@@ -3143,6 +3140,37 @@ mod title_memory_tests {
         crate::inplace::views_gone(at, 4 * BLOCK);
         // SAFETY: our reservation, released whole.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn sparse_read_keeps_committed_bytes_outside_registered_views() {
+        use windows_sys::Win32::System::Memory::*;
+        const BLOCK: usize = 64 << 10;
+        // SAFETY: this test owns the reservation and only writes committed blocks.
+        unsafe {
+            let at = VirtualAlloc(std::ptr::null(), 5 * BLOCK, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!at.is_null());
+            for (block, value) in [(0, 0x11), (2, 0x22), (3, 0x33), (4, 0x44)] {
+                let page = at.add(block * BLOCK);
+                assert_eq!(VirtualAlloc(page.cast(), BLOCK, MEM_COMMIT, PAGE_READWRITE), page.cast());
+                page.write_bytes(value, BLOCK);
+            }
+            crate::title_memory_view(at as usize + 2 * BLOCK, BLOCK, at as usize, 0);
+            crate::title_memory_view(at as usize + 4 * BLOCK, BLOCK, at as usize, BLOCK as u64);
+            let mut out = vec![0xee; 5 * BLOCK];
+            let got = crate::host::read_there(at, &mut out);
+            let all_there = super::all_there(at.add(2 * BLOCK), 3 * BLOCK);
+            let with_hole = super::all_there(at, 5 * BLOCK);
+            crate::inplace::views_gone(at as usize, 5 * BLOCK);
+            assert_ne!(VirtualFree(at.cast(), 0, MEM_RELEASE), 0);
+
+            assert_eq!(got, 4 * BLOCK);
+            for (part, value) in out.chunks_exact(BLOCK).zip([0x11, 0, 0x22, 0x33, 0x44]) {
+                assert!(part.iter().all(|&byte| byte == value));
+            }
+            assert!(all_there);
+            assert!(!with_hole);
+        }
     }
 
     /// Title memory whose tail is reserved and not committed reads through
