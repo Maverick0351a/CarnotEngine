@@ -316,7 +316,7 @@ pub fn track(
                     ..
                 } if inst.name().contains("_load_") || inst.name().contains("_store_") => {
                     let address = t
-                        .smem_address(inst, base, *offset, soffset)
+                        .smem_address(inst, base, *offset, soffset, &t.site_known(site))
                         .or_else(|why| t.by_address(why))
                         .map_err(fail)?;
                     out.scalar.push((site, address));
@@ -328,7 +328,13 @@ pub fn track(
                     ..
                 } if inst.name().starts_with("global_") => {
                     let address = t
-                        .flat_address(inst, addr.as_ref(), saddr.as_ref(), *offset)
+                        .flat_address(
+                            inst,
+                            addr.as_ref(),
+                            saddr.as_ref(),
+                            *offset,
+                            &t.site_known(site),
+                        )
                         .or_else(|why| t.by_address(why))
                         .map_err(fail)?;
                     out.scalar.push((site, address));
@@ -580,6 +586,27 @@ impl<'a> Tracer<'a> {
         self.defs[v.0 as usize].map(|s| self.inst(s))
     }
 
+    /// The conditions every lane executing this instruction satisfies.
+    fn site_known(&self, site: Site) -> Known {
+        let Some(lanes) = self.lanes else {
+            return Vec::new();
+        };
+        let mut known = vec![(lanes.reach[site.0], true)];
+        known.extend(lanes.guards[site.0][site.1].map(|guard| (guard, true)));
+        known
+    }
+
+    /// Whether the definition can be followed for lanes satisfying `known`.
+    fn runs_value(&self, v: Value, known: &[(Bool, bool)]) -> bool {
+        if let Some(lanes) = self.lanes
+            && let Some(site) = self.defs[v.0 as usize]
+            && lanes.guards[site.0][site.1].is_some()
+        {
+            return self.runs(site, known).is_ok();
+        }
+        true
+    }
+
     fn origin(&self, v: Value) -> Term {
         self.origin[v.0 as usize]
     }
@@ -662,7 +689,7 @@ impl<'a> Tracer<'a> {
         })
     }
 
-    fn sum(&self, t: Term) -> Sum {
+    fn sum(&self, t: Term, known: &[(Bool, bool)]) -> Sum {
         let v = match t {
             Term::Const(c) => {
                 return Sum {
@@ -700,7 +727,7 @@ impl<'a> Tracer<'a> {
         // `s_getpc_b64` its own offset in the code as its value, so the join is the
         // byte in the code whichever table a path took ([`Self::address`] adds no
         // base to it).
-        if let Some(pc) = self.code_join(v) {
+        if let Some(pc) = self.code_join(v, known) {
             return Sum {
                 base: Some(pc),
                 offset: 0,
@@ -716,7 +743,7 @@ impl<'a> Tracer<'a> {
         // `read_first_lane` a first-lane read of an index alone stays the
         // computed term ([`Self::first_lane_offset`]).
         if let Some(lane) = self.first_lane(v) {
-            let per_lane = self.sum(self.vorigin(lane));
+            let per_lane = self.sum(self.vorigin(lane, known), known);
             return if per_lane.base.is_some() || !self.read_first_lane.get() {
                 per_lane
             } else {
@@ -726,11 +753,11 @@ impl<'a> Tracer<'a> {
         let Some([a, b]) = self
             .sop2(v, &["s_add_u32", "s_add_i32"])
             .map(|(_, t)| t)
-            .or_else(|| self.vadd(v))
+            .or_else(|| self.vadd(v, known))
         else {
             return dynamic;
         };
-        let (x, y) = (self.sum(a), self.sum(b));
+        let (x, y) = (self.sum(a, known), self.sum(b, known));
         if x.base.is_some() && y.base.is_some() || x.dynamic.is_some() && y.dynamic.is_some() {
             return dynamic;
         }
@@ -747,17 +774,17 @@ impl<'a> Tracer<'a> {
     /// (the title's fog reconstruction reads its sample offsets from
     /// one of two tables, by the sample's number; refused, the lit frame was
     /// multiplied by a fog transmittance nothing had written).
-    fn code_join(&self, v: Value) -> Option<Value> {
+    fn code_join(&self, v: Value, known: &[(Bool, bool)]) -> Option<Value> {
         let (b, i) = self.phis[v.0 as usize]?;
         let mut base = None;
         for &a in &self.p.blocks[b].phis[i].args {
-            let Term::Value(x) = self.vorigin(a) else {
+            let Term::Value(x) = self.vorigin(a, known) else {
                 return None;
             };
             if x == v {
                 continue;
             }
-            let pc = self.code_base(x, 4)?;
+            let pc = self.code_base(x, 4, known)?;
             base = base.or(Some(pc));
         }
         base
@@ -786,14 +813,14 @@ impl<'a> Tracer<'a> {
 
     /// The `s_getpc_b64` low dword among the terms `v` adds up (`depth`
     /// additions deep; joins are not followed).
-    fn code_base(&self, v: Value, depth: u32) -> Option<Value> {
+    fn code_base(&self, v: Value, depth: u32, known: &[(Bool, bool)]) -> Option<Value> {
         if self.getpc(v).is_some() {
             return Some(v);
         }
         // Computed in VGPRs and taken from the first lane.
         if let Some(lane) = self.first_lane(v) {
-            return match self.vorigin(lane) {
-                Term::Value(x) => self.code_base(x, depth),
+            return match self.vorigin(lane, known) {
+                Term::Value(x) => self.code_base(x, depth, known),
                 Term::Const(_) => None,
             };
         }
@@ -803,9 +830,9 @@ impl<'a> Tracer<'a> {
         let terms = self
             .sop2(v, &["s_add_u32", "s_add_i32"])
             .map(|(_, t)| t)
-            .or_else(|| self.vadd(v))?;
+            .or_else(|| self.vadd(v, known))?;
         terms.into_iter().find_map(|t| match t {
-            Term::Value(x) => self.code_base(x, depth - 1),
+            Term::Value(x) => self.code_base(x, depth - 1, known),
             Term::Const(_) => None,
         })
     }
@@ -850,7 +877,10 @@ impl<'a> Tracer<'a> {
 
     /// The operands of a VALU addition (`v_add_co_u32`, `v_add_nc_u32`)
     /// writing `v`, through VGPR copies of scalars.
-    fn vadd(&self, v: Value) -> Option<[Term; 2]> {
+    fn vadd(&self, v: Value, known: &[(Bool, bool)]) -> Option<[Term; 2]> {
+        if !self.runs_value(v, known) {
+            return None;
+        }
         let inst = self.def(v)?;
         let Fields::Valu(f) = &inst.fields else {
             return None;
@@ -869,21 +899,21 @@ impl<'a> Tracer<'a> {
             return None;
         }
         Some([
-            self.vterm(inst, f.src.first()?)?,
-            self.vterm(inst, f.src.get(1)?)?,
+            self.vterm(inst, f.src.first()?, known)?,
+            self.vterm(inst, f.src.get(1)?, known)?,
         ])
     }
 
     /// The origin of a VALU operand.
-    fn vterm(&self, inst: &Inst, op: &Operand) -> Option<Term> {
+    fn vterm(&self, inst: &Inst, op: &Operand, known: &[(Bool, bool)]) -> Option<Term> {
         match *op {
-            Operand::Vector { reg, .. } => Some(self.vorigin(inst.read(Reg::V(reg))?)),
+            Operand::Vector { reg, .. } => Some(self.vorigin(inst.read(Reg::V(reg))?, known)),
             op => self.term(inst, &op),
         }
     }
 
     /// A VGPR value's origin through `v_mov_b32` copies.
-    fn vorigin(&self, v: Value) -> Term {
+    fn vorigin(&self, v: Value, known: &[(Bool, bool)]) -> Term {
         if let Some(inst) = self.def(v)
             && inst.name() == "v_mov_b32"
             && let Fields::Valu(f) = &inst.fields
@@ -891,7 +921,8 @@ impl<'a> Tracer<'a> {
             && f.neg == 0
             && f.sdwa.is_none()
             && f.dpp.is_none()
-            && let Some(t) = f.src.first().and_then(|s| self.vterm(inst, s))
+            && self.runs_value(v, known)
+            && let Some(t) = f.src.first().and_then(|s| self.vterm(inst, s, known))
         {
             return t;
         }
@@ -923,6 +954,7 @@ impl<'a> Tracer<'a> {
         addr: Option<&Operand>,
         saddr: Option<&Operand>,
         offset: i16,
+        known: &[(Bool, bool)],
     ) -> Result<Address, &'static str> {
         let Some(&Operand::Vector { reg, .. }) = addr else {
             return Err("a global address not in VGPRs");
@@ -935,15 +967,15 @@ impl<'a> Tracer<'a> {
                     return Err("an address not in SGPRs");
                 };
                 let v = inst.read(Reg::V(reg)).ok_or("a global address")?;
-                let mut extra = self.sum(self.vorigin(v));
+                let mut extra = self.sum(self.vorigin(v, known), known);
                 if extra.base.is_some() {
                     return Err("an offset from a root parameter");
                 }
                 extra.offset = extra.offset.wrapping_add(off);
-                self.address(lo, hi, extra)
+                self.address(lo, hi, extra, known)
             }
             _ => {
-                let word = |k| inst.read(Reg::V(reg + k)).map(|v| self.vorigin(v));
+                let word = |k| inst.read(Reg::V(reg + k)).map(|v| self.vorigin(v, known));
                 let (Some(lo), Some(hi)) = (word(0), word(1)) else {
                     return Err("a global address");
                 };
@@ -955,6 +987,7 @@ impl<'a> Tracer<'a> {
                         offset: off,
                         dynamic: None,
                     },
+                    known,
                 )
             }
         }
@@ -962,7 +995,13 @@ impl<'a> Tracer<'a> {
 
     /// The address `lo` and `hi` hold, plus `extra` (an instruction's
     /// immediate and offset register).
-    fn address(&self, lo: Term, hi: Term, extra: Sum) -> Result<Address, &'static str> {
+    fn address(
+        &self,
+        lo: Term,
+        hi: Term,
+        extra: Sum,
+        known: &[(Bool, bool)],
+    ) -> Result<Address, &'static str> {
         // The high half as the lanes that read through the address hold
         // it, where that is a constant or what a register held on entry
         // (the code clears a table address's high half inside a branch
@@ -972,7 +1011,7 @@ impl<'a> Tracer<'a> {
             Term::Value(v) if self.inputs[v.0 as usize].is_some() => Term::Value(v),
             _ => hi,
         };
-        let s = self.sum(lo);
+        let s = self.sum(lo, known);
         let (dynamic, dynamic2) = match (s.dynamic, extra.dynamic) {
             (Some(a), Some(b)) => (Some(a), Some(b)),
             (a, b) => (a.or(b), None),
@@ -984,12 +1023,12 @@ impl<'a> Tracer<'a> {
             }
             // A table in the code: the base is the next instruction's offset.
             let high = pc.writes.get(1).map(|w| w.1);
-            if !self.high_half(hi, high) && !high.is_some_and(|h| self.carried(hi, h)) {
+            if !self.high_half(hi, high) && !high.is_some_and(|h| self.carried(hi, h, known)) {
                 return Err(UNTRACKED_HIGH);
             }
             // A join of paths into tables in the code is the byte in the code
             // already: each path's `s_getpc_b64` counts as its own offset.
-            let joined = s.dynamic.is_some_and(|d| self.code_join(d).is_some());
+            let joined = s.dynamic.is_some_and(|d| self.code_join(d, known).is_some());
             let first = if joined { 0 } else { pc.machine.offset as u32 + 4 };
             return Ok(Address {
                 param: CODE,
@@ -1014,7 +1053,7 @@ impl<'a> Tracer<'a> {
         // shortcut: with a computed term, a high half that adds anything to the
         // base's is taken as the carry of that term (offsets below 4 GB).
         if !self.high_half(hi, high)
-            && !(dynamic.is_some() && high.is_some_and(|h| self.carried(hi, h)))
+            && !(dynamic.is_some() && high.is_some_and(|h| self.carried(hi, h, known)))
         {
             return Err(UNTRACKED_HIGH);
         }
@@ -1037,7 +1076,7 @@ impl<'a> Tracer<'a> {
 
     /// `hi` adds something (with carry) to `high`: `s_addc_u32` or
     /// `v_add_co_ci_u32` with `high` as an operand.
-    fn carried(&self, hi: Term, high: Value) -> bool {
+    fn carried(&self, hi: Term, high: Value, known: &[(Bool, bool)]) -> bool {
         let Term::Value(v) = hi else { return false };
         if v == high {
             return true;
@@ -1047,7 +1086,7 @@ impl<'a> Tracer<'a> {
             // A path may carry into another table's high half ([`Self::code_join`]).
             let high_of = |t: Term| self.is_high(t, high) || self.code_high(t);
             return self.p.blocks[b].phis[i].args.iter().all(|&a| {
-                let t = self.vorigin(a);
+                let t = self.vorigin(a, known);
                 if t == Term::Value(v) || high_of(t) {
                     return true;
                 }
@@ -1055,11 +1094,14 @@ impl<'a> Tracer<'a> {
                     return false;
                 };
                 // Computed in VGPRs and taken from the first lane.
-                let x = match self.first_lane(x).map(|lane| self.vorigin(lane)) {
+                let x = match self.first_lane(x).map(|lane| self.vorigin(lane, known)) {
                     Some(Term::Value(y)) => y,
                     Some(Term::Const(_)) => return false,
                     None => x,
                 };
+                if !self.runs_value(x, known) {
+                    return false;
+                }
                 let Some(inst) = self.def(x) else {
                     return false;
                 };
@@ -1069,14 +1111,14 @@ impl<'a> Tracer<'a> {
                 inst.name() == "v_add_co_ci_u32"
                     && f.src[..2.min(f.src.len())]
                         .iter()
-                        .any(|o| self.vterm(inst, o).is_some_and(high_of))
+                        .any(|o| self.vterm(inst, o, known).is_some_and(high_of))
             });
         }
         if let Some(lane) = self.first_lane(v) {
-            return self.carried(self.vorigin(lane), high);
+            return self.carried(self.vorigin(lane, known), high, known);
         }
         if let Some((_, [a, b])) = self.sop2(v, &["s_addc_u32"]) {
-            return self.carried(a, high) || self.carried(b, high);
+            return self.carried(a, high, known) || self.carried(b, high, known);
         }
         let Some(inst) = self.def(v) else {
             return false;
@@ -1085,9 +1127,10 @@ impl<'a> Tracer<'a> {
             return false;
         };
         inst.name() == "v_add_co_ci_u32"
+            && self.runs_value(v, known)
             && f.src[..2.min(f.src.len())]
                 .iter()
-                .any(|o| self.vterm(inst, o).is_some_and(|t| self.carried(t, high)))
+                .any(|o| self.vterm(inst, o, known).is_some_and(|t| self.carried(t, high, known)))
     }
 
     fn why_no_base(&self, dynamic: Option<Value>) -> &'static str {
@@ -1131,6 +1174,7 @@ impl<'a> Tracer<'a> {
         base: &Operand,
         offset: i32,
         soffset: &Operand,
+        known: &[(Bool, bool)],
     ) -> Result<Address, &'static str> {
         let Operand::Scalar { code, .. } = *base else {
             return Err("an address not in SGPRs");
@@ -1142,12 +1186,13 @@ impl<'a> Tracer<'a> {
         let mut extra = self.sum(
             self.term(inst, soffset)
                 .ok_or("an unknown offset operand")?,
+            known,
         );
         if extra.base.is_some() {
             return Err("an offset from a root parameter");
         }
         extra.offset = extra.offset.wrapping_add(offset as u32);
-        self.address(lo, hi, extra)
+        self.address(lo, hi, extra, known)
     }
 
     /// The source of the descriptor operand `op` of `inst`, at `at`.
@@ -1236,6 +1281,7 @@ impl<'a> Tracer<'a> {
                     offset: 0,
                     dynamic: None,
                 },
+                known,
             )?;
             return Ok(Source::Built {
                 address,
@@ -1310,7 +1356,7 @@ impl<'a> Tracer<'a> {
                         soffset,
                         ..
                     } => self
-                        .smem_address(inst, base, *offset, soffset)
+                        .smem_address(inst, base, *offset, soffset, &self.site_known(*load))
                         .is_ok_and(|a| a.dynamic.is_none()),
                     _ => false,
                 }
@@ -1586,7 +1632,7 @@ impl<'a> Tracer<'a> {
             return None;
         };
         self.read_first_lane.set(true);
-        let address = self.smem_address(inst, base, *offset, soffset);
+        let address = self.smem_address(inst, base, *offset, soffset, &self.site_known(load));
         self.read_first_lane.set(false);
         let address = address.ok().filter(|a| a.dynamic2.is_none())?;
         match self.origin(address.dynamic?) {
@@ -1622,10 +1668,10 @@ impl<'a> Tracer<'a> {
     }
 
     /// `t` through VGPR copies (of VGPRs or of scalars) and copies.
-    fn lane_term(&self, mut t: Term) -> Term {
+    fn lane_term(&self, mut t: Term, known: &[(Bool, bool)]) -> Term {
         for _ in 0..MAX_JOINS * 2 {
             let Term::Value(v) = t else { break };
-            let next = self.vorigin(v);
+            let next = self.vorigin(v, known);
             if next == t {
                 break;
             }
@@ -1696,14 +1742,14 @@ impl<'a> Tracer<'a> {
     /// Fails unless every lane in `known` that reaches the vector
     /// instruction at `site` runs it: one with its EXEC bit clear there
     /// keeps what the registers held before.
-    fn runs(&self, site: Site, known: &Known) -> Result<(), &'static str> {
+    fn runs(&self, site: Site, known: &[(Bool, bool)]) -> Result<(), &'static str> {
         let Some(lanes) = self.lanes else {
             return Ok(());
         };
         let Some(&Some(guard)) = lanes.guards.get(site.0).and_then(|g| g.get(site.1)) else {
             return Ok(());
         };
-        let mut skips = known.clone();
+        let mut skips = known.to_vec();
         skips.extend([(lanes.reach[site.0], true), (guard, false)]);
         if self.meet(lanes, &skips) {
             return Err("a per-lane descriptor written where some lanes may keep the old one");
@@ -1791,7 +1837,13 @@ impl<'a> Tracer<'a> {
             else {
                 return Err("a global load");
             };
-            self.flat_address(inst, addr.as_ref(), saddr.as_ref(), *offset)
+            self.flat_address(
+                inst,
+                addr.as_ref(),
+                saddr.as_ref(),
+                *offset,
+                &self.site_known(site),
+            )
         };
         let (load, first) = sites[0];
         let a0 = address(load)?;
@@ -2093,6 +2145,7 @@ impl<'a> Tracer<'a> {
             }
             // The first lane's dwords on one side, the lane's own on the
             // other.
+            let compare_known = self.site_known((b, i));
             let pair = |first: &Operand, own: &Operand| -> Option<Vec<Value>> {
                 let (&Operand::Scalar { code, .. }, &Operand::Vector { reg, .. }) = (first, own)
                 else {
@@ -2104,11 +2157,13 @@ impl<'a> Tracer<'a> {
                             return None;
                         };
                         let lane = inst.read(Reg::V(reg + u16::from(k)))?;
-                        let (_, read) = self.defs[x.0 as usize]?;
+                        let read = self.defs[x.0 as usize]?;
                         let same = reads.contains(&x)
-                            && read < i
-                            && self.lane_term(Term::Value(self.first_lane_source(x)?))
-                                == self.lane_term(Term::Value(lane));
+                            && read.1 < i
+                            && self.lane_term(
+                                Term::Value(self.first_lane_source(x)?),
+                                &self.site_known(read),
+                            ) == self.lane_term(Term::Value(lane), &compare_known);
                         same.then_some(x)
                     })
                     .collect()
@@ -2453,7 +2508,9 @@ impl<'a> Tracer<'a> {
                     offset,
                     soffset,
                     ..
-                } => self.smem_address(inst, base, *offset, soffset).ok(),
+                } => self
+                    .smem_address(inst, base, *offset, soffset, &self.site_known(site))
+                    .ok(),
                 _ => None,
             }
         };
@@ -2824,7 +2881,9 @@ pub(crate) mod tests {
             else {
                 panic!("expected a scalar load");
             };
-            let a = t.smem_address(inst, base, *offset, soffset).unwrap();
+            let a = t
+                .smem_address(inst, base, *offset, soffset, &t.site_known(load))
+                .unwrap();
             assert_eq!(a.dynamic2.is_some(), two);
             assert_eq!(t.first_lane_offset(load).is_some(), !two);
         }
@@ -4992,5 +5051,119 @@ pub(crate) mod tests {
             v.validate(&mut shader.dxil.clone())
                 .expect("DXIL validation failed");
         }
+    }
+
+    #[test]
+    fn a_guarded_move_is_folded_only_for_lanes_that_run_it() {
+        let words: &[u32] = &[
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+            0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
+            0x7E02_0284, // v_mov_b32 v1, 4
+            0xDC30_800C,
+            0x0300_0001, // global_load_dword v3, v1, s[0:1] offset:12
+            0x897E_147E, // s_xor_b32 exec_lo, exec_lo, s20
+            0xDC30_800C,
+            0x0400_0001, // global_load_dword v4, v1, s[0:1] offset:12
+            0xBEFE_0314, // s_mov_b32 exec_lo, s20
+            0x7E04_0301, // v_mov_b32 v2, v1
+            0xDC30_800C,
+            0x0500_0002, // global_load_dword v5, v2, s[0:1] offset:12
+            S_ENDPGM,
+        ];
+        let code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 6).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let res = track(&p, &[param(Descriptor, 0, 2)], HwStage::Cs, Some(&st)).unwrap();
+        let guarded = p.blocks[0].insts[3].write(Reg::V(1)).unwrap();
+        let dynamic = Address {
+            dynamic: Some(guarded),
+            ..at(0, 12)
+        };
+        assert_eq!(
+            res.scalar,
+            [((0, 4), at(0, 16)), ((0, 6), dynamic), ((0, 9), dynamic)]
+        );
+    }
+
+    #[test]
+    fn guarded_add_folds_inside_guard_and_stays_dynamic_after_restore() {
+        let words: &[u32] = &[
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+            0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
+            0x4A04_0284, // v_add_nc_u32 v2, 4, v1
+            0xBEFE_0314, // s_mov_b32 exec_lo, s20
+            0x4A06_0488, // v_add_nc_u32 v3, 8, v2
+            0x4A08_068C, // v_add_nc_u32 v4, 12, v3
+            0xDC30_8000,
+            0x0500_0004, // global_load_dword v5, v4, s[0:1]
+            0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
+            0xDC30_8000,
+            0x0600_0004, // global_load_dword v6, v4, s[0:1]
+            S_ENDPGM,
+        ];
+        let code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 7).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let res = track(&p, &[param(Descriptor, 0, 2)], HwStage::Cs, Some(&st)).unwrap();
+        let guarded = p.blocks[0].insts[4].write(Reg::V(2)).unwrap();
+        let wide = Address {
+            dynamic: Some(guarded),
+            ..at(0, 20)
+        };
+        assert_eq!(res.scalar, [((0, 8), wide), ((0, 10), at(0, 24))]);
+    }
+
+    #[test]
+    fn a_guarded_high_half_carry_requires_exec_coverage() {
+        let guarded_only: &[u32] = &[
+            0xD70F_1601,
+            0x0002_0000, // v_add_co_u32 v1, s22, s0, v0
+            0x7E04_0201, // v_mov_b32 v2, s1
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+            0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
+            0xD528_6A02,
+            0x005A_0601, // v_add_co_ci_u32 v2, vcc_lo, s1, v3, s22
+            0xDC30_8000,
+            0x037D_0001, // global_load_dword v3, v[1:2], off
+            S_ENDPGM,
+        ];
+        let r = track_words(guarded_only, &[param(Descriptor, 0, 2)], HwStage::Cs);
+        assert_eq!((r.scalar[0].1.param, r.scalar[0].1.offset), (0, 0));
+        assert!(r.scalar[0].1.dynamic.is_some());
+
+        let with_restored: &[u32] = &[
+            0xD70F_1601,
+            0x0002_0000, // v_add_co_u32 v1, s22, s0, v0
+            0x7E04_0201, // v_mov_b32 v2, s1
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+            0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
+            0xD528_6A02,
+            0x005A_0601, // v_add_co_ci_u32 v2, vcc_lo, s1, v3, s22
+            0xDC30_8000,
+            0x037D_0001, // global_load_dword v3, v[1:2], off
+            0xBEFE_0314, // s_mov_b32 exec_lo, s20
+            0xDC30_8000,
+            0x047D_0001, // global_load_dword v4, v[1:2], off
+            S_ENDPGM,
+        ];
+        let code: Vec<_> = with_restored.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 8).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let err = track(&p, &[param(Descriptor, 0, 2)], HwStage::Cs, Some(&st)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ShaderError::Unsupported {
+                    what: UNTRACKED_HIGH,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
     }
 }
