@@ -522,6 +522,7 @@ unsafe extern "C" fn generate(params: *mut Header, user: *mut c_void) -> u32 {
 /// but FSR 3 is deliberately not gated on it: retiring the context at every
 /// cutscene and re-arming it later cost frames and often left generation off
 /// for the rest of the run. The letterbox borders are accepted for now.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn before_present(
     device: &ID3D12Device,
     swap_chain: &IDXGISwapChain3,
