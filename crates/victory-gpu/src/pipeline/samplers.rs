@@ -120,7 +120,7 @@ pub(crate) fn primed_places(samplers: &[StaticSampler]) -> Option<Vec<u32>> {
     }
     let primed = PRIMED.get()?;
     let host = crate::host::host_made()?;
-    let supported = aniso_point_mip(&host.device);
+    let supported = crate::sampler::aniso_point_mip(&host.device);
     samplers.iter().map(|s| primed.get(&words(s, supported)).copied()).collect()
 }
 
