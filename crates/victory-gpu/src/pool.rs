@@ -472,6 +472,13 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A growth callback can defer before making a driver allocation. Only
+/// an allocation actually tried and refused starts the growth backoff.
+enum BlockGrowth<B> {
+    Deferred,
+    Attempted(Option<B>),
+}
+
 /// [`Pool::take_ripe`] of a pool behind a lock, with blocks made while the
 /// lock is let go. Making one is a 64 MiB heap or upload buffer, made
 /// resident and waited for until it is mapped (`crate::host::resident`,
@@ -493,6 +500,16 @@ fn take_from<B: Clone + 'static>(
     ripe: impl Fn() -> Ripe,
     mut make: impl FnMut() -> Option<B>,
 ) -> Option<(Piece, B, bool)> {
+    take_from_with_growth(pool, len, align, ripe, || BlockGrowth::Attempted(make()))
+}
+
+fn take_from_with_growth<B: Clone + 'static>(
+    pool: &'static Mutex<Pool<B>>,
+    len: u64,
+    align: u64,
+    ripe: impl Fn() -> Ripe,
+    mut make: impl FnMut() -> BlockGrowth<B>,
+) -> Option<(Piece, B, bool)> {
     let first = ripe();
     let mut p = lock(pool);
     let (i, start) = match p.cut(len, align, now(), first)? {
@@ -505,9 +522,13 @@ fn take_from<B: Clone + 'static>(
             let made = make();
             let mark = ripe().started;
             p = lock(pool);
-            let Some(memory) = made else {
-                p.failed_growth(now());
-                return None;
+            let memory = match made {
+                BlockGrowth::Deferred => return None,
+                BlockGrowth::Attempted(Some(memory)) => memory,
+                BlockGrowth::Attempted(None) => {
+                    p.failed_growth(now());
+                    return None;
+                }
             };
             p.add_and_cut(memory, mark, len, align)?
         }
@@ -535,10 +556,11 @@ fn take_from<B: Clone + 'static>(
         std::mem::forget(making);
         p.making_ahead = p.making_ahead.saturating_sub(1);
         match made {
-            Some(memory) => {
+            BlockGrowth::Deferred => {}
+            BlockGrowth::Attempted(Some(memory)) => {
                 p.add(memory, mark);
             }
-            None => p.failed_growth(now()),
+            BlockGrowth::Attempted(None) => p.failed_growth(now()),
         }
     }
     taken
@@ -680,17 +702,19 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = take_from(&STAGING, bytes, 512, || Ripe::ALL, || {
+    let (piece, memory, again) = take_from_with_growth(&STAGING, bytes, 512, || Ripe::ALL, || {
         // Only gate speculative bindless prefetch on staging-pool growth
         // headroom; table-bound textures and decoration bakes are sampled
         // immediately and would otherwise read uninitialized/reused VRAM.
         let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
         if speculative && !crate::residency::allow_staging_growth(false) {
-            return None;
+            return BlockGrowth::Deferred;
         }
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
-        crate::host::name(&buffer, || "staging of textures (a block)".into());
-        Some(Upload(buffer, data))
+        let made = host.upload_buffer(BLOCK).map(|(buffer, data)| {
+            crate::host::name(&buffer, || "staging of textures (a block)".into());
+            Upload(buffer, data)
+        });
+        BlockGrowth::Attempted(made)
     })?;
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
@@ -1522,6 +1546,18 @@ mod tests {
         assert!(pool.take(BLOCK, 65536, 30, make).is_none());
         let mut none: Pool<u32> = Pool::new(SPARE);
         assert!(none.take(65536, 65536, 0, || None).is_none());
+    }
+
+    #[test]
+    fn speculative_staging_deferral_leaves_required_growth_available() {
+        static POOL: Mutex<Pool<u64>> = Mutex::new(Pool::new(STAGING_KEPT));
+        let deferred = take_from_with_growth(&POOL, 512, 512, || Ripe::ALL, || BlockGrowth::Deferred);
+        assert!(deferred.is_none());
+        assert_eq!(lock(&POOL).retry_growth_at, 0);
+
+        let (_, block, reused) = take_from(&POOL, 512, 512, || Ripe::ALL, || Some(7)).unwrap();
+        assert_eq!(block, 7);
+        assert!(!reused);
     }
 
     /// A block is made with the pool's lock let go (making one waits for
