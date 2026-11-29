@@ -42,11 +42,11 @@ const ST_PHYSICAL: usize = 2;
 const ST_OVERFLOW: usize = 3;
 const ST_FALLBACK: usize = 4;
 
-/// Whether physical-page transient RT aliasing is enabled (on by default;
-/// `VICTORY_ALIAS_TARGETS=0` disables).
+/// Whether physical-page transient RT aliasing is enabled (off by default:
+/// it left block artifacts; `VICTORY_ALIAS_TARGETS=1` turns it on).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_TARGETS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_TARGETS").is_some_and(|v| v == "1"))
 }
 
 /// Physical local VRAM bytes currently held by aliased RT heap chunks.
