@@ -55,10 +55,10 @@
 3. Double-click it. Windows may say the publisher is unknown (the file is not
    signed): "More info", then "Run anyway".
 
-The supported Xbox Series build shows the stock Victory keyboard prompts by
-default. Animated hold prompts retain their original icons.
-Use `--set VICTORY_PROMPTS=gamepad` with `victory play` to show Xbox prompts.
-The optional custom mouse-and-keyboard profile continues to use gamepad prompts.
+Prompts follow the F1 settings only, nothing is detected: Xbox button prompts
+by default, keyboard keys when CONTROLS is KEYBOARD or MOUSE AND KEYBOARD is on.
+Animated hold prompts keep their original icons. A custom mouse-and-keyboard
+bindings file keeps the gamepad pictures.
 
 - The first start asks once whether to download NVIDIA's DLSS and frame
   generation files (about 70 MB) from NVIDIA's own GitHub. They are NVIDIA's
