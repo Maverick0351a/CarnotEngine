@@ -2185,7 +2185,7 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
 /// offset reads them, not instruction bytes. A table from offset 0 holds
 /// those bytes as constants, and the driver reserves video memory for it in
 /// every thread (desplmfao's change, Marvisak/VIctory#2143).
-fn code_table_start(p: &Program, addresses: &[&Address], lowest: u32) -> u32 {
+pub(super) fn code_table_start(p: &Program, addresses: &[&Address], lowest: u32) -> u32 {
     let code_end = p
         .blocks
         .iter()
@@ -2237,23 +2237,6 @@ fn whole_wave_side_effect(inst: &Inst) -> bool {
 pub(super) fn code_table_after() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CODE_TABLE_AFTER").is_some_and(|v| v == "1"))
-}
-
-/// Where a program's constant table starts in its code: where its
-/// instructions end, unless a load at a fixed offset reads below that (then
-/// at `lowest`, the lowest offset any load or descriptor names). The
-/// program's constants follow its instructions, and a load at a computed
-/// offset reads them, not instruction bytes.
-pub(super) fn code_table_start(p: &crate::ir::Program, addresses: &[&crate::resource::Address], lowest: u32) -> u32 {
-    let code_end = p
-        .blocks
-        .iter()
-        .flat_map(|b| &b.insts)
-        .map(|i| i.machine.offset + 4 * i.machine.words.len())
-        .max()
-        .unwrap_or(0) as u32;
-    let fixed_below = addresses.iter().any(|a| a.dynamic.is_none() && a.offset < code_end);
-    if fixed_below { lowest } else { lowest.max(code_end & !3) }
 }
 
 impl<'a> Lower<'a> {
