@@ -1636,6 +1636,28 @@ pub(crate) struct PageBatch {
 /// Bytes per mapped page.
 const PAGE: u64 = 64 << 10;
 
+/// Contiguous `(address, bytes)` spans of `ranges` from `destination` on that
+/// change page mappings (`kind <= 2`), leaving out ranges left as they are
+/// (`kind == 3`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn remapped_spans(destination: u64, ranges: &[PageRange]) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    let mut at = destination;
+    for r in ranges {
+        let len = u64::from(r.count) * PAGE;
+        if r.kind <= 2 && len > 0 {
+            match out.last_mut() {
+                Some((start, slen)) if start.saturating_add(*slen) == at => {
+                    *slen = slen.saturating_add(len);
+                }
+                _ => out.push((at, len)),
+            }
+        }
+        at = at.saturating_add(len);
+    }
+    out
+}
+
 /// Whether what the queues' line holds and is free to run is run from the
 /// caller's thread before each of the title's page-mapping copies
 /// (`VICTORY_REMAP_SYNC=1`; off). Without it, a submission the title made
@@ -1726,8 +1748,9 @@ extern "system" fn copy_page_mappings(
         }
         // SAFETY: each batch holds `count` ranges.
         let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
-        let len: u64 = ranges.iter().map(|r| u64::from(r.count) * PAGE).sum();
-        crate::host::land_before_remap(b.destination, len);
+        for (start, len) in remapped_spans(b.destination, ranges) {
+            crate::host::land_before_remap(start, len);
+        }
     }
     let landed = started.map(|_| std::time::Instant::now());
     let mut ok = true;
@@ -2229,5 +2252,24 @@ mod tests {
         let _also = none.clone();
         drop(none);
         title_release(f);
+    }
+
+    #[test]
+    fn remapped_spans_skips_untouched_ranges_and_joins_adjacent_ones() {
+        let base = 0x5_0000_0000;
+        let ranges = [
+            PageRange { kind: 3, start: 0, count: 1024 },
+            PageRange { kind: 0, start: 10, count: 2 },
+            PageRange { kind: 1, start: 12, count: 3 },
+            PageRange { kind: 3, start: 0, count: 500 },
+            PageRange { kind: 2, start: 0, count: 4 },
+        ];
+        assert_eq!(
+            remapped_spans(base, &ranges),
+            vec![
+                (base + 1024 * PAGE, 5 * PAGE),
+                (base + (1024 + 5 + 500) * PAGE, 4 * PAGE),
+            ]
+        );
     }
 }
