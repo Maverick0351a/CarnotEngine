@@ -412,6 +412,27 @@ pub(crate) fn swap_chain(
         tracing::info!("FSR 3 frame generation stays off: DLSS Frame Generation runs on this card");
         return None;
     }
+    if let Some(proxy) = super::fsr_present_factory(factory) {
+        if let Some(chain) = make_swap_chain(ffx, &proxy, queue, hwnd, desc) {
+            tracing::info!("FSR 3 frame generation: the display swap chain was created through Streamline's DXGI factory");
+            return Some(chain);
+        }
+        tracing::warn!("FSR 3 frame generation: Streamline's DXGI factory was refused; retrying with the native factory");
+    }
+    let chain = make_swap_chain(ffx, factory, queue, hwnd, desc);
+    if chain.is_none() {
+        tracing::warn!("FSR 3 frame generation: FidelityFX did not make the swap chain; made as before, frame generation off");
+    }
+    chain
+}
+
+fn make_swap_chain(
+    ffx: &Ffx,
+    factory: &IDXGIFactory2,
+    queue: &ID3D12CommandQueue,
+    hwnd: HWND,
+    desc: &DXGI_SWAP_CHAIN_DESC1,
+) -> Option<IDXGISwapChain3> {
     let mut made: *mut c_void = std::ptr::null_mut();
     let mut version = Version { header: Header::new(CREATE_SWAPCHAIN_VERSION_DX12), version: SWAPCHAIN_VERSION };
     let mut create = CreateSwapChainForHwnd {
@@ -427,8 +448,13 @@ pub(crate) fn swap_chain(
     let mut context: Box<Context> = Box::new(std::ptr::null_mut());
     // SAFETY: filled descriptions that live through the call.
     let code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
-    if code != OK || made.is_null() {
-        tracing::warn!(code, "FSR 3 frame generation: FidelityFX did not make the swap chain; made as before, frame generation off");
+    if code != OK {
+        tracing::warn!(code, "FSR 3 frame generation: FidelityFX swap chain creation failed");
+        return None;
+    }
+    if made.is_null() {
+        // SAFETY: creation succeeded, so the context must be retired before retrying.
+        unsafe { (ffx.destroy)(&mut *context, std::ptr::null()) };
         return None;
     }
     // SAFETY: the swap chain FidelityFX made, with the reference it gave us.
@@ -436,6 +462,8 @@ pub(crate) fn swap_chain(
     let swap_chain = match swap_chain.cast::<IDXGISwapChain3>() {
         Ok(s) => s,
         Err(e) => {
+            // SAFETY: the context just created and an interpolation swap chain still held here.
+            unsafe { (ffx.destroy)(&mut *context, std::ptr::null()) };
             tracing::warn!(error = %e, "FSR 3 frame generation: the swap chain has no IDXGISwapChain3");
             return None;
         }
@@ -466,6 +494,18 @@ pub(crate) fn resizing() {
     {
         tracing::info!("FSR 3 frame generation: its context goes with the swap chain's buffers");
     }
+}
+
+/// Shut down the diagnostic's FidelityFX contexts while the host still
+/// owns the interpolation swap chain and before Streamline shuts down.
+pub(crate) fn drop_swap_chain() {
+    let Some(ffx) = FFX.get() else { return };
+    let Some(mut live) = live().take() else { return };
+    retire(ffx, &mut live);
+    // SAFETY: all presents have settled, and frame generation has retired.
+    let code = unsafe { (ffx.destroy)(&mut *live.swap_chain_context, std::ptr::null()) };
+    tracing::info!(code, "FSR 3 frame generation: destroyed the diagnostic's swap chain context");
+    SWAP_CHAIN.store(false, Release);
 }
 
 /// The frame generation context goes: the swap chain is told to stop calling
@@ -574,7 +614,7 @@ pub(crate) fn before_present(
     }
     // The textures' states are those the submissions before this present
     // left: only the line of submissions orders the two.
-    let line = crate::queue::line_on();
+    let line = crate::queue::line_on() || super::CHECKING.load(Relaxed);
     if !line {
         once!(warn, "FSR 3 frame generation: the line of submissions did not start; frame generation stays off");
     }
