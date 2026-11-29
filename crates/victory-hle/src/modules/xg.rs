@@ -147,7 +147,10 @@ fn texture(desc: &ResourceDesc) -> Option<Texture> {
         l if l & !0xff == SWIZZLED => Swizzle(l & 0xff),
         _ => return None,
     };
-    let texture = Texture::new(&TextureDesc {
+    if !mode_allowed(desc, dimension, swizzle) {
+        return None;
+    }
+    let mut texture = Texture::new(&TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
         height: desc.height,
@@ -158,11 +161,28 @@ fn texture(desc: &ResourceDesc) -> Option<Texture> {
         swizzle,
     })
     .ok()?;
+    // Offsets are from the texture's start, which the title places on a
+    // block boundary.
+    for plane in &mut texture.planes {
+        plane.layout.configure_xor(crate::console::current().pipes());
+    }
     // The layout struct has room for 15 mips.
     (texture.planes[0].layout.mips.len() <= MIPS).then_some(texture)
 }
 
 const MIPS: usize = 15;
+
+/// The swizzle modes GFX10 refuses for a description: a 2D depth or
+/// stencil surface only takes the Z-order mode, the Z-order mode takes
+/// neither elements wider than 64 bits nor block-compressed formats, and
+/// there is no 4 KiB render mode.
+fn mode_allowed(desc: &ResourceDesc, dimension: Dimension, swizzle: Swizzle) -> bool {
+    let depth = desc.flags & ALLOW_DEPTH_STENCIL != 0 && dimension == Dimension::Tex2d;
+    let wide =
+        victory_formats::texture::format(desc.format).is_some_and(|f| f.bytes > 8 || f.block != 1);
+    let z = swizzle == Swizzle::SW_64KB_Z_X;
+    swizzle != Swizzle::SW_4KB_R_X && (!depth || z) && !(z && wide)
+}
 
 /// One mip in the layout the title reads (offsets 0x00, 0x08, 0x10 and
 /// 0x1c are read by the title; the rest follow the library's
@@ -219,17 +239,6 @@ const _: () = assert!(size_of::<MipOut>() == 0x70);
 const _: () = assert!(size_of::<PlaneOut>() == 0x6c8);
 const _: () = assert!(size_of::<LayoutOut>() == 0x1b40);
 
-/// The mode a tail mip is reported in: the 256-byte one of its kind (3 for
-/// the render kind, which GFX10 lacks), the depth mode itself.
-fn tail_swizzle(swizzle: Swizzle) -> u32 {
-    match swizzle.0 {
-        2 | 6 | 10 | 18 | 22 | 26 => Swizzle::SW_256B_D.0,
-        23 | 27 => 3,
-        24 => swizzle.0,
-        _ => Swizzle::SW_256B_S.0,
-    }
-}
-
 fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize) -> MipOut {
     let m = &l.mips[i];
     let bpe = u64::from(l.desc.element_bytes);
@@ -245,6 +254,9 @@ fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize) -> MipOut {
         depth_or_array: if three_d { m.depth } else { array },
         samples: l.desc.samples,
         slice_depth: l.block[2],
+        // Tail mips too: the tail sits inside one block of the surface's
+        // own mode, and `Layout::offset` addresses it with that pattern.
+        swizzle: l.desc.swizzle.0,
         ..MipOut::default()
     };
     let slice = u64::from(m.pitch) * u64::from(m.rows) * bpe;
@@ -255,12 +267,10 @@ fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize) -> MipOut {
             out.slice_size = slice * u64::from(l.desc.samples);
             out.size = out.slice_size * depth;
             out.alignment = l.alignment as u32;
-            out.swizzle = l.desc.swizzle.0;
         }
         Some(t) => {
             out.in_tail = 1;
             out.alignment = 256;
-            out.swizzle = tail_swizzle(l.desc.swizzle);
             if l.thick {
                 // A 3D tail mip is placed by position, not by offset.
                 out.slice_size = l.alignment / u64::from(l.block[2]);
@@ -653,6 +663,21 @@ mod tests {
         slot::<extern "system" fn(This) -> u32>(c, 1)(c);
     }
 
+    /// An XOR mode gets element offsets once the console is known: the
+    /// first rows of a 256x256 R32 `SW_64KB_R_X` texture on Series X.
+    #[test]
+    fn xor_modes_have_element_offsets() {
+        type Offset = extern "system" fn(This, u32, u32, u64, u32, u32, u32, *mut u32) -> u64;
+        let c = create(&desc(256, 256, 1, 41, 0x11b));
+        let offset: Offset = slot(c, 6);
+        let at = |x, y| offset(c, 0, 0, x, y, 0, 0, std::ptr::null_mut());
+        // x bits 0 and 1 land on address bits 2 and 3, y bit 0 on bit 4.
+        assert_eq!([at(0, 0), at(1, 0), at(2, 0), at(0, 1)], [0, 4, 8, 16]);
+        // x bit 7 also flips a pipe bit inside the block.
+        assert_eq!(at(128, 0), 65536 + 0x8100);
+        slot::<extern "system" fn(This) -> u32>(c, 1)(c);
+    }
+
     #[test]
     fn suggestions_follow_the_use() {
         let mut out = 0;
@@ -688,6 +713,8 @@ mod tests {
         assert_eq!((p.standard_mips, p.tail_mips, p.element_bytes), (1, 8, 16));
         assert_eq!((p.mips[0].offset, p.mips[0].pitch_bytes), (65536, 1024));
         assert_eq!((p.mips[1].offset, p.mips[1].in_tail), (32768, 1));
+        // Every mip, in the tail or not, reports the surface's mode.
+        assert!(p.mips[..9].iter().all(|m| m.swizzle == 10));
 
         type Into = extern "system" fn(This, *mut u8, u32, u32, *const u8, u32, u32) -> HRESULT;
         type From =
@@ -770,6 +797,43 @@ mod tests {
             E_FAIL
         );
         assert_eq!(release(c), 0);
+    }
+
+    /// Modes GFX10 refuses: depth outside Z order, Z order for wide or
+    /// block-compressed elements, the 4 KiB render mode.
+    #[test]
+    fn refused_modes_fail() {
+        let mut c = std::ptr::null_mut();
+        let mut d = desc(64, 64, 1, 40, 0x105);
+        d.flags = ALLOW_DEPTH_STENCIL;
+        for layout in [ROW_MAJOR, 0x105, 0x109, 0x119, 0x11b] {
+            d.layout = layout;
+            assert_eq!(
+                XGCreateTextureComputer(&d, &mut c),
+                E_INVALIDARG,
+                "{layout:#x}"
+            );
+        }
+        for layout in [0, 0x118] {
+            d.layout = layout;
+            let c = create(&d);
+            slot::<extern "system" fn(This) -> u32>(c, 1)(c);
+        }
+        for format in [2, 71, 98] {
+            let d = desc(64, 64, 1, format, 0x118);
+            assert_eq!(
+                XGCreateTextureComputer(&d, &mut c),
+                E_INVALIDARG,
+                "{format}"
+            );
+        }
+        let d = desc(64, 64, 1, 28, 0x117);
+        assert_eq!(XGCreateTextureComputer(&d, &mut c), E_INVALIDARG);
+        // A 3D texture flagged for depth keeps its modes.
+        let mut d = desc(64, 64, 1, 40, 0x105);
+        (d.dimension, d.flags) = (TEXTURE_3D, ALLOW_DEPTH_STENCIL);
+        let c = create(&d);
+        slot::<extern "system" fn(This) -> u32>(c, 1)(c);
     }
 
     #[test]

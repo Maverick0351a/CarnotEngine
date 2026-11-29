@@ -13,13 +13,35 @@
 >    in `%LOCALAPPDATA%\VIctory\data\7952987A\temp\`.
 >
 > Also say which GPU, Windows version (10 or 11) and release you used.
+>
+> **Labels.** Please label your issue or pull request so it reaches the right
+> list. If GitHub doesn't let you set labels, put the label in your title instead,
+> for example `[crash] Stops after the first cutscene`: a bot turns the
+> tags into labels and takes them out of the title.
+>
+> - **What it is:** `bug`, `crash`, `performance`, `enhancement`, `question`,
+>   `documentation` or `report` (a test report or results, nothing to fix).
+> - **Where it shows:** `rendering`, `lighting`, `shaders`, `dlss`,
+>   `frame-generation`, `memory`, `startup`, `audio`, `input` or `cutscene`.
+> - **Your setup:** `NVIDIA`, `AMD` or `INTEL`, plus `RAYTRACING` if ray tracing
+>   was on, `series-s` for the Series S profile and `linux-proton` on Linux.
+>
+> **Opening a pull request?** Label it with what it does: `pr-fix`,
+> `pr-feature`, `pr-performance`, `pr-diagnostics`, `pr-refactor`, `pr-docs` or
+> `pr-tests`. Add the area labels above too, and link the issue it fixes
+> (`Fixes #123`). Say how you tested it: your GPU, and what you saw before and
+> after.
+>
+> **Before you start on a fix,** search the open pull requests (and #1138) for
+> the issue number and the files you plan to change, and comment `/claim` on the
+> issue so others know you're on it. Opening a draft pull request early works too.
 
 ## Frame generation: what your card supports
 
 | Your card | Frame generation | Limits |
 | --- | --- | --- |
 | GeForce RTX 40 and RTX 50 | **DLSS frame generation** | 2x on RTX 40; more than 2x (up to 6x) needs an RTX 50 |
-| GeForce RTX 20 and RTX 30 | **AMD FSR 3 frame generation** (DLSS frame generation needs an RTX 40 or later) | **2x at most**. DLSS upscaling still works on these cards, so the Series X profile is fine |
+| GeForce RTX 20 and RTX 30 | **AMD FSR 3 frame generation**, or **DLSS multi frame generation (MFG) through the [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) mod** (F1, MFG UNLOCKER; see [below](#mfg-unlocker)) | FSR 3: **2x at most**. MFG Unlocker: a third-party mod, not made or supported by NVIDIA or by this fork; NVIDIA itself offers DLSS frame generation only on RTX 40 and later. DLSS upscaling works on these cards either way, so the Series X profile is fine |
 | Other cards (no DLSS) | **AMD FSR 3 frame generation** | **2x at most, Series S profile only** (F1 menu, CONSOLE): without DLSS the game's own upscaler, which FSR 3 needs, only takes the Series S sizes. Not tested here |
 
 - **At every start the game tells you** which one your card runs, and why
@@ -79,10 +101,13 @@
   on. So the first start plays about 20 seconds, says so at the top of the
   picture, and starts the game again. It doesn't happen again for that version
   (a mark is kept in `%LOCALAPPDATA%\victory\warmed`).
-- RTX 20 and 30 cards can try DLSS frame generation with the
-  [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) mod (not ours, and
-  not tested with this fork, which was only run on an RTX 50). It is an option,
-  off by default: **F1, MFG UNLOCKER, ON**, then restart. On, the next start
+- <a id="mfg-unlocker"></a>**RTX 20 and 30 cards: DLSS multi frame generation
+  (MFG) works through the [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker)
+  mod.** The fork supports loading it, but the mod is someone else's: it is not
+  made or supported by NVIDIA (whose DLSS frame generation is for RTX 40 and
+  later) or by this fork, and we have not tested it on an RTX 20 or 30
+  ourselves. It is an option, off by default: **F1, MFG UNLOCKER, ON**, then
+  restart. On, the next start
   downloads it by itself from the mod's own GitHub release (v1.7.2, about 5 MB,
   checked against the SHA-256 its author published) into
   `%LOCALAPPDATA%\victory\mfg-unlocker`, and every start loads it. Nothing is
@@ -92,7 +117,7 @@
   menu. The start's notice says "UNLOCKED BY A MOD" and the log says it was
   loaded. If the game crashes or frame generation fails, turn it off in F1 (or
   add `VICTORY_MFG_UNLOCKER=` to `%LOCALAPPDATA%\victory\victory-settings.txt`).
-  FSR 3 frame generation (2x) is the supported way on those cards. A
+  FSR 3 frame generation (2x) is the fully supported way on those cards. A
   `winmm.dll` copy of the mod beside `victory.exe` still works too.
 
 **In the game**
@@ -216,6 +241,9 @@ speed, in the picture and in simply being able to play it:
   card a frame. They are left out there: no blocks and 30 fps instead of 25
   on the first boat ride (RTX 5070), with water that is darker and bluer.
   WATER LIGHT in the menu (`VICTORY_WATER_LIGHT=1`) runs them again.
+  `--set VICTORY_WATER_VOLUME_PORTALS=1` separately enables an experimental
+  lowering for the volume-portals compute shader on 32-lane hosts. An explicit
+  `VICTORY_WAVE_WIDE` setting takes precedence.
 - **One command to play**: the launcher builds the layer the first time and
   applies what the menu saved.
 - **`Get-NVIDIA-DLSS.cmd`**: the eight NVIDIA files that are loaded, about
