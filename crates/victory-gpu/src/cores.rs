@@ -533,7 +533,7 @@ fn select_fast_cores(what: &str, from: u32) {
 }
 
 /// Whether the threads the submitting thread waits for run at its priority
-/// (`VICTORY_HELPER_PRIORITY`, on unless `0`; `VICTORY_AB` can flip it while
+/// (`VICTORY_HELPERS_RAISED`, on unless `0`; `VICTORY_AB` can flip it while
 /// the title runs): above normal, ahead of the title's threads and of the
 /// threads that translate lists. They are the threads that spread its work
 /// (`shadow::wide`, the pools of `land`), the one that makes the heaps'
@@ -548,8 +548,21 @@ fn select_fast_cores(what: &str, from: u32) {
 /// the heaps' records 6.2 / 2.5 ms, the card idle behind the submitting
 /// thread 24.7 / 13.2 ms. Lowering the translating threads below normal as
 /// well made each list call about 5 % slower, with no clear gain of its own.
+///
+/// The switch had the name `VICTORY_HELPER_PRIORITY`, which [`helper_priority`]
+/// also reads, as a priority from -2 to 2. Read as on/off, any value but `0`
+/// turned this on, so a helper given `-1` or `2` was put back to above normal
+/// before each piece of work. A number given there is now the priority they
+/// are raised to ([`raised_priority`]).
 fn helpers_raised() -> bool {
-    crate::toggled!("VICTORY_HELPER_PRIORITY")
+    crate::toggled!("VICTORY_HELPERS_RAISED")
+}
+
+/// The priority a helper runs at: when raised, a number given in
+/// `VICTORY_HELPER_PRIORITY` if there is one, else above normal; when not, normal.
+fn raised_priority(on: bool, number: Option<i32>) -> i32 {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL};
+    if on { number.unwrap_or(THREAD_PRIORITY_ABOVE_NORMAL) } else { THREAD_PRIORITY_NORMAL }
 }
 
 /// A helper's priority ([`helpers_raised`]). [`Self::keep`] is called before
@@ -566,14 +579,12 @@ impl Priority {
     }
 
     pub(crate) fn keep(&mut self) {
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
-        };
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
         let on = helpers_raised();
         if self.applied == Some(on) {
             return;
         }
-        let priority = if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+        let priority = raised_priority(on, helper_priority());
         // SAFETY: our own thread.
         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
         self.applied = Some(on);
@@ -763,6 +774,20 @@ mod tests {
         assert_eq!(list_priority_for(true, Some("9"), Some(1)), Some(2));
         assert_eq!(list_priority_for(true, Some("-9"), Some(1)), Some(-2));
         assert_eq!(list_priority_for(true, Some("bad"), Some(1)), Some(THREAD_PRIORITY_BELOW_NORMAL));
+    }
+
+    #[test]
+    fn a_helper_priority_number_is_not_put_back_to_above_normal() {
+        use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL};
+        // No number: raised is above normal, as before.
+        assert_eq!(raised_priority(true, None), THREAD_PRIORITY_ABOVE_NORMAL);
+        // A number is kept while raised; `-1` and `2` used to become above normal.
+        assert_eq!(raised_priority(true, Some(-1)), -1);
+        assert_eq!(raised_priority(true, Some(2)), 2);
+        assert_eq!(raised_priority(true, Some(0)), THREAD_PRIORITY_NORMAL);
+        // `VICTORY_HELPERS_RAISED=0` (or `VICTORY_AB` flipping it off): normal.
+        assert_eq!(raised_priority(false, None), THREAD_PRIORITY_NORMAL);
+        assert_eq!(raised_priority(false, Some(1)), THREAD_PRIORITY_NORMAL);
     }
 
     /// Stand-ins for the title's threads beside the cost tests after this one: `VICTORY_TEST_LOAD=<n>` (none

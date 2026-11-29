@@ -952,7 +952,8 @@ Line numbers are of `32ecacf`. "Fixed" means on the branch of section 8.
 - `tiles.rs:24`: refers to `make_whole`; the function is `card_writes`
   (`texture.rs:1360`). Fixed.
 - `cores.rs:78-83` against `127`: `VICTORY_HELPER_PRIORITY` read both as
-  on/off and as a number from -2 to 2.
+  on/off and as a number from -2 to 2. Fixed: the on/off switch is
+  `VICTORY_HELPERS_RAISED`, and the number is what they are raised to.
 - `cores.rs:36-40`: on a CPU whose cores are all of one class nothing is
   placed at all (*inferred*); there is no awareness of SMT or cache.
 
