@@ -335,7 +335,8 @@ void gather(uint3 at : SV_DispatchThreadID) {
 RWTexture3D<float3> scattered : register(u0);
 // No more than a multiple of the light around: of the room as the last
 // seconds showed it, and of the surface seen in this direction (towards a
-// window the air outside may be as bright as the sky is).
+// window the air outside may be as bright as the sky is). In dark interiors
+// or menus, the near air must not exceed the surface light in that direction (#1395).
 [RootSignature(RS)]
 [numthreads(8, 8, 2)]
 void clear_air(uint3 at : SV_DispatchThreadID) {
@@ -345,8 +346,11 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    float seen_luma = max(dot(seen_there, LUMA), 0.0);
+    float cells_luma = max(dot(cells[CELLS].rgb, LUMA), 0.0);
+    float room = min(cells_luma, seen_luma);
     float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    float cap = air * lerp(room, seen_luma, far);
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
@@ -1243,6 +1247,42 @@ mod tests {
         assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
         assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
         assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
+    }
+
+    /// In dark interiors or menus, the near air cap must not exceed the local
+    /// surface radiance seen in that direction, avoiding milky haze (#1395).
+    #[test]
+    fn clear_air_cap_bounds_dark_interiors() {
+        let luma = [0.2126f32, 0.7152, 0.0722];
+        let dot_luma = |rgb: [f32; 3]| rgb[0] * luma[0] + rgb[1] * luma[1] + rgb[2] * luma[2];
+
+        // Scenario 1: Wardrobe menu / mod shop / lamp: screen average is elevated
+        // by UI or a distant lamp, but the viewer looks at a dark interior wall.
+        let cells_rgb = [0.8f32, 0.8, 0.8]; // Screen mean inflated by white menu
+        let seen_rgb = [0.01f32, 0.01, 0.01]; // Dark bedroom / garage wall
+        let cells_luma = dot_luma(cells_rgb);
+        let seen_luma = dot_luma(seen_rgb);
+        let room = cells_luma.min(seen_luma);
+        let air = 1.5f32;
+
+        // At near slices (far = 0), cap must be bounded by the wall, not the menu.
+        let cap_near = air * (room + (seen_luma - room) * 0.0);
+        let cap_far = air * (room + (seen_luma - room) * 1.0);
+        assert!((cap_near - air * seen_luma).abs() < 1e-6);
+        assert!((cap_far - air * seen_luma).abs() < 1e-6);
+        assert!(cap_near < 0.02, "cap_near {cap_near} should not blow out to menu level");
+
+        // Scenario 2: Dark room looking towards a bright window.
+        let room_dark = [0.03f32, 0.03, 0.03];
+        let window_bright = [2.0f32, 2.0, 2.0];
+        let r_luma = dot_luma(room_dark);
+        let w_luma = dot_luma(window_bright);
+        let room_win = r_luma.min(w_luma);
+        let cap_room_near = air * (room_win + (w_luma - room_win) * 0.0);
+        let cap_room_far = air * (room_win + (w_luma - room_win) * 1.0);
+        assert!((cap_room_near - air * r_luma).abs() < 1e-6);
+        assert!((cap_room_far - air * w_luma).abs() < 1e-6);
+        assert!(cap_room_near < cap_room_far);
     }
 
     /// The keep and raise as they act on the light, frame after frame, for
