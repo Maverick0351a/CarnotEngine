@@ -2583,8 +2583,8 @@ mod host {
 
     impl Source for Host {
         fn mouse(&mut self) -> Option<MouseState> {
-            let delta = crate::modules::lifecycle::captured_mouse_delta()?;
             let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+            let delta = crate::modules::lifecycle::captured_mouse_delta(menu_open)?;
             let buttons = if menu_open {
                 0
             } else {

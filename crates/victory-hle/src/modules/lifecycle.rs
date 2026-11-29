@@ -413,7 +413,7 @@ fn capture_mouse(hwnd: HWND, active: bool) {
     }
 }
 
-pub(super) fn captured_mouse_delta() -> Option<(i64, i64)> {
+pub(super) fn captured_mouse_delta(menu_open: bool) -> Option<(i64, i64)> {
     if super::gameinput::native_mouse_enabled() || !mouse_capture_enabled() { return None; }
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: sampling and warping serialize with capture/focus messages.
@@ -423,6 +423,12 @@ pub(super) fn captured_mouse_delta() -> Option<(i64, i64)> {
             || wm::GetForegroundWindow() as usize != state.window
         {
             return None;
+        }
+        // Keep the mouse connected while F1 owns it. Leave the cursor where
+        // the user moved it and start a fresh motion sample when F1 closes.
+        if menu_open {
+            state.reference = None;
+            return Some((0, 0));
         }
         let mut point = POINT::default();
         if wm::GetCursorPos(&mut point) == 0 { state.reference = None; return None; }
@@ -1006,7 +1012,7 @@ mod tests {
 
     #[test]
     fn mouse_reference_handles_focus_reset_and_warp() {
-        if !mouse_capture_enabled() { assert_eq!(captured_mouse_delta(), None); }
+        if !mouse_capture_enabled() { assert_eq!(captured_mouse_delta(false), None); }
         let mut reference = None;
         assert_eq!(mouse_motion(&mut reference, (480, 390), None), (0, 0));
         assert_eq!(mouse_motion(&mut reference, (500, 400), None), (20, 10));
