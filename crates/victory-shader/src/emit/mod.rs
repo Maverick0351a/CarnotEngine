@@ -105,6 +105,8 @@ mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
 mod rect;
+#[cfg(all(test, windows))]
+mod sample_offsets_tests;
 mod sampler;
 mod shader;
 mod threading;
