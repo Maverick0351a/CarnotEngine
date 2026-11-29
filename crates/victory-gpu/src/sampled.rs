@@ -39,6 +39,9 @@ struct Marks {
     pending_frame: AtomicU64,
     /// Last frame on which a readback copy was scheduled.
     last_copy_frame: AtomicU64,
+    /// Last frame whose readback has been consumed into `seen` (`0` before the
+    /// first readback completes).
+    last_consumed_frame: AtomicU64,
 }
 
 // SAFETY: the buffers and mapping live as long as the process; `readback_ptr`
@@ -49,9 +52,18 @@ unsafe impl Sync for Marks {}
 
 static MARKS: std::sync::OnceLock<Option<Marks>> = std::sync::OnceLock::new();
 
-/// Readback cadence in frames (~0.5–1.5 s, well inside slot eviction's idle
-/// window of ~300 frames).
+/// Readback cadence in frames when no texture slots are held back
+/// (~0.5–1.5 s, well inside slot eviction's idle window of ~300 frames).
 const SWEEP_EVERY: u64 = 30;
+
+/// Faster readback cadence when texture slots are held back for VRAM room so
+/// newly visible missing textures wake and upload within a few frames instead
+/// of staying black for up to [`SWEEP_EVERY`] frames.
+const HELD_SWEEP_EVERY: u64 = 4;
+
+const fn sweep_cadence(any_held: bool) -> u64 {
+    if any_held { HELD_SWEEP_EVERY } else { SWEEP_EVERY }
+}
 
 /// Last time the 5-second telemetry summary was logged (ms).
 static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
@@ -100,6 +112,7 @@ fn marks() -> Option<&'static Marks> {
                 pending_fence: AtomicU64::new(0),
                 pending_frame: AtomicU64::new(0),
                 last_copy_frame: AtomicU64::new(0),
+                last_consumed_frame: AtomicU64::new(0),
             })
         })
         .as_ref()
@@ -214,8 +227,9 @@ pub(crate) fn on_present(host: &crate::host::Host, list: &ID3D12GraphicsCommandL
         let copy_frame = m.pending_frame.load(Relaxed);
         consume_readback(m, copy_frame);
     }
+    let cadence = sweep_cadence(crate::descriptor::host::any_held_textures());
     let last = m.last_copy_frame.load(Relaxed);
-    if frame < last.saturating_add(SWEEP_EVERY) {
+    if frame < last.saturating_add(cadence) {
         return false;
     }
     m.last_copy_frame.store(frame, Relaxed);
@@ -273,6 +287,7 @@ fn consume_readback(m: &Marks, frame: u64) {
             bits &= bits - 1;
         }
     }
+    let prev = m.last_consumed_frame.swap(frame.max(1), std::sync::atomic::Ordering::Release);
     if !again.is_empty() {
         let back: Vec<(u32, Vec<usize>)> = {
             let mut e = EVICTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -298,8 +313,9 @@ fn consume_readback(m: &Marks, frame: u64) {
         let [blocked, cold, bytes] = COLD.each_ref().map(|c| c.load(Relaxed));
         let [noted, queued] = AGAIN.each_ref().map(|c| c.load(Relaxed));
         let waiting = EVICTED.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let span = if prev == 0 { SWEEP_EVERY } else { frame.saturating_sub(prev).max(1) };
         tracing::info!(
-            "texture slots shaders sampled (VICTORY_SAMPLED_MARKS=1, VRAM): {marked} marked over the last {SWEEP_EVERY} frames; \
+            "texture slots shaders sampled (VICTORY_SAMPLED_MARKS=1, VRAM): {marked} marked over the last {span} frames; \
              slot eviction's last pass: of {blocked} textures shown by a slot shaders pick by index, \
              {cold} were marked by no shader within its idle time ({} MB){}",
             bytes >> 20,
@@ -326,13 +342,20 @@ pub(crate) fn sampled_since(index: u32, cutoff: u64) -> Option<bool> {
 /// frames; `None` when sampled marks are off or still warming up.
 pub(crate) fn sampled_lately(index: u32, frames: u64) -> Option<bool> {
     let m = MARKS.get()?.as_ref()?;
-    // (The last readback's frame; 0: none yet, still warming up.)
-    let last = m.last_copy_frame.load(Relaxed);
-    if last == 0 {
+    // Only frames whose readback has been consumed into `m.seen` count; reading
+    // `last_copy_frame` returned `Some(false)` while a readback was in flight
+    // (including before the first readback ever completed).
+    let last = m.last_consumed_frame.load(std::sync::atomic::Ordering::Acquire);
+    let seen = m.seen.get(index as usize)?.load(Relaxed);
+    sampled_lately_at(seen, last, frames)
+}
+
+fn sampled_lately_at(seen: u32, last_consumed: u64, frames: u64) -> Option<bool> {
+    if last_consumed == 0 {
         return None;
     }
-    let cutoff = last.saturating_sub(frames);
-    Some(seen_since(m.seen.get(index as usize)?.load(Relaxed), cutoff))
+    let cutoff = last_consumed.saturating_sub(frames);
+    Some(seen_since(seen, cutoff))
 }
 
 /// Whether a `seen` stamp is of frame `cutoff` or later (both by their low
@@ -364,5 +387,26 @@ mod tests {
         // Across the wrap of the low 32 bits.
         assert!(seen_since(3, u64::from(u32::MAX) - 2));
         assert!(!seen_since(u32::MAX - 3, (1u64 << 32) + 2));
+    }
+
+    #[test]
+    fn sampled_lately_waits_for_first_consumed_readback() {
+        use super::sampled_lately_at;
+        assert_eq!(sampled_lately_at(0, 0, 120), None);
+        assert_eq!(sampled_lately_at(0, 30, 120), Some(false));
+        assert_eq!(sampled_lately_at(100, 100, 30), Some(true));
+        // While a copy at frame 130 is in flight, `last_consumed` stays 100 so
+        // slots from sweep 100 stay marked instead of flickering false.
+        assert_eq!(sampled_lately_at(100, 100, 24), Some(true));
+        assert_eq!(sampled_lately_at(100, 130, 30), Some(true));
+        assert_eq!(sampled_lately_at(100, 131, 30), Some(false));
+    }
+
+    #[test]
+    fn sweep_cadence_accelerates_while_slots_are_held() {
+        use super::{HELD_SWEEP_EVERY, SWEEP_EVERY, sweep_cadence};
+        assert_eq!(sweep_cadence(false), SWEEP_EVERY);
+        assert_eq!(sweep_cadence(true), HELD_SWEEP_EVERY);
+        assert!(sweep_cadence(true) < sweep_cadence(false));
     }
 }
