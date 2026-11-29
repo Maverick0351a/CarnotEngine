@@ -3580,7 +3580,7 @@ impl State {
         }
         let _in_pass = InPass(crate::descriptor::IN_TEXTURE_PASS.replace(true));
         let entered = std::time::Instant::now();
-        let memory = crate::host::host().and_then(|h| h.video_memory());
+        let mut memory = crate::host::host().and_then(|h| h.video_memory());
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
         static PER_FRAME_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -4207,7 +4207,7 @@ impl State {
             // streamed texture of the heap held a staging buffer of its full
             // size for good.)
             outcome(if ahead.is_some() { slot_outcome::AHEAD } else { slot_outcome::LISTED });
-            let memory = rest(2, || {
+            let staged_fingerprint = rest(2, || {
                 let memory = if again.is_none() && heap_recheck() { crate::texture::staged_memory(resource) } else { None };
                 memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
             });
@@ -4216,11 +4216,15 @@ impl State {
             since_asked += bytes;
             if first_upload || (room && since_asked >= 32 << 20) {
                 since_asked = 0;
-                room = rest(6, || crate::resource::room(crate::host::host().and_then(|h| h.video_memory())));
+                // The next first-upload check and its window use this same budget sample.
+                (memory, room) = rest(6, || {
+                    let current = crate::host::host().and_then(|h| h.video_memory());
+                    (current, crate::resource::room(current))
+                });
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
-            tells.tell(index, write, match memory {
+            tells.tell(index, write, match staged_fingerprint {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, 0, frame),
                 None => Told::Done(again),
