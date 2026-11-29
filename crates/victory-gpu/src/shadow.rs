@@ -524,6 +524,10 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
 ///
 /// Unset, it follows the card's budget ([`default_window_card_mb`]).
 fn window_card_most() -> u64 {
+    // `VICTORY_HOT_AB` file: read at each placement; windows already placed stay where they are.
+    if let Some(mb) = crate::hot::over("VICTORY_CARD_WINDOWS_MB").and_then(|v| v.trim().parse::<u64>().ok()) {
+        return mb << 20;
+    }
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
         let asked = std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());

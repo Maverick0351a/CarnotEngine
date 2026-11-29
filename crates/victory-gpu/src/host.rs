@@ -10383,6 +10383,7 @@ impl Meter {
         }
         let now = std::time::Instant::now();
         self.intervals.push((now - self.last).as_secs_f32() * 1000.0);
+        crate::hot::presented((now - self.last).as_secs_f32() * 1000.0);
         self.last = now;
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {

@@ -776,6 +776,10 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 /// 64 KiB multiples have none of that, for some memory (at most 60 KiB a
 /// small texture).
 fn small_placement() -> bool {
+    // `VICTORY_HOT_AB` file: new placements only (each piece keeps the alignment it was made with).
+    if let Some(v) = crate::hot::over("VICTORY_POOL_SMALL") {
+        return v != "0";
+    }
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_POOL_SMALL") {
         return on;
