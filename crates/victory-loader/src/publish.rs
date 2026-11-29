@@ -27,8 +27,24 @@ pub fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         std::process::id()
     ));
     std::fs::write(&staging, bytes)?;
-    if let Err(error) = std::fs::rename(&staging, path) {
-        let _ = std::fs::remove_file(&staging);
+    publish_staging(&staging, path, bytes, |staging, destination| {
+        std::fs::rename(staging, destination)
+    })
+}
+
+fn publish_staging(
+    staging: &Path,
+    destination: &Path,
+    bytes: &[u8],
+    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if let Err(error) = rename(staging, destination) {
+        let _ = std::fs::remove_file(staging);
+        // A concurrent publisher may have completed the same write before our
+        // rename. Only its exact expected bytes make the rename race a success.
+        if std::fs::read(destination).is_ok_and(|existing| existing == bytes) {
+            return Ok(());
+        }
         return Err(error);
     }
     Ok(())
@@ -60,6 +76,68 @@ mod tests {
             .filter(|entry| entry.path() != path)
             .collect();
         assert!(leftovers.is_empty(), "staging files were removed: {leftovers:?}");
+    }
+
+    #[test]
+    fn rename_race_accepts_destination_with_expected_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let destination = dir.path().join("destination");
+        let bytes = b"published image";
+        std::fs::write(&staging, b"local staging").unwrap();
+
+        publish_staging(&staging, &destination, bytes, |_, _| {
+            std::fs::write(&destination, bytes).unwrap();
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "destination was published first",
+            ))
+        })
+        .unwrap();
+
+        assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn rename_race_rejects_unexpected_destination_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let destination = dir.path().join("destination");
+        std::fs::write(&staging, b"local staging").unwrap();
+
+        let error = publish_staging(&staging, &destination, b"expected", |_, _| {
+            std::fs::write(&destination, b"different").unwrap();
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "destination was published first",
+            ))
+        })
+        .unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"different");
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn failed_rename_without_destination_returns_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let destination = dir.path().join("destination");
+        std::fs::write(&staging, b"local staging").unwrap();
+
+        let error = publish_staging(&staging, &destination, b"expected", |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "rename failed",
+            ))
+        })
+        .unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!destination.exists());
+        assert!(!staging.exists());
     }
 
     #[test]
