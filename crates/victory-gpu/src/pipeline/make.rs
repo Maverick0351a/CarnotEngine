@@ -715,7 +715,7 @@ fn compute_waits_most() -> Duration {
 static COMPUTE_SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
 
 /// A delayed request or completion must leave a newer frame's budget intact.
-fn compute_time_for_frame(spent: &mut (u64, Duration), frame: u64) -> Option<&mut Duration> {
+fn time_for_frame(spent: &mut (u64, Duration), frame: u64) -> Option<&mut Duration> {
     if spent.0 == u64::MAX || frame > spent.0 {
         *spent = (frame, Duration::ZERO);
     }
@@ -733,13 +733,13 @@ fn compute_time_for_frame(spent: &mut (u64, Duration), frame: u64) -> Option<&mu
 /// `+0x23cf683`, #1031, #1428).
 fn compute_room(frame: u64) -> bool {
     let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
-    compute_time_for_frame(&mut spent, frame).is_some_and(|time| *time < compute_waits_most())
+    time_for_frame(&mut spent, frame).is_some_and(|time| *time < compute_waits_most())
 }
 
 /// `took` was waited by a dispatch of `frame` for its compute pipeline.
 fn compute_spent(frame: u64, took: Duration) {
     let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(time) = compute_time_for_frame(&mut spent, frame) else { return };
+    let Some(time) = time_for_frame(&mut spent, frame) else { return };
     *time += took;
     if *time >= compute_waits_most() && *time - took < compute_waits_most() {
         tracing::info!(frame, waited_ms = time.as_millis() as u64, "compute pipelines: this frame waited its most for them; the rest are made by the workers");
@@ -991,6 +991,17 @@ fn screen_wait_once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_WAIT_ONCE").is_some_and(|v| v == "1"))
 }
 
+/// The time a draw may wait, reserving it while the draw waits when the
+/// frame's budget is shared between recording threads.
+fn reserve_wait(spent: &mut (u64, Duration), frame: u64, budget: Duration, room: Option<Duration>, shared: bool) -> Duration {
+    let Some(time) = time_for_frame(spent, frame) else { return Duration::ZERO };
+    let left = budget.saturating_sub(*time).min(room.unwrap_or(Duration::MAX));
+    if shared {
+        *time += left;
+    }
+    left
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.waits_as_screen();
@@ -1016,16 +1027,7 @@ fn wait(p: &Pending, frame: u64) {
     let shared = shared_budget();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
-            *spent = (frame, Duration::ZERO);
-        }
-        let left = budget
-            .saturating_sub(spent.1)
-            .min(room.unwrap_or(Duration::MAX));
-        if shared {
-            spent.1 += left;
-        }
-        left
+        reserve_wait(&mut spent, frame, budget, room, shared)
     };
     if left.is_zero() {
         return;
@@ -1766,6 +1768,26 @@ fn drained() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_late_draw_cannot_reopen_the_next_frames_pipeline_wait_budget() {
+        for budget in [Duration::from_millis(500), Duration::from_secs(10)] {
+            for shared in [true, false] {
+                let mut spent = (u64::MAX, Duration::ZERO);
+                assert_eq!(reserve_wait(&mut spent, 11, budget, None, shared), budget);
+                if !shared {
+                    // The first draw completed its wait. Shared waits charge on entry.
+                    spent.1 += budget;
+                }
+                assert_eq!(reserve_wait(&mut spent, 10, budget, None, shared), Duration::ZERO);
+                assert_eq!(spent, (11, budget));
+                assert_eq!(reserve_wait(&mut spent, 11, budget, None, shared), Duration::ZERO);
+                // Only a newer frame opens a fresh budget; its held-frame limit still applies.
+                let room = Duration::from_millis(2);
+                assert_eq!(reserve_wait(&mut spent, 12, budget, Some(room), shared), room);
+            }
+        }
+    }
+
     /// The slow limit is lifted once a warm library serves the run, unless
     /// forced on (`VICTORY_PIPELINE_SLOW=1`).
     #[test]
@@ -1849,12 +1871,12 @@ mod tests {
     #[test]
     fn compute_budget_ignores_older_frames() {
         let mut spent = (u64::MAX, Duration::ZERO);
-        assert_eq!(compute_time_for_frame(&mut spent, 41).copied(), Some(Duration::ZERO));
+        assert_eq!(time_for_frame(&mut spent, 41).copied(), Some(Duration::ZERO));
         let exhausted = Duration::from_secs(3);
-        *compute_time_for_frame(&mut spent, 42).unwrap() = exhausted;
-        assert!(compute_time_for_frame(&mut spent, 41).is_none());
-        assert_eq!(compute_time_for_frame(&mut spent, 42).copied(), Some(exhausted));
-        assert_eq!(compute_time_for_frame(&mut spent, 43).copied(), Some(Duration::ZERO));
+        *time_for_frame(&mut spent, 42).unwrap() = exhausted;
+        assert!(time_for_frame(&mut spent, 41).is_none());
+        assert_eq!(time_for_frame(&mut spent, 42).copied(), Some(exhausted));
+        assert_eq!(time_for_frame(&mut spent, 43).copied(), Some(Duration::ZERO));
     }
 
     #[test]
