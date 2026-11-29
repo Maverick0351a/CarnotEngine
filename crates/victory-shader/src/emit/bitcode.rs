@@ -390,6 +390,7 @@ impl Module {
                     Bin::Add => a.wrapping_add(b),
                     Bin::Shl => a.wrapping_shl(b),
                     Bin::LShr => a.wrapping_shr(b),
+                    Bin::AShr => (a as i32).wrapping_shr(b) as u32,
                     Bin::And => a & b,
                     _ => return None,
                 })
