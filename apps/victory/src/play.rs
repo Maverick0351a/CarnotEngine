@@ -91,7 +91,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_LEVELS_ON_DEMAND", "auto"),
     ("VICTORY_PRELUDE_UPLOADS", "1"),
     ("VICTORY_SHOW_NEW_LATER", "1"),
-    ("VICTORY_POOL_SMALL", "0"),
+    // Small textures at 4 KiB in the pool. One switch, RTX 2060, Series S:
+    // about 10 fps to 13, about 800 MB less on the card (2026-11-28).
+    // The device losses that kept this off are where the switch is read.
+    ("VICTORY_POOL_SMALL", "1"),
     ("VICTORY_TABLED_REREAD", "1"),
     ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
     // Descriptor heaps' records

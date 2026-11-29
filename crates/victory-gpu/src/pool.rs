@@ -799,7 +799,14 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 /// 64 KiB multiple, and its first level of 32 KiB from there ends 0x2000
 /// past the piece. Why the card faulted there is not proven; textures at
 /// 64 KiB multiples have none of that, for some memory (at most 60 KiB a
-/// small texture).
+/// small texture). On an RTX 2060 (driver 621.14) the descriptor's base
+/// moved with the offset and no further. The same build, Series S, the
+/// switch alone: 13,259 textures of 64 KiB and less held 152 MB, 5,021 MB
+/// in use against 5,839 MB with it off, the settled frame 12.5-13 fps
+/// (77-80 ms, the card about 93 % busy) against about 10 fps and 100 ms.
+/// No device loss. The texture queue was still just over its line (5,044
+/// against 4,579). Logs victory-nvidia-play-20261128-202800 and
+/// victory-nvidia-play-20261128-194556.
 fn small_placement() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_POOL_SMALL") {
