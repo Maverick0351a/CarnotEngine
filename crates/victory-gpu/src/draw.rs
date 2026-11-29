@@ -1324,6 +1324,13 @@ fn before<T>(slot: usize, f: impl FnOnce() -> T) -> T {
 /// at their time and at their bytes.
 pub(crate) static HEAP_TEXTURE_PASSES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+static TABLE_SLOT_DROPS: AtomicU64 = AtomicU64::new(0);
+
+/// Direct and indirect bind calls dropped because a fresh descriptor table
+/// could not obtain its contiguous dynamic slots, since the last report.
+pub(crate) fn take_table_slot_drops() -> u64 {
+    TABLE_SLOT_DROPS.swap(0, Ordering::Relaxed)
+}
 
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
@@ -2324,6 +2331,7 @@ impl State {
             let made = self.tables(list, &t.tables, compute);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
+                TABLE_SLOT_DROPS.fetch_add(1, Ordering::Relaxed);
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return false;
             }
