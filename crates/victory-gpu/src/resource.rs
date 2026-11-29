@@ -407,9 +407,22 @@ pub(crate) fn has_twin(this: This) -> bool {
     if this.is_null() {
         return false;
     }
+    if !lazy_twins() {
+        // Made at the first question, so no sync into the twin is skipped
+        // (a twin made later started from stale content: block artifacts).
+        return ensure_twin(this).is_some();
+    }
     let r = resource(this);
     let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     made.as_ref().is_some_and(|(_, twin)| twin.is_some())
+}
+
+/// `VICTORY_LAZY_TWINS=1`: a depth texture's colour twin is made only when a
+/// view first needs it, and syncs into it are skipped until then.
+#[cfg(windows)]
+fn lazy_twins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_TWINS").is_some_and(|v| v == "1"))
 }
 
 /// Ensures title texture `this`'s depth-UAV colour twin is allocated if eligible.

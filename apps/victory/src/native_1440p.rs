@@ -193,9 +193,11 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
     // no more than 0x1FFFFF of it is left over (`0x247AF25`). Rounded to
     // 2 MiB: 0x5E00000 (94 MiB). The stock Series X 64 MiB had no room for
     // the legacy surfaces (the title's allocator asserted, `int3` at
-    // `0x56A2AFD`).
+    // `0x56A2AFD`). The UI targets stay 2560x1440 at every output size: sized
+    // for a wider output (3440x1440: 12.25 MiB more), more than 0x1FFFFF was
+    // left over and every start stopped at that assert (`int3` at `0x247AF2D`).
     let pool_size = u32::try_from(
-        (ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(width(), height())? * 2)
+        (ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(DEFAULT.0, DEFAULT.1)? * 2)
             .next_multiple_of(2 << 20),
     )?;
     let pool = field::<5>(image, UI_POOL)?;
