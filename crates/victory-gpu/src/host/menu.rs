@@ -30,12 +30,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LBUTTON, VK_LEFT, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_UP,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::font::{colours, glyph};
 use super::{Host, HostList, transition};
@@ -773,25 +775,38 @@ pub fn settings_pad_key(key: Option<u16>) {
 fn focused() -> bool {
     let mut process = 0;
     // SAFETY: plain queries; room for the answer.
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return false;
+        }
+        GetWindowThreadProcessId(hwnd, Some(&mut process));
+    }
     process == std::process::id()
 }
 
-/// Keys pressed, gathered on a thread of their own every 10 ms: a frame
-/// lasts 50 ms and more, and a short press would fall between two frames.
+/// Keys and mouse buttons pressed, gathered on a thread of their own every 10 ms: a frame
+/// lasts 50 ms and more, and a short press or click would fall between two frames.
 fn watch_keys() {
     static WATCH: std::sync::Once = std::sync::Once::new();
     WATCH.call_once(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
-            const WATCHED: [u16; 7] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE];
+            const WATCHED: [u16; 9] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON];
+            let ours = focused();
             let mut was = [false; WATCHED.len()];
+            for (i, &vk) in WATCHED.iter().enumerate() {
+                // SAFETY: a plain query.
+                was[i] = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
+            }
             loop {
                 std::thread::sleep(Duration::from_millis(10));
                 let ours = focused();
+                let open = Menu::open();
                 for (i, &vk) in WATCHED.iter().enumerate() {
                     // SAFETY: a plain query.
                     let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
-                    if down && !was[i] {
+                    let is_mouse = vk == VK_LBUTTON || vk == VK_RBUTTON;
+                    if down && !was[i] && (!is_mouse || open) {
                         MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner()).push(MenuKey::Keyboard(vk));
                     }
                     was[i] = down;
@@ -804,6 +819,65 @@ fn watch_keys() {
 /// The box's size in pixels.
 const fn size(scale: u32) -> (u32, u32) {
     ((COLUMNS * CELL.0 + 2 * RIM) * scale, (LINES * CELL.1 + 2 * RIM) * scale)
+}
+
+/// Maps client-area coordinates `(cx, cy)` inside `(client_w, client_h)` to swap-chain
+/// coordinates `(bx, by)` inside `(width, height)`.
+fn client_to_backbuffer(cx: i32, cy: i32, client_w: i32, client_h: i32, width: u32, height: u32) -> Option<(u32, u32)> {
+    if client_w <= 0 || client_h <= 0 || width == 0 || height == 0 {
+        return None;
+    }
+    if cx < 0 || cy < 0 || cx >= client_w || cy >= client_h {
+        return None;
+    }
+    let bx = ((cx as u64 * u64::from(width)) / client_w as u64) as u32;
+    let by = ((cy as u64 * u64::from(height)) / client_h as u64) as u32;
+    Some((bx.min(width - 1), by.min(height - 1)))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BoxHit {
+    row: usize,
+    col: u32,
+}
+
+/// Maps swap-chain coordinates `(bx, by)` to the visible row (from `visible_rows`, starting at
+/// text line `start_line`) and character column `0..COLUMNS` inside the centered menu box.
+fn hit_test_menu_box(
+    (bx, by): (u32, u32),
+    (width, height): (u32, u32),
+    start_line: usize,
+    visible_rows: &[usize],
+) -> Option<BoxHit> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let scale = (height / 540).max(1);
+    let (full_w, full_h) = size(scale);
+    let (w, h) = (full_w.min(width), full_h.min(height));
+    let (box_x, box_y) = ((width - w) / 2, (height - h) / 2);
+    if bx < box_x || bx >= box_x + w || by < box_y || by >= box_y + h {
+        return None;
+    }
+    let ux = (bx - box_x) / scale;
+    let uy = (by - box_y) / scale;
+    let (Some(ix), Some(iy)) = (ux.checked_sub(RIM), uy.checked_sub(RIM)) else {
+        return None;
+    };
+    let col = ix / CELL.0;
+    let line = (iy / CELL.1) as usize;
+    if col >= COLUMNS || line >= LINES as usize {
+        return None;
+    }
+    let rel = line.checked_sub(start_line)?;
+    let &row = visible_rows.get(rel)?;
+    Some(BoxHit { row, col })
+}
+
+/// Direction (`-1` or `+1`) for a click at character column `col` on setting row `row`.
+fn setting_step(row: usize, col: u32) -> isize {
+    let lt_col = 2 + ITEMS[row].label.chars().count().max(27) as u32 + 1;
+    if col <= lt_col + 1 { -1 } else { 1 }
 }
 
 fn lit(lines: &[String], x: u32, y: u32) -> bool {
@@ -915,6 +989,11 @@ pub(super) struct Menu {
     picking: bool,
     /// The key bindings list, while it is shown.
     binds: Option<binds::Binds>,
+    /// Swap-chain dimensions and integer UI scale captured by `draw`.
+    backbuffer: (u32, u32),
+    scale: u32,
+    /// Last mapped swap-chain cursor position, so stationary cursor doesn't fight Up/Down.
+    last_cursor: Option<(u32, u32)>,
 }
 
 impl Menu {
@@ -936,7 +1015,23 @@ impl Menu {
                 }
             })
             .collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
+        Menu {
+            started: values.clone(),
+            values,
+            at: 0,
+            note: String::new(),
+            changed: true,
+            painted: None,
+            buffers: None,
+            failed: false,
+            imports: Vec::new(),
+            import_at: 0,
+            picking: false,
+            binds: None,
+            backbuffer: (0, 0),
+            scale: 1,
+            last_cursor: None,
+        }
     }
 
     fn open() -> bool {
@@ -957,6 +1052,42 @@ impl Menu {
     /// The rows shown, settings then actions.
     fn rows(&self) -> Vec<usize> {
         (0..ITEMS.len() + ACTIONS.len()).filter(|r| !self.hidden(*r)).collect()
+    }
+
+    /// Visible main-menu rows in the current scroll window.
+    fn main_visible_rows(&self) -> Vec<usize> {
+        let rows = self.rows();
+        let total = rows.len();
+        let at = rows.iter().position(|r| *r == self.at).unwrap_or(0);
+        let first = at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
+        rows[first..(first + ROWS).min(total)].to_vec()
+    }
+
+    /// Starting text line and visible save-list rows (`picking` mode).
+    fn pick_visible_layout(&self) -> (usize, Vec<usize>) {
+        let start_line = if self.imports.is_empty() { 4 } else { 3 };
+        let rows = ROWS - (start_line - 3);
+        let total = self.imports.len() + 1;
+        let first = self.import_at.saturating_sub(rows / 2).min(total.saturating_sub(rows));
+        (start_line, (first..(first + rows).min(total)).collect())
+    }
+
+    /// Visible key-binding rows in the current scroll window.
+    fn bind_visible_rows(b: &binds::Binds) -> Vec<usize> {
+        let total = binds::ROWS.len() + 1;
+        let first = b.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
+        (first..(first + ROWS).min(total)).collect()
+    }
+
+    /// Starting text line and visible row indices for whichever mode is active.
+    fn visible_layout(&self) -> (usize, Vec<usize>) {
+        if self.picking {
+            self.pick_visible_layout()
+        } else if let Some(b) = &self.binds {
+            (3, Self::bind_visible_rows(b))
+        } else {
+            (3, self.main_visible_rows())
+        }
     }
 
     /// The row shown `step` (+1 / -1) from the one picked, round the ends.
@@ -980,10 +1111,7 @@ impl Menu {
         if let Some(b) = &self.binds {
             return self.bind_lines(b);
         }
-        let rows = self.rows();
-        let total = rows.len();
-        let at = rows.iter().position(|r| *r == self.at).unwrap_or(0);
-        let first = at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
+        let visible = self.main_visible_rows();
         let pad_help = "D-PAD/ARROWS PICK OR CHANGE   A/CROSS OR ENTER SELECTS";
         let (title, help) = match crate::settings_pad_mode() {
             crate::SettingsPadMode::StickShortcut => ("SETTINGS       F1/ESC OR L3+R3 OR B/CIRCLE CLOSES", pad_help),
@@ -991,7 +1119,7 @@ impl Menu {
             crate::SettingsPadMode::Off => ("SETTINGS                       F1 OR ESC CLOSES", "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT"),
         };
         let mut out = vec![title.to_owned(), help.to_owned(), String::new()];
-        for &row in &rows[first..(first + ROWS).min(total)] {
+        for row in visible {
             let cursor = if row == self.at { '>' } else { ' ' };
             let line = if let Some(item) = ITEMS.get(row) {
                 let value = &self.values[row];
@@ -1097,10 +1225,8 @@ impl Menu {
         if self.imports.is_empty() {
             out.push(PICK_NONE.to_owned());
         }
-        let rows = ROWS - (out.len() - 3);
-        let total = self.imports.len() + 1;
-        let first = self.import_at.saturating_sub(rows / 2).min(total.saturating_sub(rows));
-        for row in first..(first + rows).min(total) {
+        let (_, visible) = self.pick_visible_layout();
+        for row in visible {
             let cursor = if row == self.import_at { '>' } else { ' ' };
             let name = self.imports.get(row).map_or_else(|| PICK_BACK.to_owned(), |n| shown_name(n));
             out.push(format!("{cursor} {name}").chars().take(COLUMNS as usize).collect());
@@ -1407,18 +1533,243 @@ impl Menu {
         }
     }
 
-    /// A frame was presented: the keys pressed since the last one.
+    /// Closes the F1 menu and clears transient menu state.
+    fn close_menu(&mut self) {
+        crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed);
+        crate::SETTINGS_MENU_WHEEL.store(0, Ordering::Relaxed);
+        self.note.clear();
+        self.picking = false;
+        self.binds = None;
+        self.last_cursor = None;
+        self.changed = true;
+    }
+
+    /// Queries the foreground window cursor and maps it to swap-chain coordinates `(bx, by)`.
+    fn cursor(&self) -> Option<(u32, u32)> {
+        let (width, height) = self.backbuffer;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        // SAFETY: plain window and cursor queries against the foreground window.
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                return None;
+            }
+            let mut process = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut process));
+            if process != std::process::id() {
+                return None;
+            }
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_err() || !ScreenToClient(hwnd, &mut pt).as_bool() {
+                return None;
+            }
+            let mut rect = RECT::default();
+            if GetClientRect(hwnd, &mut rect).is_err() {
+                return None;
+            }
+            client_to_backbuffer(pt.x, pt.y, rect.right - rect.left, rect.bottom - rect.top, width, height)
+        }
+    }
+
+    /// Maps swap-chain coordinates `(bx, by)` to the hit row and character column.
+    fn hit_test(&self, pos: (u32, u32)) -> Option<BoxHit> {
+        let (start_line, visible) = self.visible_layout();
+        hit_test_menu_box(pos, self.backbuffer, start_line, &visible)
+    }
+
+    /// Updates hover selection only when the cursor actually moved (`!= last_cursor`).
+    fn handle_hover(&mut self, cursor: Option<(u32, u32)>) -> Option<BoxHit> {
+        if self.binds.as_ref().is_some_and(|b| b.waiting.is_some()) {
+            return None;
+        }
+        let Some(pos) = cursor else {
+            self.last_cursor = None;
+            return None;
+        };
+        let hit = self.hit_test(pos);
+        if self.last_cursor != Some(pos) {
+            self.last_cursor = Some(pos);
+            if let Some(hit) = hit {
+                let row_changed = if self.picking {
+                    let changed = self.import_at != hit.row;
+                    self.import_at = hit.row;
+                    changed
+                } else if let Some(b) = self.binds.as_mut() {
+                    let changed = b.at != hit.row;
+                    b.at = hit.row;
+                    changed
+                } else {
+                    let changed = self.at != hit.row;
+                    self.at = hit.row;
+                    changed
+                };
+                if row_changed {
+                    if [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT].contains(&self.note.as_str()) {
+                        self.note.clear();
+                    }
+                    self.changed = true;
+                }
+            }
+        }
+        hit
+    }
+
+    /// Runs Enter / Left-Click logic in `picking` mode for the selected `import_at`.
+    fn activate_pick(&mut self, confirmed: bool) {
+        if self.import_at >= self.imports.len() {
+            self.picking = false;
+            self.note.clear();
+        } else if !confirmed {
+            self.note = CONFIRM_IMPORT.to_owned();
+        } else {
+            self.import_save();
+        }
+    }
+
+    /// Runs Enter / Left-Click logic for main-menu action index `action` (`0..ACTIONS.len()`).
+    fn activate_action(&mut self, action: usize, confirmed: bool) {
+        match action {
+            0 => {
+                if self.save() {
+                    self.restart(Then::Play);
+                }
+            }
+            1 => {
+                self.save();
+            }
+            PRELOAD if !confirmed => self.note = CONFIRM_PRELOAD.to_owned(),
+            PRELOAD => {
+                if self.save() {
+                    self.restart(Then::Preload);
+                }
+            }
+            CLEAR if !confirmed => self.note = CONFIRM_CLEAR.to_owned(),
+            CLEAR => {
+                if self.save() {
+                    self.restart(Then::ClearShaders);
+                }
+            }
+            RESET => self.reset(),
+            EXPORT => self.export_save(),
+            IMPORT => {
+                self.read_imports();
+                self.import_at = 0;
+                self.picking = true;
+            }
+            _ => self.close_menu(),
+        }
+    }
+
+    /// Handles a Left-Click at optional box hit `hit`.
+    fn handle_left_click(&mut self, hit: Option<BoxHit>) {
+        if self.binds.as_ref().is_some_and(|b| b.waiting.is_some()) {
+            return;
+        }
+        let confirmed = [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT].contains(&self.note.as_str());
+        if confirmed {
+            self.note.clear();
+        }
+        let Some(hit) = hit else {
+            if confirmed {
+                self.changed = true;
+            }
+            return;
+        };
+        if self.picking {
+            self.import_at = hit.row;
+            self.activate_pick(confirmed);
+        } else if let Some(b) = self.binds.as_mut() {
+            b.at = hit.row;
+            if hit.row == binds::ROWS.len() {
+                self.binds = None;
+                self.note.clear();
+            } else if binds::ROWS.get(hit.row).is_some_and(|(name, _)| *name == binds::SENSITIVITY) {
+                let step = if hit.col <= 30 { -1 } else { 1 };
+                self.note = match b.sensitivity(step) {
+                    Some(v) => format!("MOUSE SENSITIVITY: {v}"),
+                    None => "COULD NOT SAVE BINDINGS.INI".to_owned(),
+                };
+            } else if let Some((_, label)) = binds::ROWS.get(hit.row) {
+                b.listen();
+                self.note = format!("PRESS A KEY OR MOUSE BUTTON: {label}").chars().take(COLUMNS as usize).collect();
+            }
+        } else if hit.row < ITEMS.len() {
+            self.at = hit.row;
+            if ITEMS[hit.row].var == BINDS {
+                match binds::Binds::open() {
+                    Some(b) => {
+                        self.binds = Some(b);
+                        self.note.clear();
+                    }
+                    None => BINDS_OFF.clone_into(&mut self.note),
+                }
+            } else {
+                self.change_and_save(hit.row, setting_step(hit.row, hit.col));
+            }
+        } else {
+            self.at = hit.row;
+            self.activate_action(hit.row - ITEMS.len(), confirmed);
+        }
+        self.changed = true;
+    }
+
+    /// Handles a Right-Click while the menu is open (back from binds/picking, or close main menu).
+    fn handle_right_click(&mut self) {
+        if self.binds.as_ref().is_some_and(|b| b.waiting.is_some()) {
+            return;
+        }
+        if self.binds.take().is_some() {
+            self.note.clear();
+            self.changed = true;
+        } else if self.picking {
+            self.picking = false;
+            self.note.clear();
+            self.changed = true;
+        } else {
+            self.close_menu();
+        }
+    }
+
+    /// Steps selection by `notches` wheel clicks (positive = up, negative = down).
+    fn scroll(&mut self, notches: i32) {
+        if notches == 0 || self.binds.as_ref().is_some_and(|b| b.waiting.is_some()) {
+            return;
+        }
+        let dir = if notches > 0 { -1 } else { 1 };
+        let count = notches.unsigned_abs().min(64);
+        for _ in 0..count {
+            if self.picking {
+                let n = self.imports.len() + 1;
+                self.import_at = (self.import_at as isize + dir).rem_euclid(n as isize) as usize;
+            } else if let Some(b) = self.binds.as_mut() {
+                let n = binds::ROWS.len() + 1;
+                b.at = (b.at as isize + dir).rem_euclid(n as isize) as usize;
+            } else {
+                self.at = self.step(dir);
+            }
+        }
+        if [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT].contains(&self.note.as_str()) {
+            self.note.clear();
+        }
+        self.changed = true;
+    }
+
+    /// A frame was presented: the keys, mouse clicks, cursor hover, and wheel notches since the last one.
     pub(super) fn frame(&mut self) {
         self.warmup();
         let (pressed, generation) = {
             let mut keys = MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner());
             (std::mem::take(&mut *keys), PAD_GENERATION.load(Ordering::Relaxed))
         };
-        if pressed.is_empty() {
-            self.hear_binding();
+        let was_open = Self::open();
+        if !was_open && pressed.is_empty() {
             return;
         }
         let toggles = pressed.iter().filter(|key| matches!(key, MenuKey::Pad(VK_F1))).count();
+        let cursor = if was_open { self.cursor() } else { None };
+        let mut pending_hit = if was_open { self.handle_hover(cursor) } else { None };
         for event in pressed {
             let vk = match event {
                 MenuKey::Keyboard(vk) => vk,
@@ -1433,6 +1784,7 @@ impl Menu {
                 }
                 self.note.clear();
                 self.changed = true;
+                pending_hit = cursor.and_then(|pos| self.hit_test(pos));
                 continue;
             }
             // Esc in the list of saves goes back to the settings.
@@ -1440,23 +1792,39 @@ impl Menu {
                 self.picking = false;
                 self.note.clear();
                 self.changed = true;
+                pending_hit = cursor.and_then(|pos| self.hit_test(pos));
                 continue;
             }
             if vk == VK_F1 || (open && vk == VK_ESCAPE) {
-                crate::SETTINGS_MENU_OPEN.store(!open && vk == VK_F1, Ordering::Relaxed);
-                self.note.clear();
-                self.picking = false;
-                self.binds = None;
-                if !open {
+                if !open && vk == VK_F1 {
+                    crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
+                    crate::SETTINGS_MENU_WHEEL.store(0, Ordering::Relaxed);
+                    self.note.clear();
+                    self.picking = false;
+                    self.binds = None;
                     self.read_imports();
                     if let Some(i) = ITEMS.iter().position(|item| item.var == "VICTORY_VEHICLE_AUTO_CENTER") {
                         self.values[i] = if get(ITEMS[i].var) == "1" { "1" } else { "" }.to_owned();
                     }
+                    self.last_cursor = self.cursor();
+                    self.changed = true;
+                } else {
+                    self.close_menu();
                 }
-                self.changed = true;
+                pending_hit = None;
                 continue;
             }
             if !open {
+                continue;
+            }
+            if vk == VK_LBUTTON {
+                self.handle_left_click(pending_hit);
+                pending_hit = cursor.and_then(|pos| self.hit_test(pos));
+                continue;
+            }
+            if vk == VK_RBUTTON {
+                self.handle_right_click();
+                pending_hit = cursor.and_then(|pos| self.hit_test(pos));
                 continue;
             }
             // Only an Enter right after the first one starts a preload, a clearing or an import
@@ -1466,16 +1834,15 @@ impl Menu {
                 self.note.clear();
             }
             if self.picking {
-                let (n, back) = (self.imports.len() + 1, self.import_at >= self.imports.len());
+                let n = self.imports.len() + 1;
                 match vk {
                     VK_UP => self.import_at = (self.import_at + n - 1) % n,
                     VK_DOWN => self.import_at = (self.import_at + 1) % n,
-                    VK_RETURN if back => self.picking = false,
-                    VK_RETURN if !confirmed => self.note = CONFIRM_IMPORT.to_owned(),
-                    VK_RETURN => self.import_save(),
+                    VK_RETURN => self.activate_pick(confirmed),
                     _ => {}
                 }
                 self.changed = true;
+                pending_hit = cursor.and_then(|pos| self.hit_test(pos));
                 continue;
             }
             if let Some(b) = self.binds.as_mut() {
@@ -1501,6 +1868,7 @@ impl Menu {
                     }
                 }
                 self.changed = true;
+                pending_hit = cursor.and_then(|pos| self.hit_test(pos));
                 continue;
             }
             match vk {
@@ -1516,39 +1884,17 @@ impl Menu {
                     None => BINDS_OFF.clone_into(&mut self.note),
                 },
                 VK_RETURN if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
-                VK_RETURN => match self.at - ITEMS.len() {
-                    0 => {
-                        if self.save() {
-                            self.restart(Then::Play);
-                        }
-                    }
-                    1 => {
-                        self.save();
-                    }
-                    PRELOAD if !confirmed => self.note = CONFIRM_PRELOAD.to_owned(),
-                    PRELOAD => {
-                        if self.save() {
-                            self.restart(Then::Preload);
-                        }
-                    }
-                    CLEAR if !confirmed => self.note = CONFIRM_CLEAR.to_owned(),
-                    CLEAR => {
-                        if self.save() {
-                            self.restart(Then::ClearShaders);
-                        }
-                    }
-                    RESET => self.reset(),
-                    EXPORT => self.export_save(),
-                    IMPORT => {
-                        self.read_imports();
-                        self.import_at = 0;
-                        self.picking = true;
-                    }
-                    _ => crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed),
-                },
+                VK_RETURN => self.activate_action(self.at - ITEMS.len(), confirmed),
                 _ => {}
             }
             self.changed = true;
+            pending_hit = cursor.and_then(|pos| self.hit_test(pos));
+        }
+        if Self::open() {
+            let notches = crate::take_settings_menu_wheel_notches();
+            if notches != 0 {
+                self.scroll(notches);
+            }
         }
         if toggles != 0 {
             PAD_TOGGLES.fetch_sub(toggles, Ordering::Release);
@@ -1558,6 +1904,9 @@ impl Menu {
 
     /// Records the copy of the box onto `back` (in the copy-destination state).
     pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
+        let scale = (height / 540).max(1);
+        self.backbuffer = (width, height);
+        self.scale = scale;
         if self.failed {
             return;
         }
@@ -1570,7 +1919,6 @@ impl Menu {
         // Our own copies are not part of a recorded frame (the recorder is in diagnostics builds).
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        let scale = (height / 540).max(1);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
             std::mem::forget(self.buffers.take());
             self.buffers = Buffers::new(host, format, scale);
@@ -1787,6 +2135,11 @@ mod binds {
 mod tests {
     use super::*;
 
+    fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Every setting says what it does under the list, in lines that fit the box and that the
     /// menu's letters can draw.
     #[test]
@@ -1826,6 +2179,7 @@ mod tests {
                 }
             }
         }
+        let _guard = test_env_lock();
         let _restore = Restore(["VICTORY_MENU_FILE", "VICTORY_SHADOW_LIFT"].map(|key| (key, std::env::var_os(key))).into());
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("victory-settings.txt");
@@ -1836,7 +2190,7 @@ mod tests {
         }
         let row = ITEMS.iter().position(|i| i.var == "VICTORY_SHADOW_LIFT").unwrap();
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        let mut menu = Menu { started: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { started: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None };
         assert_eq!(shown_value(&ITEMS[row], ""), "0% (OFF)");
         assert!(live(&ITEMS[row]));
         for percent in 1..=10 {
@@ -1941,6 +2295,7 @@ mod tests {
 
     #[test]
     fn a_change_is_saved_at_once_however_the_game_was_started() {
+        let _guard = test_env_lock();
         let home = std::env::temp_dir().join(format!("victory-menu-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         // SAFETY: no other test in this crate reads these two.
@@ -1948,7 +2303,7 @@ mod tests {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
@@ -1976,7 +2331,7 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None };
         menu.started = menu.values.clone();
         for at in 0..ITEMS.len() + ACTIONS.len() {
             menu.at = at;
@@ -1991,7 +2346,7 @@ mod tests {
 
     #[test]
     fn the_link_is_always_right_under_the_note() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None };
         menu.started = menu.values.clone();
         for note in ["", "SAVED"] {
             menu.note = note.to_owned();
@@ -2091,7 +2446,7 @@ mod tests {
 
     #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
@@ -2155,7 +2510,7 @@ mod tests {
         let b = binds::Binds::of(&edited);
         assert_eq!((b.value("rt").as_str(), b.value("Y").as_str(), b.value("LB").as_str()), ("MOUSE1", "E", ""));
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), backbuffer: (0, 0), scale: 1, last_cursor: None };
         menu.started = menu.values.clone();
         let mut fixed = [BINDS_TITLE, BINDS_HELP, BINDS_BACK, BINDS_OFF, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
         fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
@@ -2177,7 +2532,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {
@@ -2212,7 +2567,7 @@ mod tests {
     #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
         let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "Jason's boat ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None, backbuffer: (0, 0), scale: 1, last_cursor: None };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {
             let lines = menu.lines();
@@ -2252,5 +2607,345 @@ mod tests {
         assert_eq!(Then::Play.switch(), "");
         assert_eq!(Then::Preload.switch(), "$env:VICTORY_PRELOAD='1'; ");
         assert_eq!(Then::ClearShaders.switch(), "$env:VICTORY_CLEAR_SHADERS='1'; ");
+    }
+
+    fn blank_menu() -> Menu {
+        let values: Vec<String> = ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect();
+        Menu {
+            started: values.clone(),
+            values,
+            at: 0,
+            note: String::new(),
+            changed: false,
+            painted: None,
+            buffers: None,
+            failed: false,
+            imports: Vec::new(),
+            import_at: 0,
+            picking: false,
+            binds: None,
+            backbuffer: (1920, 1080),
+            scale: 2,
+            last_cursor: None,
+        }
+    }
+
+    fn cell_center(width: u32, height: u32, line: usize, col: u32) -> (u32, u32) {
+        let scale = (height / 540).max(1);
+        let (w, h) = size(scale);
+        let (w, h) = (w.min(width), h.min(height));
+        let (box_x, box_y) = ((width - w) / 2, (height - h) / 2);
+        let bx = box_x + (RIM + col * CELL.0 + CELL.0 / 2) * scale;
+        let by = box_y + (RIM + line as u32 * CELL.1 + CELL.1 / 2) * scale;
+        (bx, by)
+    }
+
+    fn with_temp_settings_file<F: FnOnce(&std::path::Path)>(f: F) {
+        let _guard = test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("victory-settings.txt");
+        let prev_file = std::env::var_os("VICTORY_MENU_FILE");
+        let prev_home = std::env::var_os("VICTORY_HOME");
+        // SAFETY: serialized via `test_env_lock()`.
+        unsafe {
+            std::env::set_var("VICTORY_MENU_FILE", &file);
+            std::env::remove_var("VICTORY_HOME");
+        }
+        f(&file);
+        // SAFETY: serialized via `test_env_lock()`.
+        unsafe {
+            match prev_file {
+                Some(v) => std::env::set_var("VICTORY_MENU_FILE", v),
+                None => std::env::remove_var("VICTORY_MENU_FILE"),
+            }
+            match prev_home {
+                Some(v) => std::env::set_var("VICTORY_HOME", v),
+                None => std::env::remove_var("VICTORY_HOME"),
+            }
+        }
+    }
+
+    #[test]
+    fn client_to_backbuffer_maps_and_rejects_out_of_bounds() {
+        assert_eq!(client_to_backbuffer(0, 0, 1280, 720, 1920, 1080), Some((0, 0)));
+        assert_eq!(client_to_backbuffer(640, 360, 1280, 720, 1920, 1080), Some((960, 540)));
+        assert_eq!(client_to_backbuffer(1279, 719, 1280, 720, 1920, 1080), Some((1918, 1078)));
+        assert_eq!(client_to_backbuffer(-1, 10, 1280, 720, 1920, 1080), None);
+        assert_eq!(client_to_backbuffer(1280, 10, 1280, 720, 1920, 1080), None);
+        assert_eq!(client_to_backbuffer(10, 720, 1280, 720, 1920, 1080), None);
+        assert_eq!(client_to_backbuffer(0, 0, 0, 720, 1920, 1080), None);
+        assert_eq!(client_to_backbuffer(0, 0, 1280, 720, 0, 1080), None);
+    }
+
+    #[test]
+    fn hit_test_menu_box_handles_headers_rim_scrolled_rows_and_hidden_console_row() {
+        let mut menu = blank_menu();
+        let (w, h) = (1920, 1080);
+        // Outside box, inside rim, header lines (0..3), and footer lines return None.
+        let (box_w, box_h) = size(2);
+        let (box_x, box_y) = ((w - box_w) / 2, (h - box_h) / 2);
+        assert_eq!(menu.hit_test((box_x - 1, box_y + 10)), None);
+        assert_eq!(menu.hit_test((box_x + 2, box_y + 2)), None);
+        assert_eq!(menu.hit_test(cell_center(w, h, 0, 5)), None);
+        assert_eq!(menu.hit_test(cell_center(w, h, 2, 5)), None);
+        assert_eq!(menu.hit_test(cell_center(w, h, 3 + ROWS, 5)), None);
+
+        // Hidden Series S/X picture row: Series X shows X_RES and omits S_RES; Series S does the reverse.
+        let console_idx = ITEMS.iter().position(|i| i.var == CONSOLE).unwrap();
+        let x_idx = ITEMS.iter().position(|i| i.var == X_RES).unwrap();
+        let s_idx = ITEMS.iter().position(|i| i.var == S_RES).unwrap();
+        "series-x".clone_into(&mut menu.values[console_idx]);
+        menu.at = x_idx;
+        let (_, visible_x) = menu.visible_layout();
+        let x_slot = visible_x.iter().position(|&r| r == x_idx).unwrap();
+        assert!(!visible_x.contains(&s_idx));
+        assert_eq!(
+            menu.hit_test(cell_center(w, h, 3 + x_slot, 30)),
+            Some(BoxHit { row: x_idx, col: 30 })
+        );
+        // Next visual line after x_slot skips s_idx cleanly.
+        assert_eq!(
+            menu.hit_test(cell_center(w, h, 3 + x_slot + 1, 10)),
+            Some(BoxHit { row: s_idx + 1, col: 10 })
+        );
+
+        "series-s".clone_into(&mut menu.values[console_idx]);
+        menu.at = s_idx;
+        let (_, visible_s) = menu.visible_layout();
+        let s_slot = visible_s.iter().position(|&r| r == s_idx).unwrap();
+        assert!(!visible_s.contains(&x_idx));
+        assert_eq!(
+            menu.hit_test(cell_center(w, h, 3 + s_slot, 32)),
+            Some(BoxHit { row: s_idx, col: 32 })
+        );
+
+        // Scrolled view (`first > 0`): line 3 maps to the scrolled first row, not row 0.
+        menu.at = ITEMS.len() + 2;
+        let (start_line, visible_scrolled) = menu.visible_layout();
+        assert_eq!(start_line, 3);
+        assert!(visible_scrolled[0] > 0);
+        assert_eq!(
+            hit_test_menu_box(cell_center(w, h, 3, 12), (w, h), start_line, &visible_scrolled),
+            Some(BoxHit { row: visible_scrolled[0], col: 12 })
+        );
+        assert_eq!(
+            hit_test_menu_box(cell_center(w, h, 3 + ROWS - 1, 4), (w, h), start_line, &visible_scrolled),
+            Some(BoxHit { row: visible_scrolled[ROWS - 1], col: 4 })
+        );
+    }
+
+    #[test]
+    fn hover_updates_selection_only_when_cursor_moves() {
+        let mut menu = blank_menu();
+        let pos_row3 = cell_center(1920, 1080, 3 + 3, 10);
+        // First movement onto row 3 selects it.
+        menu.handle_hover(Some(pos_row3));
+        assert_eq!(menu.at, 3);
+        assert!(menu.changed);
+
+        // Stationary cursor must NOT override keyboard Up/Down.
+        menu.changed = false;
+        menu.at = menu.step(1);
+        assert_eq!(menu.at, 4);
+        menu.handle_hover(Some(pos_row3));
+        assert_eq!(menu.at, 4);
+        assert!(!menu.changed);
+
+        // Moving within the same row preserves CONFIRM_PRELOAD; moving to another row clears it.
+        menu.at = ITEMS.len() + PRELOAD;
+        let (_, visible) = menu.visible_layout();
+        let preload_slot = visible.iter().position(|&r| r == ITEMS.len() + PRELOAD).unwrap();
+        let pos_a = cell_center(1920, 1080, 3 + preload_slot, 5);
+        let pos_b = cell_center(1920, 1080, 3 + preload_slot, 15);
+        menu.last_cursor = Some(pos_a);
+        menu.note = CONFIRM_PRELOAD.to_owned();
+        menu.handle_hover(Some(pos_b));
+        assert_eq!(menu.at, ITEMS.len() + PRELOAD);
+        assert_eq!(menu.note, CONFIRM_PRELOAD);
+
+        let other_pos = cell_center(1920, 1080, 3 + preload_slot + 1, 5);
+        menu.handle_hover(Some(other_pos));
+        assert_ne!(menu.at, ITEMS.len() + PRELOAD);
+        assert!(menu.note.is_empty());
+    }
+
+    #[test]
+    fn left_click_cycles_setting_left_and_right_around_arrows() {
+        with_temp_settings_file(|file| {
+            let mut menu = blank_menu();
+            // `DLSS` values are ["quality", "balanced", "performance", "dlaa", "off"].
+            let dlss_idx = ITEMS.iter().position(|i| i.var == DLSS).unwrap();
+            let pos_lt = cell_center(1920, 1080, 3 + dlss_idx, 30);
+            let hit_lt = menu.hit_test(pos_lt);
+            menu.handle_left_click(hit_lt);
+            assert_eq!(menu.at, dlss_idx);
+            assert_eq!(menu.values[dlss_idx], "off");
+
+            let pos_gt = cell_center(1920, 1080, 3 + dlss_idx, 35);
+            let hit_gt = menu.hit_test(pos_gt);
+            menu.handle_left_click(hit_gt);
+            assert_eq!(menu.values[dlss_idx], "quality");
+
+            // Wide-label setting (`VICTORY_ASYNC_SUBMIT`, `<` at col 40).
+            let async_idx = ITEMS.iter().position(|i| i.var == "VICTORY_ASYNC_SUBMIT").unwrap();
+            menu.at = async_idx;
+            let (_, visible) = menu.visible_layout();
+            let slot = visible.iter().position(|&r| r == async_idx).unwrap();
+            menu.handle_left_click(menu.hit_test(cell_center(1920, 1080, 3 + slot, 40)));
+            assert_eq!(menu.values[async_idx], "1");
+            menu.handle_left_click(menu.hit_test(cell_center(1920, 1080, 3 + slot, 45)));
+            assert_eq!(menu.values[async_idx], "");
+            assert!(file.exists());
+        });
+    }
+
+    #[test]
+    fn left_click_executes_actions_and_two_click_confirmation() {
+        with_temp_settings_file(|file| {
+            let mut menu = blank_menu();
+            let dlss_idx = ITEMS.iter().position(|i| i.var == DLSS).unwrap();
+            menu.values[dlss_idx] = "off".to_owned();
+            menu.at = ITEMS.len() + 1; // SAVE FOR NEXT START
+            let (_, visible) = menu.visible_layout();
+            let save_slot = visible.iter().position(|&r| r == ITEMS.len() + 1).unwrap();
+            menu.handle_left_click(menu.hit_test(cell_center(1920, 1080, 3 + save_slot, 8)));
+            let saved = std::fs::read_to_string(file).unwrap();
+            assert!(saved.contains("VICTORY_MENU_DLSS=off"), "{saved}");
+
+            // RESET removes the settings file.
+            let reset_row = ITEMS.len() + RESET;
+            let reset_slot = visible.iter().position(|&r| r == reset_row).unwrap();
+            menu.handle_left_click(menu.hit_test(cell_center(1920, 1080, 3 + reset_slot, 8)));
+            assert!(!file.exists());
+            assert_eq!(menu.note, "RESET. PLAY DEFAULTS AT THE NEXT START");
+
+            // EXPORT runs export_save.
+            let export_row = ITEMS.len() + EXPORT;
+            let export_slot = visible.iter().position(|&r| r == export_row).unwrap();
+            menu.handle_left_click(menu.hit_test(cell_center(1920, 1080, 3 + export_slot, 8)));
+            assert_eq!(menu.note, "SAVE FOLDERS NOT KNOWN IN THIS START");
+
+            // PRELOAD requires two clicks without leaving the row.
+            let preload_row = ITEMS.len() + PRELOAD;
+            let preload_slot = visible.iter().position(|&r| r == preload_row).unwrap();
+            let preload_hit = menu.hit_test(cell_center(1920, 1080, 3 + preload_slot, 8));
+            menu.handle_left_click(preload_hit);
+            assert_eq!(menu.note, CONFIRM_PRELOAD);
+            assert!(!file.exists());
+            // Second click confirms and saves (VICTORY_MENU_PLAY is unset in test).
+            menu.handle_left_click(preload_hit);
+            assert_eq!(menu.note, "SAVED. START THE LAUNCHER AGAIN YOURSELF");
+
+            // IMPORT enters picking mode.
+            let import_row = ITEMS.len() + IMPORT;
+            let import_slot = visible.iter().position(|&r| r == import_row).unwrap();
+            menu.handle_left_click(menu.hit_test(cell_center(1920, 1080, 3 + import_slot, 8)));
+            assert!(menu.picking);
+
+            // CLOSE sets SETTINGS_MENU_OPEN to false.
+            menu.picking = false;
+            crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
+            let close_row = ITEMS.len() + ACTIONS.len() - 1;
+            menu.at = close_row;
+            let (_, visible_end) = menu.visible_layout();
+            let close_slot = visible_end.iter().position(|&r| r == close_row).unwrap();
+            menu.handle_left_click(menu.hit_test(cell_center(1920, 1080, 3 + close_slot, 4)));
+            assert!(!Menu::open());
+        });
+    }
+
+    #[test]
+    fn picking_mode_click_confirm_back_and_empty_layout() {
+        let mut menu = blank_menu();
+        menu.picking = true;
+        menu.imports = vec!["save-a.zip".to_owned(), "save-b.zip".to_owned()];
+
+        // First click on save-b sets CONFIRM_IMPORT.
+        let hit_b = menu.hit_test(cell_center(1920, 1080, 4, 8));
+        assert_eq!(hit_b, Some(BoxHit { row: 1, col: 8 }));
+        menu.handle_left_click(hit_b);
+        assert_eq!(menu.import_at, 1);
+        assert_eq!(menu.note, CONFIRM_IMPORT);
+
+        // Second click on save-b executes import_save().
+        menu.handle_left_click(hit_b);
+        assert_ne!(menu.note, CONFIRM_IMPORT);
+
+        // Click on BACK TO THE SETTINGS exits picking mode.
+        let hit_back = menu.hit_test(cell_center(1920, 1080, 5, 8));
+        assert_eq!(hit_back, Some(BoxHit { row: 2, col: 8 }));
+        menu.handle_left_click(hit_back);
+        assert!(!menu.picking);
+        assert!(menu.note.is_empty());
+
+        // Empty imports list puts PICK_NONE at line 3 and PICK_BACK at line 4.
+        menu.picking = true;
+        menu.imports.clear();
+        menu.import_at = 0;
+        assert_eq!(menu.hit_test(cell_center(1920, 1080, 3, 8)), None);
+        let hit_empty_back = menu.hit_test(cell_center(1920, 1080, 4, 8));
+        assert_eq!(hit_empty_back, Some(BoxHit { row: 0, col: 8 }));
+        menu.handle_left_click(hit_empty_back);
+        assert!(!menu.picking);
+    }
+
+    #[test]
+    fn right_click_exits_picking_or_closes_menu() {
+        let _guard = test_env_lock();
+        let mut menu = blank_menu();
+        crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
+        menu.picking = true;
+        menu.note = CONFIRM_IMPORT.to_owned();
+        menu.changed = false;
+
+        menu.handle_right_click();
+        assert!(!menu.picking);
+        assert!(menu.note.is_empty());
+        assert!(menu.changed);
+        assert!(Menu::open());
+
+        menu.note = "SAVED".to_owned();
+        menu.changed = false;
+        menu.handle_right_click();
+        assert!(!Menu::open());
+        assert!(menu.note.is_empty());
+        assert!(menu.changed);
+    }
+
+    #[test]
+    fn wheel_scroll_steps_selection_and_drains_notches() {
+        let _guard = test_env_lock();
+        crate::SETTINGS_MENU_WHEEL.store(0, Ordering::Relaxed);
+        crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed);
+        crate::push_settings_menu_wheel(120);
+        assert_eq!(crate::take_settings_menu_wheel_notches(), 0);
+
+        crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
+        crate::push_settings_menu_wheel(60);
+        assert_eq!(crate::take_settings_menu_wheel_notches(), 0);
+        crate::push_settings_menu_wheel(120);
+        assert_eq!(crate::take_settings_menu_wheel_notches(), 1);
+        crate::push_settings_menu_wheel(60);
+        assert_eq!(crate::take_settings_menu_wheel_notches(), 1);
+        crate::push_settings_menu_wheel(-240);
+        assert_eq!(crate::take_settings_menu_wheel_notches(), -2);
+        crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed);
+
+        let mut menu = blank_menu();
+        menu.note = CONFIRM_PRELOAD.to_owned();
+        menu.scroll(-2);
+        assert_eq!(menu.at, 2);
+        assert!(menu.note.is_empty());
+        assert!(menu.changed);
+        menu.scroll(1);
+        assert_eq!(menu.at, 1);
+
+        menu.picking = true;
+        menu.imports = vec!["a.zip".to_owned(), "b.zip".to_owned()];
+        menu.import_at = 0;
+        menu.scroll(1);
+        assert_eq!(menu.import_at, 2);
+        menu.scroll(-1);
+        assert_eq!(menu.import_at, 0);
     }
 }

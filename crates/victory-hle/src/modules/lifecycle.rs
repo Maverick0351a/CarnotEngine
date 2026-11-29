@@ -14,8 +14,9 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR, w};
 
@@ -635,6 +636,53 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
     super::gameinput::register_raw_mouse(hwnd);
 }
 
+fn client_xy(lparam: LPARAM) -> (i32, i32) {
+    let bits = lparam as usize;
+    let x = ((bits & 0xffff) as u16) as i16;
+    let y = (((bits >> 16) & 0xffff) as u16) as i16;
+    (i32::from(x), i32::from(y))
+}
+
+fn client_size(hwnd: HWND) -> Option<(i32, i32)> {
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut rect = RECT::default();
+    // SAFETY: `hwnd` is the title window inside `window_proc`.
+    if unsafe { wm::GetClientRect(hwnd, &mut rect) } == 0 {
+        return None;
+    }
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn wheel_client_xy(hwnd: HWND) -> Option<(i32, i32)> {
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut pt = POINT::default();
+    // SAFETY: queries live cursor screen position and converts it to `hwnd` client space.
+    unsafe {
+        if wm::GetCursorPos(&mut pt) == 0 || ScreenToClient(hwnd, &mut pt) == 0 {
+            return None;
+        }
+    }
+    Some((pt.x, pt.y))
+}
+
+fn release_drag_capture(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    // SAFETY: releases window capture only when this window currently holds it.
+    unsafe {
+        if GetCapture() == hwnd {
+            let _ = ReleaseCapture();
+        }
+    }
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -693,11 +741,13 @@ extern "system" fn window_proc(
             if super::gameinput::native_mouse_enabled()
                 && (lparam & 0xffff) == wm::HTCLIENT as isize
             {
-                // SAFETY: hides cursor during live gameplay capture; restores standard
-                // arrow cursor whenever released (Map / Pause / Frontend / F1 menu).
+                // SAFETY: hides cursor during live gameplay capture; shows four-way drag
+                // cursor while panning the Map, and standard arrow otherwise.
                 unsafe {
                     if super::gameinput::mouse_captured() {
                         wm::SetCursor(std::ptr::null_mut());
+                    } else if !f1_open && super::gameinput::is_map_dragging() {
+                        wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_SIZEALL));
                     } else {
                         wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW));
                     }
@@ -713,11 +763,13 @@ extern "system" fn window_proc(
         }
         wm::WM_KILLFOCUS => {
             MOUSE_DRAGGING.store(false, Ordering::Relaxed);
+            release_drag_capture(hwnd);
             capture_mouse(hwnd, false);
             super::gameinput::on_window_unfocused(std::ptr::null_mut());
         }
         wm::WM_NCDESTROY => {
             MOUSE_DRAGGING.store(false, Ordering::Relaxed);
+            release_drag_capture(hwnd);
             capture_mouse(hwnd, false);
             super::gameinput::on_window_unfocused(hwnd);
         }
@@ -730,20 +782,75 @@ extern "system" fn window_proc(
                 capture_mouse(hwnd, true);
             }
         }
+        wm::WM_MOUSEMOVE if !f1_open => {
+            let (x, y) = client_xy(lparam);
+            super::gameinput::on_ui_mouse_move(hwnd, x, y, client_size(hwnd));
+        }
         wm::WM_LBUTTONDOWN => {
             MOUSE_DRAGGING.store(false, Ordering::Relaxed);
             capture_mouse(hwnd, true);
-            if !f1_open && super::gameinput::on_client_lbutton_down(hwnd) {
-                return 0;
+            if !f1_open {
+                let (x, y) = client_xy(lparam);
+                let size = client_size(hwnd);
+                if super::gameinput::on_client_lbutton_down(hwnd, x, y, size) {
+                    return 0;
+                }
+                if crate::mousehook::is_map_active() && super::gameinput::menu_mouse_enabled() {
+                    // SAFETY: holds drag mouse events if the cursor leaves client bounds.
+                    unsafe { SetCapture(hwnd) };
+                }
             }
         }
         wm::WM_LBUTTONUP => {
-            super::gameinput::on_lbutton_up();
+            super::gameinput::on_lbutton_up(hwnd);
+            if !super::gameinput::is_ui_map_button_held() {
+                release_drag_capture(hwnd);
+            }
+        }
+        wm::WM_RBUTTONDOWN if !f1_open => {
+            let (x, y) = client_xy(lparam);
+            super::gameinput::on_ui_rbutton_down(hwnd, x, y, client_size(hwnd));
+        }
+        wm::WM_RBUTTONUP => {
+            super::gameinput::on_rbutton_up();
+        }
+        wm::WM_MBUTTONDOWN if !f1_open => {
+            let (x, y) = client_xy(lparam);
+            super::gameinput::on_ui_mbutton_down(hwnd, x, y, client_size(hwnd));
+            if crate::mousehook::is_map_active() && super::gameinput::menu_mouse_enabled() {
+                // SAFETY: holds drag mouse events if the cursor leaves client bounds.
+                unsafe { SetCapture(hwnd) };
+            }
+        }
+        wm::WM_MBUTTONUP => {
+            super::gameinput::on_mbutton_up(hwnd);
+            if !super::gameinput::is_ui_map_button_held() {
+                release_drag_capture(hwnd);
+            }
+        }
+        wm::WM_XBUTTONDOWN if !f1_open => {
+            let button = ((wparam >> 16) & 0xffff) as u16;
+            super::gameinput::on_ui_xbutton_down(button);
+        }
+        wm::WM_XBUTTONUP => {
+            let button = ((wparam >> 16) & 0xffff) as u16;
+            super::gameinput::on_ui_xbutton_up(button);
         }
         wm::WM_MOUSEWHEEL => {
-            if super::gameinput::mouse_captured() {
-                let delta = ((wparam >> 16) as u16) as i16;
+            let delta = ((wparam >> 16) as u16) as i16;
+            if f1_open {
+                victory_gpu::push_settings_menu_wheel(delta);
+                return 0;
+            } else if super::gameinput::mouse_captured() {
                 super::gameinput::on_mouse_wheel(delta);
+                return 0;
+            } else if crate::mousehook::is_menu_or_paused()
+                && super::gameinput::menu_mouse_enabled()
+            {
+                if let Some((x, y)) = wheel_client_xy(hwnd) {
+                    super::gameinput::refresh_ui_cursor(x, y, client_size(hwnd));
+                }
+                super::gameinput::on_ui_mouse_wheel(delta);
                 return 0;
             }
         }
@@ -795,6 +902,7 @@ extern "system" fn window_proc(
             }
         }
         wm::WM_ACTIVATEAPP if wparam == 0 => {
+            release_drag_capture(hwnd);
             super::gameinput::on_window_unfocused(std::ptr::null_mut());
         }
         wm::WM_SETFOCUS => capture_mouse(hwnd, true),
@@ -1284,6 +1392,14 @@ mod tests {
         for message in [wm::WM_DESTROY, wm::WM_NCDESTROY, wm::WM_SIZE] {
             assert_eq!(close_request(message, wm::SC_CLOSE as usize, true), None);
         }
+    }
+
+    #[test]
+    fn client_xy_extracts_signed_coordinates() {
+        assert_eq!(client_xy(0), (0, 0));
+        assert_eq!(client_xy(((540_i32 << 16) | 960_i32) as isize), (960, 540));
+        let neg = ((-12_i16 as u16 as usize) << 16) | (-5_i16 as u16 as usize);
+        assert_eq!(client_xy(neg as isize), (-5, -12));
     }
 }
 

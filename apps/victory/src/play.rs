@@ -161,6 +161,9 @@ const KEPT: &[&str] = &[
     "VICTORY_MOUSE_INVERT_Y",
     "VICTORY_WHEEL_SENS",
     "VICTORY_WHEEL_SCROLL_INVERT",
+    "VICTORY_MAP_DRAG_SENS",
+    "VICTORY_MAP_DRAG_INVERT",
+    "VICTORY_MENU_MOUSE",
     "VICTORY_VEHICLE_AUTO_CENTER",
     "VICTORY_PROMPTS",
 ];
@@ -1878,7 +1881,17 @@ VICTORY_MENU_S_RES=360
     /// Settings read again after `prepare` clears the others survive it.
     #[test]
     fn paths_and_the_named_card_are_kept() {
-        for k in ["VICTORY_HOME", "VICTORY_ADAPTER", "VICTORY_CACHE_DIR", "VICTORY_DATA_DIR"] {
+        for k in [
+            "VICTORY_HOME",
+            "VICTORY_ADAPTER",
+            "VICTORY_CACHE_DIR",
+            "VICTORY_DATA_DIR",
+            "VICTORY_WHEEL_SCROLL_INVERT",
+            "VICTORY_MAP_DRAG_SENS",
+            "VICTORY_MAP_DRAG_INVERT",
+            "VICTORY_MENU_MOUSE",
+            "VICTORY_VEHICLE_AUTO_CENTER",
+        ] {
             assert!(KEPT.contains(&k), "{k}");
         }
     }

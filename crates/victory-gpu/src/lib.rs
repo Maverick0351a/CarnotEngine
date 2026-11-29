@@ -87,6 +87,39 @@ pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic
 /// Counts the times F1's KEY BINDINGS wrote the mouse and keyboard bindings file: the input
 /// module reads the file again when it changes.
 pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Accumulated `WM_MOUSEWHEEL` delta (`WHEEL_DELTA = 120` per notch) while [`SETTINGS_MENU_OPEN`]
+/// is true (pushed by the window procedure, drained by `host/menu.rs`).
+pub static SETTINGS_MENU_WHEEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Accumulates a `WM_MOUSEWHEEL` delta for the F1 settings menu when it is open.
+pub fn push_settings_menu_wheel(delta: i16) {
+    if SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+        SETTINGS_MENU_WHEEL.fetch_add(i32::from(delta), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Drains whole wheel notches (`delta / 120`, keeping any sub-notch remainder) queued for the F1
+/// settings menu. Positive values scroll up (away from the user); negative values scroll down.
+pub fn take_settings_menu_wheel_notches() -> i32 {
+    const WHEEL_DELTA: i32 = 120;
+    let mut cur = SETTINGS_MENU_WHEEL.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        let notches = cur / WHEEL_DELTA;
+        if notches == 0 {
+            return 0;
+        }
+        let rem = cur % WHEEL_DELTA;
+        match SETTINGS_MENU_WHEEL.compare_exchange_weak(
+            cur,
+            rem,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => return notches,
+            Err(actual) => cur = actual,
+        }
+    }
+}
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]

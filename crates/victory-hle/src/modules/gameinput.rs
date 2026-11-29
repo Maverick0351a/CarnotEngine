@@ -702,6 +702,11 @@ fn now() -> u64 {
     START.elapsed().as_micros() as u64
 }
 
+/// Monotonic microsecond clock shared with native input hooks.
+pub fn monotonic_us() -> u64 {
+    now()
+}
+
 impl Hub {
     fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
@@ -1682,10 +1687,17 @@ const MAX_MOUSE_SENS: f32 = 0.05;
 const DEFAULT_WHEEL_SENS: f32 = 0.008;
 const MIN_WHEEL_SENS: f32 = 0.0005;
 const MAX_WHEEL_SENS: f32 = 0.1;
+const DEFAULT_MAP_DRAG_SENS: f32 = 2.5;
+const MIN_MAP_DRAG_SENS: f32 = 0.05;
+const MAX_MAP_DRAG_SENS: f32 = 50.0;
+const MAP_DRAG_THRESHOLD_SQ: i32 = 16; // 4 px drag deadzone
 const WHEEL_DEADZONE: f32 = 0.28;
 const WHEEL_MIN_DEFLECTION: f32 = 0.90;
 const WHEEL_MIN_PHASE_US: u64 = 45_000;
 const WHEEL_STALL_CAP_US: u64 = 500_000;
+const UI_PHASE_MIN_US: u64 = 12_000;
+const UI_PHASE_FALLBACK_US: u64 = 80_000;
+const HALF_F32_BITS: u32 = 0x3f00_0000;
 
 /// The native mouse path: only with MOUSE AND KEYBOARD on in F1 (`VICTORY_MNK=1`), as the
 /// rest of the keyboard and mouse input; `VICTORY_NATIVE_MOUSE=0` turns it off even then.
@@ -1693,10 +1705,14 @@ static NATIVE_MOUSE_ON: LazyLock<bool> = LazyLock::new(|| {
     std::env::var_os("VICTORY_MNK").is_some_and(|v| v == "1")
         && std::env::var_os("VICTORY_NATIVE_MOUSE").is_none_or(|v| v != "0")
 });
+static MENU_MOUSE_ON: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("VICTORY_MENU_MOUSE").is_none_or(|v| v != "0"));
 static MOUSE_INVERT_Y: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v == "1"));
 static WHEEL_SCROLL_INVERT: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("VICTORY_WHEEL_SCROLL_INVERT").is_some_and(|v| v == "1"));
+static MAP_DRAG_INVERT: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("VICTORY_MAP_DRAG_INVERT").is_some_and(|v| v == "1"));
 static MOUSE_SENS_BITS: LazyLock<AtomicU32> = LazyLock::new(|| {
     let sens = std::env::var("VICTORY_MOUSE_SENS")
         .ok()
@@ -1713,6 +1729,15 @@ static WHEEL_SENS_BITS: LazyLock<AtomicU32> = LazyLock::new(|| {
         .filter(|v| v.is_finite())
         .unwrap_or(DEFAULT_WHEEL_SENS)
         .clamp(MIN_WHEEL_SENS, MAX_WHEEL_SENS);
+    AtomicU32::new(sens.to_bits())
+});
+static MAP_DRAG_SENS_BITS: LazyLock<AtomicU32> = LazyLock::new(|| {
+    let sens = std::env::var("VICTORY_MAP_DRAG_SENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(DEFAULT_MAP_DRAG_SENS)
+        .clamp(MIN_MAP_DRAG_SENS, MAX_MAP_DRAG_SENS);
     AtomicU32::new(sens.to_bits())
 });
 
@@ -1775,24 +1800,600 @@ static WHEEL_STATE: Mutex<WheelState> = Mutex::new(WheelState {
     phase: WheelPhase::Idle,
 });
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MapDragStep {
+    pub prev_norm: [f32; 2],
+    pub cur_norm: [f32; 2],
+    pub dx_px: i32,
+    pub dy_px: i32,
+}
+
 static PAD_DELIVERED_TS: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static WAS_MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static USER_WANT_CAPTURE: AtomicBool = AtomicBool::new(true);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static SWALLOW_LMB: AtomicBool = AtomicBool::new(false);
+static SWALLOW_RMB: AtomicBool = AtomicBool::new(false);
+static SWALLOW_MMB: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static GAME_HWND: AtomicUsize = AtomicUsize::new(0);
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
+static MAP_DRAG_DX: AtomicI32 = AtomicI32::new(0);
+static MAP_DRAG_DY: AtomicI32 = AtomicI32::new(0);
+static MAP_DRAG_STEP: Mutex<Option<MapDragStep>> = Mutex::new(None);
+static MAP_ZOOM_WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
+static MAP_MOUSE_CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+static UI_CURSOR_NX_BITS: AtomicU32 = AtomicU32::new(HALF_F32_BITS);
+static UI_CURSOR_NY_BITS: AtomicU32 = AtomicU32::new(HALF_F32_BITS);
+static LAST_CLIENT_XY: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+static MENU_HOVER_SEQ: AtomicU64 = AtomicU64::new(0);
+static MENU_HOVER_CONSUMED_SEQ: AtomicU64 = AtomicU64::new(0);
+static MAP_CURSOR_SEQ: AtomicU64 = AtomicU64::new(0);
+static MAP_CURSOR_CONSUMED_SEQ: AtomicU64 = AtomicU64::new(0);
 static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum UiMode {
+    #[default]
+    None,
+    Menu,
+    Map,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputMode {
+    F1Menu,
+    Map,
+    Menu,
+    RadialWheel,
+    Gameplay,
+    Idle,
+}
+
+fn resolve_input_mode(
+    f1_open: bool,
+    map_active: bool,
+    menu_or_paused: bool,
+    radial_wheel_active: bool,
+    captured: bool,
+) -> InputMode {
+    if f1_open {
+        InputMode::F1Menu
+    } else if map_active {
+        InputMode::Map
+    } else if menu_or_paused {
+        InputMode::Menu
+    } else if radial_wheel_active && captured {
+        InputMode::RadialWheel
+    } else if captured {
+        InputMode::Gameplay
+    } else {
+        InputMode::Idle
+    }
+}
+
+fn resolve_ui_mode(
+    f1_open: bool,
+    menu_mouse: bool,
+    map_active: bool,
+    menu_or_paused: bool,
+) -> UiMode {
+    if f1_open || !menu_mouse {
+        UiMode::None
+    } else if map_active {
+        UiMode::Map
+    } else if menu_or_paused {
+        UiMode::Menu
+    } else {
+        UiMode::None
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum UiWheelPhase {
+    #[default]
+    Idle,
+    Pulse {
+        positive: bool,
+        start_us: u64,
+        start_engine_ms: Option<u32>,
+    },
+    Gap {
+        positive: bool,
+        start_us: u64,
+        start_engine_ms: Option<u32>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BtnPulse {
+    button: u32,
+    start_us: u64,
+    start_engine_ms: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PhysMouseButtons {
+    lmb: bool,
+    rmb: bool,
+    mmb: bool,
+    xb1: bool,
+    xb2: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct UiState {
+    mode: UiMode,
+    swallow_entry_lmb: bool,
+    swallow_entry_rmb: bool,
+    swallow_entry_mmb: bool,
+    lmb_down: bool,
+    lmb_origin: (i32, i32),
+    lmb_last: (i32, i32),
+    lmb_origin_norm: [f32; 2],
+    lmb_last_norm: [f32; 2],
+    lmb_dragged: bool,
+    mmb_down: bool,
+    mmb_origin: (i32, i32),
+    mmb_last: (i32, i32),
+    mmb_origin_norm: [f32; 2],
+    mmb_last_norm: [f32; 2],
+    mmb_dragged: bool,
+    rmb_down: bool,
+    xb1_down: bool,
+    xb2_down: bool,
+    pulses: Vec<BtnPulse>,
+    wheel_rem: i32,
+    wheel_steps: i32,
+    wheel_phase: UiWheelPhase,
+}
+
+impl UiState {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn is_map_dragging(&self) -> bool {
+        self.mode == UiMode::Map && (self.lmb_dragged || self.mmb_dragged)
+    }
+
+    fn is_map_button_held(&self) -> bool {
+        self.mode == UiMode::Map && (self.lmb_down || self.mmb_down)
+    }
+
+    fn sync_mode(
+        &mut self,
+        next: UiMode,
+        physical_lmb: bool,
+        physical_rmb: bool,
+        physical_mmb: bool,
+    ) -> bool {
+        if self.mode == next {
+            return false;
+        }
+        let was_dragging = self.is_map_dragging();
+        self.reset();
+        self.mode = next;
+        if next != UiMode::None {
+            self.swallow_entry_lmb = physical_lmb;
+            self.swallow_entry_rmb = physical_rmb;
+            self.swallow_entry_mmb = physical_mmb;
+        }
+        was_dragging
+    }
+
+    fn push_pulse(&mut self, button: u32, ctx: WheelStepCtx) {
+        self.pulses.retain(|p| p.button != button);
+        self.pulses.push(BtnPulse {
+            button,
+            start_us: ctx.now_us,
+            start_engine_ms: ctx.engine_time_ms,
+        });
+    }
+
+    fn on_lmb_down_norm(
+        &mut self,
+        mode: UiMode,
+        x: i32,
+        y: i32,
+        norm: [f32; 2],
+        ctx: WheelStepCtx,
+    ) {
+        if mode == UiMode::None {
+            self.reset();
+            return;
+        }
+        self.mode = mode;
+        if self.swallow_entry_lmb {
+            return;
+        }
+        self.lmb_down = true;
+        self.lmb_origin = (x, y);
+        self.lmb_last = (x, y);
+        self.lmb_origin_norm = norm;
+        self.lmb_last_norm = norm;
+        self.lmb_dragged = false;
+        if mode == UiMode::Menu {
+            self.push_pulse(A, ctx);
+        }
+    }
+
+    #[cfg(test)]
+    fn on_lmb_down(&mut self, mode: UiMode, x: i32, y: i32, ctx: WheelStepCtx) {
+        self.on_lmb_down_norm(mode, x, y, [0.5, 0.5], ctx);
+    }
+
+    fn on_mouse_move_with_norm(
+        &mut self,
+        mode: UiMode,
+        x: i32,
+        y: i32,
+        cur_norm: [f32; 2],
+    ) -> (i32, i32, bool, [f32; 2]) {
+        if mode != UiMode::Map {
+            return (0, 0, false, cur_norm);
+        }
+        self.mode = mode;
+        let was_dragging = self.lmb_dragged || self.mmb_dragged;
+        let mut dx = 0;
+        let mut dy = 0;
+        let mut moved_from_lmb = false;
+        let mut step_prev_norm = cur_norm;
+
+        if self.lmb_down {
+            if !self.lmb_dragged {
+                let ddx = x - self.lmb_origin.0;
+                let ddy = y - self.lmb_origin.1;
+                if ddx * ddx + ddy * ddy >= MAP_DRAG_THRESHOLD_SQ {
+                    self.lmb_dragged = true;
+                    self.lmb_last = (x, y);
+                    dx += ddx;
+                    dy += ddy;
+                    moved_from_lmb = true;
+                    step_prev_norm = self.lmb_origin_norm;
+                    self.lmb_last_norm = cur_norm;
+                }
+            } else {
+                dx += x - self.lmb_last.0;
+                dy += y - self.lmb_last.1;
+                self.lmb_last = (x, y);
+                moved_from_lmb = true;
+                step_prev_norm = self.lmb_last_norm;
+                self.lmb_last_norm = cur_norm;
+            }
+        }
+
+        if self.mmb_down {
+            if !self.mmb_dragged {
+                let ddx = x - self.mmb_origin.0;
+                let ddy = y - self.mmb_origin.1;
+                if ddx * ddx + ddy * ddy >= MAP_DRAG_THRESHOLD_SQ {
+                    self.mmb_dragged = true;
+                    self.mmb_last = (x, y);
+                    if !moved_from_lmb {
+                        dx += ddx;
+                        dy += ddy;
+                        step_prev_norm = self.mmb_origin_norm;
+                    }
+                    self.mmb_last_norm = cur_norm;
+                }
+            } else {
+                if !moved_from_lmb {
+                    dx += x - self.mmb_last.0;
+                    dy += y - self.mmb_last.1;
+                    step_prev_norm = self.mmb_last_norm;
+                }
+                self.mmb_last = (x, y);
+                self.mmb_last_norm = cur_norm;
+            }
+        }
+
+        let now_dragging = self.lmb_dragged || self.mmb_dragged;
+        (dx, dy, !was_dragging && now_dragging, step_prev_norm)
+    }
+
+    #[cfg(test)]
+    fn on_mouse_move(&mut self, mode: UiMode, x: i32, y: i32) -> (i32, i32, bool) {
+        let (dx, dy, started, _) =
+            self.on_mouse_move_with_norm(mode, x, y, [0.5, 0.5]);
+        (dx, dy, started)
+    }
+
+    fn on_lmb_up(&mut self, mode: UiMode, ctx: WheelStepCtx) -> bool {
+        self.swallow_entry_lmb = false;
+        let was_down = std::mem::replace(&mut self.lmb_down, false);
+        let was_dragged = std::mem::replace(&mut self.lmb_dragged, false);
+        if mode == UiMode::Map && was_down && !was_dragged {
+            self.push_pulse(A, ctx);
+        }
+        was_dragged && !self.mmb_dragged
+    }
+
+    fn on_mmb_down_norm(&mut self, mode: UiMode, x: i32, y: i32, norm: [f32; 2]) {
+        if mode != UiMode::Map {
+            return;
+        }
+        self.mode = mode;
+        if self.swallow_entry_mmb {
+            return;
+        }
+        self.mmb_down = true;
+        self.mmb_origin = (x, y);
+        self.mmb_last = (x, y);
+        self.mmb_origin_norm = norm;
+        self.mmb_last_norm = norm;
+        self.mmb_dragged = false;
+    }
+
+    #[cfg(test)]
+    fn on_mmb_down(&mut self, mode: UiMode, x: i32, y: i32) {
+        self.on_mmb_down_norm(mode, x, y, [0.5, 0.5]);
+    }
+
+    fn on_mmb_up(&mut self, mode: UiMode, ctx: WheelStepCtx) -> bool {
+        self.swallow_entry_mmb = false;
+        let was_down = std::mem::replace(&mut self.mmb_down, false);
+        let was_dragged = std::mem::replace(&mut self.mmb_dragged, false);
+        if mode == UiMode::Map && was_down && !was_dragged {
+            self.push_pulse(X, ctx);
+        }
+        was_dragged && !self.lmb_dragged
+    }
+
+    fn on_rmb_down(&mut self, mode: UiMode, ctx: WheelStepCtx) {
+        if mode == UiMode::None {
+            return;
+        }
+        self.mode = mode;
+        if self.swallow_entry_rmb {
+            return;
+        }
+        self.rmb_down = true;
+        self.push_pulse(B, ctx);
+    }
+
+    fn on_rmb_up(&mut self) {
+        self.swallow_entry_rmb = false;
+        self.rmb_down = false;
+    }
+
+    fn on_xbutton_down(&mut self, mode: UiMode, button: u16, ctx: WheelStepCtx) {
+        if mode == UiMode::None {
+            return;
+        }
+        self.mode = mode;
+        match button {
+            1 => {
+                self.xb1_down = true;
+                self.push_pulse(LEFT_SHOULDER, ctx);
+            }
+            2 => {
+                self.xb2_down = true;
+                self.push_pulse(RIGHT_SHOULDER, ctx);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_xbutton_up(&mut self, button: u16) {
+        match button {
+            1 => self.xb1_down = false,
+            2 => self.xb2_down = false,
+            _ => {}
+        }
+    }
+
+    fn queue_wheel(&mut self, mode: UiMode, delta: i16, invert: bool) {
+        if mode == UiMode::None || delta == 0 {
+            return;
+        }
+        self.mode = mode;
+        let signed = if invert {
+            -i32::from(delta)
+        } else {
+            i32::from(delta)
+        };
+        self.wheel_rem += signed;
+        let notches = self.wheel_rem / 120;
+        if notches != 0 {
+            self.wheel_rem %= 120;
+            self.wheel_steps = (self.wheel_steps + notches).clamp(-16, 16);
+        }
+    }
+
+    fn step(
+        &mut self,
+        mode: UiMode,
+        ctx: WheelStepCtx,
+        phys: PhysMouseButtons,
+    ) -> (PadState, bool) {
+        if mode == UiMode::None {
+            let was_dragging = self.is_map_dragging();
+            self.reset();
+            return (PadState::default(), was_dragging);
+        }
+        let prev_dragging = self.is_map_dragging();
+        if !phys.lmb {
+            self.swallow_entry_lmb = false;
+            self.lmb_down = false;
+            self.lmb_dragged = false;
+        }
+        if !phys.rmb {
+            self.swallow_entry_rmb = false;
+            self.rmb_down = false;
+        }
+        if !phys.mmb {
+            self.swallow_entry_mmb = false;
+            self.mmb_down = false;
+            self.mmb_dragged = false;
+        }
+        if !phys.xb1 {
+            self.xb1_down = false;
+        }
+        if !phys.xb2 {
+            self.xb2_down = false;
+        }
+
+        self.pulses.retain(|p| !ui_phase_ready(p.start_us, ctx));
+
+        let mut buttons = self.pulses.iter().fold(0u32, |acc, p| acc | p.button);
+        if mode == UiMode::Menu && self.lmb_down {
+            buttons |= A;
+        }
+        if self.rmb_down {
+            buttons |= B;
+        }
+        if self.xb1_down {
+            buttons |= LEFT_SHOULDER;
+        }
+        if self.xb2_down {
+            buttons |= RIGHT_SHOULDER;
+        }
+
+        let wheel_dir = match self.wheel_phase {
+            UiWheelPhase::Idle => {
+                if self.wheel_steps != 0 {
+                    let positive = self.wheel_steps > 0;
+                    self.wheel_steps += if positive { -1 } else { 1 };
+                    self.wheel_phase = UiWheelPhase::Pulse {
+                        positive,
+                        start_us: ctx.now_us,
+                        start_engine_ms: ctx.engine_time_ms,
+                    };
+                    Some(positive)
+                } else {
+                    None
+                }
+            }
+            UiWheelPhase::Pulse {
+                positive,
+                start_us,
+                ..
+            } => {
+                if ui_phase_ready(start_us, ctx) {
+                    self.wheel_phase = UiWheelPhase::Gap {
+                        positive,
+                        start_us: ctx.now_us,
+                        start_engine_ms: ctx.engine_time_ms,
+                    };
+                    None
+                } else {
+                    Some(positive)
+                }
+            }
+            UiWheelPhase::Gap {
+                start_us,
+                ..
+            } => {
+                if ui_phase_ready(start_us, ctx) {
+                    if self.wheel_steps != 0 {
+                        let positive = self.wheel_steps > 0;
+                        self.wheel_steps += if positive { -1 } else { 1 };
+                        self.wheel_phase = UiWheelPhase::Pulse {
+                            positive,
+                            start_us: ctx.now_us,
+                            start_engine_ms: ctx.engine_time_ms,
+                        };
+                        Some(positive)
+                    } else {
+                        self.wheel_phase = UiWheelPhase::Idle;
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+
+        let (mut left_trigger, mut right_trigger) = (0.0, 0.0);
+        if let Some(positive) = wheel_dir {
+            match mode {
+                UiMode::Menu => {
+                    buttons |= if positive { UP } else { DOWN };
+                }
+                UiMode::Map => {
+                    if positive {
+                        right_trigger = 1.0;
+                    } else {
+                        left_trigger = 1.0;
+                    }
+                }
+                UiMode::None => {}
+            }
+        }
+
+        let drag_ended = prev_dragging && !self.is_map_dragging();
+        (
+            PadState {
+                buttons,
+                left_trigger,
+                right_trigger,
+                ..Default::default()
+            },
+            drag_ended,
+        )
+    }
+}
+
+static UI_STATE: Mutex<UiState> = Mutex::new(UiState {
+    mode: UiMode::None,
+    swallow_entry_lmb: false,
+    swallow_entry_rmb: false,
+    swallow_entry_mmb: false,
+    lmb_down: false,
+    lmb_origin: (0, 0),
+    lmb_last: (0, 0),
+    lmb_origin_norm: [0.5, 0.5],
+    lmb_last_norm: [0.5, 0.5],
+    lmb_dragged: false,
+    mmb_down: false,
+    mmb_origin: (0, 0),
+    mmb_last: (0, 0),
+    mmb_origin_norm: [0.5, 0.5],
+    mmb_last_norm: [0.5, 0.5],
+    mmb_dragged: false,
+    rmb_down: false,
+    xb1_down: false,
+    xb2_down: false,
+    pulses: Vec::new(),
+    wheel_rem: 0,
+    wheel_steps: 0,
+    wheel_phase: UiWheelPhase::Idle,
+});
 
 fn should_capture_mouse(enabled: bool, user_wants: bool, focused: bool, in_menu: bool) -> bool {
     enabled && user_wants && focused && !in_menu
 }
 
+fn swallow_on_capture(
+    swallow_lmb_arg: bool,
+    lmb_down: bool,
+    rmb_down: bool,
+    mmb_down: bool,
+) -> (bool, bool, bool) {
+    (swallow_lmb_arg || lmb_down, rmb_down, mmb_down)
+}
+
+fn map_drag_stick_fallback(dx: i32, dy: i32, sens: f32, invert: bool) -> (f32, f32) {
+    if dx == 0 && dy == 0 {
+        return (0.0, 0.0);
+    }
+    let sign = if invert { -1.0 } else { 1.0 };
+    let scale = (sens * 0.025).clamp(0.01, 0.25);
+    (
+        (-(dx as f32) * sign * scale).clamp(-1.0, 1.0),
+        ((dy as f32) * sign * scale).clamp(-1.0, 1.0),
+    )
+}
+
 pub fn native_mouse_enabled() -> bool {
     *NATIVE_MOUSE_ON
+}
+
+pub fn menu_mouse_enabled() -> bool {
+    native_mouse_enabled() && *MENU_MOUSE_ON
 }
 
 pub fn mouse_captured() -> bool {
@@ -1807,12 +2408,142 @@ pub fn wheel_sensitivity() -> f32 {
     f32::from_bits(WHEEL_SENS_BITS.load(Ordering::Relaxed))
 }
 
+pub fn map_drag_sensitivity() -> f32 {
+    f32::from_bits(MAP_DRAG_SENS_BITS.load(Ordering::Relaxed))
+}
+
 pub fn mouse_invert_y() -> bool {
     *MOUSE_INVERT_Y
 }
 
 pub fn wheel_scroll_invert() -> bool {
     *WHEEL_SCROLL_INVERT
+}
+
+pub fn map_drag_invert() -> bool {
+    *MAP_DRAG_INVERT
+}
+
+pub fn is_map_dragging() -> bool {
+    lock(&UI_STATE).is_map_dragging()
+}
+
+pub fn is_ui_map_button_held() -> bool {
+    lock(&UI_STATE).is_map_button_held()
+}
+
+pub fn ui_cursor_norm() -> [f32; 2] {
+    [
+        f32::from_bits(UI_CURSOR_NX_BITS.load(Ordering::Relaxed)),
+        f32::from_bits(UI_CURSOR_NY_BITS.load(Ordering::Relaxed)),
+    ]
+}
+
+pub fn map_mouse_cursor_active() -> bool {
+    MAP_MOUSE_CURSOR_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn set_map_mouse_cursor_active(active: bool) {
+    MAP_MOUSE_CURSOR_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+fn raw_ui_norm(x: i32, y: i32, client_size: Option<(i32, i32)>) -> [f32; 2] {
+    if let Some((w, h)) = client_size
+        && w > 0
+        && h > 0
+    {
+        [x as f32 / w as f32, y as f32 / h as f32]
+    } else {
+        ui_cursor_norm()
+    }
+}
+
+fn update_ui_cursor(
+    x: i32,
+    y: i32,
+    client_size: Option<(i32, i32)>,
+    mark_moved: bool,
+) -> [f32; 2] {
+    let cur = if let Some((w, h)) = client_size
+        && w > 0
+        && h > 0
+    {
+        let nx = (x as f32 / w as f32).clamp(0.0, 1.0);
+        let ny = (y as f32 / h as f32).clamp(0.0, 1.0);
+        UI_CURSOR_NX_BITS.store(nx.to_bits(), Ordering::Relaxed);
+        UI_CURSOR_NY_BITS.store(ny.to_bits(), Ordering::Relaxed);
+        [nx, ny]
+    } else {
+        ui_cursor_norm()
+    };
+    if mark_moved {
+        let mut last = lock(&LAST_CLIENT_XY);
+        if *last != Some((x, y)) {
+            *last = Some((x, y));
+            MENU_HOVER_SEQ.fetch_add(1, Ordering::Release);
+            MAP_CURSOR_SEQ.fetch_add(1, Ordering::Release);
+        }
+    }
+    cur
+}
+
+pub fn refresh_ui_cursor(x: i32, y: i32, client_size: Option<(i32, i32)>) {
+    let _ = update_ui_cursor(x, y, client_size, true);
+}
+
+fn take_menu_hover_cursor_seq_if_moved() -> Option<[f32; 2]> {
+    let seq = MENU_HOVER_SEQ.load(Ordering::Acquire);
+    let consumed = MENU_HOVER_CONSUMED_SEQ.load(Ordering::Relaxed);
+    if seq == consumed {
+        return None;
+    }
+    MENU_HOVER_CONSUMED_SEQ.store(seq, Ordering::Release);
+    Some(ui_cursor_norm())
+}
+
+pub fn take_menu_hover_cursor_if_moved() -> Option<[f32; 2]> {
+    if !menu_mouse_enabled() {
+        return None;
+    }
+    take_menu_hover_cursor_seq_if_moved()
+}
+
+pub fn take_map_cursor_if_moved() -> Option<[f32; 2]> {
+    if !menu_mouse_enabled() {
+        return None;
+    }
+    let seq = MAP_CURSOR_SEQ.load(Ordering::Acquire);
+    let consumed = MAP_CURSOR_CONSUMED_SEQ.load(Ordering::Relaxed);
+    if seq == consumed {
+        return None;
+    }
+    MAP_CURSOR_CONSUMED_SEQ.store(seq, Ordering::Release);
+    Some(ui_cursor_norm())
+}
+
+pub fn take_map_zoom_wheel_delta() -> i32 {
+    MAP_ZOOM_WHEEL_DELTA.swap(0, Ordering::AcqRel)
+}
+
+pub fn take_map_drag_step() -> Option<MapDragStep> {
+    MAP_DRAG_DX.store(0, Ordering::Relaxed);
+    MAP_DRAG_DY.store(0, Ordering::Relaxed);
+    lock(&MAP_DRAG_STEP).take()
+}
+
+pub fn take_map_drag_delta() -> (i32, i32) {
+    *lock(&MAP_DRAG_STEP) = None;
+    (
+        MAP_DRAG_DX.swap(0, Ordering::AcqRel),
+        MAP_DRAG_DY.swap(0, Ordering::AcqRel),
+    )
+}
+
+fn clear_map_inputs() {
+    MAP_DRAG_DX.store(0, Ordering::Relaxed);
+    MAP_DRAG_DY.store(0, Ordering::Relaxed);
+    MAP_ZOOM_WHEEL_DELTA.store(0, Ordering::Relaxed);
+    *lock(&MAP_DRAG_STEP) = None;
 }
 
 pub fn adjust_mouse_sensitivity(factor: f32) -> f32 {
@@ -1851,6 +2582,14 @@ fn overlay_mouse_mapping(
             if lmb { 1.0 } else { 0.0 },
         )
     }
+}
+
+fn ui_phase_ready(start_us: u64, ctx: WheelStepCtx) -> bool {
+    let elapsed_us = ctx.now_us.saturating_sub(start_us);
+    if elapsed_us >= UI_PHASE_FALLBACK_US {
+        return true;
+    }
+    elapsed_us >= UI_PHASE_MIN_US && ctx.pad_delivered_ts >= start_us
 }
 
 fn phase_ready(
@@ -2202,12 +2941,154 @@ pub fn refresh_cursor_clip(hwnd: windows_sys::Win32::Foundation::HWND) {
 }
 
 #[cfg(windows)]
+fn current_ui_mode() -> UiMode {
+    let f1_open = victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
+    resolve_ui_mode(
+        f1_open,
+        menu_mouse_enabled(),
+        crate::mousehook::is_map_active(),
+        crate::mousehook::is_menu_or_paused(),
+    )
+}
+
+#[cfg(windows)]
+fn ui_step_ctx() -> WheelStepCtx {
+    WheelStepCtx {
+        now_us: now(),
+        engine_time_ms: crate::mousehook::engine_time_ms(),
+        pad_delivered_ts: PAD_DELIVERED_TS.load(Ordering::Relaxed),
+        base_lt: 0.0,
+        base_rt: 0.0,
+    }
+}
+
+#[cfg(windows)]
+pub fn on_ui_mouse_wheel(delta: i16) {
+    let mode = current_ui_mode();
+    if mode == UiMode::None || delta == 0 {
+        return;
+    }
+    if mode == UiMode::Map && crate::mousehook::map_zoom_hook_active() {
+        MAP_MOUSE_CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+        let signed = if wheel_scroll_invert() {
+            -i32::from(delta)
+        } else {
+            i32::from(delta)
+        };
+        MAP_ZOOM_WHEEL_DELTA.fetch_add(signed, Ordering::Relaxed);
+        return;
+    }
+    lock(&UI_STATE).queue_wheel(mode, delta, wheel_scroll_invert());
+}
+
+#[cfg(windows)]
+pub fn on_ui_mouse_move(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    x: i32,
+    y: i32,
+    client_size: Option<(i32, i32)>,
+) {
+    let mode = current_ui_mode();
+    if mode == UiMode::None {
+        return;
+    }
+    let raw_norm = raw_ui_norm(x, y, client_size);
+    let _ = update_ui_cursor(x, y, client_size, true);
+    if mode != UiMode::Map {
+        return;
+    }
+    MAP_MOUSE_CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+    let (dx, dy, drag_started, step_prev_norm) =
+        lock(&UI_STATE).on_mouse_move_with_norm(mode, x, y, raw_norm);
+    if dx != 0 {
+        MAP_DRAG_DX.fetch_add(dx, Ordering::Relaxed);
+    }
+    if dy != 0 {
+        MAP_DRAG_DY.fetch_add(dy, Ordering::Relaxed);
+    }
+    if dx != 0 || dy != 0 {
+        let mut step = lock(&MAP_DRAG_STEP);
+        match *step {
+            Some(ref mut s) => {
+                s.cur_norm = raw_norm;
+                s.dx_px = s.dx_px.saturating_add(dx);
+                s.dy_px = s.dy_px.saturating_add(dy);
+            }
+            None => {
+                *step = Some(MapDragStep {
+                    prev_norm: step_prev_norm,
+                    cur_norm: raw_norm,
+                    dx_px: dx,
+                    dy_px: dy,
+                });
+            }
+        }
+    }
+    if drag_started {
+        notify_window_cursor(hwnd);
+    }
+}
+
+#[cfg(windows)]
+pub fn on_ui_rbutton_down(
+    _hwnd: windows_sys::Win32::Foundation::HWND,
+    x: i32,
+    y: i32,
+    client_size: Option<(i32, i32)>,
+) {
+    let mode = current_ui_mode();
+    if mode == UiMode::None {
+        return;
+    }
+    if mode == UiMode::Map {
+        MAP_MOUSE_CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+    }
+    let _ = update_ui_cursor(x, y, client_size, true);
+    let ctx = ui_step_ctx();
+    lock(&UI_STATE).on_rmb_down(mode, ctx);
+}
+
+#[cfg(windows)]
+pub fn on_ui_mbutton_down(
+    _hwnd: windows_sys::Win32::Foundation::HWND,
+    x: i32,
+    y: i32,
+    client_size: Option<(i32, i32)>,
+) {
+    let mode = current_ui_mode();
+    if mode != UiMode::Map {
+        return;
+    }
+    MAP_MOUSE_CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+    let raw_norm = raw_ui_norm(x, y, client_size);
+    let _ = update_ui_cursor(x, y, client_size, true);
+    lock(&UI_STATE).on_mmb_down_norm(mode, x, y, raw_norm);
+}
+
+#[cfg(windows)]
+pub fn on_ui_xbutton_down(button: u16) {
+    let mode = current_ui_mode();
+    if mode == UiMode::None {
+        return;
+    }
+    let ctx = ui_step_ctx();
+    lock(&UI_STATE).on_xbutton_down(mode, button, ctx);
+}
+
+#[cfg(windows)]
+pub fn on_ui_xbutton_up(button: u16) {
+    lock(&UI_STATE).on_xbutton_up(button);
+}
+
+#[cfg(windows)]
 pub fn apply_effective_capture(
     hwnd: windows_sys::Win32::Foundation::HWND,
     capture: bool,
     swallow_lmb: bool,
 ) {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor;
     let capture = capture && native_mouse_enabled();
     let prev = CAPTURED.swap(capture, Ordering::SeqCst);
@@ -2216,6 +3097,7 @@ pub fn apply_effective_capture(
     }
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
+    clear_map_inputs();
     let target_hwnd = if !hwnd.is_null() {
         GAME_HWND.store(hwnd as usize, Ordering::Relaxed);
         hwnd
@@ -2223,15 +3105,29 @@ pub fn apply_effective_capture(
         GAME_HWND.load(Ordering::Relaxed) as windows_sys::Win32::Foundation::HWND
     };
     if capture {
-        // SAFETY: plain virtual key query so exiting menu/clicking in cannot misfire.
-        let lmb_down = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } < 0;
-        SWALLOW_LMB.store(swallow_lmb || lmb_down, Ordering::Relaxed);
+        // SAFETY: plain virtual key queries so exiting Map/Menu or clicking in cannot misfire.
+        let (lmb_down, rmb_down, mmb_down) = unsafe {
+            (
+                GetAsyncKeyState(i32::from(VK_LBUTTON)) < 0,
+                GetAsyncKeyState(i32::from(VK_RBUTTON)) < 0,
+                GetAsyncKeyState(i32::from(VK_MBUTTON)) < 0,
+            )
+        };
+        let (sw_lmb, sw_rmb, sw_mmb) =
+            swallow_on_capture(swallow_lmb, lmb_down, rmb_down, mmb_down);
+        SWALLOW_LMB.store(sw_lmb, Ordering::Relaxed);
+        SWALLOW_RMB.store(sw_rmb, Ordering::Relaxed);
+        SWALLOW_MMB.store(sw_mmb, Ordering::Relaxed);
+        lock(&UI_STATE).reset();
         refresh_cursor_clip(target_hwnd);
         notify_window_cursor(target_hwnd);
         tracing::info!("native mouse capture ACTIVE");
     } else {
         SWALLOW_LMB.store(false, Ordering::Relaxed);
+        SWALLOW_RMB.store(false, Ordering::Relaxed);
+        SWALLOW_MMB.store(false, Ordering::Relaxed);
         *lock(&WHEEL_STATE) = WheelState::default();
+        lock(&UI_STATE).reset();
         // SAFETY: releases desktop cursor clip immediately.
         unsafe { ClipCursor(std::ptr::null()) };
         notify_window_cursor(target_hwnd);
@@ -2240,7 +3136,12 @@ pub fn apply_effective_capture(
 }
 
 #[cfg(windows)]
-pub fn on_client_lbutton_down(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+pub fn on_client_lbutton_down(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    x: i32,
+    y: i32,
+    client_size: Option<(i32, i32)>,
+) -> bool {
     if !native_mouse_enabled() {
         return false;
     }
@@ -2250,6 +3151,16 @@ pub fn on_client_lbutton_down(hwnd: windows_sys::Win32::Foundation::HWND) -> boo
     USER_WANT_CAPTURE.store(true, Ordering::SeqCst);
     if crate::mousehook::is_menu_or_paused() {
         apply_effective_capture(hwnd, false, false);
+        let raw_norm = raw_ui_norm(x, y, client_size);
+        let _ = update_ui_cursor(x, y, client_size, true);
+        let mode = current_ui_mode();
+        if mode == UiMode::Map {
+            MAP_MOUSE_CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+        }
+        if mode != UiMode::None {
+            let ctx = ui_step_ctx();
+            lock(&UI_STATE).on_lmb_down_norm(mode, x, y, raw_norm, ctx);
+        }
         return false;
     }
     if !mouse_captured() {
@@ -2281,12 +3192,38 @@ pub fn on_window_unfocused(destroyed_hwnd: windows_sys::Win32::Foundation::HWND)
             Ordering::Relaxed,
         );
     }
+    MAP_MOUSE_CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+    clear_map_inputs();
+    lock(&UI_STATE).reset();
     apply_effective_capture(std::ptr::null_mut(), false, false);
 }
 
 #[cfg(windows)]
-pub fn on_lbutton_up() {
+pub fn on_lbutton_up(hwnd: windows_sys::Win32::Foundation::HWND) {
     SWALLOW_LMB.store(false, Ordering::Relaxed);
+    let mode = current_ui_mode();
+    let ctx = ui_step_ctx();
+    let drag_ended = lock(&UI_STATE).on_lmb_up(mode, ctx);
+    if drag_ended && !hwnd.is_null() {
+        notify_window_cursor(hwnd);
+    }
+}
+
+#[cfg(windows)]
+pub fn on_rbutton_up() {
+    SWALLOW_RMB.store(false, Ordering::Relaxed);
+    lock(&UI_STATE).on_rmb_up();
+}
+
+#[cfg(windows)]
+pub fn on_mbutton_up(hwnd: windows_sys::Win32::Foundation::HWND) {
+    SWALLOW_MMB.store(false, Ordering::Relaxed);
+    let mode = current_ui_mode();
+    let ctx = ui_step_ctx();
+    let drag_ended = lock(&UI_STATE).on_mmb_up(mode, ctx);
+    if drag_ended && !hwnd.is_null() {
+        notify_window_cursor(hwnd);
+    }
 }
 
 #[cfg(windows)]
@@ -2585,6 +3522,8 @@ mod host {
             Some(super::apply_mouse_sample(&mut self.mouse, delta, buttons, menu_open))
         }
         fn overlay(&mut self, pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> PadOverlay {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_XBUTTON1, VK_XBUTTON2};
+
             let f1_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
             let prev_f1_open = super::WAS_MENU_OPEN.swap(f1_open, Ordering::Relaxed);
             if f1_open || prev_f1_open {
@@ -2594,6 +3533,7 @@ mod host {
             if let Some(hwnd) = focused {
                 super::GAME_HWND.store(hwnd as usize, Ordering::Relaxed);
             }
+            let map_active = crate::mousehook::is_map_active();
             let in_menu = crate::mousehook::is_menu_or_paused();
             let want = super::should_capture_mouse(
                 super::native_mouse_enabled(),
@@ -2603,69 +3543,158 @@ mod host {
             );
             super::apply_effective_capture(focused.unwrap_or(std::ptr::null_mut()), want, false);
             let seat = crate::mousehook::vehicle_seat();
-            if !super::mouse_captured() {
-                return PadOverlay {
-                    seat,
-                    ..Default::default()
-                };
-            }
             let wheel_active = crate::mousehook::is_radial_wheel_active();
-            // SAFETY: queries async button states for LMB/RMB/MMB.
-            let (buttons, left_trigger, right_trigger) = unsafe {
-                let lmb_down = GetAsyncKeyState(i32::from(VK_LBUTTON)) < 0;
-                if !lmb_down {
-                    super::on_lbutton_up();
-                }
-                let lmb = lmb_down && !super::SWALLOW_LMB.load(Ordering::Relaxed);
-                let rmb = GetAsyncKeyState(i32::from(VK_RBUTTON)) < 0;
-                let mmb = GetAsyncKeyState(i32::from(VK_MBUTTON)) < 0;
-                super::overlay_mouse_mapping(seat, wheel_active, lmb, rmb, mmb)
+            let mode = super::resolve_input_mode(
+                f1_open,
+                map_active,
+                in_menu,
+                wheel_active,
+                super::mouse_captured(),
+            );
+
+            // SAFETY: plain async key state queries for button release / entry-exit swallow.
+            let (phys_lmb, phys_rmb, phys_mmb, phys_xb1, phys_xb2) = unsafe {
+                (
+                    GetAsyncKeyState(i32::from(VK_LBUTTON)) < 0,
+                    GetAsyncKeyState(i32::from(VK_RBUTTON)) < 0,
+                    GetAsyncKeyState(i32::from(VK_MBUTTON)) < 0,
+                    GetAsyncKeyState(i32::from(VK_XBUTTON1)) < 0,
+                    GetAsyncKeyState(i32::from(VK_XBUTTON2)) < 0,
+                )
             };
-            let wheel = {
-                let mut ws = super::lock(&super::WHEEL_STATE);
-                if wheel_active || ws.active {
-                    let dx = super::RAW_DX.swap(0, Ordering::AcqRel);
-                    let dy = super::RAW_DY.swap(0, Ordering::AcqRel);
-                    *super::lock(&super::BLEND_LATCH) = (0, 0, 0, 0);
-                    let (base_lt, base_rt) = super::effective_base_triggers(
-                        super::one_pad(),
-                        pads,
-                        keys,
+
+            let ui_mode = if focused.is_some() {
+                super::resolve_ui_mode(f1_open, super::menu_mouse_enabled(), map_active, in_menu)
+            } else {
+                super::UiMode::None
+            };
+            let ui_ctx = super::ui_step_ctx();
+            let (ui_pad, drag_ended) = {
+                let mut ui = super::lock(&super::UI_STATE);
+                let transition_drag_ended =
+                    ui.sync_mode(ui_mode, phys_lmb, phys_rmb, phys_mmb);
+                if ui_mode != super::UiMode::Map {
+                    super::set_map_mouse_cursor_active(false);
+                }
+                if transition_drag_ended || ui_mode != super::UiMode::Map {
+                    super::clear_map_inputs();
+                }
+                let (pad, step_drag_ended) = ui.step(
+                    ui_mode,
+                    ui_ctx,
+                    super::PhysMouseButtons {
+                        lmb: phys_lmb,
+                        rmb: phys_rmb,
+                        mmb: phys_mmb,
+                        xb1: phys_xb1,
+                        xb2: phys_xb2,
+                    },
+                );
+                (pad, transition_drag_ended || step_drag_ended)
+            };
+            if drag_ended && let Some(hwnd) = focused {
+                super::notify_window_cursor(hwnd);
+            }
+
+            match mode {
+                super::InputMode::F1Menu | super::InputMode::Idle => {
+                    super::clear_map_inputs();
+                    PadOverlay {
                         seat,
-                        left_trigger,
-                        right_trigger,
-                    );
-                    let ctx = super::WheelStepCtx {
-                        now_us: super::now(),
-                        engine_time_ms: crate::mousehook::engine_time_ms(),
-                        pad_delivered_ts: super::PAD_DELIVERED_TS.load(Ordering::Relaxed),
-                        base_lt,
-                        base_rt,
-                    };
-                    super::step_radial_wheel(
-                        &mut ws,
-                        wheel_active,
-                        dx,
-                        dy,
-                        super::wheel_sensitivity(),
-                        ctx,
-                    )
-                } else {
-                    super::RadialWheelOut::default()
+                        ..Default::default()
+                    }
                 }
-            };
-            PadOverlay {
-                pad: PadState {
-                    buttons,
-                    left_trigger,
-                    right_trigger,
-                    right_x: wheel.right_x,
-                    right_y: wheel.right_y,
-                    ..Default::default()
-                },
-                lt_override: wheel.lt_override,
-                rt_override: wheel.rt_override,
-                seat,
+                super::InputMode::Map => {
+                    let mut pad = ui_pad;
+                    if !crate::mousehook::map_drag_hook_active() {
+                        let (dx, dy) = super::take_map_drag_delta();
+                        let (lx, ly) = super::map_drag_stick_fallback(
+                            dx,
+                            dy,
+                            super::map_drag_sensitivity(),
+                            super::map_drag_invert(),
+                        );
+                        pad.left_x = lx;
+                        pad.left_y = ly;
+                    }
+                    PadOverlay {
+                        pad,
+                        seat,
+                        ..Default::default()
+                    }
+                }
+                super::InputMode::Menu => {
+                    super::clear_map_inputs();
+                    PadOverlay {
+                        pad: ui_pad,
+                        seat,
+                        ..Default::default()
+                    }
+                }
+                super::InputMode::RadialWheel | super::InputMode::Gameplay => {
+                    super::clear_map_inputs();
+                    if !phys_lmb {
+                        super::SWALLOW_LMB.store(false, Ordering::Relaxed);
+                    }
+                    if !phys_rmb {
+                        super::SWALLOW_RMB.store(false, Ordering::Relaxed);
+                    }
+                    if !phys_mmb {
+                        super::SWALLOW_MMB.store(false, Ordering::Relaxed);
+                    }
+                    let lmb = phys_lmb && !super::SWALLOW_LMB.load(Ordering::Relaxed);
+                    let rmb = phys_rmb && !super::SWALLOW_RMB.load(Ordering::Relaxed);
+                    let mmb = phys_mmb && !super::SWALLOW_MMB.load(Ordering::Relaxed);
+                    let (buttons, left_trigger, right_trigger) =
+                        super::overlay_mouse_mapping(seat, wheel_active, lmb, rmb, mmb);
+
+                    let wheel = {
+                        let mut ws = super::lock(&super::WHEEL_STATE);
+                        if wheel_active || ws.active {
+                            let dx = super::RAW_DX.swap(0, Ordering::AcqRel);
+                            let dy = super::RAW_DY.swap(0, Ordering::AcqRel);
+                            *super::lock(&super::BLEND_LATCH) = (0, 0, 0, 0);
+                            let (base_lt, base_rt) = super::effective_base_triggers(
+                                super::one_pad(),
+                                pads,
+                                keys,
+                                seat,
+                                left_trigger,
+                                right_trigger,
+                            );
+                            let ctx = super::WheelStepCtx {
+                                now_us: super::now(),
+                                engine_time_ms: crate::mousehook::engine_time_ms(),
+                                pad_delivered_ts: super::PAD_DELIVERED_TS.load(Ordering::Relaxed),
+                                base_lt,
+                                base_rt,
+                            };
+                            super::step_radial_wheel(
+                                &mut ws,
+                                wheel_active,
+                                dx,
+                                dy,
+                                super::wheel_sensitivity(),
+                                ctx,
+                            )
+                        } else {
+                            super::RadialWheelOut::default()
+                        }
+                    };
+                    PadOverlay {
+                        pad: PadState {
+                            buttons,
+                            left_trigger,
+                            right_trigger,
+                            right_x: wheel.right_x,
+                            right_y: wheel.right_y,
+                            ..Default::default()
+                        },
+                        lt_override: wheel.lt_override,
+                        rt_override: wheel.rt_override,
+                        seat,
+                    }
+                }
             }
         }
 
@@ -4119,6 +5148,253 @@ mod tests {
             effective_base_triggers(false, &no_pads, &keys, VehicleSeat::Driver, 0.0, 0.0),
             (0.0, 1.0)
         );
+    }
+
+    #[test]
+    fn input_mode_priority_respects_f1_map_menu_wheel_gameplay() {
+        assert_eq!(resolve_input_mode(true, true, true, true, true), InputMode::F1Menu);
+        assert_eq!(resolve_input_mode(false, true, true, true, true), InputMode::Map);
+        assert_eq!(resolve_input_mode(false, false, true, true, true), InputMode::Menu);
+        assert_eq!(resolve_input_mode(false, false, false, true, true), InputMode::RadialWheel);
+        assert_eq!(resolve_input_mode(false, false, false, false, true), InputMode::Gameplay);
+        assert_eq!(resolve_input_mode(false, false, false, true, false), InputMode::Idle);
+
+        assert_eq!(resolve_ui_mode(true, true, true, true), UiMode::None);
+        assert_eq!(resolve_ui_mode(false, false, true, true), UiMode::None);
+        assert_eq!(resolve_ui_mode(false, true, true, true), UiMode::Map);
+        assert_eq!(resolve_ui_mode(false, true, false, true), UiMode::Menu);
+        assert_eq!(resolve_ui_mode(false, true, false, false), UiMode::None);
+    }
+
+    #[test]
+    fn map_drag_threshold_distinguishes_click_vs_drag_and_mmb() {
+        let mut ui = UiState::default();
+        let ctx = |now_us| WheelStepCtx {
+            now_us,
+            ..Default::default()
+        };
+        let phys = |lmb, rmb, mmb, xb1, xb2| PhysMouseButtons {
+            lmb,
+            rmb,
+            mmb,
+            xb1,
+            xb2,
+        };
+        let idle_phys = PhysMouseButtons::default();
+        ui.sync_mode(UiMode::Map, false, false, false);
+
+        // Short LMB click (<= 3 px motion < 4 px threshold) -> no drag, A pulse on release.
+        ui.on_lmb_down(UiMode::Map, 100, 100, ctx(1_000));
+        let (dx, dy, started) = ui.on_mouse_move(UiMode::Map, 102, 102);
+        assert_eq!((dx, dy, started), (0, 0, false));
+        assert!(!ui.is_map_dragging());
+        let (during_press, _) = ui.step(UiMode::Map, ctx(5_000), phys(true, false, false, false, false));
+        assert_eq!(during_press.buttons, 0);
+
+        let ended = ui.on_lmb_up(UiMode::Map, ctx(10_000));
+        assert!(!ended);
+        let (after_click, _) = ui.step(UiMode::Map, ctx(20_000), idle_phys);
+        assert_eq!(after_click.buttons, A);
+        let (expired, _) = ui.step(
+            UiMode::Map,
+            WheelStepCtx {
+                now_us: 25_000,
+                pad_delivered_ts: 20_000,
+                ..Default::default()
+            },
+            idle_phys,
+        );
+        assert_eq!(expired.buttons, 0);
+
+        // LMB drag (>= 4 px threshold) -> starts drag, emits deltas, NO A pulse on release.
+        ui.on_lmb_down(UiMode::Map, 200, 200, ctx(80_000));
+        let (dx1, dy1, started1) = ui.on_mouse_move(UiMode::Map, 204, 200);
+        assert_eq!((dx1, dy1, started1), (4, 0, true));
+        assert!(ui.is_map_dragging());
+        let (dx2, dy2, started2) = ui.on_mouse_move(UiMode::Map, 210, 205);
+        assert_eq!((dx2, dy2, started2), (6, 5, false));
+        let ended = ui.on_lmb_up(UiMode::Map, ctx(90_000));
+        assert!(ended);
+        assert!(!ui.is_map_dragging());
+        let (after_drag, _) = ui.step(UiMode::Map, ctx(95_000), idle_phys);
+        assert_eq!(after_drag.buttons, 0);
+
+        // MMB short click -> X pulse; MMB drag -> drag deltas without X pulse.
+        ui.on_mmb_down(UiMode::Map, 300, 300);
+        let _ = ui.on_mouse_move(UiMode::Map, 301, 301);
+        assert!(!ui.on_mmb_up(UiMode::Map, ctx(100_000)));
+        let (mmb_click, _) = ui.step(UiMode::Map, ctx(110_000), idle_phys);
+        assert_eq!(mmb_click.buttons, X);
+        let _ = ui.step(
+            UiMode::Map,
+            WheelStepCtx {
+                now_us: 120_000,
+                pad_delivered_ts: 110_000,
+                ..Default::default()
+            },
+            idle_phys,
+        );
+
+        ui.on_mmb_down(UiMode::Map, 300, 300);
+        let (mdx, mdy, mstart) = ui.on_mouse_move(UiMode::Map, 300, 305);
+        assert_eq!((mdx, mdy, mstart), (0, 5, true));
+        assert!(ui.on_mmb_up(UiMode::Map, ctx(170_000)));
+        let (mmb_drag_done, _) = ui.step(UiMode::Map, ctx(175_000), idle_phys);
+        assert_eq!(mmb_drag_done.buttons, 0);
+    }
+
+    #[test]
+    fn menu_mouse_entry_swallow_clicks_tabs_and_wheel_handshake() {
+        let mut ui = UiState::default();
+        let ctx = |now_us, engine_ms, delivered| WheelStepCtx {
+            now_us,
+            engine_time_ms: Some(engine_ms),
+            pad_delivered_ts: delivered,
+            ..Default::default()
+        };
+        let phys = |lmb, rmb, mmb, xb1, xb2| PhysMouseButtons {
+            lmb,
+            rmb,
+            mmb,
+            xb1,
+            xb2,
+        };
+        let idle_phys = PhysMouseButtons::default();
+
+        // Entering Menu while LMB/RMB are already physically held swallows both until released.
+        ui.sync_mode(UiMode::Menu, true, true, false);
+        ui.on_lmb_down(UiMode::Menu, 10, 10, ctx(1_000, 10, 0));
+        ui.on_rmb_down(UiMode::Menu, ctx(1_000, 10, 0));
+        let (held_entry, _) = ui.step(UiMode::Menu, ctx(2_000, 10, 0), phys(true, true, false, false, false));
+        assert_eq!(held_entry.buttons, 0);
+
+        // Releasing clears entry swallow; fresh clicks trigger A / B / LB / RB.
+        let _ = ui.on_lmb_up(UiMode::Menu, ctx(5_000, 10, 0));
+        ui.on_rmb_up();
+        ui.on_lmb_down(UiMode::Menu, 10, 10, ctx(10_000, 10, 0));
+        let (a_pad, _) = ui.step(UiMode::Menu, ctx(20_000, 10, 0), phys(true, false, false, false, false));
+        assert_eq!(a_pad.buttons, A);
+        let _ = ui.on_lmb_up(UiMode::Menu, ctx(25_000, 10, 0));
+        let (a_settled, _) = ui.step(UiMode::Menu, ctx(80_000, 30, 20_000), idle_phys);
+        assert_eq!(a_settled.buttons, 0);
+
+        ui.on_rmb_down(UiMode::Menu, ctx(90_000, 40, 80_000));
+        ui.on_xbutton_down(UiMode::Menu, 1, ctx(90_000, 40, 80_000));
+        ui.on_xbutton_down(UiMode::Menu, 2, ctx(90_000, 40, 80_000));
+        let (btns, _) = ui.step(UiMode::Menu, ctx(100_000, 40, 80_000), phys(false, true, false, true, true));
+        assert_eq!(btns.buttons, B | LEFT_SHOULDER | RIGHT_SHOULDER);
+        ui.on_rmb_up();
+        ui.on_xbutton_up(1);
+        ui.on_xbutton_up(2);
+        let _ = ui.step(UiMode::Menu, ctx(160_000, 60, 100_000), idle_phys);
+
+        // Wheel scroll in Menu: 2 notches down with frozen pause engine_ms -> fast frame-consumed
+        // stepping (Pulse -> >=12ms + delivered -> Gap -> Pulse -> Gap -> Idle).
+        ui.queue_wheel(UiMode::Menu, -240, false);
+        let (p1, _) = ui.step(UiMode::Menu, ctx(200_000, 100, 160_000), idle_phys);
+        assert_eq!(p1.buttons, DOWN);
+        // Too early (< 12 ms) -> stays held even if delivered.
+        let (p1_early, _) = ui.step(UiMode::Menu, ctx(208_000, 100, 200_000), idle_phys);
+        assert_eq!(p1_early.buttons, DOWN);
+        // >= 12 ms elapsed, NOT yet delivered, < 80 ms fallback -> stays held.
+        let (p1_undelivered, _) = ui.step(UiMode::Menu, ctx(220_000, 100, 160_000), idle_phys);
+        assert_eq!(p1_undelivered.buttons, DOWN);
+        // >= 12 ms AND delivered, even with frozen engine_ms -> advances to Gap(0).
+        let (gap1, _) = ui.step(UiMode::Menu, ctx(222_000, 100, 200_000), idle_phys);
+        assert_eq!(gap1.buttons, 0);
+        // Gap also advances on >= 12 ms + delivered -> second DOWN pulse.
+        let (p2, _) = ui.step(UiMode::Menu, ctx(238_000, 100, 222_000), idle_phys);
+        assert_eq!(p2.buttons, DOWN);
+        // Fallback timeout (>= 80 ms) still advances even without a fresh pad delivery timestamp.
+        let (gap2, _) = ui.step(UiMode::Menu, ctx(320_000, 100, 222_000), idle_phys);
+        assert_eq!(gap2.buttons, 0);
+        let (idle, _) = ui.step(UiMode::Menu, ctx(340_000, 100, 320_000), idle_phys);
+        assert_eq!(idle.buttons, 0);
+
+        // Inverted scroll up in Map -> fallback LT (zoom out) when wheel hits trigger path.
+        ui.sync_mode(UiMode::Map, false, false, false);
+        ui.queue_wheel(UiMode::Map, 120, true);
+        let (zoom_out, _) = ui.step(UiMode::Map, ctx(350_000, 100, 340_000), idle_phys);
+        assert_eq!((zoom_out.left_trigger, zoom_out.right_trigger), (1.0, 0.0));
+    }
+
+    #[test]
+    fn ui_cursor_hover_seq_and_map_drag_step_tracking() {
+        let mut ui = UiState::default();
+        let ctx = WheelStepCtx {
+            now_us: 10_000,
+            engine_time_ms: Some(100),
+            pad_delivered_ts: 0,
+            ..Default::default()
+        };
+        ui.sync_mode(UiMode::Map, false, false, false);
+        ui.on_lmb_down(UiMode::Map, 500, 400, ctx);
+
+        // Below 4px threshold: no drag delta emitted, drag not started.
+        let (dx0, dy0, started0, _) =
+            ui.on_mouse_move_with_norm(UiMode::Map, 502, 401, [0.502, 0.501]);
+        assert_eq!((dx0, dy0, started0), (0, 0, false));
+
+        // Crossing 4px threshold emits full accumulated delta and anchor prev_norm from LMB down.
+        let (dx1, dy1, started1, prev1) =
+            ui.on_mouse_move_with_norm(UiMode::Map, 510, 408, [0.51, 0.51]);
+        assert_eq!((dx1, dy1, started1), (10, 8, true));
+        assert!((prev1[0] - 0.5).abs() < 1e-6 && (prev1[1] - 0.5).abs() < 1e-6);
+
+        // Next drag segment anchors `prev_norm` at previous step's `lmb_last_norm`.
+        let (dx2, dy2, started2, prev2) =
+            ui.on_mouse_move_with_norm(UiMode::Map, 520, 412, [0.52, 0.515]);
+        assert_eq!((dx2, dy2, started2), (10, 4, false));
+        assert!((prev2[0] - 0.51).abs() < 1e-6 && (prev2[1] - 0.51).abs() < 1e-6);
+
+        // Unclamped raw_ui_norm preserves drag deltas near/past window edge; flag toggles cleanly.
+        let raw_oob = raw_ui_norm(-100, 900, Some((1000, 800)));
+        assert!((raw_oob[0] - (-0.1)).abs() < 1e-6 && (raw_oob[1] - 1.125).abs() < 1e-6);
+        set_map_mouse_cursor_active(true);
+        assert!(map_mouse_cursor_active());
+        set_map_mouse_cursor_active(false);
+        assert!(!map_mouse_cursor_active());
+
+        // Hover cursor sequence only triggers once per actual client XY move.
+        let first = update_ui_cursor(200, 150, Some((1000, 600)), true);
+        assert!((first[0] - 0.2).abs() < 1e-6 && (first[1] - 0.25).abs() < 1e-6);
+        let hovered = take_menu_hover_cursor_seq_if_moved().expect("moved cursor");
+        assert!((hovered[0] - 0.2).abs() < 1e-6 && (hovered[1] - 0.25).abs() < 1e-6);
+        // Same coordinates again -> no duplicate hover emit.
+        let _ = update_ui_cursor(200, 150, Some((1000, 600)), true);
+        assert_eq!(take_menu_hover_cursor_seq_if_moved(), None);
+        // Moving again -> emits new coordinates.
+        let _ = update_ui_cursor(250, 300, Some((1000, 600)), true);
+        let hovered2 = take_menu_hover_cursor_seq_if_moved().expect("moved cursor again");
+        assert!((hovered2[0] - 0.25).abs() < 1e-6 && (hovered2[1] - 0.5).abs() < 1e-6);
+
+        // Map zoom wheel accumulator swaps cleanly to zero.
+        MAP_ZOOM_WHEEL_DELTA.store(240, Ordering::Relaxed);
+        assert_eq!(take_map_zoom_wheel_delta(), 240);
+        assert_eq!(take_map_zoom_wheel_delta(), 0);
+
+        // MapDragStep take clears both step and integer pixel accumulators.
+        *lock(&MAP_DRAG_STEP) = Some(MapDragStep {
+            prev_norm: [0.5, 0.5],
+            cur_norm: [0.55, 0.52],
+            dx_px: 50,
+            dy_px: 20,
+        });
+        let step = take_map_drag_step().expect("drag step");
+        assert_eq!((step.dx_px, step.dy_px), (50, 20));
+        assert!(take_map_drag_step().is_none());
+    }
+
+    #[test]
+    fn recapture_swallows_held_lmb_rmb_and_mmb_and_fallback_scales() {
+        assert_eq!(swallow_on_capture(false, false, false, false), (false, false, false));
+        assert_eq!(swallow_on_capture(true, false, false, false), (true, false, false));
+        assert_eq!(swallow_on_capture(false, true, true, true), (true, true, true));
+
+        let (lx, ly) = map_drag_stick_fallback(10, -20, 2.5, false);
+        assert!(lx < 0.0 && ly < 0.0);
+        let (lx_inv, ly_inv) = map_drag_stick_fallback(10, -20, 2.5, true);
+        assert!((lx_inv + lx).abs() < 1e-6 && (ly_inv + ly).abs() < 1e-6);
     }
 }
 
