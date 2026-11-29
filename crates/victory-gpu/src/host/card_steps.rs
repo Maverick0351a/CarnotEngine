@@ -1422,13 +1422,16 @@ impl Slots {
     /// the same one, in the steps' order.)
     pub(super) fn write(self) {
         let Slots { ops, between, parts } = self;
+        // SAFETY: a live buffer.
+        let buffer_gpu = unsafe { between.GetGPUVirtualAddress() };
         crate::land::each_view(true, parts, &|part| {
-            for &(heap, index, gpu, len) in &ops {
-                if index as usize / 4 % parts == part {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(heap, index, &between, gpu, len);
-                }
-            }
+            crate::descriptor::constant_slots_batch(
+                &between,
+                buffer_gpu,
+                ops.iter()
+                    .copied()
+                    .filter(|&(_, index, _, _)| index as usize / 4 % parts == part),
+            );
         });
     }
 }
@@ -1779,14 +1782,16 @@ impl Host {
             // several threads, a slot always on the same one, in the steps'
             // order.)
             crate::land::each_under(parts, &|part| {
-                for op in &ops {
-                    if let To::Slot(heap, index) = &op.to
-                        && *index as usize / 4 % parts == part
-                    {
-                        // (A heap that is gone: nothing can read the slot.)
-                        crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
-                    }
-                }
+                crate::descriptor::constant_slots_batch(
+                    &own.between,
+                    gpu,
+                    ops.iter().filter_map(|op| match op.to {
+                        To::Slot(heap, index) if index as usize / 4 % parts == part => {
+                            Some((heap, index, gpu + op.at, op.len as u32))
+                        }
+                        _ => None,
+                    }),
+                );
             });
             None
         };
