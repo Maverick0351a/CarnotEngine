@@ -287,7 +287,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod card_tests {
     use super::*;
 
     #[test]
