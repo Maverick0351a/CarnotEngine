@@ -3883,6 +3883,8 @@ impl Deferred {
         self.refreshed.clear();
         self.gpu_written.clear();
         self.filled.clear();
+        self.constants.clear();
+        self.batch_writes = None;
         self.textures.clear();
         self.writes.clear();
         self.backs.clear();
