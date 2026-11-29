@@ -151,6 +151,11 @@ pub(crate) enum C {
     /// Constant views that found a copy of their bytes made for another
     /// (`VICTORY_CBV_ONCE`).
     CbvShared,
+    /// Tables that found no dynamic slots and read a run another list made
+    /// this frame from the same records at another table, and their slots
+    /// (`VICTORY_SAME_TABLES`).
+    FreshSameUsed,
+    FreshSameUsedSlots,
 }
 // (Raised from 80 when the PR wave took the counters past it.)
 const COUNTERS: usize = 128;
@@ -1520,6 +1525,12 @@ pub(crate) fn log(frames: f64) {
         "  table entries not made afresh, per frame: {:.0}, {:.0} of them left as they were (VICTORY_TABLE_SAME)",
         c[C::TableEntries as usize],
         c[C::TableEntriesSame as usize]
+    );
+    tracing::info!(
+        "  tables with no room that read the same records' run of another table, per frame: {:.0}, {:.0} \
+         slots",
+        c[C::FreshSameUsed as usize],
+        c[C::FreshSameUsedSlots as usize]
     );
     let barriers = GROUP_BARRIERS.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut barriers: Vec<_> = barriers.into_iter().flatten().collect();
