@@ -3304,6 +3304,11 @@ impl Deferred {
     fn clear(&mut self) {
         give_chunks(std::mem::take(&mut self.plane_uploads));
         give_uploads(std::mem::take(&mut self.pooled));
+        // As on drop: the list's device-local scratch buffers go back to
+        // the pool (`uav_pool`).
+        let mut uavs = std::mem::take(&mut self.retired_uavs);
+        uavs.append(&mut self.between_uavs);
+        uav_pool::retire_uavs(uavs);
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
         self.copies.clear();
