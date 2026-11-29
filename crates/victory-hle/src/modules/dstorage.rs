@@ -506,12 +506,21 @@ fn this_thread() -> usize {
 
 /// Another handle to `file`, for reading; `None` if the host gives none
 /// (then the first one is used).
+///
+/// It shares writing and deleting as well as reading, although it only
+/// reads. A new handle must share every access another open handle to the
+/// file already has, so one that shared reading alone was refused (os error
+/// 32, a sharing violation) whenever the title also held its archive open
+/// for writing, or with delete access. The workers then read that file
+/// through the one first handle, one read at a time: in one session 10 such
+/// refusals with reading shared, and 11 more with reading and writing.
 fn reopen(file: &std::fs::File, flags: u32) -> Option<std::fs::File> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, ReOpenFile};
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     // SAFETY: a file we hold open.
-    let handle = unsafe { ReOpenFile(file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, flags) };
+    let handle = unsafe { ReOpenFile(file.as_raw_handle(), GENERIC_READ, share, flags) };
     if handle == INVALID_HANDLE_VALUE {
         tracing::warn!(error = %std::io::Error::last_os_error(), flags, "dstorage: a file could not be opened again");
         return None;
@@ -3362,6 +3371,33 @@ mod tests {
                 took * 1e6 / chunks.len() as f64
             );
         }
+    }
+
+    /// A file another handle holds open for writing, with delete access, is
+    /// opened again for the workers (refused, os error 32, while the reopened
+    /// handle shared reading alone), and reads its bytes.
+    #[test]
+    fn a_file_another_handle_writes_and_may_delete_is_opened_again() {
+        use std::os::windows::fs::{FileExt, OpenOptionsExt};
+        use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let every = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.bin");
+        std::fs::write(&path, pattern(8192)).unwrap();
+        // A writer that may also delete, and lets every other handle in.
+        let _writer = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+            .share_mode(every)
+            .open(&path)
+            .unwrap();
+        let first = std::fs::OpenOptions::new().read(true).share_mode(every).open(&path).unwrap();
+        let again = reopen(&first, 0).expect("opened again beside a writer");
+        let mut out = [0u8; 16];
+        assert_eq!(again.seek_read(&mut out, 100).unwrap(), 16);
+        assert_eq!(out[..], pattern(8192)[100..116]);
     }
 
     /// Every way of reading a file gives its bytes, also past its end.
