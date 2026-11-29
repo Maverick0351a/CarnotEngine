@@ -1379,8 +1379,8 @@ struct Hosted {
     /// When the host copy was last asked for (`crate::host::moment`),
     /// written under `made`'s lock.
     used: std::sync::atomic::AtomicU64,
-    /// The host refused to make it: not tried again.
-    refused: std::sync::atomic::AtomicBool,
+    /// Zero normally, or the reason the last host creation could not finish.
+    creation: std::sync::atomic::AtomicU8,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
@@ -1849,17 +1849,24 @@ pub(crate) fn made_with_its_view(this: This) -> bool {
     !this.is_null() && most > 0 && made_with_view(&resource(this).desc, most)
 }
 
+#[cfg(windows)]
+const CREATION_PRESSURED: u8 = 1;
+#[cfg(windows)]
+const CREATION_REFUSED: u8 = 2;
+
 /// Whether `this` is a texture whose host copy is not made yet (and may
 /// still be): a descriptor slot written with a view of it waits
 /// (`crate::descriptor::make_waiting`).
 #[cfg(windows)]
 pub(crate) fn host_waits(this: This) -> bool {
-    if this.is_null() || !lazy() {
+    if this.is_null() {
         return false;
     }
     let r = resource(this);
+    let state = r.host.creation.load(std::sync::atomic::Ordering::Relaxed);
     r.desc.dimension != BUFFER
-        && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
+        && state != CREATION_REFUSED
+        && (lazy() || state == CREATION_PRESSURED)
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
 }
 
@@ -1867,15 +1874,33 @@ pub(crate) fn host_waits(this: This) -> bool {
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
 fn hosted(this: This, make: bool) -> Option<Made> {
+    hosted_with(this, make, try_host_texture).ok().flatten()
+}
+
+/// The allocation is still eligible after the renderer's memory cooldown.
+#[cfg(windows)]
+#[derive(Debug)]
+pub(crate) struct TextureDeferred;
+
+#[cfg(windows)]
+fn hosted_with(
+    this: This,
+    make: bool,
+    create: impl FnOnce(&ResourceDesc, u32, *const c_void, bool, Option<(usize, u64)>) -> TextureAllocation,
+) -> Result<Option<Made>, TextureDeferred> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
     if r.desc.dimension == BUFFER {
-        return None;
+        return Ok(None);
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     if made.is_none() {
-        if !make || r.host.refused.load(Relaxed) {
-            return None;
+        let state = r.host.creation.load(Relaxed);
+        if !make || state == CREATION_REFUSED {
+            return Ok(None);
+        }
+        if state == CREATION_PRESSURED && crate::residency::upload_refused() {
+            return Err(TextureDeferred);
         }
         let clear = r
             .host
@@ -1932,17 +1957,25 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         let alias = (!fills(&r.desc)).then(|| (r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size)));
-        let (texture, aliased_rt) = match texture {
-            Some(texture) => (Some(texture), None),
-            None => match host_texture_as(&r.desc.levels_from(base), r.host.state, clear, false, alias) {
-                Some((t, aliased_rt)) => (Some(t), aliased_rt),
-                None => (None, None),
-            },
+        let created = match texture {
+            Some(texture) => Ok(Some((texture, None))),
+            None => create(&r.desc.levels_from(base), r.host.state, clear, false, alias),
         };
-        let Some(texture) = texture else {
-            r.host.refused.store(true, Relaxed);
-            return None;
+        let (texture, aliased_rt) = match created {
+            Ok(Some(texture)) => texture,
+            Err(error) if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY => {
+                crate::residency::allocation_error(&error);
+                r.host.creation.store(CREATION_PRESSURED, Relaxed);
+                return Err(TextureDeferred);
+            }
+            _ => {
+                r.host.creation.store(CREATION_REFUSED, Relaxed);
+                return Ok(None);
+            }
         };
+        if state == CREATION_PRESSURED {
+            r.host.creation.store(0, Relaxed);
+        }
         r.host.twin_tried.store(false, Relaxed);
         let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
         let mut host = match (tiled, aliased_rt) {
@@ -1987,7 +2020,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if r.host.used.load(Relaxed) != now {
         r.host.used.store(now, Relaxed);
     }
-    made.clone()
+    Ok(made.clone())
 }
 
 /// The host copy of title texture `this` if it is made, without making it
@@ -4007,16 +4040,26 @@ pub(crate) fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u
 pub(crate) fn host_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    host_resource_for_upload(this).ok().flatten()
+}
+
+/// As `host_resource`, preserving temporary memory failure for a queued upload.
+#[cfg(windows)]
+pub(crate) fn host_resource_for_upload<'a>(
+    this: This,
+) -> Result<Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource>, TextureDeferred> {
     if this.is_null() {
-        return None;
+        return Ok(None);
     }
-    let (host, _) = hosted(this, true)?;
+    let Some((host, _)) = hosted_with(this, true, try_host_texture)? else {
+        return Ok(None);
+    };
     // SAFETY: the resource holds the host copy until the title releases it
     // (lists and slots that name the texture hold it past that), or until
     // `let_go_idle` takes it: only from a texture the title fills, that no
     // list and no slot holds and that nothing asked for in seconds (the
     // asking just made is noted under the same lock).
-    Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+    Ok(Some(unsafe { &*std::ptr::from_ref(&host.texture) }))
 }
 
 /// Whether `this` is a valid title resource created by this runtime.
@@ -4067,12 +4110,32 @@ fn host_texture_as(
     reserved: bool,
     alias: Option<(usize, u64)>,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<crate::alias_rt::AliasFootprint>)> {
+    try_host_texture(desc, state, clear, reserved, alias)
+        .inspect_err(crate::residency::allocation_error)
+        .ok()
+        .flatten()
+}
+
+#[cfg(windows)]
+type TextureAllocation = windows::core::Result<Option<(
+    windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    Option<crate::alias_rt::AliasFootprint>,
+)>>;
+
+#[cfg(windows)]
+fn try_host_texture(
+    desc: &ResourceDesc,
+    state: u32,
+    clear: *const c_void,
+    reserved: bool,
+    alias: Option<(usize, u64)>,
+) -> TextureAllocation {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
-        return None;
+        return Ok(None);
     }
-    let host = crate::host::host()?;
+    let Some(host) = crate::host::host() else { return Ok(None) };
     let mut d = *desc;
     d.layout = 0;
     d.alignment = 0;
@@ -4140,7 +4203,7 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some((t, None));
+        return Ok(Some((t, None)));
     }
     // Physical-page transient RT/DS/UAV aliasing (`crate::alias_rt`): mirror
     // the title's XMemMapPhysicalPages aliasing onto shared Tier-2 heap tiles.
@@ -4162,7 +4225,7 @@ fn host_texture_as(
             crate::host::name(&t, || {
                 format!("aliased RT {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
             });
-            return Some((t, Some(fp)));
+            return Ok(Some((t, Some(fp))));
         }
     }
     let mut texture: Option<ID3D12Resource> = None;
@@ -4206,17 +4269,16 @@ fn host_texture_as(
             )
         }
     };
-    if let Err(e) = &made {
-        crate::residency::allocation_error(e);
+    if let Err(e) = made {
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
+        return Err(e);
     }
     if !reserved
-        && made.is_ok()
         && let Some(t) = &texture
         && let Err(e) = crate::host::resident_soon(&host.device, t, true)
     {
         tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
-        texture = None;
+        return Err(e);
     }
     if let Some(t) = &texture {
         crate::host::name(t, || {
@@ -4226,7 +4288,7 @@ fn host_texture_as(
             crate::host::hot(&host.device, t);
         }
     }
-    texture.map(|t| (t, None))
+    Ok(texture.map(|t| (t, None)))
 }
 
 /// The host copy of title texture `this` if it is made and was made
@@ -4373,7 +4435,7 @@ fn hand_out_resource(
             // then color or depth and stencil: 5 words) or null.
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
             used: std::sync::atomic::AtomicU64::new(0),
-            refused: std::sync::atomic::AtomicBool::new(false),
+            creation: std::sync::atomic::AtomicU8::new(0),
             gone: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -5654,6 +5716,93 @@ mod tests {
             assert_eq!(total, 24_072, "format {format}");
             assert!(subresource(&desc, 8).is_none(), "format {format}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn host_texture_oom_cools_down_then_recovers() {
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+        use windows::core::Error;
+
+        // Isolate the renderer-wide OOM backoff from parallel test windows.
+        const CHILD: &str = "VICTORY_TEST_HOST_TEXTURE_OOM";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "resource::tests::host_texture_oom_cools_down_then_recovers",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("VICTORY_LAZY_TEXTURES", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let new_image = || {
+            let null = std::ptr::null();
+            let mut image = null;
+            assert_eq!(
+                create_committed(
+                    null,
+                    &PROPERTIES,
+                    0,
+                    &texture(4, 4, 28, 1),
+                    0,
+                    null.cast(),
+                    &RESOURCE_IIDS[0],
+                    &mut image
+                ),
+                S_OK
+            );
+            Held(image)
+        };
+        let image = new_image();
+        let first = hosted_with(image.get(), true, |_, _, _, _, _| {
+            Err(Error::from_hresult(E_OUTOFMEMORY))
+        });
+        assert!(
+            host_waits(image.get()),
+            "the temporarily refused texture lost its waiting slots"
+        );
+        assert!(first.is_err());
+        assert!(
+            hosted_with(image.get(), true, |_, _, _, _, _| panic!(
+                "retried during cooldown"
+            ))
+            .is_err()
+        );
+        let stop = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while crate::residency::upload_refused() {
+            assert!(std::time::Instant::now() < stop);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if crate::host::host().is_some() {
+            let copy = host_copy(image.get()).expect("a later allocation should reach the adapter");
+            assert!(std::sync::Arc::ptr_eq(
+                &copy,
+                &made_copy(image.get()).unwrap()
+            ));
+            assert!(!host_waits(image.get()));
+        }
+        let invalid = new_image();
+        let rejected = hosted_with(invalid.get(), true, |_, _, _, _, _| {
+            Err(Error::from_hresult(E_INVALIDARG))
+        });
+        assert!(matches!(rejected, Ok(None)));
+        assert!(!host_waits(invalid.get()));
+        assert!(matches!(
+            hosted_with(invalid.get(), true, |_, _, _, _, _| panic!(
+                "retried bad desc"
+            )),
+            Ok(None)
+        ));
     }
 
     /// A 4x4 texture filled from a title buffer through our list and queue,

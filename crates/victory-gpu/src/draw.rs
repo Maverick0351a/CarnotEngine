@@ -3404,7 +3404,10 @@ impl State {
                     let placed = crate::descriptor::host::placed_texture(&view);
                     if let Some(&View::Shader(resource, _)) = placed.as_ref().or(Some(&view)) {
                         let resource = resource as This;
-                        let texture = crate::resource::host_resource(resource);
+                        let Ok(texture) = crate::resource::host_resource_for_upload(resource) else {
+                            host.restore_pending_list_flip(item);
+                            continue;
+                        };
                         let title_fills = texture.is_some_and(crate::texture::title_written);
                         let first = match (&placed, &view) {
                             (Some(_), View::Placed(_, _, desc)) => crate::resource::first_mip(desc),
@@ -4434,7 +4437,10 @@ impl State {
             // A view over a texture the host copied into takes its levels
             // from it first (`crate::texture::seed_later`).
             crate::texture::seed_pending(list, resource);
-            let texture = timed(5, || crate::resource::host_resource(resource));
+            let Ok(texture) = timed(5, || crate::resource::host_resource_for_upload(resource)) else {
+                served = false;
+                break;
+            };
             if crate::residency::upload_refused() {
                 served = false;
                 break;
