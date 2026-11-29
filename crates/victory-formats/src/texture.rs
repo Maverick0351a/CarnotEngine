@@ -464,6 +464,55 @@ fn xor_offset(pattern: &XorPattern, bits: u32, x: u32, y: u32, z: u32) -> u64 {
         .sum()
 }
 
+/// `xor_offset` split by axis: each coordinate bit flips a fixed set of
+/// address bits, so an axis's part is the XOR of its set bits' columns.
+struct XorAxes {
+    /// Per axis and coordinate bit, the address bits it flips.
+    columns: [[u64; 16]; 3],
+    /// x's part by its low and high byte.
+    x_lo: [u64; 256],
+    x_hi: [u64; 256],
+}
+
+impl XorAxes {
+    fn new(pattern: &XorPattern, bits: u32) -> XorAxes {
+        let mut columns = [[0u64; 16]; 3];
+        for (i, entry) in pattern[..bits as usize].iter().enumerate() {
+            for (a, &mask) in entry.iter().enumerate() {
+                for (k, column) in columns[a].iter_mut().enumerate() {
+                    *column |= u64::from((mask >> k) & 1) << i;
+                }
+            }
+        }
+        let byte = |shift: usize| {
+            let mut t = [0u64; 256];
+            for (v, out) in t.iter_mut().enumerate() {
+                *out = (0..8)
+                    .filter(|k| (v >> k) & 1 != 0)
+                    .fold(0, |acc, k| acc ^ columns[0][shift + k]);
+            }
+            t
+        };
+        XorAxes {
+            columns,
+            x_lo: byte(0),
+            x_hi: byte(8),
+        }
+    }
+
+    /// The part of axis `a` (0 x, 1 y, 2 z) for coordinate `v`.
+    fn part(&self, a: usize, v: u32) -> u64 {
+        (0..16)
+            .filter(|k| (v >> k) & 1 != 0)
+            .fold(0, |acc, k| acc ^ self.columns[a][k])
+    }
+
+    #[inline(always)]
+    fn x(&self, x: u32) -> u64 {
+        self.x_lo[(x & 255) as usize] ^ self.x_hi[((x >> 8) & 255) as usize]
+    }
+}
+
 type SwizzlePattern = [Vec<u32>; 3];
 static EMPTY_PATTERN: SwizzlePattern = [const { Vec::new() }; 3];
 
@@ -1243,20 +1292,45 @@ impl Layout {
                 })
         };
         let run = 1u32 << (0..16).take_while(|&i| plain(i)).count();
-        let tail_x = m.tail.map_or(0, |t| t.x);
+        let (tail_x, tail_y) = m.tail.map_or((0, 0), |t| (t.x, t.y));
+        // An address bit is the parity of masked x, y and z bits, so the
+        // offset is the XOR of one part per axis (`xor_offset`): y's once a
+        // row, z's once a slice, x's from two 256-entry tables.
+        let axis = XorAxes::new(pattern, bits as u32);
+        let [bw, bh, _] = self.block;
+        let log2 = bits as u32;
+        let columns = u64::from(m.pitch / bw);
+        // Block widths and runs are powers of two: shifts and masks, not
+        // divisions, in the loop.
+        debug_assert!(bw.is_power_of_two() && run.is_power_of_two());
+        let bw_log2 = bw.trailing_zeros();
         for z in 0..m.depth {
+            let (slice, _) = self.split(first + z);
+            let slice_base = u64::from(slice) * self.slice_size + m.offset;
+            let oz = axis.part(2, first + z);
             for y in 0..m.height {
                 let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+                let ty = y + tail_y;
+                let row_base = slice_base + ((u64::from(ty / bh) * columns) << log2);
+                let oyz = axis.part(1, ty) ^ oz;
                 let mut x = 0;
                 while x < m.width {
-                    let len = if (x + tail_x).is_multiple_of(run) && x + run <= m.width {
+                    let len = if (x + tail_x) & (run - 1) == 0 && x + run <= m.width {
                         run
                     } else {
                         1
                     };
-                    let tiled = self.xor_address(pattern, m, x, y, first + z) as usize;
+                    let tx = x + tail_x;
+                    let tiled = row_base + (u64::from(tx >> bw_log2) << log2) + (axis.x(tx) ^ oyz);
                     let at = linear_row + x as usize * n;
-                    copy_run::<DETILE>(src, dst, tiled, at, len as usize * n);
+                    let bytes = len as usize * n;
+                    // Nearly every run of these modes is 16 bytes: a fixed
+                    // copy instead of a call sized at run time.
+                    if bytes == 16 {
+                        copy_fixed::<16, DETILE>(src, dst, tiled as usize, at);
+                    } else {
+                        copy_run::<DETILE>(src, dst, tiled as usize, at, bytes);
+                    }
                     x += len;
                 }
             }
@@ -1309,6 +1383,23 @@ impl DetileParams {
             + u64::from(tables[1][(y % self.block_h) as usize] | tables[2][inner as usize])
             + u64::from(tables[0][(x % self.block_w) as usize])
     }
+}
+
+/// [`copy_run`] of a length known when compiling.
+#[inline(always)]
+fn copy_fixed<const N: usize, const DETILE: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    tiled: usize,
+    linear: usize,
+) {
+    let (from, to) = if DETILE {
+        (tiled, linear)
+    } else {
+        (linear, tiled)
+    };
+    let chunk: [u8; N] = src[from..from + N].try_into().unwrap();
+    dst[to..to + N].copy_from_slice(&chunk);
 }
 
 fn copy_run<const DETILE: bool>(
