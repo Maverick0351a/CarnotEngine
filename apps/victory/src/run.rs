@@ -38,6 +38,55 @@ fn check_cpu_features() -> Result<()> {
     check_cpu_features_with(has_avx2, skip.as_deref())
 }
 
+#[cfg(any(windows, test))]
+const SKIP_FILE_CHECK_ENV: &str = "VICTORY_SKIP_FILE_CHECK";
+
+/// A known build's required files (`victory_game::RequiredFile`) in the
+/// package folder `dir`. One that is not there stops the run before the
+/// title does, naming it, unless `skip` is `1` or nothing is executed. The
+/// title would stop later, with nothing saying why. One of another size is
+/// only told: there may be packagings that run with it.
+#[cfg(any(windows, test))]
+fn check_package_files(
+    build: &'static victory_game::KnownBuild,
+    dir: &Path,
+    execute: bool,
+    skip: Option<&str>,
+) -> Result<()> {
+    let check = victory_game::check_package(build, dir);
+    let shown = |path: &str| {
+        path.split('/')
+            .fold(dir.to_path_buf(), |p, part| p.join(part))
+            .display()
+            .to_string()
+    };
+    for (file, size) in &check.other_size {
+        println!(
+            "package files  {} is {size} bytes, not {} as in a copy that runs: if the title stops while loading, check this file",
+            shown(file.path),
+            file.size
+        );
+    }
+    if check.missing.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<String> = check
+        .missing
+        .iter()
+        .map(|f| format!("{} is not there: without it {}", shown(f.path), f.without))
+        .collect();
+    let message = format!(
+        "the game's files are incomplete, or from another packaging than this executable: {}. \
+         Verify the game's files, or copy them again",
+        list.join("; ")
+    );
+    println!("missing files  {message}");
+    if execute && skip != Some("1") {
+        anyhow::bail!("{message} ({SKIP_FILE_CHECK_ENV}=1 runs it anyway)");
+    }
+    Ok(())
+}
+
 /// The executable a run was pointed at: the file itself, or, given a folder, the one
 /// executable in it (of several, the one whose name begins with `game`).
 /// What to tell when the executable is not the retail build that the 1440p
@@ -160,6 +209,10 @@ pub fn run(
     match build {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
+    }
+    if let Some(build) = build {
+        let skip = std::env::var(SKIP_FILE_CHECK_ENV).ok();
+        check_package_files(build, exe.parent().unwrap_or(Path::new(".")), execute, skip.as_deref())?;
     }
     // (Not with the title's FidelityFX path asked for: DLSS, frame
     // generation and `VICTORY_FSR_PATH` take the title's FidelityFX
@@ -736,6 +789,24 @@ impl LoaderLock {
             self.free.notify_one();
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod package_tests {
+    use super::check_package_files;
+
+    #[test]
+    fn a_missing_required_file_stops_the_run_unless_skipped() {
+        let build = &victory_game::KNOWN_BUILDS[0];
+        assert!(!build.required_files.is_empty());
+        let dir = std::env::temp_dir().join(format!("victory-package-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = check_package_files(build, &dir, true, None).unwrap_err().to_string();
+        assert!(err.contains("ttdb_graphics.ttpf") && err.contains("VICTORY_SKIP_FILE_CHECK=1"), "{err}");
+        assert!(check_package_files(build, &dir, true, Some("1")).is_ok());
+        assert!(check_package_files(build, &dir, false, None).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
