@@ -44,7 +44,7 @@ pub const CODE: usize = usize::MAX;
 /// gives: one the code computes from root constants, reads out of a
 /// descriptor or loads from other memory (compute programs, and geometry
 /// shaders whose user data is not a root parameter). Offset and computed
-/// term are not used: lowering takes the 64-bit address from the
+/// terms are not used: lowering takes the 64-bit address from the
 /// instruction's operands.
 pub const MEMORY: usize = usize::MAX - 1;
 
