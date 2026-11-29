@@ -1,0 +1,62 @@
+name: Crash or won't start
+description: The game closes, freezes, hangs or stops on a start or loading screen.
+title: "[crash] "
+labels: [bug, crash]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For a crash, a freeze, or a game that will not start.
+        Search the [open issues](../issues) first; if yours is there, add your logs to it instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: Where you were in the game, what you did, and whether it happens every time.
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU and driver
+      placeholder: RTX 4070 12 GB, driver 621.24
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: CPU, RAM and Windows version
+      placeholder: Ryzen 7 5800X, 32 GB, Windows 11
+    validations:
+      required: true
+  - type: input
+    id: release
+    attributes:
+      label: VIctory release or commit
+      description: F3 shows it on the panel (BUILD ...).
+      placeholder: v2026.11.28.03
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings
+      description: Series X or S, resolution, DLSS mode, frame generation, ray tracing, and anything else you changed in F1.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Drag both files into this box. Paste `%LOCALAPPDATA%` into the address bar of File Explorer to get there.
+        1. The play log, in `%LOCALAPPDATA%ictory\logs\`: the newest `victory-nvidia-play-<date>-<time>-<number>.log`. The window shows its path at the start, on the line `Log: ...`.
+        2. The crash log: `%LOCALAPPDATA%\VIctory\data952987A\crashes.log`, and the newest `victory-<date>-<time>-<number>.crash.log` in `%LOCALAPPDATA%\VIctory\data952987A	emp\` if there is one from that run.
+    validations:
+      required: true
+  - type: dropdown
+    id: claim
+    attributes:
+      label: Are you working on a fix?
+      options:
+        - "No"
+        - "Yes, I'm on it"
+        - "I'd like to, with some pointers"
