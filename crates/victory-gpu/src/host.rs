@@ -8759,6 +8759,9 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             fill_wait::after(seen);
+            card_steps::waited(true);
+        } else if own.is_none() {
+            card_steps::waited(false);
         }
         ahead.part(13);
         // Descriptors the title copied into placed heaps directly, before
