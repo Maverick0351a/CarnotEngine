@@ -47,7 +47,15 @@ static TAKEN: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 fn first() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("VICTORY_BUFFERS_AHEAD").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4096).min(16384)
+        // A fraction on a small host: these are L0 buffers, and with under
+        // 24 GiB of RAM the L0 caches of ours add up past the 8 GiB Windows
+        // gives the card (issue #1520). A switch decides as before.
+        crate::residency::scaled_default(
+            std::env::var("VICTORY_BUFFERS_AHEAD").ok().and_then(|v| v.trim().parse::<u64>().ok()),
+            512,
+            4096,
+        )
+        .min(16384) as usize
     })
 }
 
@@ -149,6 +157,15 @@ fn fill() {
                 want = first().min(KEPT);
             }
             std::thread::sleep(std::time::Duration::from_millis(if said { 20 } else { 50 }));
+            continue;
+        }
+        // Under host memory pressure the store fills no further: what is made
+        // sits in L0 whole, and filling it under pressure helped a 16 GB PC's
+        // commit reach its cap in ~95 s of world load (issue #1520). What is
+        // there keeps being served; the loop comes back once the pressure is
+        // gone.
+        if crate::residency::pressured() || crate::residency::critical_commit() {
+            std::thread::sleep(std::time::Duration::from_millis(200));
             continue;
         }
         if more_shared

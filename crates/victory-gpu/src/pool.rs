@@ -1092,7 +1092,14 @@ pub(crate) unsafe fn texture(
 /// them.
 pub(crate) fn buffers_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BUFFER_POOL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| {
+        // Off on a small host by default: the pool's 64 MiB L0 blocks sit
+        // there until they are empty whole (a single cached piece pins one),
+        // and with under 24 GiB of RAM the L0 caches of ours add up past
+        // the 8 GiB Windows gives the card (issue #1520). A switch decides
+        // as before.
+        std::env::var_os("VICTORY_BUFFER_POOL").map_or_else(|| !crate::residency::small_host_ram(), |v| v != "0")
+    })
 }
 
 /// The largest buffer [`cpu_buffer`] cuts from a block; larger ones are
