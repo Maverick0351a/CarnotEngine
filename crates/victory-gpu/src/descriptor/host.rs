@@ -5,6 +5,7 @@
 //! writes it (view creation and descriptor copies) and again when a draw
 //! reads it through a table and finds the slot changed.
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -228,6 +229,8 @@ pub(crate) struct HostHeap {
     /// another's view made stale stays, which says only "may"): a write of
     /// any other view needs nothing of `placed` ([`spans_quick`]).
     spanned: Slots,
+    /// Last remap processed by this heap. The lock also serializes its passes.
+    remap_cursor: Mutex<u64>,
 }
 
 /// Since the last frame line: writes that left `placed` alone
@@ -911,9 +914,56 @@ pub(crate) fn page_written(at: usize, len: usize) {
     ranges.push((start, end));
 }
 
-/// Title memory the runtime mapped, unmapped or is about to write since a
-/// texture pass last took the ranges ([`remapped`]).
-static REMAPPED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// Recent title memory mappings, unmaps and writes, shared by all view heaps.
+static REMAPPED: Mutex<RemapQueue> = Mutex::new(RemapQueue::new());
+const REMAP_LIMIT: usize = 1 << 15;
+
+struct RemapQueue {
+    ranges: VecDeque<(u64, (u64, u64))>,
+    latest: u64,
+    evicted: u64,
+    published: u64,
+}
+
+impl RemapQueue {
+    const fn new() -> Self {
+        Self {
+            ranges: VecDeque::new(),
+            latest: 0,
+            evicted: 0,
+            published: 0,
+        }
+    }
+
+    /// Coalesce consecutive pages until a heap takes a snapshot of the range.
+    fn record(&mut self, start: u64, end: u64, limit: usize) -> bool {
+        self.latest += 1;
+        if let Some((sequence, (_, last_end))) = self.ranges.back_mut()
+            && *sequence > self.published
+            && *last_end == start
+        {
+            *sequence = self.latest;
+            *last_end = end;
+            return false;
+        }
+        let overflow = self.ranges.len() == limit;
+        if overflow {
+            self.evicted = self.ranges.pop_front().unwrap().0;
+        }
+        self.ranges.push_back((self.latest, (start, end)));
+        overflow
+    }
+
+    /// `None` means the heap missed an evicted range and must rescan.
+    fn snapshot(&mut self, cursor: u64) -> Option<Vec<(u64, u64)>> {
+        self.published = self.latest;
+        if cursor < self.evicted {
+            return None;
+        }
+        let first = self.ranges.partition_point(|(sequence, _)| *sequence <= cursor);
+        Some(self.ranges.iter().skip(first).map(|&(_, range)| range).collect())
+    }
+}
 
 /// The lowest start and the highest end of any span of [`Spans`] so far
 /// (the start is `u64::MAX` until there is one): what the runtime does to
@@ -952,28 +1002,15 @@ fn stale_rule() -> Rule {
 /// locks held: this locks one mutex of its own and calls nothing.
 pub(crate) fn remapped(at: usize, len: usize) {
     use std::sync::atomic::Ordering::Relaxed;
-    /// Ranges kept until a pass takes them.
-    const MOST: usize = 1 << 15;
     let (start, end) = (at as u64, at.saturating_add(len) as u64);
     if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
         return;
     }
     let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
     STALE[1].fetch_add(1, Relaxed);
-    // Pages are mapped one after the other.
-    if let Some(last) = ranges.last_mut()
-        && last.1 == start
-    {
-        last.1 = end;
-        return;
+    if ranges.record(start, end, REMAP_LIMIT) {
+        STALE[2].fetch_add(1, Relaxed);
     }
-    if ranges.len() >= MOST {
-        // No pass runs (no shader that picks textures by index is bound):
-        // the slots there are looked at when they are due, as before.
-        STALE[2].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
-    }
-    ranges.push((start, end));
 }
 
 /// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
@@ -2510,6 +2547,7 @@ impl HostHeap {
                 spans
             },
             spanned: Slots::new((count + extra) as usize),
+            remap_cursor: Mutex::new(REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).latest),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -2776,7 +2814,7 @@ impl HostHeap {
     }
 
     /// A number that changes when a slot is written or made due anew, and
-    /// whether memory was noted since a pass last took the notes.
+    /// whether memory was noted since this heap's pass last took the notes.
     pub(crate) fn texture_news(&self) -> (u64, bool) {
         let writes = if queue_marks() {
             self.marks.writes()
@@ -2784,7 +2822,15 @@ impl HostHeap {
             self.queue(super::queue_site::OTHER).writes
         };
         let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
+        // This heap's cursor, then the history under one lock in that order
+        // (`refresh_remapped` does the same): a range another heap took is
+        // still news here.
+        let cursor = *self.remap_cursor.lock().unwrap_or_else(|e| e.into_inner());
+        let remapped = {
+            let history = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
+            history.latest != cursor
+        };
+        (writes, remapped || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
     }
 
     /// Every title slot of the queue that is due at `frame`, and whether
@@ -2866,20 +2912,35 @@ impl HostHeap {
     /// went makes the slot null ([`HostHeap::texture_slot_gone`]), and a
     /// texture streamed into the place of another of the same description
     /// is uploaded although no descriptor says so. Slots tables read are
-    /// left to their draws. Returns how many slots it made due.
-    /// shortcut: the ranges are kept in one place for all heaps; the heap
-    /// whose pass runs first takes them (a title has one view heap).
+    /// left to their draws. A heap that lags behind the retained ranges
+    /// rescans its placed slots once. Returns how many slots it made due.
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
-        use std::sync::atomic::Ordering::Relaxed;
         self.texture_slots_page_written(frame);
-        let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
-        if ranges.is_empty() {
-            return 0;
+        self.refresh_remapped(&REMAPPED, frame)
+    }
+
+    fn refresh_remapped(&self, history: &Mutex<RemapQueue>, frame: u64) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut cursor = self.remap_cursor.lock().unwrap_or_else(|e| e.into_inner());
+        let (latest, mut ranges) = {
+            let mut remapped = history.lock().unwrap_or_else(|e| e.into_inner());
+            if remapped.latest == *cursor {
+                return 0;
+            }
+            (remapped.latest, remapped.snapshot(*cursor))
+        };
+        // The history coalesces pages mapped one after the other, but what a
+        // heap takes can still touch or overlap: one lookup each.
+        if let Some(ranges) = ranges.as_mut() {
+            join(ranges);
         }
-        join(&mut ranges);
         let mut slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            ranges.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect()
+            if let Some(ranges) = ranges {
+                ranges.into_iter().flat_map(|(start, end)| placed.slots_in(start, end)).collect()
+            } else {
+                placed.by_slot.keys().copied().collect()
+            }
         };
         slots.sort_unstable();
         slots.dedup();
@@ -2891,6 +2952,7 @@ impl HostHeap {
         for &slot in &slots {
             textures.changed(slot, frame, frame + 1);
         }
+        *cursor = latest;
         STALE[3].fetch_add(slots.len() as u64, Relaxed);
         slots.len()
     }
@@ -7327,6 +7389,22 @@ mod tests {
         assert!(spans.by_start.is_empty() && spans.by_slot.is_empty());
     }
 
+    #[test]
+    fn remap_history_delivers_extended_ranges_and_detects_eviction() {
+        let mut history = RemapQueue::new();
+        assert!(!history.record(10, 20, 2));
+        assert!(!history.record(20, 30, 2));
+        let captured = history.latest;
+        assert_eq!(history.snapshot(0), Some(vec![(10, 30)]));
+        assert!(!history.record(30, 40, 2));
+        assert_eq!(history.snapshot(captured), Some(vec![(30, 40)]));
+        assert!(history.record(60, 70, 2));
+        assert_eq!(history.snapshot(0), None);
+        assert_eq!(history.snapshot(captured), Some(vec![(30, 40), (60, 70)]));
+        assert_eq!(history.snapshot(history.latest), Some(Vec::new()));
+        assert_eq!(history.ranges.len(), 2);
+    }
+
     /// Memory the runtime maps under a slot's texture makes the slot due
     /// again from the next frame; a stale slot leaves the queue.
     #[test]
@@ -7334,6 +7412,7 @@ mod tests {
         let Some(heap) = HostHeap::new(false, 8) else {
             return; // no host GPU
         };
+        let other = HostHeap::new(false, 8).expect("second view heap");
         let slots = |at: u64| -> Vec<u32> { heap.texture_slots_due(at, 8).0.into_iter().map(|d| d.0).collect() };
         // 64x64 BC7, one mip, at an address no test and no title uses.
         let at = 0x7fee_0000_0000u64;
@@ -7348,12 +7427,42 @@ mod tests {
         assert_eq!(queued, 1);
         heap.texture_slot_done(1, write, None);
         assert_eq!(slots(u64::MAX), []);
+        assert!(other.note_buffer(3, Some(&view(at, 64)), false).is_empty());
+        let (queued, write) = other.texture_slots_due(u64::MAX, 8).0[0];
+        assert_eq!(queued, 3);
+        other.texture_slot_done(3, write, None);
         // Memory elsewhere: nothing. Under the texture: due from the next frame.
         remapped((at + 2 * len) as usize, 0x1000);
         remapped(at as usize, 0x1000);
         assert_eq!(heap.texture_slots_remapped(50), 1);
+        assert_eq!(other.texture_slots_remapped(50), 1);
+        assert!(other.texture_slots_due(50, 8).0.is_empty());
+        assert_eq!(other.texture_slots_due(51, 8).0[0].0, 3);
+        assert_eq!(other.texture_slots_remapped(51), 0);
         assert_eq!(slots(50), []);
         assert_eq!(slots(51), [1]);
+        heap.texture_slot_done(1, heap.texture_slots_due(51, 8).0[0].1, None);
+        other.tabled_in(3, true, 51);
+        assert!(other.note_buffer(4, Some(&view(at - 4 * len, 64)), false).is_empty());
+        other.texture_slot_done(4, other.texture_slots_due(u64::MAX, 8).0[0].1, None);
+        // Lose the relevant range behind a burst in a small, isolated history.
+        let history = Mutex::new(RemapQueue::new());
+        *heap.remap_cursor.lock().unwrap() = 0;
+        *other.remap_cursor.lock().unwrap() = 0;
+        {
+            let mut ranges = history.lock().unwrap();
+            ranges.record(at, at + 0x1000, 2);
+            ranges.record(at + 4 * len, at + 4 * len + 0x1000, 2);
+            ranges.record(at + 8 * len, at + 8 * len + 0x1000, 2);
+        }
+        // Both heaps catch up once. A draw-table-owned slot still waits for
+        // its draw, even when its heap has to rescan all placed slots.
+        assert_eq!(other.refresh_remapped(&history, 52), 1);
+        assert_eq!(heap.refresh_remapped(&history, 52), 1);
+        assert_eq!(other.refresh_remapped(&history, 53), 0);
+        assert_eq!(other.texture_slots_due(53, 8).0[0].0, 4);
+        assert_eq!(heap.refresh_remapped(&history, 53), 0);
+        assert_eq!(slots(53), [1]);
         // A wider texture written at the same address: slot 1 is stale.
         assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [(1, 0)]);
         assert_eq!(slots(u64::MAX), [2]);
