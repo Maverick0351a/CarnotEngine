@@ -527,8 +527,15 @@ extern "system" fn window_proc(
     if message == wm::WM_SETFOCUS {
         english_input();
     }
+    // The mouse buttons as the loop sees them, for the poll: a press the
+    // 8 ms poll races with is not lost, and a release is the real up. The
+    // message goes on to the title's own procedure as before.
+    let _ = super::gameinput::mnk::note_button(message, wparam);
     match message {
-        wm::WM_KILLFOCUS | wm::WM_NCDESTROY => capture_mouse(hwnd, false),
+        wm::WM_KILLFOCUS | wm::WM_NCDESTROY => {
+            super::gameinput::mnk::forget_buttons();
+            capture_mouse(hwnd, false)
+        }
         wm::WM_ACTIVATE => {
             let active = wparam & 0xffff != wm::WA_INACTIVE as usize;
             capture_mouse(hwnd, active);
