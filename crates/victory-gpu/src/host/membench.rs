@@ -548,7 +548,7 @@ fn census() -> Vec<Item> {
     add("blocks", "of staging", Bytes, Within(0), blocks[1] * MB);
     let textures = crate::resource::HOST_TEXTURES[0].load(Relaxed);
     add("host textures", "alive", Count, Within(0), textures);
-    let retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let retired: usize = RETIRED.iter().map(|shard| shard.lock().unwrap_or_else(|e| e.into_inner()).len()).sum();
     add("retired", "waiting for the bury lag", Count, Within(256), retired as u64);
     // Made since the start: a steady state makes (next to) none.
     add("made", "upload buffers", Count, Within(8), made[0]);
