@@ -505,6 +505,9 @@ fn anytime() -> bool {
 /// What a job wrote beside the guards, to be noted ([`Notes::flush`]).
 #[derive(Default)]
 pub(crate) struct Notes {
+    /// Direct landing spans `(at, len)` whose guards were opened ahead of
+    /// writing, to be noted in `LANDED` and descriptor remapping on flush.
+    direct: Vec<(usize, usize)>,
     /// Pages of 4 KiB, by number.
     pages: Vec<usize>,
     /// Per piece, from the first such page to the last: address, bytes.
@@ -516,6 +519,14 @@ pub(crate) struct Notes {
 
 // SAFETY: the pointers are used by the job that has the notes, in `flush`.
 unsafe impl Send for Notes {}
+
+impl Drop for Notes {
+    fn drop(&mut self) {
+        if !self.pages.is_empty() || !self.direct.is_empty() {
+            self.flush();
+        }
+    }
+}
 
 /// Whether a copy a landing went through is noted as up to date with it
 /// (`VICTORY_LAND_TAKEN=0`: it is not, and the next refresh copies the 64
@@ -545,29 +556,49 @@ static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 impl Notes {
     /// At the end of a job: what it wrote beside the guards is noted.
     pub(crate) fn flush(&mut self) {
-        if self.pages.is_empty() {
+        if self.pages.is_empty() && self.direct.is_empty() {
             return;
         }
         let noting = std::time::Instant::now();
-        let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
-        TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
-        if taken() {
-            for (block, before) in blocks {
-                let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
-                let Some(copy) = through.next() else {
-                    continue;
-                };
-                if !copy.is_null() && through.all(|other| other == copy) {
-                    // SAFETY: the job holds its copies until this is done.
-                    let copy = unsafe { &*copy };
-                    TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
+        if !self.direct.is_empty() {
+            crate::watch::landed_direct(&self.direct);
+            self.direct.clear();
+        }
+        if !self.pages.is_empty() {
+            let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
+            TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
+            if taken() {
+                for (block, before) in blocks {
+                    let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
+                    let Some(copy) = through.next() else {
+                        continue;
+                    };
+                    if !copy.is_null() && through.all(|other| other == copy) {
+                        // SAFETY: the job holds its copies until this is done.
+                        let copy = unsafe { &*copy };
+                        TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
+                    }
                 }
             }
+            self.pages.clear();
+            self.spans.clear();
+            self.landed.clear();
         }
-        self.pages.clear();
-        self.spans.clear();
-        self.landed.clear();
         spent(stat::NOTES, noting);
+    }
+
+    /// Flushes all jobs' notes in one combined batch after `land::each`
+    /// finishes, so `JOURNAL`, `VIEWS`, and `REMAPPED` are locked once per
+    /// landing instead of once per job across contending worker threads.
+    pub(crate) fn flush_all(all: &mut [Notes]) {
+        let mut combined = Notes::default();
+        for n in all {
+            combined.direct.append(&mut n.direct);
+            combined.pages.append(&mut n.pages);
+            combined.spans.append(&mut n.spans);
+            combined.landed.append(&mut n.landed);
+        }
+        combined.flush();
     }
 }
 
@@ -641,7 +672,8 @@ unsafe fn piece_at(
         if reads::on() {
             reads::again(from, to - from);
         }
-        crate::watch::landing(from, to - from);
+        crate::watch::landing_open_guards(from, to - from);
+        notes.direct.push((from, to - from));
         spent(stat::NOTES, opening);
     }
     let into = beside.unwrap_or(title);

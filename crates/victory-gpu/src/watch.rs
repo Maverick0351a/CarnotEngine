@@ -2889,8 +2889,33 @@ impl std::hash::Hasher for PageHash {
 
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
-    {
-        let frame = crate::frame::current();
+    landing_open_guards(at, len);
+    landed_direct(&[(at, len)]);
+}
+
+/// Opens any guarded blocks in `[at, at + len)` before a direct landing write.
+pub(crate) fn landing_open_guards(at: usize, len: usize) {
+    let last = at.saturating_add(len).div_ceil(BLOCK);
+    if !light() || PROTECTED.any(at / BLOCK, last) {
+        let mut g = guards_timed();
+        let opened = open(&mut g, at, at.saturating_add(len));
+        #[cfg(feature = "diagnostics")]
+        {
+            tally(6, opened as u64);
+            crate::faultbook::note(crate::faultbook::What::Ours, at / BLOCK, last, opened as u64);
+        }
+        let _ = opened;
+    }
+}
+
+/// Notes direct landing spans `(at, len)` in `LANDED` (including aliased views)
+/// and notifies descriptor host remapping in one batched pass.
+pub(crate) fn landed_direct(spans: &[(usize, usize)]) {
+    if spans.is_empty() {
+        return;
+    }
+    let frame = crate::frame::current();
+    for &(at, len) in spans {
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);
         (first..=last).for_each(|page| LANDED.note(page, frame));
         for (block, others) in elsewhere(at, len) {
@@ -2901,7 +2926,7 @@ pub(crate) fn landing(at: usize, len: usize) {
             }
         }
     }
-    writing(at, len);
+    crate::descriptor::host::remapped_ranges(spans.iter().copied());
 }
 
 
