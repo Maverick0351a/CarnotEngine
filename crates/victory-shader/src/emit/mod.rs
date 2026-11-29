@@ -1765,11 +1765,19 @@ fn emit_program_plain(
             _ => 0,
         };
     }
-    // (DexNom/VIctory 5f4c3df4.)
-    if native.stage == HwStage::Vs
+    // (DexNom/VIctory 5f4c3df4.) Mesh outputs too: the title's mesh
+    // programs pack a constant float beside an integer as its vertex ones do.
+    if matches!(native.stage, HwStage::Vs | HwStage::Ms)
         && let Some(psv) = c.part(FourCC::PSV0)
     {
         vertex_output_interpolation(psv.data, &mut outputs)?;
+    }
+    // Pixel inputs start from the title's modes too: a read sets the mode
+    // its barycentrics say (`lower`), so this decides only the inputs the
+    // program never reads, which DXC packs beside constant ones (a float
+    // beside an integer or the front face).
+    if pixel && let Some(psv) = c.part(FourCC::PSV0) {
+        signature_interpolation(psv.data, &mut inputs, true)?;
     }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.
@@ -1861,8 +1869,19 @@ fn emit_program_plain(
 /// beside an integer can be explicitly constant, as can a float on its own.
 /// OSG1 supplies the physical rows and columns used to match both tables.
 fn vertex_output_interpolation(
-    mut data: &[u8],
+    data: &[u8],
     outputs: &mut [container::SigElement],
+) -> Result<(), ShaderError> {
+    signature_interpolation(data, outputs, false)
+}
+
+/// The interpolation PSV0 gives the vertex or mesh outputs (`input`
+/// false) or the pixel inputs (true, arbitrary ones only) of the title's
+/// program, matched to `elements` by row, columns and kind.
+fn signature_interpolation(
+    mut data: &[u8],
+    elements: &mut [container::SigElement],
+    input: bool,
 ) -> Result<(), ShaderError> {
     const TRUNCATED: ShaderError =
         ShaderError::Malformed("truncated vertex pipeline validation data");
@@ -1877,8 +1896,17 @@ fn vertex_output_interpolation(
     let info_size = size(&mut data)?;
     let info = take(&mut data, info_size)?;
     // PSVRuntimeInfo0 has no signature. PSVRuntimeInfo1 and later share
-    // these stage and signature count fields.
-    if info.len() < 36 || info[24] != 1 || info[29] == 0 {
+    // these stage and signature count fields (a DXIL shader kind: 0 pixel,
+    // 1 vertex, 13 mesh; a mesh program's primitive elements follow its
+    // vertex outputs).
+    if info.len() < 36 {
+        return Ok(());
+    }
+    let (stage, skip, wanted) = match input {
+        true => (info[24] == 0, 0, usize::from(info[28])),
+        false => (matches!(info[24], 1 | 13), usize::from(info[28]), usize::from(info[29])),
+    };
+    if !stage || wanted == 0 {
         return Ok(());
     }
     let resources = size(&mut data)?;
@@ -1895,22 +1923,24 @@ fn vertex_output_interpolation(
         return Err(TRUNCATED);
     }
     let count = usize::from(info[28]) + usize::from(info[29]);
-    let elements = take(&mut data, count.checked_mul(stride).ok_or(TRUNCATED)?)?;
-    for record in elements.chunks_exact(stride).skip(usize::from(info[28])) {
+    let records = take(&mut data, count.checked_mul(stride).ok_or(TRUNCATED)?)?;
+    for record in records.chunks_exact(stride).skip(skip).take(wanted) {
         let packed = record[10];
         if packed & 0x40 == 0 {
             continue;
         }
         if record[13] > 7 {
-            return Err(ShaderError::Malformed("invalid vertex output interpolation"));
+            return Err(ShaderError::Malformed("invalid signature interpolation"));
         }
         let first = u32::from(record[9]);
         let rows = first..first + u32::from(record[8]);
-        for output in outputs.iter_mut().filter(|e| {
+        for output in elements.iter_mut().filter(|e| {
             e.row.is_some_and(|r| rows.contains(&r))
                 && e.col == ((packed >> 4) & 3)
                 && e.cols == (packed & 15)
                 && e.kind == record[11]
+                // A pixel program's system values keep the modes chosen above.
+                && (!input || e.kind == 0)
         }) {
             output.interp = record[13];
         }
@@ -2565,6 +2595,87 @@ mod tests {
         if let Some(path) = super::validator::Validator::default_path() {
             let mut v = super::validator::Validator::load(Some(&path)).unwrap();
             v.validate(&mut out.dxil.clone()).unwrap();
+        }
+    }
+
+    #[test]
+    fn calculate_lod_on_array_textures_validates() {
+        for dim in [4u32, 5] {
+            let words = [
+                0xBE81_0380u32, // s_mov_b32 s1, 0
+                0xF40C_0000,
+                0xFA00_0000,    // s_load_dwordx8 s[0:7], s[0:1], null
+                0xBE88_0380,    // s_mov_b32 s8, 0
+                0xBE89_0380,    // s_mov_b32 s9, 0
+                0xBE8A_0380,    // s_mov_b32 s10, 0
+                0xBE8B_0380,    // s_mov_b32 s11, 0
+                0x7E00_02F0,    // v_mov_b32 v0, 0.5
+                0x7E02_02F0,    // v_mov_b32 v1, 0.5
+                0x7E04_02F0,    // v_mov_b32 v2, 0.5
+                0xBF8C_0070,    // s_waitcnt vmcnt(0) lgkmcnt(0)
+                0xF180_0300 | (dim << 3),
+                0x0040_0300,    // image_get_lod v[3:4], v[0:2], s[0:7], s[8:11] dmask:0x3
+                0xBF8C_3F70,    // s_waitcnt vmcnt(0)
+                0xF800_180F,
+                0x0403_0403,    // exp mrt0, v3, v4, v3, v4 done vm
+                0xBF81_0000,    // s_endpgm
+            ];
+            let native = NativeProgram {
+                stage: HwStage::Ps,
+                wave64: false,
+                vgprs: 5,
+                layout: vec![crate::native::RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                }],
+                used: vec![crate::native::UsedResource {
+                    kind: crate::native::ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 0,
+                    slot: 0,
+                }],
+                io: StageIo::Ps {
+                    inputs: vec![],
+                    input_addr: 0,
+                    db_shader_control: 0,
+                    patches: vec![],
+                },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let output = SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            };
+            let osg1 = container::signature(&[output], false);
+            let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+            let c = Container::parse(&bytes).unwrap();
+            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let out = emit(&c, &native, &p, &st, &io, &res).unwrap();
+            #[cfg(windows)]
+            if let Some(path) = super::validator::Validator::default_path() {
+                let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+                v.validate(&mut out.dxil.clone())
+                    .unwrap_or_else(|e| panic!("dim={dim}: {e}"));
+            }
         }
     }
 
