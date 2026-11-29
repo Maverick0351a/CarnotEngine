@@ -1057,6 +1057,117 @@ mod tests {
     }
 
     #[test]
+    fn nv06_linked_pixel_preserves_mask_metadata() {
+        use crate::dxbc::{Container, FourCC};
+        use crate::emit::{self, USER_PIXEL_MASK};
+
+        let words = [
+            0x7E00_02F2u32,
+            0x7E02_02F2,
+            0x7E04_02F2,
+            0x7E06_02F2,
+            0xF800_180F,
+            0x0302_0100,
+            0xBF81_0000,
+        ];
+
+        let code: Vec<u8> = words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+
+        let mut blob = fssm(&[(HwStage::Ps, &code)]);
+        let stage = stage_data_at(&blob, HwStage::Ps);
+
+        blob[stage + PS_INPUT_ADDR..][..4]
+            .copy_from_slice(&(1u32 << 1).to_le_bytes());
+
+        let native = part(&[(KIND_NATIVE, &xbch(&blob))]);
+
+        // One four-component float SV_Target signature row.
+        let mut output = Vec::new();
+
+        for value in [1u32, 8, 0, 40, 0, 64, 3, 0] {
+            output.extend_from_slice(&value.to_le_bytes());
+        }
+
+        output.extend_from_slice(&[15, 0, 0, 0]);
+        output.extend_from_slice(&0u32.to_le_bytes());
+        output.extend_from_slice(b"SV_Target\0");
+
+        let bytes = crate::dxbc::build(&[
+            (FourCC::DXIL, &native),
+            (FourCC::OSG1, &output),
+        ]);
+
+        let plain = emit::translate(&bytes).expect("plain pixel");
+        let linked = emit::link_pixel(&bytes).expect("linked pixel");
+
+        let masked = emit::with_pixel_mask(|| {
+            emit::translate(&bytes)
+        }).expect("masked pixel");
+
+        let linked_masked = emit::with_pixel_mask(|| {
+            emit::link_pixel(&bytes)
+        }).expect("linked masked pixel");
+
+        let has_mask = |shader: &emit::HostShader| {
+            shader.user_data.iter().any(|u| {
+                u.root == RootType::Other(USER_PIXEL_MASK)
+            })
+        };
+
+        assert!(!has_mask(&plain));
+        assert!(!has_mask(&linked));
+        assert!(has_mask(&masked));
+        assert!(has_mask(&linked_masked));
+
+        // Linking must preserve the original root-data ABI.
+        assert_eq!(plain.user_data, linked.user_data);
+        assert_eq!(masked.user_data, linked_masked.user_data);
+
+        assert_eq!(masked.root_cbvs, linked_masked.root_cbvs);
+        assert_eq!(masked.root_srvs, linked_masked.root_srvs);
+        assert_eq!(masked.root_uavs, linked_masked.root_uavs);
+        assert_eq!(masked.samplers, linked_masked.samplers);
+        assert_eq!(masked.static_samplers, linked_masked.static_samplers);
+        assert_eq!(masked.root_indexed_views, linked_masked.root_indexed_views);
+
+        assert_ne!(linked.dxil, linked_masked.dxil);
+
+        for shader in [&plain, &linked, &masked, &linked_masked] {
+            let container = Container::parse(&shader.dxil)
+                .expect("valid DXIL container");
+
+            assert!(container.part(FourCC::DXIL).is_some());
+            assert!(container.part(FourCC::PSV0).is_some());
+        }
+
+        // Scoped settings must not leak into later translations.
+        let after = emit::link_pixel(&bytes).expect("linked pixel again");
+        assert_eq!(linked, after);
+
+        #[cfg(windows)]
+        {
+            if let Ok(mut validator) = emit::validator::Validator::load(
+                emit::validator::Validator::default_path().as_deref(),
+            ) {
+                for shader in [&plain, &linked, &masked, &linked_masked] {
+                    let mut dxil = shader.dxil.clone();
+                    validator.validate(&mut dxil)
+                        .expect("DXIL validation");
+                }
+
+                eprintln!("NV06_DXIL_VALIDATOR_PASS");
+            } else {
+                eprintln!("NV06_DXIL_VALIDATOR_UNAVAILABLE");
+            }
+        }
+
+        eprintln!("NV06_TRANSLATION_COMPOSITION_PASS");
+    }
+
+    #[test]
     fn finds_graphics_programs() {
         let native = xbch(&fssm(&[(HwStage::Vs, &VS_CODE), (HwStage::Ps, &PS_CODE)]));
         let data = part(&[(0x0a, b"xbop"), (KIND_NATIVE, &native)]);
