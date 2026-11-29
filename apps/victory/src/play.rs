@@ -176,6 +176,20 @@ const NO_DLSS_NOTE: &str = "VICTORY_MENU_NO_DLSS_NOTE";
 /// The default mouse and keyboard bindings, written beside the settings on first use.
 const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
 
+/// Writes the default bindings to `file` if nothing is there, and never over a file that is:
+/// the file is made and opened in one step that fails when it exists (`create_new`), and
+/// that is taken as done. It was "not a file? then write", two steps: a `bindings.ini` the
+/// first could not see (a file the system would not answer for just then, or one made in
+/// between by a second start or by the player) was emptied and written over by the second,
+/// and the keys the player had set were gone.
+fn default_bindings(file: &Path) -> std::io::Result<()> {
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(file) {
+        Ok(mut new) => new.write_all(MNK_BINDINGS.as_bytes()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
 const DLSS_MODES: [&str; 6] = ["off", "dlaa", "quality", "balanced", "performance", "ultraperformance"];
 /// The Series S scene heights the F1 menu offers and the DLSS mode of each: the picture
@@ -1218,9 +1232,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // VICTORY_MNK_BINDINGS already set (--set) names another file.
     if s.get("VICTORY_MNK").is_some_and(|v| v == "1") && !s.contains_key("VICTORY_MNK_BINDINGS") {
         let file = home.join("bindings.ini");
-        if !file.is_file() {
-            let _ = std::fs::write(&file, MNK_BINDINGS);
-        }
+        let _ = default_bindings(&file);
         if file.is_file() {
             println!("mouse/keyboard on: keys and sensitivity in {}", file.display());
             s.insert("VICTORY_MNK_BINDINGS".to_owned(), file.to_string_lossy().into_owned());
@@ -1433,6 +1445,28 @@ mod tests {
         // Again, with nothing left to clear.
         assert_eq!(clear_shaders_in(&cache).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    /// The default bindings are written where there is no file, and a file that is there is
+    /// kept as it is, whatever it holds: also an empty one, and a folder of that name.
+    #[test]
+    fn the_default_bindings_are_never_written_over_a_file_that_is_there() {
+        let home = std::env::temp_dir().join(format!("victory-default-bindings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let file = home.join("bindings.ini");
+        default_bindings(&file).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), MNK_BINDINGS);
+        for own in ["Y = E\nSensitivity = 0.3\n", ""] {
+            std::fs::write(&file, own).unwrap();
+            default_bindings(&file).expect("a file already there is not an error");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), own);
+        }
+        // no folder to write in: an error, and nothing made
+        let nowhere = home.join("gone").join("bindings.ini");
+        assert!(default_bindings(&nowhere).is_err());
+        assert!(!nowhere.exists());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     fn options() -> Play {

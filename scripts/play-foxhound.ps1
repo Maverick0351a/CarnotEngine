@@ -280,7 +280,9 @@ if ($settings.VICTORY_MNK -eq '1' -and -not $settings.VICTORY_MNK_BINDINGS) {
     $bindings = Join-Path $mnkHome 'bindings.ini'
     if (-not (Test-Path -LiteralPath $bindings)) {
         New-Item -ItemType Directory -Force -Path $mnkHome | Out-Null
-        Copy-Item -LiteralPath (Join-Path $repo 'bindings.ini') -Destination $bindings -ErrorAction SilentlyContinue
+        # A copy that fails when the file is there, so the player's own keys are never written over
+        # (a file made since the check above, or one the check could not see); as play.rs does it.
+        try { [System.IO.File]::Copy((Join-Path $repo 'bindings.ini'), $bindings, $false) } catch { }
     }
     if (Test-Path -LiteralPath $bindings) {
         $settings.VICTORY_MNK_BINDINGS = $bindings
