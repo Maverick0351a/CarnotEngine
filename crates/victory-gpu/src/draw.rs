@@ -1939,6 +1939,43 @@ impl State {
         self.rebinds = [0; 2];
     }
 
+    /// Clears guest and cached host bindings within a recording, retaining
+    /// resources and descriptor-table allocations needed by previously
+    /// recorded commands.
+    pub(crate) fn clear_state(&mut self, pipeline: This) {
+        self.pipeline = pipeline as usize;
+        self.sample_mask = None;
+        self.heaps = [0; 2];
+        self.graphics.clear();
+        self.compute.clear();
+        self.vertex = Default::default();
+        self.index = IndexView::default();
+        self.targets.clear();
+        self.depth = 0;
+        self.depth_state = 0;
+        self.targets_synced = false;
+        self.last_depth_state = 0;
+        self.topology = 0;
+        self.topology_set = false;
+        self.host_targets = None;
+        self.target_bounds = None;
+        self.viewports.clear();
+        self.scissors.clear();
+        self.host_scissors.clear();
+        self.blend = None;
+        self.stencil = None;
+        self.depth_bounds = None;
+        self.window = None;
+        self.batch = None;
+        #[cfg(feature = "diagnostics")]
+        self.user.clear();
+        self.ambient_tables.clear();
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+        self.host_heaps_set = false;
+    }
+
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
@@ -8083,6 +8120,272 @@ mod tests {
         assert_eq!(got.len(), 1024);
         assert_eq!(got.first(), Some(&2999));
         assert!(bake_candidates(vec![0, 0], |_| true).is_empty());
+    }
+
+    #[cfg(windows)]
+    fn test_title_list(kind: u32, pipeline: crate::object::This) -> (crate::object::This, crate::object::This) {
+        use crate::object::{IUNKNOWN, S_OK};
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(
+            crate::list::create_allocator(null, kind, &IUNKNOWN, &mut allocator),
+            S_OK
+        );
+        let mut list = null;
+        assert_eq!(
+            crate::list::create_list(null, 0, kind, allocator, pipeline, &IUNKNOWN, &mut list),
+            S_OK
+        );
+        (list, allocator)
+    }
+
+    #[cfg(windows)]
+    fn test_release(object: crate::object::This) {
+        use crate::object::{This, slot};
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(object, 0x10)(object), 0);
+    }
+
+    /// A Wave32 compute shader that stores a literal to the buffer UAV at table slot 0.
+    #[cfg(windows)]
+    fn test_store_pipeline(value: u32) -> crate::object::This {
+        use crate::object::{IUNKNOWN, S_OK, This};
+        let code = [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E00_02FF, value, // v_mov_b32 v0, literal
+            0xE070_0000, 0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ];
+        let packet = [0u32, 0, 0, 0x0001_0001, 0x0010_0001, 0, 5 << 1];
+        let meta = [
+            0x403, 36, code.len() as u32, 0, 0, 0x0001_0440,
+            // Resource record: a 4-dword UAV in the table passed in s4.
+            0x41, 0x0303, 0, 0, 1, 0x0404, u32::MAX, 0,
+        ];
+        let code_offset = 64 + size_of_val(&packet) as u32;
+        let meta_offset = code_offset + size_of_val(&code) as u32;
+        let directory = [
+            u32::from_le_bytes(*b"FSPX"), 1, 3, meta_offset + size_of_val(&meta) as u32,
+            0, 64, size_of_val(&packet) as u32, 0,
+            6, code_offset, size_of_val(&code) as u32, 0,
+            7, meta_offset, size_of_val(&meta) as u32, 0,
+        ];
+        let part_size = directory[3];
+        let header = [
+            u32::from_le_bytes(*b"DXBC"), 0, 0, 0, 0, 1, 44 + part_size, 1, 36,
+            u32::from_le_bytes(*b"ACCC"), part_size,
+        ];
+        let bytes: Vec<_> = header
+            .into_iter()
+            .chain(directory)
+            .chain(packet)
+            .chain(code)
+            .chain(meta)
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        #[repr(C)]
+        struct ComputeDesc {
+            root: This,
+            code: *const u8,
+            size: usize,
+        }
+        let null = std::ptr::null();
+        let desc = ComputeDesc {
+            root: null,
+            code: bytes.as_ptr(),
+            size: bytes.len(),
+        };
+        let mut pipeline = null;
+        assert_eq!(
+            crate::pipeline::create_compute(
+                null,
+                std::ptr::from_ref(&desc).cast(),
+                &IUNKNOWN,
+                &mut pipeline
+            ),
+            S_OK
+        );
+        let started = std::time::Instant::now();
+        while crate::pipeline::host_pipeline(pipeline).is_none() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "the host did not make the compute pipeline"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        pipeline
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clear_state_switches_compute_pipeline_without_losing_recorded_work() {
+        use crate::object::{HRESULT, IUNKNOWN, S_OK, This, slot};
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let _ = host.log_messages();
+        let expected = [0x1357_9bdfu32, 0x2468_ace0];
+        let [a, b] = expected.map(test_store_pipeline);
+        let (list, allocator) = test_title_list(2, a);
+
+        let heap_desc: [u32; 8] = [0, 64, 1, 1, 0, 0, 0, 0];
+        let mut heap = std::ptr::null();
+        assert_eq!(
+            crate::descriptor::create_heap(std::ptr::null(), heap_desc.as_ptr().cast(), &IUNKNOWN, &mut heap),
+            S_OK
+        );
+        let start = crate::descriptor::heap(heap).start;
+        let handles = [start, start + 32];
+        let buffers = [crate::resource::test_buffer(64), crate::resource::test_buffer(64)];
+        let ptrs = buffers.map(|buf| {
+            let (ptr, _) = crate::resource::buffer_bytes(buf).expect("test buffer bytes");
+            // SAFETY: 64 bytes of committed test buffer memory.
+            unsafe { ptr.write_bytes(0, 64) };
+            ptr
+        });
+        let uav = [39u32, 1, 0, 0, 1, 0, 0, 0, 1, 0];
+        let heaps = slot::<extern "system" fn(This, u32, *const This)>(list, 0x100);
+        let table = slot::<extern "system" fn(This, u32, u64)>(list, 0x118);
+        let dispatch = slot::<extern "system" fn(This, u32, u32, u32)>(list, 0x70);
+        let record = |buffer, handle| {
+            let null = std::ptr::null();
+            crate::descriptor::create_uav(null, buffer, null, &uav, handle);
+            heaps(list, 1, &heap);
+            table(list, 0, handle);
+            dispatch(list, 1, 1, 1);
+        };
+        record(buffers[0], handles[0]);
+        slot::<extern "system" fn(This, This)>(list, 0x58)(list, b);
+        record(buffers[1], handles[1]);
+        assert_eq!(slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list), S_OK);
+        test_release(a);
+        test_release(b);
+        host.execute(&[crate::list::host_list(list).expect("host list")]);
+        assert_eq!(host.log_messages(), None);
+
+        // SAFETY: both test buffers are mapped and the GPU has finished.
+        let results = ptrs.map(|ptr| unsafe { ptr.cast::<u32>().read_volatile() });
+        assert_eq!(results, expected);
+        for object in [list, allocator, heap, buffers[0], buffers[1]] {
+            test_release(object);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clear_state_clears_graphics_bindings_retains_allocations_and_ignores_closed() {
+        use super::FreshTable;
+        use crate::object::{HRESULT, S_OK, This, slot};
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let _ = host.log_messages();
+        let null = std::ptr::null();
+        let (list, allocator) = test_title_list(0, null);
+        crate::list::with_state(list, |host_list, state| {
+            state.pipeline = 1;
+            state.set_sample_mask(0x3);
+            state.heaps = [0x100, 0x200];
+            state.set_constants(false, 0, &[5], 0);
+            state.set_view(true, 0, 7);
+            state.vertex[0].address = 8;
+            state.index.address = 16;
+            state.targets.push(1);
+            state.depth = 1;
+            state.depth_state = 0x10;
+            state.targets_synced = true;
+            state.last_depth_state = 0x10;
+            state.set_topology(host_list, 4);
+            state.set_viewports(
+                host_list,
+                &[D3D12_VIEWPORT {
+                    Width: 1.0,
+                    Height: 1.0,
+                    MaxDepth: 1.0,
+                    ..Default::default()
+                }],
+            );
+            state.set_scissors(
+                host_list,
+                &[RECT { right: 1, bottom: 1, ..Default::default() }],
+            );
+            state.set_blend_factor(host_list, Some(&[0.5; 4]));
+            state.set_stencil_ref(host_list, 1);
+            state.set_depth_bounds(host_list, 0.25, 0.75);
+            state.host_pipeline = 1;
+            state.host_roots = [1; 2];
+            state.host_heaps = [1; 2];
+            state.host_heaps_set = true;
+            state.fresh_tables.insert(
+                (1, 2, 3),
+                FreshTable {
+                    first: 4,
+                    epoch: 5,
+                    ready: Vec::new(),
+                },
+            );
+            state.root_views.insert((0x1000, 1), (2, 3, 4, 5));
+        });
+
+        let clear = slot::<extern "system" fn(This, This)>(list, 0x58);
+        clear(list, null);
+        crate::list::with_state(list, |_, state| {
+            assert_eq!(state.pipeline, 0);
+            assert_eq!(state.sample_mask, None);
+            assert_eq!(state.heaps, [0; 2]);
+            assert!(state.graphics.is_empty() && state.compute.is_empty());
+            assert!(state.vertex.iter().all(|v| v.address == 0));
+            assert_eq!(state.index.address, 0);
+            assert!(state.targets.is_empty());
+            assert_eq!(state.depth, 0);
+            assert_eq!(state.depth_state, 0);
+            assert!(!state.targets_synced);
+            assert_eq!(state.last_depth_state, 0);
+            assert_eq!(state.topology, 0);
+            assert!(!state.topology_set);
+            assert!(state.host_targets.is_none());
+            assert!(state.target_bounds.is_none());
+            assert!(state.viewports.is_empty());
+            assert!(state.scissors.is_empty() && state.host_scissors.is_empty());
+            assert_eq!(state.blend, None);
+            assert_eq!(state.stencil, None);
+            assert_eq!(state.depth_bounds, None);
+            assert_eq!(state.host_pipeline, 0);
+            assert_eq!(state.host_roots, [0; 2]);
+            assert_eq!(state.host_heaps, [0; 2]);
+            assert!(!state.host_heaps_set);
+            assert_eq!(state.fresh_tables.get(&(1, 2, 3)).map(|t| t.first), Some(4));
+            assert_eq!(state.root_views.get(&(0x1000, 1)), Some(&(2, 3, 4, 5)));
+        });
+
+        // Calling ClearState after Close must be ignored cleanly.
+        let pso = test_store_pipeline(0x1111_2222);
+        assert_eq!(slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list), S_OK);
+        clear(list, pso);
+        crate::list::with_state(list, |_, state| {
+            assert_eq!(state.pipeline, 0);
+        });
+        assert_eq!(host.log_messages(), None);
+
+        // Reset re-opens the list so ClearState applies again.
+        assert_eq!(
+            slot::<extern "system" fn(This, This, This) -> HRESULT>(list, 0x50)(list, allocator, null),
+            S_OK
+        );
+        clear(list, pso);
+        crate::list::with_state(list, |_, state| {
+            assert_eq!(state.pipeline, pso as usize);
+        });
+        assert_eq!(slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list), S_OK);
+        assert_eq!(host.log_messages(), None);
+
+        test_release(pso);
+        test_release(list);
+        test_release(allocator);
     }
 }
 

@@ -11,6 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::mem::offset_of;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::object::{
     self, ALLOCATOR, E_INVALIDARG, HRESULT, Iid, LIST, Object, S_OK, Table, This, guid,
@@ -118,6 +119,8 @@ struct List {
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Upload>>,
+    /// Explicit guest closed state (distinct from internal segment cuts).
+    closed: AtomicBool,
     #[cfg(windows)]
     host: Option<crate::host::HostList>,
     #[cfg(windows)]
@@ -791,6 +794,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
+        closed: AtomicBool::new(false),
         #[cfg(windows)]
         host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
             Ok(list) => Some(list),
@@ -894,6 +898,12 @@ pub(crate) fn check_put(lists: &[This], at: &str) {
 extern "system" fn close(this: This) -> HRESULT {
     let _called = crate::timeline::span("the title's Close");
     check_put(&[this], "Close");
+    if !this.is_null() {
+        // SAFETY: the title passes one of our lists.
+        unsafe { &*this.cast::<List>() }
+            .closed
+            .store(true, Ordering::Relaxed);
+    }
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
         host.close();
@@ -913,8 +923,10 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         .retain(|&(list, _)| list != this as usize);
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
-    let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    unsafe { &(*this.cast::<List>()).uploads }
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
     #[cfg(windows)]
@@ -938,10 +950,33 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         host.reset();
         state.reset(pipeline);
     });
+    // SAFETY: the title passes one of our lists.
+    unsafe { &*this.cast::<List>() }
+        .closed
+        .store(false, Ordering::Relaxed);
     crate::pipeline::bound(pipeline);
-    #[cfg(not(windows))]
-    let _ = this;
     S_OK
+}
+
+extern "system" fn clear_state(this: This, pipeline: This) {
+    const DIRECT: u32 = 0;
+    const COMPUTE: u32 = 2;
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists.
+    let list = unsafe { &*this.cast::<List>() };
+    if !matches!(list.kind, DIRECT | COMPUTE) || list.closed.load(Ordering::Relaxed) {
+        return;
+    }
+    #[cfg(windows)]
+    with_state(this, |host, state| {
+        // SAFETY: the current host segment is open. Draws and dispatches
+        // bind the translated pipeline on demand.
+        unsafe { host.list.ClearState(None) };
+        state.clear_state(pipeline);
+    });
+    crate::pipeline::bound(pipeline);
 }
 
 /// A resource barrier as titles pass it: type, flags, then a resource and
@@ -3786,13 +3821,14 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 54] = [
+const METHODS: [(usize, *const ()); 55] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
     (8, list_type as *const ()),                  // 0x40
     (9, close as *const ()),                      // 0x48
     (10, reset as *const ()),                     // 0x50
+    (11, clear_state as *const ()),               // 0x58
     (12, state::draw as *const ()),               // 0x60 instanced
     (13, state::draw_indexed as *const ()),       // 0x68 indexed
     (14, state::dispatch as *const ()),           // 0x70
@@ -3937,6 +3973,7 @@ mod tests {
             (0x40, list_type as *const (), "GetType"),
             (0x48, close as *const (), "Close"),
             (0x50, reset as *const (), "Reset"),
+            (0x58, clear_state as *const (), "ClearState"),
             (0x60, state::draw as *const (), "DrawInstanced"),
             (0x68, state::draw_indexed as *const (), "DrawIndexedInstanced"),
             (0x70, state::dispatch as *const (), "Dispatch"),
@@ -4392,5 +4429,17 @@ mod tests {
         // Split sync flag is stripped; unknown bits fall back to SYNC_ALL (1).
         assert_eq!(safe_sync(0x80 | 0x8000_0000), 0x80);
         assert_eq!(safe_sync(0x0001_0000), 1);
+    }
+
+    #[test]
+    fn clear_state_has_the_same_slot_in_both_layouts() {
+        assert_eq!(newer_slot(11), 11);
+        for table in [&LIST_FUNCTIONS, &NEWER_LIST_FUNCTIONS] {
+            assert_eq!(table.0[0x58 / 8], clear_state as *const ());
+        }
+        #[cfg(windows)]
+        for table in [&THIN_FUNCTIONS, &NEWER_THIN_FUNCTIONS] {
+            assert_eq!(table.0[0x58 / 8], thin::clear_state as *const ());
+        }
     }
 }

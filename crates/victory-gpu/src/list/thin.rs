@@ -652,6 +652,7 @@ plain! {
     COMPUTE_VIEW compute_view = state::compute_view, (slot: u32, address: u64);
     GRAPHICS_VIEW graphics_view = state::graphics_view, (slot: u32, address: u64);
     SET_PIPELINE put_pipeline = super::set_pipeline, (pipeline: This);
+    CLEAR_STATE put_clear_state = super::clear_state, (pipeline: This);
     DRAW draw = state::draw, (vertices: u32, instances: u32, first: u32, first_instance: u32);
     DRAW_INDEXED draw_indexed = state::draw_indexed, (indices: u32, instances: u32, first: u32, base: i32, first_instance: u32);
     DISPATCH dispatch = state::dispatch, (x: u32, y: u32, z: u32);
@@ -749,6 +750,10 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
     // the call, or the first written down again ([`in_order`]).
     front(this).bound(bakes(pipeline));
     put_pipeline(this, pipeline);
+}
+pub(super) extern "system" fn clear_state(this: This, pipeline: This) {
+    front(this).bound(bakes(pipeline));
+    put_clear_state(this, pipeline);
 }
 extern "system" fn list_close(this: This) -> HRESULT {
     front(this).close();
@@ -1083,9 +1088,10 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
-const MINE: [(usize, *const ()); 52] = [
+const MINE: [(usize, *const ()); 53] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
+    (11, clear_state as *const ()),
     (12, draw as *const ()),
     (13, draw_indexed as *const ()),
     (14, dispatch as *const ()),
