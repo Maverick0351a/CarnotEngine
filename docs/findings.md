@@ -351,3 +351,7 @@ a host pipeline; median 202 ms, p90 2,977 ms, p99 10,764 ms, max 19,421 ms).
   `ShellVisuals`, scales them with WIC to the DPI-correct big and small icon sizes and posts
   `WM_SETICON`. `VICTORY_ICON=<file.ico|file.png>` uses that file instead. Nothing of the
   title is stored in the repository. Not yet checked in a run (title bar, Alt+Tab, taskbar).
+
+- **Title bar follows the system theme** (`VICTORY_DARK_TITLE`: unset/`auto` follows the apps
+  setting, `1` always dark, `0` off). Sets `DWMWA_USE_IMMERSIVE_DARK_MODE` at the first top-level
+  window and again on a live theme switch. Not yet checked in a run.
