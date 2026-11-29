@@ -2583,26 +2583,47 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
     Some((at as u64, len as u64))
 }
 
+/// `VICTORY_FULL_FINGERPRINT=1` (off by default): [`fingerprint`] hashes
+/// all of a texture's memory. Its three windows hold the small levels at
+/// the start and two pieces of the largest level, which takes the rest and
+/// lies last: two textures of one size whose small levels are the same and
+/// whose largest level differs between the windows (a streamer that puts
+/// another variant of a shirt in the same pages, or writes the largest
+/// level again in place) print the same, and the recheck keeps the old one
+/// up. The largest level is about three quarters of a 2D texture's bytes,
+/// so it is hashed whole only with all the rest.
+fn full_fingerprint() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FULL_FINGERPRINT").is_some_and(|v| v == "1"))
+}
+
 /// A fingerprint of the title memory `[at, at + len)`, never 0: of all of
 /// it up to 48 KiB, else of 16 KiB at its start, its middle and its end
-/// (a texture streams in whole mips; the small ones lie first). Read
-/// through the kernel, so pages not there count as zeros.
+/// (a texture streams in whole mips; the small ones lie first), or of all
+/// of it a megabyte at a time with [`full_fingerprint`]. Read through the
+/// kernel, so pages not there count as zeros.
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     const WINDOW: usize = 16 << 10;
+    const PIECE: usize = 1 << 20;
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let len = len as usize;
+    let full = full_fingerprint();
     let mut print = 0u128;
     READ.with(|read| {
         let mut read = read.borrow_mut();
-        read.resize(3 * WINDOW, 0);
+        read.resize(if full { PIECE } else { 3 * WINDOW }, 0);
         let mut take = |from: usize, bytes: usize| {
             read[..bytes].fill(0);
             crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
             print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
         };
-        if len <= 3 * WINDOW {
+        if full {
+            for from in (0..len).step_by(PIECE) {
+                take(from, PIECE.min(len - from));
+            }
+        } else if len <= 3 * WINDOW {
             take(0, len);
         } else {
             take(0, WINDOW);
