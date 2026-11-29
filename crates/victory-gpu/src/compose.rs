@@ -108,11 +108,6 @@ impl Composer {
         self.format
     }
 
-    /// The back buffer format its pipeline draws into.
-    pub(crate) fn format(&self) -> DXGI_FORMAT {
-        self.format
-    }
-
     fn for_device(
         device: &ID3D12Device,
         format: DXGI_FORMAT,
