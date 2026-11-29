@@ -1,5 +1,14 @@
 # GPU residency bug journal
 
+## 2026-11-29, local time
+
+- **#1496, a refused first upload does not spend the window.** The first-upload window set
+  itself to the cap whole when its first request came in past the cap: the request was
+  refused, but the smaller faces of the same window were starved for the window's rest. A
+  refused request spends nothing now, and those faces still go. The past-budget guard that
+  shares this reproduction — first uploads fit a free range that exists now — is on main
+  already (`pool::texture_widest_free`).
+
 ## 2026-11-28, local time
 
 - **#1520, small hosts of RAM: the L0 caches of ours scaled down, the windows cap back by
