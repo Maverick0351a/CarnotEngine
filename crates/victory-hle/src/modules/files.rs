@@ -232,6 +232,19 @@ impl Wide {
     fn ptr(&self) -> *const u16 {
         self.1.as_ref().map_or(self.0, |p| p.as_ptr())
     }
+
+    /// The path for the log; empty for a null one, which the host refuses.
+    fn shown(&self) -> String {
+        let ptr = self.ptr();
+        if ptr.is_null() {
+            return String::new();
+        }
+        // SAFETY: a NUL-terminated wide path (the host path, or the title's).
+        unsafe {
+            let len = (0..).take_while(|&i| *ptr.add(i) != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+        }
+    }
 }
 
 fn wide(path: *const u16) -> Wide {
@@ -423,13 +436,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
-    // SAFETY: a NUL-terminated wide path (the host path, or the title's).
-    let shown = unsafe {
-        let ptr = p.ptr();
-        let len = (0..).take_while(|&i| *ptr.add(i) != 0).count();
-        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
-    };
-    let flags = title_io::flags(&shown, access, flags);
+    let flags = title_io::flags(&p.shown(), access, flags);
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
@@ -511,13 +518,7 @@ pub extern "system" fn CreateFile2(
             // SAFETY: as above, `size` bytes of it.
             unsafe { std::ptr::copy_nonoverlapping(params as *const u8, copy.as_mut_ptr(), size) };
             let flags = u32::from_le_bytes([copy[8], copy[9], copy[10], copy[11]]);
-            // SAFETY: a NUL-terminated wide path.
-            let shown = unsafe {
-                let ptr = p.ptr();
-                let len = (0..).take_while(|&i| *ptr.add(i) != 0).count();
-                String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
-            };
-            let sent = title_io::flags(&shown, access, flags);
+            let sent = title_io::flags(&p.shown(), access, flags);
             if sent != flags {
                 copy[8..12].copy_from_slice(&sent.to_le_bytes());
                 params = copy.as_ptr() as *const c_void;
@@ -1870,6 +1871,39 @@ mod tests {
         assert!(!f.is_null());
         fclose(f);
         assert!(dir.path().join("plain.txt").is_file());
+    }
+
+    /// What `open` returns for a null path, and the error Windows gave.
+    fn null_path(open: impl FnOnce(*const u16) -> Handle) -> (isize, u32) {
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+        // SAFETY: plain thread state.
+        unsafe { SetLastError(0) };
+        let h = open(std::ptr::null());
+        // SAFETY: as above.
+        (h as isize, unsafe { GetLastError() })
+    }
+
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    /// `INVALID_HANDLE_VALUE` and `ERROR_PATH_NOT_FOUND`: Windows refuses a
+    /// null path. Noting the open's flags read it.
+    const REFUSED: (isize, u32) = (-1, 3);
+
+    #[test]
+    fn create_file_w_gives_the_hosts_error_for_a_null_path() {
+        let null = std::ptr::null_mut();
+        let open = |path| CreateFileW(path, GENERIC_READ, 0, null, OPEN_EXISTING, 0, null);
+        assert_eq!(null_path(open), REFUSED);
+    }
+
+    #[test]
+    fn create_file_2_gives_the_hosts_error_for_a_null_path() {
+        // A CREATEFILE2_EXTENDED_PARAMETERS: its size, then zeros.
+        let block = [32u64, 0, 0, 0];
+        for params in [std::ptr::null(), block.as_ptr().cast()] {
+            let open = |path| CreateFile2(path, GENERIC_READ, 0, OPEN_EXISTING, params);
+            assert_eq!(null_path(open), REFUSED);
+        }
     }
 
     /// A narrow path is rewritten once, as its wide twin is. The inner
