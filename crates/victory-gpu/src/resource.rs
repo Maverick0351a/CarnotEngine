@@ -6424,7 +6424,7 @@ float4 lit() : SV_Target { return 1.0; }
         const LEVELS: u16 = 11;
         let desc = texture(1024, 1024, 98, LEVELS);
         assert!(fills(&desc));
-        let reserved = host_texture_as(&desc, 0, std::ptr::null(), true).expect("a reserved texture");
+        let reserved = host_texture_as(&desc, 0, std::ptr::null(), true, None).expect("a reserved texture").0;
         assert!(
             crate::tiles::Tiled::make(&host.device, &reserved, u32::from(LEVELS)).is_some(),
             "the card cuts a reserved texture into tiles; one placed in a block has none"

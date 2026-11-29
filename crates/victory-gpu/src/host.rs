@@ -3428,7 +3428,7 @@ struct CardTake {
     declared: Vec<Declared>,
     looked: Vec<crate::picked::Range>,
     sent_as: u64,
-    dirty: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
+    dirty: Vec<(std::sync::Arc<crate::shadow::Shadow>, std::sync::Arc<Vec<(usize, usize)>>)>,
     whole: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     own: Option<send::Own>,
 }
