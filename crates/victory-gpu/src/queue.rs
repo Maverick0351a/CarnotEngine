@@ -1315,7 +1315,7 @@ extern "system" fn present(
                     given,
                     off,
                     exports,
-                    "pixel programs translated so far whose console code tests depth before them: given the host's early test (VICTORY_EARLY_DEPTH=1), left with the late test (switch off), left with it as they write depth or stencil"
+                    "pixel programs translated so far whose console code tests depth before them: given the host's early test (VICTORY_EARLY_DEPTH=1), left with the late test (switch off), left with it as they write depth, stencil or coverage"
                 );
             }
         }

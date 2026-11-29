@@ -193,9 +193,9 @@ pub fn helper_own() -> bool {
 /// depth and stencil tests (and the depth write) run before the program, as
 /// HLSL's `[earlydepthstencil]` asks.
 pub(crate) const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
-/// `DB_SHADER_CONTROL`'s Z_EXPORT_ENABLE, STENCIL_TEST_VAL_EXPORT_ENABLE and
-/// STENCIL_OP_VAL_EXPORT_ENABLE: the program writes depth or stencil.
-const DEPTH_STENCIL_EXPORT: u32 = 0b111;
+/// `DB_SHADER_CONTROL`'s Z_EXPORT_ENABLE, STENCIL_TEST_VAL_EXPORT_ENABLE,
+/// STENCIL_OP_VAL_EXPORT_ENABLE and MASK_EXPORT_ENABLE.
+const DEPTH_STENCIL_COVERAGE_EXPORT: u32 = 0b111 | (1 << 8);
 
 #[cfg(test)]
 thread_local! {
@@ -235,8 +235,7 @@ pub(crate) enum EarlyDepth {
     Given,
     /// The late test: [`early_depth`] is off.
     Off,
-    /// The late test: the program writes depth or stencil, which the early
-    /// test would not take.
+    /// The late test: the program writes depth, stencil or coverage.
     Exports,
 }
 
@@ -245,9 +244,9 @@ pub(crate) enum EarlyDepth {
 pub(crate) fn early_depth_of(db_shader_control: u32, outputs: &[container::SigElement], on: bool) -> EarlyDepth {
     if db_shader_control & DEPTH_BEFORE_SHADER == 0 {
         EarlyDepth::NotAsked
-    } else if db_shader_control & DEPTH_STENCIL_EXPORT != 0
-        // SV_Depth, SV_DepthLessEqual, SV_DepthGreaterEqual, SV_StencilRef.
-        || outputs.iter().any(|o| (17..=20).contains(&o.kind))
+    } else if db_shader_control & DEPTH_STENCIL_COVERAGE_EXPORT != 0
+        // SV_Coverage, SV_Depth, SV_DepthLessEqual, SV_DepthGreaterEqual, SV_StencilRef.
+        || outputs.iter().any(|o| matches!(o.kind, 14 | 17..=20))
     {
         EarlyDepth::Exports
     } else if on {
@@ -263,7 +262,7 @@ static EARLY_DEPTH_COUNTS: [std::sync::atomic::AtomicU64; 3] =
 /// Pixel programs translated since the start whose console code tests depth
 /// before them ([`early_depth`]): given D3D12's early test, left with the
 /// late one because the switch is off, left with it because they write
-/// depth or stencil. (Translations served from the shader cache are not
+/// depth, stencil or coverage. (Translations served from the shader cache are not
 /// counted: a first run with the switch on translates every program anew.)
 pub fn early_depth_counts() -> [u64; 3] {
     EARLY_DEPTH_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
@@ -2262,8 +2261,8 @@ mod tests {
     }
 
     /// Which pixel programs keep the console's early depth test: those whose
-    /// `DB_SHADER_CONTROL` asks for it and that write neither depth nor
-    /// stencil, with the switch on.
+    /// `DB_SHADER_CONTROL` asks for it and that write no depth, stencil or
+    /// coverage, with the switch on.
     #[test]
     fn early_depth_is_given_where_the_console_tests_before_the_program() {
         let el = |kind| SigElement {
@@ -2287,10 +2286,11 @@ mod tests {
         // Early Z then late Z alone is the hardware's choice, not the title's.
         assert_eq!(early_depth_of(0x50, &target, true), EarlyDepth::NotAsked);
         assert_eq!(early_depth_of(0, &target, true), EarlyDepth::NotAsked);
-        // A depth or stencil export keeps the late test.
-        assert_eq!(early_depth_of(glass | 1, &target, true), EarlyDepth::Exports);
-        assert_eq!(early_depth_of(glass | 4, &target, true), EarlyDepth::Exports);
-        for kind in 17..=20 {
+        // An export in the native flags or the signature suffices.
+        for flag in [1, 2, 4, 1 << 8] {
+            assert_eq!(early_depth_of(glass | flag, &target, true), EarlyDepth::Exports);
+        }
+        for kind in [14, 17, 18, 19, 20] {
             assert_eq!(early_depth_of(glass, &[el(16), el(kind)], true), EarlyDepth::Exports);
         }
     }
@@ -2369,11 +2369,20 @@ mod tests {
         assert!(after[1] > before[1], "counted as left late");
         let (late, _, _, _) = translate(0, true);
         assert!(!late, "the console tests after the program: the late test");
+        let (mask_on, mask_dxil, _, _) = translate(0x1150, true);
+        let (mask_off, off_dxil, _, _) = translate(0x1150, false);
+        assert!(!mask_on && !mask_off, "a coverage export must never force the early test");
+        assert_eq!(mask_dxil, off_dxil, "coverage-export translation changed with the switch");
         #[cfg(windows)]
-        if let Ok(mut v) = super::validator::Validator::load(
-            super::validator::Validator::default_path().as_deref(),
-        ) {
-            v.validate(&mut dxil.clone()).unwrap();
+        match super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+            Ok(mut v) => {
+                v.validate(&mut dxil.clone()).expect("DXIL validation for the early glass shader");
+                v.validate(&mut mask_dxil.clone()).expect("DXIL validation for the mask-export case");
+            }
+            Err(error) if std::env::var_os("VICTORY_DXIL").is_some() => {
+                panic!("explicitly requested DXIL validator failed to load: {error}");
+            }
+            Err(_) => {}
         }
         let _ = dxil;
     }
