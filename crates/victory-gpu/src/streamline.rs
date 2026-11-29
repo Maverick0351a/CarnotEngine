@@ -1365,9 +1365,10 @@ pub(crate) fn take_movie_plane(frame: u64) -> bool {
 /// part without waiting. The caller at the title's Present passes its own
 /// `now_ms`; the async worker uses the result already taken.
 fn take_movie_plane_at(frame: u64, now_ms: u64) -> bool {
-    let active = frame <= MOVIE_PLANE_UNTIL_FRAME.load(Acquire)
+    let active = (frame <= MOVIE_PLANE_UNTIL_FRAME.load(Acquire)
         || (frame <= BINK_IDLE_UNTIL_FRAME.load(Acquire)
-            && now_ms <= BINK_IDLE_UNTIL_MS.load(Acquire));
+            && now_ms <= BINK_IDLE_UNTIL_MS.load(Acquire)))
+        && !scene_upscaled_lately();
     if active {
         MOVIE_PLANE_TAKES.fetch_add(1, Relaxed);
     } else {
@@ -1375,6 +1376,23 @@ fn take_movie_plane_at(frame: u64, now_ms: u64) -> bool {
     }
     active
 }
+
+/// The title's 3D scene was upscaled in the last [`SCENE_UPSCALED_MS`]: it is playing, not
+/// showing a full-screen movie, whatever Bink handles it holds open. A looping in-world video
+/// (a television, a screen behind the menu) decodes every frame and held frame generation off
+/// for whole sessions (#1579, #1600). `VICTORY_MOVIE_GATE_SCENE=0`: the gate ignores the scene.
+fn scene_upscaled_lately() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_MOVIE_GATE_SCENE").is_none_or(|v| v != "0")) {
+        return false;
+    }
+    let last = LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()).map(|l| l.4);
+    last.is_some_and(|at| at.elapsed() <= std::time::Duration::from_millis(SCENE_UPSCALED_MS))
+}
+
+/// How recent an upscaling of the scene keeps the movie gate open ([`scene_upscaled_lately`]):
+/// a few frames at the slowest rates the title plays at.
+const SCENE_UPSCALED_MS: u64 = 250;
 
 /// A texture frame generation reads at the present, and the state it is in
 /// then: a title texture's host copy (in the state the lists submitted so
@@ -2663,6 +2681,26 @@ mod tests {
         BINK_IDLE_UNTIL_FRAME.store(0, Relaxed);
         BINK_IDLE_UNTIL_MS.store(0, Relaxed);
         BINK_MOVIES_OPEN.store(0, Relaxed);
+        *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// An in-world Bink video decodes every frame while the 3D scene is upscaled: that is
+    /// play, and frame generation stays on (#1579). Once the scene stops (a full-screen
+    /// movie), the gate holds it off again.
+    #[test]
+    fn an_upscaled_scene_keeps_frame_generation_on_through_in_world_bink() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_gate();
+        bink_movie_opened();
+        note_bink_movie();
+        let until = BINK_IDLE_UNTIL_FRAME.load(Acquire);
+        let now = crate::host::now_ms();
+        *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((0, [1280, 720], [2560, 1440], 0, std::time::Instant::now()));
+        assert!(!take_movie_plane_at(until - 1, now));
+        let long_ago = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(SCENE_UPSCALED_MS + 50));
+        *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = long_ago.map(|at| (0, [1280, 720], [2560, 1440], 0, at));
+        assert!(take_movie_plane_at(until - 1, now));
+        reset_gate();
     }
 
     #[test]
