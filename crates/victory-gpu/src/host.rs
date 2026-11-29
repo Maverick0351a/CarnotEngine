@@ -966,6 +966,36 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// What `make` makes, made on a thread of ours (`name`) at the first ask
+/// and `None` until then, so the thread asking (a list thread, the
+/// submission) never waits in the driver for it: a list thread that made
+/// pipelines inline waited in the driver cache behind the pipeline threads,
+/// and the title's watchdog killed the run. `VICTORY_MADE_ASIDE=1`; off by
+/// default: made by the thread that asks, as before.
+pub(crate) fn made_aside<T: Send + Sync>(
+    cell: &'static OnceLock<Option<T>>,
+    asked: &'static std::sync::Once,
+    name: &'static str,
+    make: fn() -> Option<T>,
+) -> Option<&'static T> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    // Tests check what is made, at once.
+    if cfg!(test) || !*ON.get_or_init(|| std::env::var_os("VICTORY_MADE_ASIDE").is_some_and(|v| v == "1")) {
+        return cell.get_or_init(make).as_ref();
+    }
+    asked.call_once(|| {
+        let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
+            let began = std::time::Instant::now();
+            cell.get_or_init(make);
+            tracing::info!(ms = began.elapsed().as_millis() as u64, name, "made aside");
+        });
+        if spawned.is_err() {
+            let _ = cell.set(None);
+        }
+    });
+    cell.get()?.as_ref()
+}
+
 fn create() -> anyhow::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
