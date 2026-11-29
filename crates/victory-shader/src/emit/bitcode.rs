@@ -233,6 +233,42 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    /// Remap mesh signature IDs after linking and erase stores to unconsumed outputs.
+    pub(super) fn link_signature_ops(
+        &mut self,
+        vertices: &[Option<(u32, u8)>],
+        prims: &[Option<(u32, u8)>],
+        inputs: &[Option<(u32, u8)>],
+    ) {
+        let mut removed = vec![false; self.insts.len()];
+        for (id, drop_op) in removed.iter_mut().enumerate() {
+            let Op::Call(f, args) = &self.insts[id].op else { continue };
+            let name = &self.funcs[*f as usize].name;
+            let map = if name.starts_with("dx.op.storeVertexOutput.") {
+                vertices
+            } else if name.starts_with("dx.op.storePrimitiveOutput.") {
+                prims
+            } else if name.starts_with("dx.op.loadInput.") || name.starts_with("dx.op.attributeAtVertex.") {
+                inputs
+            } else {
+                continue;
+            };
+            let old = self.int_value(args[1]).expect("constant signature id") as usize;
+            let column = self.int_value(args[3]).expect("constant signature column") as u8;
+            if let Some((new, width)) = map[old] && column < width {
+                let new = self.i32(new);
+                if let Op::Call(_, args) = &mut self.insts[id].op {
+                    args[1] = new;
+                }
+            } else {
+                *drop_op = true;
+            }
+        }
+        for block in &mut self.blocks {
+            block.body.retain(|&id| !removed[id as usize]);
+        }
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);
@@ -326,6 +362,53 @@ impl Module {
                 Const::Int(x) => Some(x),
                 _ => None,
             },
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn call_args<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [V]> {
+        self.insts.iter().filter_map(move |inst| match &inst.op {
+            Op::Call(f, args) if self.funcs[*f as usize].name == name => Some(args.as_slice()),
+            _ => None,
+        })
+    }
+
+    /// Evaluate the integer address arithmetic of a synthetic test shader with known user data.
+    #[cfg(test)]
+    pub(super) fn address_value(&self, v: V, user: &[u32]) -> Option<u32> {
+        if let Some(n) = self.int_value(v) {
+            return Some(n as u32);
+        }
+        let V::Inst(i) = v else { return None };
+        let eval = |v| self.address_value(v, user);
+        match &self.insts[i as usize].op {
+            Op::Bin(op, a, b) => {
+                let (a, b) = (eval(*a)?, eval(*b)?);
+                Some(match op {
+                    Bin::Add => a.wrapping_add(b),
+                    Bin::Shl => a.wrapping_shl(b),
+                    Bin::LShr => a.wrapping_shr(b),
+                    Bin::And => a & b,
+                    _ => return None,
+                })
+            }
+            Op::Extract(V::Inst(i), dword) => {
+                let Op::Call(f, args) = &self.insts[*i as usize].op else {
+                    return None;
+                };
+                if self.funcs[*f as usize].name != "dx.op.cbufferLoadLegacy.i32" {
+                    return None;
+                }
+                let row = self.int_value(args[2])? as usize;
+                user.get(4 * row + *dword as usize).copied()
+            }
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                    && self.int_value(args[0]) == Some(40) =>
+            {
+                Some(eval(args[1])?.min(eval(args[2])?))
+            }
             _ => None,
         }
     }

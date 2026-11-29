@@ -159,8 +159,10 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
-        None if writeback() => host.writeback_upload_buffer(size).or_else(|| host.upload_buffer(size))?,
-        None => host.upload_buffer(size)?,
+        None => {
+            let (b, d, _) = host.upload_buffer_maybe_wb(size, writeback())?;
+            (b, d)
+        }
     };
     name(&buffer, || "bytes a submission sends up".into());
     // SAFETY: a live upload/card buffer.
@@ -463,5 +465,24 @@ mod tests {
         assert_eq!(reconstructed[2], (0x10_0000, 0x20_0000, COPY_TASK_BYTES));
         assert_eq!(reconstructed[3], (0x10_0000 + COPY_TASK_BYTES, 0x20_0000 + COPY_TASK_BYTES, COPY_TASK_BYTES));
         assert_eq!(reconstructed[4], (0x10_0000 + COPY_TASK_BYTES * 2, 0x20_0000 + COPY_TASK_BYTES * 2, 5000));
+    }
+
+    #[test]
+    fn pack_copy_tasks_handles_empty_exact_and_zero_length() {
+        let (pieces, tasks) = pack_copy_tasks(&[]);
+        assert!(pieces.is_empty());
+        assert!(tasks.is_empty());
+
+        let (pieces, tasks) = pack_copy_tasks(&[(0x1000, 0x2000, 0), (0x3000, 0x4000, 0)]);
+        assert!(pieces.is_empty());
+        assert!(tasks.is_empty());
+
+        let (pieces, tasks) = pack_copy_tasks(&[
+            (0x1000, 0x2000, 0),
+            (0x10_0000, 0x20_0000, COPY_TASK_BYTES),
+            (0x30_0000, 0x40_0000, 0),
+        ]);
+        assert_eq!(pieces, vec![(0x10_0000, 0x20_0000, COPY_TASK_BYTES)]);
+        assert_eq!(tasks, vec![(0, 1)]);
     }
 }

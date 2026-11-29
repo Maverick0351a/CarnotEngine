@@ -790,6 +790,34 @@ fn a_node_test_that_answers_no_hit_reads_nothing_on_hardware_and_warp() {
     assert!(ran_devices > 0, "no SM 6.6 device available");
 }
 
+/// With `VICTORY_BVH_MISS=1` (the launcher's default) a node test misses
+/// without a look in the directory of title memory: no `SLOT_MEMORY` load
+/// and no `SLOT_FAULTS` note, so the host maps and sends up no page for a
+/// node no branch reads.
+#[test]
+fn a_node_test_that_misses_every_node_asks_nothing_of_title_memory() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for wide in [true, false] {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::lower::intersect::TEST_MISS.set(false);
+            }
+        }
+        let reset = Reset;
+        super::lower::intersect::TEST_MISS.set(true);
+        let (shader, _) = build(wide, WHOLE).expect("lowers with every node missed");
+        let (table_shader, _) = build(wide, Descriptor::Table).expect("table lowers with every node missed");
+        drop(reset);
+        for (form, s) in [("memory", &shader), ("table", &table_shader)] {
+            assert!(!s.root_srvs.contains(&super::SLOT_MEMORY), "wide={wide} {form}: a directory load");
+            assert!(!s.root_uavs.contains(&super::SLOT_FAULTS), "wide={wide} {form}: a fault note");
+        }
+    }
+}
+
 #[test]
 fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
     // Triangle return mode 0 (bit 24 of dword 3 clear): the last two
