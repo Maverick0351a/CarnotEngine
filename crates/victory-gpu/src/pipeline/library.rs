@@ -814,6 +814,39 @@ fn never_load() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_LIBRARY_LOADS").is_ok_and(|v| v.trim() == "never"))
 }
 
+thread_local! {
+    /// While [`name_only`] runs on this thread: the first name [`pipeline`]
+    /// was asked for (inside `Some`), and nothing is loaded or made.
+    static NAME_ONLY: std::cell::RefCell<Option<Option<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Puts this thread back to making pipelines, even when `f` panics.
+struct NameOnly;
+
+impl Drop for NameOnly {
+    fn drop(&mut self) {
+        NAME_ONLY.with(|n| *n.borrow_mut() = None);
+    }
+}
+
+/// Runs `f` with [`pipeline`] loading and making nothing on this thread:
+/// the name of the first pipeline `f` asked for, which is what its host
+/// description holds. `victory warm` marks what it made by this name, so a
+/// change of the translator's settings makes again only the pipelines whose
+/// code or root signature it changed.
+pub(crate) fn name_only(f: impl FnOnce()) -> Option<String> {
+    NAME_ONLY.with(|n| *n.borrow_mut() = Some(None));
+    let _back = NameOnly;
+    f();
+    NAME_ONLY.with(|n| n.borrow_mut().take().flatten())
+}
+
+/// Whether this thread is inside [`name_only`]: a pipeline that did not come
+/// is not refused, retried or reported.
+pub(crate) fn naming_only() -> bool {
+    NAME_ONLY.with(|n| n.borrow().is_some())
+}
+
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
 pub(crate) fn pipeline(
@@ -821,6 +854,16 @@ pub(crate) fn pipeline(
     load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    let named = NAME_ONLY.with(|n| match n.borrow_mut().as_mut() {
+        Some(first) => {
+            first.get_or_insert_with(|| name.to_owned());
+            true
+        }
+        None => false,
+    });
+    if named {
+        return Err(windows::core::Error::new(windows::Win32::Foundation::E_ABORT, "named only"));
+    }
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         // The driver's compiler takes gigabytes for a big program, and where
@@ -1555,6 +1598,39 @@ mod tests {
         assert_ne!(a, name("mesh", b"root", &[b"vs", b"ps"], "state"));
         // Parts do not run into each other.
         assert_ne!(a, name("graphics", b"root", &[b"vsp", b"s"], "state"));
+    }
+
+    /// Inside `name_only` nothing is loaded or made: the first name asked for
+    /// comes back, and the thread makes pipelines again after it, also after a
+    /// panic inside it.
+    #[test]
+    fn naming_only_makes_nothing_and_ends() {
+        let asked = std::cell::Cell::new(0);
+        let ask = |name: &str| {
+            pipeline(
+                name,
+                |_, _| {
+                    asked.set(asked.get() + 1);
+                    Err(windows::core::Error::empty())
+                },
+                || {
+                    asked.set(asked.get() + 1);
+                    Err(windows::core::Error::empty())
+                },
+            )
+        };
+        let name = name_only(|| {
+            assert!(naming_only());
+            assert!(ask("first").is_err());
+            assert!(ask("second").is_err());
+        });
+        assert_eq!(name.as_deref(), Some("first"));
+        assert_eq!(asked.get(), 0, "the library or the driver was asked");
+        assert!(!naming_only());
+        assert_eq!(name_only(|| ()), None, "nothing asked for, no name");
+        let panicked = std::panic::catch_unwind(|| name_only(|| panic!("inside")));
+        assert!(panicked.is_err());
+        assert!(!naming_only(), "a panic left the thread naming only");
     }
 
     /// A pipeline with static samplers is made, not looked up in the library
