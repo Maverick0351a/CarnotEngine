@@ -1546,6 +1546,20 @@ mod dump {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn size_pages_are_recorded_and_found_by_the_page() {
+        // (Addresses of their own: the pages are kept for the process.)
+        assert!(!super::in_size_pages(0x7777_1000, 8));
+        super::size_page(0x7777_1234);
+        assert!(super::in_size_pages(0x7777_1230, 8));
+        assert!(super::in_size_pages(0x7777_1000, 4096));
+        assert!(!super::in_size_pages(0x7777_1ffc, 8));
+        assert!(!super::in_size_pages(0x7777_1230, 0));
+        super::size_page(0x7777_2000);
+        assert!(super::in_size_pages(0x7777_1ffc, 8));
+        assert!(!super::in_size_pages(0x7777_2ffc, 8));
+    }
+
     use super::*;
 
     #[test]
