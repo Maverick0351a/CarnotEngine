@@ -641,6 +641,10 @@ pub(crate) struct State {
         RootSlot,
         std::hash::BuildHasherDefault<crate::host::AddressHash>,
     >,
+    /// Tables another list made this frame that this one uses as they are
+    /// ([`SharedTables`]): title heap, host heap id, first dynamic slot; let
+    /// go when the dynamic slots are given back.
+    shared: Vec<(usize, u64, u32)>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
@@ -655,6 +659,9 @@ impl Drop for State {
         for &(heap, id, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, id, first, n, true);
         }
+        for &(heap, id, first) in &self.shared {
+            SharedTables::let_go(heap, id, first, true);
+        }
     }
 }
 
@@ -667,7 +674,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self, retire_resources: bool) {
-        if self.tables_gone && self.dynamic.is_empty() {
+        if self.tables_gone && self.dynamic.is_empty() && self.shared.is_empty() {
             return;
         }
         if self.tables_gone {
@@ -676,6 +683,9 @@ impl State {
         }
         for (heap, id, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, id, first, n, retire_resources);
+        }
+        for (heap, id, first) in self.shared.drain(..) {
+            SharedTables::let_go(heap, id, first, retire_resources);
         }
         self.fresh_tables.clear();
         self.recording = 0;
@@ -1599,6 +1609,9 @@ impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         for (heap, id, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, id, first, n, true);
+        }
+        for (heap, id, first) in self.shared.drain(..) {
+            SharedTables::let_go(heap, id, first, true);
         }
         self.pipeline = pipeline as usize;
         self.heaps = [0; 2];
@@ -5118,6 +5131,17 @@ impl State {
                 stores: STORES.get(),
                 depth: false,
             };
+            let heap_key = (std::ptr::from_ref(heap) as usize, key);
+            if shared_tables()
+                && !self.fresh_tables.contains_key(&key)
+                && let Some(first) = SharedTables::find(heap_key, host.id())
+            {
+                // Another list made it this frame, with no constant views in
+                // it: its slots are used as they are, brought up to date for
+                // this list's draw below.
+                self.shared.push((heap_key.0, host.id(), first));
+                self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            }
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
@@ -5169,8 +5193,9 @@ impl State {
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
+            // A constant view's bytes are this list's (copied at its
+            // submission), so a table holding one is not shared.
+            let mut constants = false;
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -5244,6 +5269,7 @@ impl State {
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        constants = true;
                         if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
                             host.constant_at(index, &buffer, gpu, size);
                             continue;
@@ -5285,6 +5311,12 @@ impl State {
                         }
                     }
                 }
+            }
+            if shared_tables() && !constants {
+                SharedTables::add(heap_key, host.id(), first, n);
+                self.shared.push((heap_key.0, host.id(), first));
+            } else {
+                self.dynamic.push((heap_key.0, host.id(), first, n));
             }
             made.push((slot, first * 32));
         }
@@ -6289,6 +6321,91 @@ fn ready_once() -> bool {
     crate::toggled!("VICTORY_READY_ONCE")
 }
 
+/// Whether a table made afresh with no constant views in it is used as it
+/// is by the frame's other lists that ask for the same one
+/// (`VICTORY_SHARED_TABLES=1`; off, each list makes its own, as before).
+fn shared_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SHARED_TABLES"))
+}
+
+/// Title heap, then the table, its slot count and a hash of its records.
+type FreshKey = (usize, (u64, u32, u64));
+
+/// Tables made afresh this frame that other lists use as they are
+/// ([`shared_tables`]). A run of dynamic slots is given back once the last
+/// list using it has run.
+#[derive(Default)]
+struct SharedTables {
+    frame: u64,
+    /// Key and host heap id: first dynamic slot, made this frame.
+    made: std::collections::HashMap<(FreshKey, u64), u32>,
+    /// (title heap, host heap id, first dynamic slot): slot count, lists
+    /// using it, key.
+    held: std::collections::HashMap<(usize, u64, u32), (u32, u32, (u64, u32, u64))>,
+}
+
+static SHARED_TABLES: std::sync::Mutex<Option<SharedTables>> = std::sync::Mutex::new(None);
+
+impl SharedTables {
+    fn this_frame(&mut self, frame: u64) {
+        if self.frame != frame {
+            self.frame = frame;
+            self.made.clear();
+        }
+    }
+
+    /// The first slot of the table made this frame for `key`, now used by
+    /// one list more.
+    fn found(&mut self, frame: u64, key: FreshKey, id: u64) -> Option<u32> {
+        self.this_frame(frame);
+        let first = *self.made.get(&(key, id))?;
+        self.held.get_mut(&(key.0, id, first))?.1 += 1;
+        Some(first)
+    }
+
+    fn added(&mut self, frame: u64, key: FreshKey, id: u64, first: u32, n: u32) {
+        self.this_frame(frame);
+        self.made.insert((key, id), first);
+        self.held.insert((key.0, id, first), (n, 1, key.1));
+    }
+
+    /// One list less uses the run at `first`: its slot count once none does.
+    fn dropped(&mut self, heap: usize, id: u64, first: u32) -> Option<u32> {
+        let held = self.held.get_mut(&(heap, id, first))?;
+        held.1 -= 1;
+        if held.1 > 0 {
+            return None;
+        }
+        let (n, _, key) = self.held.remove(&(heap, id, first))?;
+        if self.made.get(&((heap, key), id)) == Some(&first) {
+            self.made.remove(&((heap, key), id));
+        }
+        Some(n)
+    }
+
+    fn find(key: FreshKey, id: u64) -> Option<u32> {
+        let mut shared = SHARED_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+        shared.get_or_insert_with(Default::default).found(crate::frame::current(), key, id)
+    }
+
+    fn add(key: FreshKey, id: u64, first: u32, n: u32) {
+        let mut shared = SHARED_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+        shared.get_or_insert_with(Default::default).added(crate::frame::current(), key, id, first, n);
+    }
+
+    fn let_go(heap: usize, id: u64, first: u32, retire_resources: bool) {
+        let n = SHARED_TABLES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|shared| shared.dropped(heap, id, first));
+        if let Some(n) = n {
+            crate::descriptor::release_dynamic(heap, id, first, n, retire_resources);
+        }
+    }
+}
+
 /// A hash of records' words: 64 bits, two multiplications a record. (The
 /// standard library's took 3 % of the recording threads' time.)
 #[derive(Default)]
@@ -6678,7 +6795,40 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::staging_budget_per_frame;
+    use super::{SharedTables, staging_budget_per_frame};
+
+    #[test]
+    fn shared_tables_go_back_with_the_last_list() {
+        let mut shared = SharedTables::default();
+        let (a, b) = ((1, (0x1000, 4, 9)), (1, (0x2000, 4, 9)));
+        assert_eq!(shared.found(5, a, 7), None);
+        shared.added(5, a, 7, 100, 4);
+        // Same records at another table, another title heap or another host
+        // heap: not the same table.
+        assert_eq!(shared.found(5, b, 7), None);
+        assert_eq!(shared.found(5, (2, a.1), 7), None);
+        assert_eq!(shared.found(5, a, 8), None);
+        assert_eq!(shared.found(5, a, 7), Some(100));
+        assert_eq!(shared.found(5, a, 7), Some(100));
+        assert_eq!(shared.dropped(1, 7, 100), None);
+        assert_eq!(shared.dropped(1, 7, 100), None);
+        // The next frame makes its own; the last list still using the old
+        // run gives it back.
+        assert_eq!(shared.found(6, a, 7), None);
+        assert_eq!(shared.dropped(1, 7, 100), Some(4));
+        assert_eq!(shared.dropped(1, 7, 100), None);
+        // Two lists that made the same table at once: each run goes back
+        // with its own list, and the one found later is the last made.
+        shared.added(6, a, 7, 200, 4);
+        shared.added(6, a, 7, 300, 4);
+        assert_eq!(shared.found(6, a, 7), Some(300));
+        assert_eq!(shared.dropped(1, 7, 200), Some(4));
+        assert_eq!(shared.found(6, a, 7), Some(300));
+        assert_eq!(shared.dropped(1, 7, 300), None);
+        assert_eq!(shared.dropped(1, 7, 300), None);
+        assert_eq!(shared.dropped(1, 7, 300), Some(4));
+        assert_eq!(shared.found(6, a, 7), None);
+    }
 
     #[test]
     fn a_frames_pass_runs_share_the_texspk_cap() {
