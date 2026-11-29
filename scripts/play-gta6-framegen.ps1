@@ -1,7 +1,8 @@
 # One-click GTA VI on trustno1-coder/VIctory-NVIDIA (foxhound base): DLSS Super Resolution + DLSS frame generation.
 # PLAY_FRAMEGEN.cmd runs this. What it does, in order:
 #   1. finds the game folder (game_dir.txt in the repository folder, else a search of every drive)
-#   2. backs up the saves (%LOCALAPPDATA%\victory\data\7952987A) and checks every file by SHA-256
+#   2. backs up the saves (%LOCALAPPDATA%\victory\data\7952987A, or the data folder VICTORY_DATA_DIR or
+#      VICTORY_HOME names) and checks every file by SHA-256
 #   3. gets NVIDIA's DLSS files once (scripts\get-nvidia-sdks.ps1, from github.com/NVIDIA-RTX/Streamline)
 #   4. starts scripts\play-foxhound.ps1, which builds the layer the first time (a few minutes)
 # Modes: 1 Series X 1440p + DLSS Quality + frame generation 2x (default)
@@ -26,18 +27,18 @@ $HEAT_HAZE_HASH = '731a39171b568298'
 
 # A game folder holds the executable and its data (a lone copy of the exe does not count).
 function Test-GameDir([string]$d) {
-    if (-not $d -or -not (Test-Path (Join-Path $d 'game_scarlett_master.exe'))) { return $false }
-    return (Test-Path (Join-Path $d 'shaders.rpf')) -or (Test-Path (Join-Path $d 'MicrosoftGame.config'))
+    if (-not $d -or -not (Test-Path -LiteralPath (Join-Path $d 'game_scarlett_master.exe'))) { return $false }
+    return (Test-Path -LiteralPath (Join-Path $d 'shaders.rpf')) -or (Test-Path -LiteralPath (Join-Path $d 'MicrosoftGame.config'))
 }
 function Find-GameDir {
     $txt = Join-Path $repo 'game_dir.txt'
-    if (Test-Path $txt) {
-        $d = (Get-Content $txt -Encoding UTF8 -TotalCount 1).Trim().Trim('"')
+    if (Test-Path -LiteralPath $txt) {
+        $d = (Get-Content -LiteralPath $txt -Encoding UTF8 -TotalCount 1).Trim().Trim('"')
         if (Test-GameDir $d) { return $d }
     }
     foreach ($drive in (Get-PSDrive -PSProvider FileSystem | Where-Object { $null -ne $_.Free })) {
-        $cands = @(Get-ChildItem $drive.Root -Directory -ErrorAction SilentlyContinue)
-        $cands += @($cands | ForEach-Object { Get-ChildItem $_.FullName -Directory -ErrorAction SilentlyContinue })
+        $cands = @(Get-ChildItem -LiteralPath $drive.Root -Directory -ErrorAction SilentlyContinue)
+        $cands += @($cands | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Directory -ErrorAction SilentlyContinue })
         foreach ($c in $cands) { if (Test-GameDir $c.FullName) { return $c.FullName } }
     }
     return $null
@@ -84,18 +85,23 @@ if (Get-Process victory -ErrorAction SilentlyContinue) { Write-Host 'The game is
 
 # 2. Saves backup, verified file by file.
 if (-not $NoBackup) {
-    $src = Join-Path $env:LOCALAPPDATA 'victory\data\7952987A'
-    if (Test-Path $src) {
+    # Where victory.exe keeps them (victory-core's config.rs): VICTORY_DATA_DIR, else VICTORY_HOME\data, else
+    # %LOCALAPPDATA%\victory\data. With VICTORY_HOME set the backup took the old folder under %LOCALAPPDATA%
+    # (#751). A data_dir in victory.toml is not read here.
+    $data = if ($env:VICTORY_DATA_DIR) { $env:VICTORY_DATA_DIR } elseif ($env:VICTORY_HOME) { Join-Path $env:VICTORY_HOME 'data' } else { Join-Path $env:LOCALAPPDATA 'victory\data' }
+    $src = Join-Path $data '7952987A'
+    if (-not (Test-Path -LiteralPath $src)) { Write-Host "No saves at $src yet: nothing to back up." }
+    if (Test-Path -LiteralPath $src) {
         $root = if (Test-Path 'D:\') { 'D:\victory-save-backups' } else { Join-Path $env:USERPROFILE 'victory-save-backups' }
         $dst = Join-Path $root ('7952987A-{0:yyyyMMdd-HHmmss}-before-nvidia' -f (Get-Date))
         New-Item -ItemType Directory -Force $root | Out-Null
-        Copy-Item $src $dst -Recurse -Force
-        $files = @(Get-ChildItem $src -Recurse -File)
+        Copy-Item -LiteralPath $src -Destination $dst -Recurse -Force
+        $files = @(Get-ChildItem -LiteralPath $src -Recurse -File -Force)
         $bad = 0
         foreach ($f in $files) {
             $t = Join-Path $dst $f.FullName.Substring($src.Length)
             try {
-                if (-not (Test-Path $t) -or (Get-FileHash $f.FullName).Hash -ne (Get-FileHash $t).Hash) { $bad++ }
+                if (-not (Test-Path -LiteralPath $t) -or (Get-FileHash -LiteralPath $f.FullName).Hash -ne (Get-FileHash -LiteralPath $t).Hash) { $bad++ }
             } catch { $bad++ }
         }
         if ($bad) { Write-Host "Save backup check failed ($bad of $($files.Count) files). Not starting."; exit 1 }
