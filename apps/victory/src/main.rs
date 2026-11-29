@@ -457,6 +457,11 @@ fn main() -> Result<()> {
         }
         return done;
     }
+    // Their shader cache key and pipelines must be the ones a start uses.
+    #[cfg(windows)]
+    if matches!(cli.command, Command::Shaders { .. } | Command::Warm { .. } | Command::Preload { .. }) {
+        play::apply_defaults();
+    }
     victory_core::logging::init("info");
     match cli.command {
         Command::Inspect {
