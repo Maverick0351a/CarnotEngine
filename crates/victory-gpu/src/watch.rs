@@ -3421,8 +3421,12 @@ pub(crate) fn range_lock() -> bool {
     match RANGE_LOCK.load(Relaxed) {
         0 => {
             let on = std::env::var_os("VICTORY_RANGE_LOCK").is_some_and(|v| v == "1");
-            RANGE_LOCK.store(if on { 2 } else { 1 }, Relaxed);
-            on
+            // Only the first answer stands: a `set_range_lock` that came in
+            // while the variable was read is not put back (#2420).
+            match RANGE_LOCK.compare_exchange(0, if on { 2 } else { 1 }, Relaxed, Relaxed) {
+                Ok(_) => on,
+                Err(set) => set == 2,
+            }
         }
         v => v == 2,
     }
