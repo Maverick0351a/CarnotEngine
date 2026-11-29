@@ -357,6 +357,22 @@ impl Target {
     /// re-registered so the read-back tracks the memory the texture is in
     /// now, not where it was when it was last written.
     pub(crate) fn fresh(&self) -> bool { self.ticket.valid.load(Ordering::Acquire) }
+
+    pub(crate) fn can_land(&self) -> bool {
+        if self.layout.addressable() {
+            return true;
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(
+            width = self.layout.desc.width,
+            height = self.layout.desc.height,
+            swizzle = self.layout.desc.swizzle.0,
+            samples = self.layout.desc.samples,
+            block_aligned = self.ticket.at.is_multiple_of(self.layout.alignment as usize),
+            "texture readback skipped: tiling this console layout is unsupported"
+        ));
+        false
+    }
 }
 
 type FootprintKey = (u64, u32, u16, u16, i32);
