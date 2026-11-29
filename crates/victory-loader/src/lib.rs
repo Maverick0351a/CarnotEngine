@@ -28,6 +28,7 @@ pub mod frame_rate;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolve;
+pub mod scenes;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
 #[cfg(all(windows, feature = "diagnostics"))]
