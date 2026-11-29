@@ -15897,7 +15897,9 @@ mod tests {
                 .call_args("dx.op.createHandleFromHeap")
                 .map(|args| m.address_value(args[1], &[160, 2, 3]))
                 .collect();
-            assert_eq!(slots, [Some((160 + (2 << 5) + (3 << 5) + 32) >> 5)]);
+            // The loads' handle, and since #559 the size query's own one at the same index.
+            assert!(!slots.is_empty());
+            assert!(slots.iter().all(|&s| s == Some((160 + (2 << 5) + (3 << 5) + 32) >> 5)), "{slots:?}");
         }));
         lower_with(
             &resource::tests::TWO_TERM_TABLE_LOAD,
