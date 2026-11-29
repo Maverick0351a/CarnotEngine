@@ -155,6 +155,81 @@ fn the_size_of_a_heap_texture_nothing_reads() {
     }
 }
 
+#[test]
+fn guest_address_from_a_computed_heap_slot() {
+    use super::host::{Dispatch, Host, Root};
+
+    // The first SRV supplies the heap index. Return the descriptor address in
+    // 256-byte units through the UAV. Both inputs can change between dispatches.
+    let program = |shift: u32, mask: u32, extra: &[u32]| {
+        let load = [
+            0xF408_0201, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[2:3], 0
+            0xE030_0000, 0x8002_0400, // buffer_load_dword v4, off, s[8:11], 0
+            0x7E18_0504,              // v_readfirstlane_b32 s12, v4
+            0xBE86_0301,              // s_mov_b32 s6, s1 (resource heap)
+            0xBE87_0380,              // s_mov_b32 s7, 0
+            0x8F0C_800C | shift << 8, // s_lshl_b32 s12, s12, shift
+            0xF408_0203, 0x1800_0000, // s_load_dwordx4 s[8:11], s[6:7], s12
+            0x8709_FF09, mask,        // s_and_b32 s9, s9, mask
+            0x9084_8808,              // s_lshr_b64 s[4:5], s[8:9], 8
+        ];
+        [TABLE, &load, extra, STORE].concat()
+    };
+    // An interior entry, descriptor flags, or additional payload would need
+    // guest descriptor bits that the address table does not contain.
+    assert!(build(&program(4, 0xffff, &[]), (4, 0)).is_err());
+    assert!(build(&program(5, 0x1ffff, &[]), (4, 0)).is_err());
+    assert!(build(&program(5, 0xffff, &[0x8804_0A04]), (4, 0)).is_err()); // s_or_b32 s4, s4, s10
+    // Add one whole-slot offset to the heap base, then use the scalar
+    // load's own offset for a second term. Both must be multiples of 32.
+    let two_offsets = |shift| {
+        let mut words = program(shift, 0xffff, &[]);
+        let base = words.iter().position(|&w| w == 0xBE86_0301).expect("heap-base move");
+        words.splice(base..=base, [
+            0x8F0D_850C, // s_lshl_b32 s13, s12, 5
+            0x8006_0D01, // s_add_u32 s6, s1, s13
+        ]);
+        words
+    };
+    assert!(build(&two_offsets(4), (4, 0)).is_err());
+    let one_term = build(&program(5, 0xffff, &[]), (4, 0)).expect("address read translates");
+    let two_terms = build(&two_offsets(5), (4, 0)).expect("two aligned offsets translate");
+    assert_eq!(one_term.root_srvs, [super::SLOT_VIEW_ADDRESSES]);
+    assert_eq!(two_terms.root_srvs, one_term.root_srvs);
+    let addresses = [0x0000_0123_8910_ab00u64, 0x0000_0034_abcd_ef00, 0x0000_0056_7812_3400];
+    let table: Vec<u32> = [3, addresses[0], addresses[1], addresses[2], 0]
+        .into_iter().flat_map(|v| [v as u32, (v >> 32) as u32]).collect();
+    let _serial = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (label, warp) in [("hardware", false), ("WARP", true)] {
+        let Ok(host) = Host::new(warp) else { continue };
+        for (shader, terms) in [(&one_term, 1), (&two_terms, 2)] {
+            let (root, pso) = host.compute_pipeline(shader).expect("create compute pipeline");
+            for index in [0, 1, 2, 3, u32::MAX] {
+                let arg = [index];
+                let views = [
+                    View::Buffer { data: &arg, stride: Stride::Raw },
+                    View::Buffer { data: &arg, stride: Stride::Raw },
+                    View::RawUav(2),
+                ];
+                let dispatch = Dispatch {
+                    roots: vec![
+                        (0, Root::Constants(vec![0; shader.user_data_dwords() as usize])),
+                        (1, Root::View { srv: true, data: table.clone() }),
+                    ],
+                    views: &views,
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                };
+                let result = host.dispatch(&root, &pso, &dispatch).expect("dispatch");
+                let slot = index.wrapping_mul(32 * terms) / 32;
+                let want = addresses.get(slot as usize).copied().unwrap_or(0) >> 8;
+                assert_eq!(result[0][..2], [want as u32, (want >> 32) as u32], "{label} slot {slot}");
+            }
+        }
+        eprintln!("guest view address readback passed on {label}");
+    }
+}
+
 /// Without the height nothing tells a 2D texture from the others: taken for
 /// one, as most are. A volume's depth or an array's layers are no 2D
 /// texture's.

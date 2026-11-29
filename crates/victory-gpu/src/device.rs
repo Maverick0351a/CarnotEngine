@@ -29,9 +29,11 @@ pub static IID: Iid = guid(
 );
 
 /// The levels the device answers to, as on PC: `ID3D12Device1` to
-/// `ID3D12Device8`, and `ID3D12Device11`, which the title creates
-/// its device as. Each level's table is the one before plus its methods.
-const LEVEL_IIDS: [Iid; 9] = [
+/// `ID3D12Device11`, which the title creates its device as (on PC it
+/// derives from `ID3D12Device10`, which derives from `ID3D12Device9`).
+/// Each level's table is the one before plus its methods. The ids are the
+/// Windows SDK's (d3d12.h).
+const LEVEL_IIDS: [Iid; 11] = [
     guid(
         0x77acce80,
         0x638e,
@@ -81,12 +83,27 @@ const LEVEL_IIDS: [Iid; 9] = [
         [0x9b, 0x52, 0x9b, 0x42, 0xa4, 0x84, 0xd5, 0xc9],
     ),
     guid(
+        0x4c80e962,
+        0xf032,
+        0x4f60,
+        [0xbc, 0x9e, 0xeb, 0xc2, 0xcf, 0xa1, 0xd8, 0x3c],
+    ),
+    guid(
+        0x517f8718,
+        0xaa66,
+        0x49f9,
+        [0xb0, 0x2b, 0xa7, 0xab, 0x89, 0xc0, 0x60, 0x31],
+    ),
+    guid(
         0x5405c344,
         0xd457,
         0x444e,
         [0xb4, 0xdd, 0x23, 0x66, 0xe4, 0x5a, 0xee, 0x39],
     ),
 ];
+
+/// `ID3D12Device11` in [`LEVEL_IIDS`].
+const DEVICE11: usize = 10;
 
 /// Whether `iid` names the device: its first interface or a newer level.
 pub(crate) fn is_device(iid: *const Iid) -> bool {
@@ -150,19 +167,72 @@ pub extern "system" fn create(
     if out.is_null() {
         return S_FALSE;
     }
-    if *iid == LEVEL_IIDS[8] {
+    let build = RUNTIME_BUILD.load(std::sync::atomic::Ordering::Relaxed);
+    let newer = layout_is_newer(iid, build);
+    tracing::info!(
+        newer,
+        runtime_build = format_args!("{}.{}", build >> 32, build & 0xffff_ffff),
+        "list and queue layouts"
+    );
+    if newer {
         NEWER.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     object::answer(object::DEVICE, iid, Some(device()), out)
 }
 
-/// Set when the title creates the device as `ID3D12Device11`. Its lists and
-/// queues then have the newer layouts (two more methods each; see
-/// `list` and `queue`), although the interface version stays 2.4.
-/// shortcut: the creation interface is the only sign of the newer layouts
-/// we have (the title, April 2026, versus Minecraft, March 2022);
-/// look for a better one if a title breaks the rule.
+/// `d3d12_xs!D3D12CreateDevice(adapter, minimum feature level, iid, out)`:
+/// the same device as [`create`] (there is one), made without the title's
+/// creation parameters (the interface asked for is the device's). A minimum
+/// level above the device's fails as on PC ([`UNSUPPORTED`]).
+pub extern "system" fn create_with_level(
+    adapter: *const c_void,
+    minimum: u32,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    if minimum > HIGHEST_FEATURE_LEVEL {
+        tracing::warn!(minimum = format_args!("{minimum:#x}"), "device asked for a feature level above ours");
+        return UNSUPPORTED;
+    }
+    let version = CHECKED_VERSION;
+    create(adapter, &version, iid, out)
+}
+
+/// Set when the device is created for a title whose lists and queues have
+/// the newer layouts (two more methods each; see `list` and `queue`),
+/// although the interface version stays 2.4. See [`layout_is_newer`].
 static NEWER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The build of the game runtime stub linked into the title, as the first
+/// `InitializeApiImpl*` call passes it (major in the high 32 bits, minor in
+/// the low); 0 until then.
+static RUNTIME_BUILD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The oldest runtime stub build known to come with the newer layouts:
+/// 26100.7901, the title's (April 2026). Newer stubs
+/// pass later builds, such as 26100.9661. Builds
+/// between Minecraft's (March 2022, older layouts) and this one are not
+/// known either way.
+pub const NEWER_LAYOUT_BUILD: u64 = (26100 << 32) | 7901;
+
+/// Records the runtime stub build the title initialised with (`xgameruntime`
+/// calls this). The first one counts: the title's own image initialises the
+/// runtime before the DLLs it loads do, and those may be built with other
+/// stubs.
+pub fn note_runtime_build(build: u64) {
+    use std::sync::atomic::Ordering;
+    let _ = RUNTIME_BUILD.compare_exchange(0, build, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+/// Whether a device created as `iid`, for a title whose runtime stub is
+/// `build` (0 when unknown), has the newer list and queue layouts: a stub
+/// at least [`NEWER_LAYOUT_BUILD`], or the device asked for as
+/// `ID3D12Device11` (which titles before the newer layouts did not do).
+/// shortcut: for an older or unknown stub the creation interface is the
+/// only sign we have.
+fn layout_is_newer(iid: &Iid, build: u64) -> bool {
+    build >= NEWER_LAYOUT_BUILD || *iid == LEVEL_IIDS[DEVICE11]
+}
 
 pub(crate) fn newer() -> bool {
     NEWER.load(std::sync::atomic::Ordering::Relaxed)
@@ -279,10 +349,7 @@ extern "system" fn check_feature_support(
         FEATURE_LEVELS => size_of::<FeatureLevels>(),
         FORMAT_SUPPORT => 12,
         MULTISAMPLE => 16,
-        _ => {
-            tracing::warn!(feature, size, "device feature query not implemented");
-            return E_NOTIMPL;
-        }
+        _ => return more_features(feature, data, size),
     };
     if data.is_null() || size as usize != expected {
         return E_INVALIDARG;
@@ -306,11 +373,9 @@ extern "system" fn check_feature_support(
         FORMAT_SUPPORT => {
             // SAFETY: checked size and non-null.
             let q = unsafe { &mut *data.cast::<[u32; 3]>() };
-            // shortcut: every use of every format; answer from the host
-            // device once there is one.
-            q[1] = 0x7fff_ffff;
-            q[2] = 0xffff;
-            S_OK
+            let hr = format_support(q, host_format_support);
+            log_format_query(q, hr);
+            hr
         }
         MULTISAMPLE => {
             // SAFETY: checked size and non-null.
@@ -321,6 +386,223 @@ extern "system" fn check_feature_support(
             S_OK
         }
         _ => feature_levels(data),
+    }
+}
+
+/// The queries past the first five, as the console answers them (the
+/// console's layouts; values of the consoles' RDNA 2 GPUs, and what is
+/// always so on Xbox). Each data block is 32-bit words: what the title
+/// fills in is read, the rest written.
+fn more_features(feature: u32, data: *mut c_void, size: u32) -> HRESULT {
+    let words = |n: usize| -> Option<&mut [u32]> {
+        // SAFETY: the title's `size` bytes at `data`, checked to be `n` words.
+        (!data.is_null() && size as usize == n * 4).then(|| unsafe { std::slice::from_raw_parts_mut(data.cast::<u32>(), n) })
+    };
+    let answer = |n: usize, f: &dyn Fn(&mut [u32]) -> HRESULT| match words(n) {
+        Some(w) => f(w),
+        None => E_INVALIDARG,
+    };
+    let fixed = |values: &'static [u32]| {
+        answer(values.len(), &|w| {
+            w.copy_from_slice(values);
+            S_OK
+        })
+    };
+    match feature {
+        // FORMAT_INFO: format in, plane count out (a byte; the word's other
+        // three bytes are padding).
+        5 => answer(2, &|w| match planes(w[0]) {
+            Some(n) => {
+                w[1] = n;
+                S_OK
+            }
+            None => E_INVALIDARG,
+        }),
+        // GPU_VIRTUAL_ADDRESS_SUPPORT: bits per resource (as OPTIONS says)
+        // and per process.
+        6 => fixed(&[40, 44]),
+        // SHADER_MODEL: the highest asked for, up to 6.7.
+        7 => answer(1, &|w| {
+            if w[0] < 0x51 {
+                return E_INVALIDARG;
+            }
+            w[0] = w[0].min(0x67);
+            S_OK
+        }),
+        // OPTIONS1: wave ops, 32 to 64 lanes, lanes in all (64 per compute
+        // unit: 52 on Series X, 20 on Series S), expanded compute states,
+        // 64-bit integers.
+        8 => answer(6, &|w| {
+            let units = match crate::console::current() {
+                crate::console::Console::SeriesX => 52,
+                crate::console::Console::SeriesS => 20,
+            };
+            w.copy_from_slice(&[1, 32, 64, units * 64, 1, 1]);
+            S_OK
+        }),
+        // ROOT_SIGNATURE: the highest asked for, up to 1.1.
+        12 => answer(1, &|w| {
+            if w[0] == 0 {
+                return E_INVALIDARG;
+            }
+            w[0] = w[0].min(2);
+            S_OK
+        }),
+        // ARCHITECTURE1: one node; not tile-based, cache-coherent unified
+        // memory, an isolated MMU.
+        16 => answer(5, &|w| {
+            if w[0] != 0 {
+                return E_INVALIDARG;
+            }
+            w[1..].copy_from_slice(&[0, 1, 1, 1]);
+            S_OK
+        }),
+        // OPTIONS2: depth bounds test, programmable sample positions tier 2.
+        18 => fixed(&[1, 2]),
+        // SHADER_CACHE: single pipelines and libraries.
+        19 => fixed(&[0x1 | 0x2]),
+        // COMMAND_QUEUE_PRIORITY: normal and high on every type, not global
+        // realtime.
+        20 => answer(3, &|w| {
+            w[2] = u32::from(matches!(w[1], 0 | 100));
+            S_OK
+        }),
+        // OPTIONS3: copy-queue timestamps, casting fully typed formats,
+        // immediate buffer writes on direct, compute and copy lists, view
+        // instancing tier 1, barycentrics.
+        21 => fixed(&[1, 1, 0x1 | 0x4 | 0x8, 1, 1]),
+        // EXISTING_HEAPS: not on the console.
+        22 => fixed(&[0]),
+        // OPTIONS4: 64 KiB-aligned MSAA textures, no shared resource tier,
+        // native 16-bit shader operations.
+        23 => fixed(&[1, 0, 1]),
+        // OPTIONS5: SRV-only tiled resource tier 3, render passes tier 0,
+        // ray tracing tier 1.1.
+        27 => fixed(&[1, 0, 11]),
+        // OPTIONS6, as the console has it: no additional shading
+        // rates, per-primitive rates with viewport indexing, variable rate
+        // shading tier 2, 8x8 shading rate tiles, no background processing.
+        30 => fixed(&[0, 1, 2, 8, 0]),
+        // OPTIONS7: mesh shaders tier 1, sampler feedback tier 1.0.
+        32 => fixed(&[10, 100]),
+        _ => {
+            tracing::warn!(feature, size, "device feature query not implemented");
+            E_NOTIMPL
+        }
+    }
+}
+
+/// `E_FAIL`: what D3D12 answers a format query for a format the device does
+/// not support, with both support words zero.
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
+
+/// What the host device answers for a format: `None` without a host
+/// device, `Some(None)` for a format it does not support.
+type HostFormatSupport = fn(u32) -> Option<Option<(u32, u32)>>;
+
+/// Formats the console has that PC's DXGI has not, or has as another
+/// format (191 is PC's A4B4G4R4_UNORM): R10G10B10_7E3_A2_FLOAT,
+/// R10G10B10_6E4_A2_FLOAT, R10G10B10_SNORM_A2_UNORM, R4G4_UNORM,
+/// R24G8_UNORM. The host cannot be asked about them. (The 16-bit depth
+/// with stencil ones are asked as their 24-bit stand-ins.)
+const CONSOLE_ONLY_FORMATS: [u32; 5] = [116, 117, 189, 190, 191];
+
+/// `D3D12_FEATURE_DATA_FORMAT_SUPPORT` (format in, `Support1`, `Support2`
+/// out), from the host device. A format the host does not support fails
+/// as D3D12 does. Where the host renders to a stand-in for the format
+/// (`resource::target_format`), the stand-in's render target and unordered
+/// access uses count too: those are what we give the title. Without a
+/// host device, and for formats the host cannot be asked about, every use
+/// is claimed, as before (shortcut: which uses the console's GPU has
+/// for each format is not known).
+fn format_support(q: &mut [u32; 3], host: HostFormatSupport) -> HRESULT {
+    let format = q[0];
+    let claim_all = |q: &mut [u32; 3]| {
+        q[1] = 0x7fff_ffff;
+        q[2] = 0xffff;
+        S_OK
+    };
+    if CONSOLE_ONLY_FORMATS.contains(&format) {
+        return claim_all(q);
+    }
+    let Some(found) = host(resource::pc_format(format)) else {
+        return claim_all(q);
+    };
+    let Some((mut one, mut two)) = found else {
+        q[1] = 0;
+        q[2] = 0;
+        return E_FAIL;
+    };
+    let stand_in = resource::target_format(format);
+    if stand_in != format
+        && let Some(Some((s1, s2))) = host(stand_in)
+    {
+        // RENDER_TARGET, BLENDABLE, MULTISAMPLE_RESOLVE and _RENDERTARGET,
+        // TYPED_UNORDERED_ACCESS_VIEW; UAV typed load and store.
+        one |= s1 & (0x4000 | 0x8000 | 0x4_0000 | 0x20_0000 | 0x200_0000);
+        two |= s2 & (0x40 | 0x80);
+    }
+    q[1] = one;
+    q[2] = two;
+    S_OK
+}
+
+#[cfg(windows)]
+fn host_format_support(format: u32) -> Option<Option<(u32, u32)>> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_FORMAT_SUPPORT,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    let host = crate::host::host()?;
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: DXGI_FORMAT(format as i32),
+        ..Default::default()
+    };
+    // SAFETY: a plain query into our own structure.
+    let asked = unsafe {
+        host.device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&raw mut support).cast(),
+            size_of_val(&support) as u32,
+        )
+    };
+    let words = (support.Support1.0 as u32, support.Support2.0 as u32);
+    Some(asked.ok().map(|()| words))
+}
+
+#[cfg(not(windows))]
+fn host_format_support(_: u32) -> Option<Option<(u32, u32)>> {
+    None
+}
+
+/// Each format the title asks about, once (the first 64), with the answer.
+fn log_format_query(q: &[u32; 3], hr: HRESULT) {
+    static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 64 && !seen.contains(&q[0]) {
+        seen.push(q[0]);
+        tracing::info!(
+            format = q[0],
+            support1 = format_args!("{:#x}", q[1]),
+            support2 = format_args!("{:#x}", q[2]),
+            hr = format_args!("{:#x}", hr),
+            "format support asked"
+        );
+    }
+}
+
+/// `D3D12_FEATURE_DATA_FORMAT_INFO`'s plane count: two for depth with
+/// stencil and the two-plane video formats, one for any other format.
+fn planes(format: u32) -> Option<u32> {
+    match format {
+        0 => None,
+        // R32G8X24_TYPELESS, D32_FLOAT_S8X24_UINT, R32_FLOAT_X8X24_TYPELESS,
+        // X32_TYPELESS_G8X24_UINT, R24G8_TYPELESS, D24_UNORM_S8_UINT,
+        // R24_UNORM_X8_TYPELESS, X24_TYPELESS_G8_UINT; NV12, P010, P016,
+        // 420_OPAQUE, NV11, P208.
+        19..=22 | 44..=47 | 103..=106 | 110 | 130 => Some(2),
+        f if f < 0x1_0000 => Some(1),
+        _ => None,
     }
 }
 
@@ -346,57 +628,280 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
-/// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
-/// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
-/// shortcut: not implemented. Answering `S_OK` here without making the
-/// pipeline would hand the title whatever its stack held as an object.
-extern "system" fn unknown_pipeline<const SLOT: usize>(
-    _: This,
+/// `VICTORY_DUMP_PSO=<dir>`: each of the first calls of the two unknown
+/// pipeline methods as a file `<slot>-<call>.bin`, for reading their formats
+/// away from the game: the description's 128 bytes, then for every
+/// (address, size) pair in it, the address, the size and the bytes.
+#[cfg(windows)]
+fn dump_description(slot: usize, calls: u32, desc: *const u8) {
+    use std::sync::OnceLock;
+    const CALLS: u32 = 600;
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    let Some(dir) = DIR.get_or_init(|| std::env::var_os("VICTORY_DUMP_PSO").map(Into::into)) else {
+        return;
+    };
+    let mut head = [0u8; 128];
+    if calls > CALLS || desc.is_null() || !crate::host::read_into(desc, &mut head) {
+        return;
+    }
+    let mut file = head.to_vec();
+    let words: Vec<u64> = head
+        .chunks_exact(8)
+        .map(|c| u64::from_le_bytes(c.try_into().unwrap_or_default()))
+        .collect();
+    for pair in words[1..].chunks_exact(2) {
+        let (at, size) = (pair[0], pair[1]);
+        if at == 0 || !(1..=1 << 20).contains(&size) {
+            continue;
+        }
+        let mut bytes = vec![0u8; size as usize];
+        if crate::host::read_into(at as *const u8, &mut bytes) {
+            file.extend(at.to_le_bytes());
+            file.extend(size.to_le_bytes());
+            file.extend(bytes);
+        }
+    }
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(dir.join(format!("{slot:#x}-{calls:05}.bin")), file);
+}
+
+/// Device methods 0x1c8 `DeserializeGraphicsPipelineStateX` and 0x218
+/// `DeserializeComputePipelineStateX` (`SLOT`; the console's device method
+/// table). The title calls both (title+0x2477578 and title+0x24800d5) to
+/// load pipelines it cached from `Serialize*PipelineStateX`, asks for
+/// `ID3D12PipelineState`, and on success draws with what `out` names; on
+/// failure it goes without that pipeline, silently.
+///
+/// A description (`D3D12XBOX_DESERIALIZE_*_PIPELINE_STATE`) is a root
+/// signature, the console driver's pipeline packet and metadata, then per
+/// stage (graphics: PS, VS, GS, ES, HS, LS, FS; compute: CS) its native code
+/// and metadata, each a pointer and a size. A compute description's parts
+/// are the entries of an `FSPX` blob (`victory_shader::native`), and
+/// `pipeline::deserialize_compute` loads it; this answers the graphics
+/// ones, and compute ones with `VICTORY_DESERIALIZE_COMPUTE=0`. A graphics
+/// description has a 388-byte packet of the driver's registers (blend,
+/// rasterizer, depth and target state, in a form not decoded) and stage
+/// metadata of another layout than compute's, and its parts are in the
+/// title's packed data, not in an image to compare with. The calls fail,
+/// with `out` null, and the first ones log the description's parts.
+///
+/// The metadata is the FSPX resource records behind a short header
+/// (`victory_shader::loose_metadata`). The first calls log every part and
+/// what parsing made of it. With `VICTORY_LOOSE_PIPELINES=1`, a 0x218 call
+/// whose parts make an FSPX program (`victory_shader::loose_compute`) gets
+/// a compute pipeline from that container.
+/// shortcut: graphics pipelines are not made (the register block and input
+/// layout are not decoded), nor compute ones by default: those calls fail
+/// as they always did, with `out` null. Answering `S_OK` without making
+/// the pipeline would hand the title whatever its stack held as an object.
+pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
+    this: This,
     desc: *const u8,
-    _iid: *const Iid,
+    iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
     use std::sync::atomic::{AtomicU32, Ordering};
     static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
-    let calls = CALLS[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;
+    static MAKE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let compute = SLOT == 0x218;
+    let calls = CALLS[usize::from(compute)].fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(windows)]
+    dump_description(SLOT, calls, desc);
     if !out.is_null() {
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
     }
-    if calls <= 4 || calls.is_power_of_two() {
-        // Sixteen 64-bit words at `at`, read through the kernel: neither
-        // pointer is known to be mapped.
-        #[cfg(windows)]
-        let words = |at: usize| -> Option<Vec<u64>> {
-            let mut bytes = [0u8; 128];
-            (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then(|| {
-                bytes
-                    .as_chunks::<8>().0.iter()
-                    .map(|c| c.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b)))
-                    .collect()
-            })
-        };
-        #[cfg(not(windows))]
-        let words = |_: usize| None::<Vec<u64>>;
-        let description = words(desc as usize);
-        let first = description
-            .as_ref()
-            .and_then(|w| words(w[0] as usize));
-        tracing::warn!(
-            slot = format_args!("{:#x}", SLOT),
-            calls,
-            description = format_args!("{description:x?}"),
-            first_points_at = format_args!("{first:x?}"),
-            "a pipeline creation method that is not implemented: the title goes without this pipeline"
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os("VICTORY_DESERIALIZE_DUMP") {
+        dump_description_dir(
+            std::path::Path::new(&dir),
+            desc,
+            if compute { 1 } else { 7 },
         );
     }
-    E_NOTIMPL
+    let make = SLOT == 0x218
+        && *MAKE.get_or_init(|| std::env::var("VICTORY_LOOSE_PIPELINES").as_deref() == Ok("1"));
+    // The opt-in trace (`pipeline::loose_trace`) takes the place of the
+    // lines below.
+    #[cfg(windows)]
+    let traced = pipeline::loose_trace::rejected(SLOT, desc);
+    #[cfg(not(windows))]
+    let traced = false;
+    let log = !traced && (calls <= 4 || calls.is_power_of_two());
+    if !make && !log {
+        return E_NOTIMPL;
+    }
+    // Title memory at `at`, read through the kernel: neither the
+    // description nor its parts are known to be mapped.
+    #[cfg(windows)]
+    let read = |at: u64, size: u64| -> Option<Vec<u8>> {
+        let mut bytes = vec![0u8; usize::try_from(size).ok().filter(|&n| n <= 1 << 20)?];
+        (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then_some(bytes)
+    };
+    #[cfg(not(windows))]
+    let read = |_: u64, _: u64| None::<Vec<u8>>;
+    let words: Vec<u64> = read(desc as u64, 128)
+        .map(|b| b.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect())
+        .unwrap_or_default();
+    let pairs = if SLOT == 0x218 { 4 } else { 6 };
+    let parts: Vec<Option<Vec<u8>>> = (0..pairs)
+        .map(|i| words.get(1 + 2 * i..3 + 2 * i).and_then(|w| read(w[0], w[1])))
+        .collect();
+    let part = |i: usize| parts.get(i).and_then(|p| p.as_deref());
+    let built = (SLOT == 0x218).then(|| match (part(0), part(2), part(3)) {
+        (Some(packet), Some(code), Some(meta)) => {
+            victory_shader::loose_compute(packet, code, meta).map_err(|e| e.to_string())
+        }
+        _ => Err("a part is not readable".to_owned()),
+    });
+    if log {
+        let hex = |p: Option<&[u8]>| {
+            p.map(|b| {
+                let shown: String = b.iter().take(0x400).map(|v| format!("{v:02x}")).collect();
+                format!("{:#x} bytes: {shown}", b.len())
+            })
+        };
+        let metadata: Vec<String> = (3..pairs)
+            .step_by(2)
+            .map(|i| {
+                part(i).map_or("not readable".to_owned(), |m| {
+                    match victory_shader::loose_metadata(m) {
+                        Ok(m) => format!(
+                            "v{} code dwords {:#x}, {} root parameters, {} resources",
+                            m.version, m.code_dwords, m.layout.len(), m.used.len()
+                        ),
+                        Err(e) => e.to_string(),
+                    }
+                })
+            })
+            .collect();
+        let stages = deserialize_parts(desc, if compute { 1 } else { 7 });
+        tracing::warn!(
+            method = if compute { "DeserializeComputePipelineStateX" } else { "DeserializeGraphicsPipelineStateX" },
+            calls,
+            description = format_args!("{words:x?}"),
+            parts = format_args!("{:?}", parts.iter().map(|p| hex(p.as_deref())).collect::<Vec<_>>()),
+            metadata = format_args!("{metadata:?}"),
+            program = format_args!("{:?}", built.as_ref().map(|b| b.as_ref().map(Vec::len))),
+            stages = format_args!("{stages}"),
+            make,
+            "a pipeline made from loose parts"
+        );
+    }
+    match built {
+        Some(Ok(container)) if make => {
+            /// `pipeline::ComputeHead`'s layout.
+            #[repr(C)]
+            struct Head {
+                root: This,
+                code: *const u8,
+                size: usize,
+            }
+            let head = Head {
+                root: words.first().map_or(std::ptr::null(), |&w| w as This),
+                code: container.as_ptr(),
+                size: container.len(),
+            };
+            pipeline::create_compute(this, (&raw const head).cast(), iid, out)
+        }
+        _ => E_NOTIMPL,
+    }
+}
+
+/// Saves a deserialize description's parts whole under `dir`
+/// (`VICTORY_DESERIALIZE_DUMP`), so that the graphics layouts can be worked
+/// out from many of them: one folder per distinct description, named by
+/// the BLAKE3 of its parts, holding `packet`, `metadata` and each stage's
+/// `<stage>.code` and `<stage>.meta`. Read through the kernel, as
+/// [`deserialize_parts`] does; at most 4,096 descriptions.
+#[cfg(windows)]
+fn dump_description_dir(dir: &std::path::Path, desc: *const u8, stages: usize) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SAVED: AtomicU32 = AtomicU32::new(0);
+    if SAVED.load(Ordering::Relaxed) >= 4096 {
+        return;
+    }
+    let read = |at: u64, len: u64| -> Option<Vec<u8>> {
+        // A part is a few KiB; refuse what cannot be one.
+        if at == 0 || len == 0 || len > 1 << 24 {
+            return None;
+        }
+        let mut bytes = vec![0u8; len as usize];
+        crate::host::read_into(at as *const u8, &mut bytes).then_some(bytes)
+    };
+    let Some(fields) = read(desc as u64, (5 + 4 * stages as u64) * 8) else {
+        return;
+    };
+    let field =
+        |i: usize| u64::from_le_bytes(fields[8 * i..8 * i + 8].try_into().expect("8 bytes"));
+    let names: &[&str] = if stages == 1 {
+        &["cs"]
+    } else {
+        &["ps", "vs", "gs", "es", "hs", "ls", "fs"]
+    };
+    let mut files = vec![
+        ("packet".to_owned(), read(field(1), field(2))),
+        ("metadata".to_owned(), read(field(3), field(4))),
+    ];
+    for (i, name) in names.iter().enumerate() {
+        let at = 5 + 4 * i;
+        files.push((format!("{name}.code"), read(field(at), field(at + 1))));
+        files.push((format!("{name}.meta"), read(field(at + 2), field(at + 3))));
+    }
+    let mut hasher = blake3::Hasher::new();
+    for (name, bytes) in &files {
+        hasher.update(name.as_bytes());
+        hasher.update(bytes.as_deref().unwrap_or_default());
+    }
+    let folder = dir.join(&hasher.finalize().to_hex()[..16]);
+    if folder.exists() || std::fs::create_dir_all(&folder).is_err() {
+        return;
+    }
+    SAVED.fetch_add(1, Ordering::Relaxed);
+    for (name, bytes) in files {
+        if let Some(bytes) = bytes {
+            let _ = std::fs::write(folder.join(name), bytes);
+        }
+    }
+}
+
+/// The parts of a deserialize description with `stages` shaders, for the
+/// log: each part's size and first words (read through the kernel: no
+/// pointer of it is known to be mapped).
+fn deserialize_parts(desc: *const u8, stages: usize) -> String {
+    #[cfg(windows)]
+    {
+        let read = |at: usize, len: usize| -> Option<Vec<u8>> {
+            let mut bytes = vec![0u8; len];
+            (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then_some(bytes)
+        };
+        let u64s = |b: &[u8]| -> Vec<u64> { b.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect() };
+        let u32s = |b: &[u8]| -> Vec<u32> { b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect() };
+        // Root signature, packet (pointer, size), metadata (pointer, size),
+        // then four words a stage.
+        let words = 5 + 4 * stages;
+        let Some(fields) = read(desc as usize, words * 8).map(|b| u64s(&b)) else {
+            return "(the description is not readable)".into();
+        };
+        let part = |name: &str, at: u64, size: u64| {
+            let head = read(at as usize, (size as usize).min(32)).map(|b| u32s(&b));
+            format!("{name} {size} B {head:x?}")
+        };
+        let mut out = vec![format!("root signature {:#x}", fields[0]), part("packet", fields[1], fields[2]), part("metadata", fields[3], fields[4])];
+        let names: &[&str] = if stages == 1 { &["CS"] } else { &["PS", "VS", "GS", "ES", "HS", "LS", "FS"] };
+        for (i, name) in names.iter().enumerate() {
+            let s = &fields[5 + 4 * i..9 + 4 * i];
+            if s[0] != 0 || s[1] != 0 {
+                out.push(format!("{name}: {}, {}", part("code", s[0], s[1]), part("metadata", s[2], s[3])));
+            }
+        }
+        out.join("; ")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (desc, stages);
+        String::new()
+    }
 }
 
 /// The host device's state: the console's device is removed when the host's is
@@ -415,7 +920,9 @@ extern "system" fn removed_reason(_: This) -> HRESULT {
 /// IUnknown 3, object methods 4, device methods 76 (0x18-0x290), then the
 /// methods `ID3D12Device1` to `ID3D12Device8` add, in order: 3, 1, 3, 6, 9,
 /// 1, 2, 9 (0x298-0x3a0, the console's own among them), then those of
-/// `ID3D12Device9` to `ID3D12Device11`, whose console layout is unknown.
+/// `ID3D12Device9` to `ID3D12Device11`: 139 slots in all, as
+/// the console's `ID3D12Device11` lays them out (the
+/// test `device_slots_are_where_the_console_puts_them` names each one we fill).
 /// Every slot exists so that a call to one we have not written logs it.
 static FUNCTIONS: Table<160> = {
     let mut f = object::d3d12_object(object::missing_table::<{ object::DEVICE }, 160>());
@@ -449,10 +956,10 @@ static FUNCTIONS: Table<160> = {
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
-    f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
+    f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8 DeserializeGraphicsPipelineStateX
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
+    f[67] = pipeline::deserialize_compute as *const (); // 0x218 DeserializeComputePipelineStateX
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
@@ -472,11 +979,92 @@ static FUNCTIONS: Table<160> = {
     f[133] = resource::create_at_address as *const (); // 0x428
     Table(f)
 };
+const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::DEVICE);
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// Every slot the device fills sits where the console's `ID3D12Device11`
+    /// puts the method it answers, named here by that
+    /// method's name. The two deserialize slots are generic functions,
+    /// whose address need not be unique, so they are called instead: both
+    /// fail and leave no pipeline.
+    #[test]
+    fn device_slots_are_where_the_console_puts_them() {
+        let at = |offset: usize| FUNCTIONS.0[offset / 8];
+        #[rustfmt::skip]
+        let slots = [
+            (0x0, query_interface as *const (), "QueryInterface"),
+            (0x8, object::add_ref as *const (), "AddRef"),
+            (0x38, node_count as *const (), "GetNodeCount"),
+            (0x40, queue::create as *const (), "CreateCommandQueue"),
+            (0x48, list::create_allocator as *const (), "CreateCommandAllocator"),
+            (0x50, pipeline::create_graphics as *const (), "CreateGraphicsPipelineState"),
+            (0x58, pipeline::create_compute as *const (), "CreateComputePipelineState"),
+            (0x60, list::create_list as *const (), "CreateCommandList"),
+            (0x68, check_feature_support as *const (), "CheckFeatureSupport"),
+            (0x70, descriptor::create_heap as *const (), "CreateDescriptorHeap"),
+            (0x78, descriptor::increment_size as *const (), "GetDescriptorHandleIncrementSize"),
+            (0x80, root::create as *const (), "CreateRootSignature"),
+            (0x88, descriptor::create_cbv as *const (), "CreateConstantBufferView"),
+            (0x90, descriptor::create_srv as *const (), "CreateShaderResourceView"),
+            (0x98, descriptor::create_uav as *const (), "CreateUnorderedAccessView"),
+            (0xa0, descriptor::create_rtv as *const (), "CreateRenderTargetView"),
+            (0xa8, descriptor::create_dsv as *const (), "CreateDepthStencilView"),
+            (0xb0, descriptor::create_sampler as *const (), "CreateSampler"),
+            (0xb8, descriptor::copy as *const (), "CopyDescriptors"),
+            (0xc0, descriptor::copy_simple as *const (), "CopyDescriptorsSimple"),
+            (0xc8, resource::allocation_info as *const (), "GetResourceAllocationInfo"),
+            (0xd0, resource::custom_heap_properties as *const (), "GetCustomHeapProperties"),
+            (0xd8, resource::create_committed as *const (), "CreateCommittedResource"),
+            (0xe0, resource::create_heap as *const (), "CreateHeap"),
+            (0xe8, resource::create_placed as *const (), "CreatePlacedResource"),
+            (0x120, fence::create as *const (), "CreateFence"),
+            (0x128, removed_reason as *const (), "GetDeviceRemovedReason"),
+            (0x130, resource::copyable_footprints as *const (), "GetCopyableFootprints"),
+            (0x138, query::create as *const (), "CreateQueryHeap"),
+            (0x148, signature::create as *const (), "CreateCommandSignature"),
+            (0x180, queue::create_x as *const (), "CreateCommandQueueX"),
+            (0x1e8, descriptor::create_sampler_x as *const (), "CreateSamplerX"),
+            (0x1f0, pipeline::create_compute_x as *const (), "CreateComputePipelineStateX"),
+            (0x228, object::ignore as *const (), "SetDebugErrorFilterX"),
+            (0x230, descriptor::create_placed_srv as *const (), "CreatePlacedRawShaderResourceViewX"),
+            (0x238, descriptor::create_placed_uav as *const (), "CreatePlacedRawUnorderedAccessViewX"),
+            (0x248, list::create_list_x as *const (), "CreateCommandListX"),
+            (0x250, resource::register_page_pool as *const (), "RegisterPagePoolX"),
+            (0x258, resource::unregister_page_pool as *const (), "UnregisterPagePoolX"),
+            (0x260, resource::create_committed as *const (), "CreateCommittedResourceX"),
+            (0x270, frame::set_interval as *const (), "SetFrameIntervalX"),
+            (0x278, frame::schedule as *const (), "ScheduleFrameEventX"),
+            (0x280, frame::wait as *const (), "WaitFrameEventX"),
+            (0x288, frame::statistics as *const (), "GetFrameStatisticsX"),
+            (0x2b0, pipeline::create_stream as *const (), "CreatePipelineState"),
+            (0x360, resource::allocation_info2 as *const (), "GetResourceAllocationInfo2"),
+            (0x3f8, resource::create_committed3 as *const (), "CreateCommittedResource3"),
+            (0x428, resource::create_at_address as *const (), "CreatePlacedResourceX1"),
+        ];
+        for (offset, method, name) in slots {
+            assert_eq!(at(offset), method, "{name} at {offset:#x}");
+        }
+        type Deserialize = extern "system" fn(This, *const u8, *const Iid, *mut This) -> HRESULT;
+        for (offset, name, refused) in [
+            (0x1c8, "DeserializeGraphicsPipelineStateX", E_NOTIMPL),
+            // Refused as unloaded while `VICTORY_DESERIALIZE_COMPUTE` is off (the default).
+            (0x218, "DeserializeComputePipelineStateX", E_NOTIMPL),
+        ] {
+            // SAFETY: both slots take (device, description, iid, out).
+            let f: Deserialize = unsafe { std::mem::transmute(at(offset)) };
+            let mut out = std::ptr::dangling::<Object>();
+            assert_eq!(
+                f(std::ptr::null(), std::ptr::null(), &IID, &mut out),
+                refused,
+                "{name}"
+            );
+            assert!(out.is_null(), "{name} leaves no pipeline");
+        }
+    }
 
     fn create_as(iid: &Iid) -> (HRESULT, This) {
         let version = CHECKED_VERSION;
@@ -505,14 +1093,45 @@ mod tests {
     #[test]
     fn newer_device_levels_are_the_same_device() {
         // ID3D12Device11, as the title asks for it.
-        let (hr, device) = create_as(&LEVEL_IIDS[8]);
+        let (hr, device) = create_as(&LEVEL_IIDS[DEVICE11]);
         assert_eq!((hr, device), (S_OK, super::device()));
         let mut same = std::ptr::null();
         assert_eq!(query_interface(device, &LEVEL_IIDS[4], &mut same), S_OK);
         assert_eq!(same, device);
+        // ID3D12Device9 and 10, which Device11 derives from.
+        for level in [8, 9] {
+            let mut same = std::ptr::null();
+            assert_eq!(query_interface(device, &LEVEL_IIDS[level], &mut same), S_OK);
+            assert_eq!(same, device);
+        }
         // A Device8 method we have not written fails without crashing.
         let missing = slot::<extern "system" fn() -> HRESULT>(device, 0x3a0);
         assert_eq!(missing(), E_NOTIMPL);
+    }
+
+    /// A title whose runtime stub is the title's build or newer (such as
+    /// 26100.9661) gets the newer layouts whatever interface it creates the
+    /// device as; an older or unknown stub only as `ID3D12Device11`.
+    #[test]
+    fn the_layouts_follow_the_runtime_build() {
+        let stub_build = (26100 << 32) | 9661;
+        assert!(layout_is_newer(&IID, stub_build));
+        assert!(layout_is_newer(&LEVEL_IIDS[3], NEWER_LAYOUT_BUILD));
+        assert!(!layout_is_newer(&IID, NEWER_LAYOUT_BUILD - 1));
+        assert!(!layout_is_newer(&IID, 0));
+        assert!(layout_is_newer(&LEVEL_IIDS[DEVICE11], 0));
+        assert!(!layout_is_newer(&LEVEL_IIDS[DEVICE11 - 1], 0));
+    }
+
+    /// `D3D12CreateDevice` hands out the one device for levels up to 12_2.
+    #[test]
+    fn creation_by_feature_level() {
+        let mut device = std::ptr::null();
+        assert_eq!(create_with_level(std::ptr::null(), 0xc000, &IID, &mut device), S_OK);
+        assert_eq!(device, super::device());
+        let mut none = std::ptr::null();
+        assert_eq!(create_with_level(std::ptr::null(), 0xc300, &IID, &mut none), UNSUPPORTED);
+        assert!(none.is_null());
     }
 
     /// A device child, and the DXGI device, hand out the device as any
@@ -577,6 +1196,147 @@ mod tests {
         let heap = Box::new(0u8);
         assert!((config.lowest..=config.highest).contains(&(&raw const *heap as u64)));
         assert_eq!(configure_virtual_memory(std::ptr::null_mut()), E_INVALIDARG);
+    }
+
+    /// A cached pipeline is refused with `out` cleared, and its description
+    /// is read as the console lays it out.
+    #[cfg(windows)]
+    #[test]
+    fn deserialized_pipelines_are_refused_and_their_parts_named() {
+        let packet = [0x11u32, 0x22];
+        let meta = [0x403u32];
+        let code = [0xbf81_0000u32; 3];
+        let words: [u64; 9] = [
+            0x1234,
+            packet.as_ptr() as u64,
+            8,
+            meta.as_ptr() as u64,
+            4,
+            code.as_ptr() as u64,
+            12,
+            0,
+            0,
+        ];
+        let parts = deserialize_parts(words.as_ptr().cast(), 1);
+        assert!(parts.starts_with("root signature 0x1234; packet 8 B Some([11, 22]); metadata 4 B Some([403])"), "{parts}");
+        assert!(parts.contains("CS: code 12 B"), "{parts}");
+        let mut out: This = 1usize as This;
+        let deserialize = unknown_pipeline::<0x218>;
+        assert_eq!(deserialize(std::ptr::null(), words.as_ptr().cast(), std::ptr::null(), &mut out), E_NOTIMPL);
+        assert!(out.is_null());
+        assert_eq!(deserialize_parts(std::ptr::null(), 7), "(the description is not readable)");
+    }
+
+    /// A dumped description keeps every part whole, once.
+    #[cfg(windows)]
+    #[test]
+    fn deserialize_descriptions_are_dumped_whole() {
+        let (packet, meta, code, code_meta) = ([1u8; 388], [2u8; 188], [3u8; 512], [4u8; 208]);
+        let mut words = vec![
+            0x1234,
+            packet.as_ptr() as u64,
+            388,
+            meta.as_ptr() as u64,
+            188,
+            code.as_ptr() as u64,
+            512,
+            code_meta.as_ptr() as u64,
+            208,
+        ];
+        words.resize(5 + 4 * 7, 0);
+        let dir = std::env::temp_dir().join(format!("victory-dump-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dump_description_dir(&dir, words.as_ptr().cast(), 7);
+        dump_description_dir(&dir, words.as_ptr().cast(), 7);
+        let folders: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(folders.len(), 1);
+        let read = |name: &str| std::fs::read(folders[0].join(name)).unwrap();
+        assert_eq!(read("packet"), packet);
+        assert_eq!(read("metadata"), meta);
+        assert_eq!(read("ps.code"), code);
+        assert_eq!(read("ps.meta"), code_meta);
+        assert!(!folders[0].join("vs.code").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The queries engines ask past the first five, answered as the console
+    /// does, at the sizes of the console's structures.
+    #[test]
+    fn more_feature_queries_are_answered_as_the_console() {
+        type Check = extern "system" fn(This, u32, *mut c_void, u32) -> HRESULT;
+        let device = device();
+        let check = slot::<Check>(device, 0x68);
+        let ask = |feature: u32, mut words: Vec<u32>| {
+            let hr = check(device, feature, words.as_mut_ptr().cast(), (words.len() * 4) as u32);
+            (hr, words)
+        };
+        // Shader model and root signature: the highest asked, capped.
+        assert_eq!(ask(7, vec![0x68]), (S_OK, vec![0x67]));
+        assert_eq!(ask(7, vec![0x65]), (S_OK, vec![0x65]));
+        assert_eq!(ask(12, vec![3]), (S_OK, vec![2]));
+        // Two planes for depth with stencil and NV12, one for colour.
+        assert_eq!(ask(5, vec![45, 0]).1[1], 2);
+        assert_eq!(ask(5, vec![103, 0]).1[1], 2);
+        assert_eq!(ask(5, vec![28, 0]).1[1], 1);
+        assert_eq!(ask(5, vec![0, 0]).0, E_INVALIDARG);
+        // Wave sizes 32 to 64; unified memory on node 0 only.
+        let (hr, options1) = ask(8, vec![0; 6]);
+        assert_eq!((hr, &options1[..3]), (S_OK, &[1, 32, 64][..]));
+        assert_eq!(ask(16, vec![0, 9, 9, 9, 9]), (S_OK, vec![0, 0, 1, 1, 1]));
+        assert_eq!(ask(16, vec![1, 0, 0, 0, 0]).0, E_INVALIDARG);
+        // Normal and high queue priorities.
+        assert_eq!(ask(20, vec![0, 100, 0]).1[2], 1);
+        assert_eq!(ask(20, vec![0, 10_000, 1]).1[2], 0);
+        // Ray tracing 1.1, mesh shaders and sampler feedback, VRS tier 2.
+        assert_eq!(ask(27, vec![0; 3]).1[2], 11);
+        assert_eq!(ask(32, vec![0; 2]), (S_OK, vec![10, 100]));
+        assert_eq!(ask(30, vec![0; 5]).1[2], 2);
+        // The wrong size is refused; an unknown query is not implemented.
+        assert_eq!(ask(8, vec![0; 5]).0, E_INVALIDARG);
+        assert_eq!(ask(43, vec![0; 4]).0, E_NOTIMPL);
+    }
+
+    /// Format support is the host device's: a format it lacks fails with
+    /// nothing supported; without a host every use is claimed, as before.
+    #[test]
+    fn format_support_is_the_hosts() {
+        let ask = |format: u32, host: HostFormatSupport| {
+            let mut q = [format, 9, 9];
+            let hr = format_support(&mut q, host);
+            (hr, q[1], q[2])
+        };
+        let none: HostFormatSupport = |_| None;
+        assert_eq!(ask(28, none), (S_OK, 0x7fff_ffff, 0xffff));
+        let only_rgba8: HostFormatSupport = |f| Some((f == 28).then_some((0x4321, 0xc0)));
+        assert_eq!(ask(28, only_rgba8), (S_OK, 0x4321, 0xc0));
+        assert_eq!(ask(0x7777, only_rgba8), (E_FAIL, 0, 0));
+        // 16-bit depth with stencil is asked as the 24-bit one.
+        let d24s8: HostFormatSupport = |f| Some((f == 45).then_some((0x1_0000, 0)));
+        assert_eq!(ask(118, d24s8), (S_OK, 0x1_0000, 0));
+        // Formats PC does not have are not asked.
+        let fail: HostFormatSupport = |_| Some(None);
+        assert_eq!(ask(191, fail), (S_OK, 0x7fff_ffff, 0xffff));
+
+        // The device's own answer, through its slot.
+        type Check = extern "system" fn(This, u32, *mut c_void, u32) -> HRESULT;
+        let device = device();
+        let check = slot::<Check>(device, 0x68);
+        let mut q = [28u32, 0, 0];
+        let hr = check(device, 3, q.as_mut_ptr().cast(), 12);
+        if host_format_support(28).is_none() {
+            // No host GPU here.
+            assert_eq!((hr, q[1], q[2]), (S_OK, 0x7fff_ffff, 0xffff));
+            return;
+        }
+        // RGBA8: a 2D texture, a render target; an undefined format fails.
+        assert_eq!(hr, S_OK);
+        assert_eq!(q[1] & (0x20 | 0x4000), 0x20 | 0x4000, "{:#x}", q[1]);
+        let mut q = [0x7777u32, 1, 1];
+        assert_eq!(check(device, 3, q.as_mut_ptr().cast(), 12), E_FAIL);
+        assert_eq!(q[1..], [0, 0]);
     }
 
     #[test]

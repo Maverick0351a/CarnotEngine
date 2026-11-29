@@ -77,9 +77,9 @@ pub fn import(name: &str, address: usize) -> usize {
         "memset" => (2, set as *const () as usize),
         _ => return address,
     };
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
     let on = crate::ab::bit("VICTORY_COPY_BESIDE").is_some() || copies_on();
-    #[cfg(not(feature = "diagnostics"))]
+    #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
     let on = copies_on();
     if !on {
         return address;
@@ -270,7 +270,7 @@ fn learn(rip: usize, same: bool, can_look: bool) {
 }
 
 /// The file name of the image `address` is in, and where in it.
-fn place(address: usize) -> Option<(String, usize)> {
+pub(crate) fn place(address: usize) -> Option<(String, usize)> {
     use windows_sys::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
     };

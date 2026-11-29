@@ -22,12 +22,21 @@
 //!    on, pass every thread start and end on to the attached images.
 
 #[cfg(windows)]
+pub mod callhook;
+#[cfg(windows)]
 mod console_insn;
+#[cfg(windows)]
 mod crash;
+#[cfg(windows)]
+pub mod descriptor_sites;
+#[cfg(windows)]
+pub mod heap_sites;
 pub mod frame_rate;
 pub mod prepare;
+#[cfg(any(windows, test))]
 pub(crate) mod publish;
 pub mod resolve;
+pub mod scenes;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -58,10 +67,13 @@ pub use profile::profile_on_schedule;
 #[cfg(windows)]
 pub use threads::disable_thread_calls;
 #[cfg(windows)]
+pub use threads::exit_notices;
+#[cfg(windows)]
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 #[cfg(windows)]
 pub use windows::{
-    BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dlls,
+    BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, load, load_title_dll,
+    load_title_dlls,
 };
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.

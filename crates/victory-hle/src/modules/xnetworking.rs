@@ -8,7 +8,7 @@ use std::ffi::{c_char, c_void};
 
 use super::xasync::{self, AsyncBlock};
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, Object, add_ref, missing, put, text, token,
+    Guid, HRESULT, Interface, Methods, Object, add_ref, missing, put, text, token, with_spare,
 };
 
 pub const PROVIDER: Guid = Guid::new(
@@ -157,7 +157,50 @@ extern "system" fn unregister(_: This, _token: u64, _wait: bool) -> bool {
     true
 }
 
-static VTABLE: Methods<18> = Methods([
+/// `XNetworkingConfigurationSetting`: the largest TCP receive queues of
+/// the title, the system and the tools. What the title sets is kept and
+/// read back; 0 until it sets one (the console's defaults are not known).
+static SETTINGS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+extern "system" fn query_setting(_: This, setting: u32, out: *mut u64) -> HRESULT {
+    match SETTINGS.get(setting as usize) {
+        Some(value) => put(out, value.load(std::sync::atomic::Ordering::Relaxed)),
+        None => xasync::E_INVALIDARG,
+    }
+}
+
+extern "system" fn set_setting(_: This, setting: u32, value: u64) -> HRESULT {
+    match SETTINGS.get(setting as usize) {
+        Some(kept) => {
+            kept.store(value, std::sync::atomic::Ordering::Relaxed);
+            super::xgameruntime::S_OK
+        }
+        None => xasync::E_INVALIDARG,
+    }
+}
+
+/// `XNetworkingTcpQueuedReceivedBufferUsageStatistics` (the statistics
+/// buffer's one member).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TcpQueueStatistics {
+    pub queued: u64,
+    pub peak: u64,
+    pub total: u64,
+    pub dropped_over_max: u64,
+    pub dropped_on_failure: u64,
+}
+
+/// Nothing arrives offline: every count is zero, for the title, the system
+/// and the tools alike.
+extern "system" fn query_statistics(_: This, kind: u32, out: *mut TcpQueueStatistics) -> HRESULT {
+    if kind > 2 {
+        return xasync::E_INVALIDARG;
+    }
+    put(out, TcpQueueStatistics::default())
+}
+
+static VTABLE: Methods<29> = with_spare([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -176,12 +219,20 @@ static VTABLE: Methods<18> = Methods([
     connectivity_hint as *const (),         // 0x78
     register as *const (),                  // 0x80 hint changed (never)
     unregister as *const (),                // 0x88
+    query_setting as *const (),             // 0x90 XNetworkingQueryConfigurationSetting
+    set_setting as *const (),               // 0x98 XNetworkingSetConfigurationSetting
+    query_statistics as *const (),          // 0xa0 XNetworkingQueryStatistics
 ]);
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::modules::xgameruntime::{S_OK, method};
+
+    #[test]
+    fn the_networking_table_has_room_after_its_last_method() {
+        crate::modules::xgameruntime::assert_room(&super::VTABLE, 21);
+    }
 
     fn block() -> AsyncBlock {
         AsyncBlock {
@@ -190,6 +241,26 @@ mod tests {
             callback: None,
             internal: [0; 4],
         }
+    }
+
+    #[test]
+    fn settings_are_kept_and_statistics_are_zero() {
+        let this: This = &OBJECT;
+        type Query = extern "system" fn(This, u32, *mut u64) -> HRESULT;
+        type Set = extern "system" fn(This, u32, u64) -> HRESULT;
+        type Stats = extern "system" fn(This, u32, *mut TcpQueueStatistics) -> HRESULT;
+        let (query, set) = (method::<Query>(&OBJECT, 0x90), method::<Set>(&OBJECT, 0x98));
+        assert_eq!(set(this, 2, 1 << 20), S_OK);
+        let mut value = 0;
+        assert_eq!(query(this, 2, &mut value), S_OK);
+        assert_eq!(value, 1 << 20);
+        assert_eq!(query(this, 3, &mut value), xasync::E_INVALIDARG);
+        assert_eq!(set(this, 3, 1), xasync::E_INVALIDARG);
+        let mut stats = TcpQueueStatistics { queued: 9, ..Default::default() };
+        assert_eq!(method::<Stats>(&OBJECT, 0xa0)(this, 0, &mut stats), S_OK);
+        assert_eq!(stats, TcpQueueStatistics::default());
+        assert_eq!(method::<Stats>(&OBJECT, 0xa0)(this, 3, &mut stats), xasync::E_INVALIDARG);
+        assert_eq!(size_of::<TcpQueueStatistics>(), 40);
     }
 
     #[test]
@@ -275,5 +346,20 @@ mod tests {
         );
         assert_ne!(token, 0);
         assert!(method::<Unregister>(&OBJECT, 0x88)(this, token, false));
+    }
+}
+
+/// Sizes and offsets as the GDK 2610 headers lay them out (a C++ probe
+/// compiled against them).
+#[cfg(test)]
+mod abi {
+    use super::*;
+
+    #[test]
+    fn layouts_match_the_gdk() {
+        assert_layout!(ConnectivityHint, 16, {
+            level: 0, cost: 4, interface_type: 8, initialized: 12,
+            approaching_data_limit: 13, over_data_limit: 14, roaming: 15,
+        });
     }
 }

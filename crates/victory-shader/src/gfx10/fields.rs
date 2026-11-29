@@ -19,7 +19,7 @@ pub enum Operand {
         dwords: u8,
     },
     Vector {
-        reg: u8,
+        reg: u16,
         dwords: u8,
     },
     /// Inline constant or read-only special source, by operand code
@@ -187,8 +187,18 @@ pub enum Dpp {
 }
 
 impl Instruction {
-    /// Decodes the operand fields. `wave64` sizes lane masks.
+    /// Decodes the operand fields. `wave64` sizes lane masks. VGPRs are moved by
+    /// [`Instruction::vgpr_base`].
     pub fn fields(&self, wave64: bool) -> Fields {
+        let mut f = self.fields_raw(wave64);
+        let (d, s) = self.vgpr_base;
+        if (d, s) != (0, 0) {
+            f.move_vgprs(d, s);
+        }
+        f
+    }
+
+    fn fields_raw(&self, wave64: bool) -> Fields {
         let name = self.name().unwrap_or("");
         let w = |i: usize| self.words.get(i).copied().unwrap_or(0);
         let (w0, w1) = (w(0), w(1));
@@ -616,6 +626,45 @@ impl Instruction {
     }
 }
 
+impl Fields {
+    /// Adds `dst` to destination VGPRs and `src` to the others.
+    fn move_vgprs(&mut self, dst: u16, src: u16) {
+        let mv = |op: &mut Operand, by: u16| {
+            if let Operand::Vector { reg, .. } = op {
+                *reg += by;
+            }
+        };
+        match self {
+            Fields::Valu(v) => {
+                v.dst.iter_mut().for_each(|o| mv(o, dst));
+                v.src.iter_mut().for_each(|o| mv(o, src));
+            }
+            Fields::Vintrp { dst: d, src: s, .. } => {
+                mv(d, dst);
+                mv(s, src);
+            }
+            Fields::Ds { dst: d, addr, data, .. } => {
+                d.iter_mut().for_each(|o| mv(o, dst));
+                addr.iter_mut().chain(data.iter_mut()).for_each(|o| mv(o, src));
+            }
+            Fields::Buffer { data, addr, .. } => {
+                data.iter_mut().for_each(|o| mv(o, dst));
+                mv(addr, src);
+            }
+            Fields::Image { data, addr, .. } => {
+                mv(data, dst);
+                addr.iter_mut().for_each(|o| mv(o, src));
+            }
+            Fields::Flat { dst: d, addr, data, .. } => {
+                d.iter_mut().for_each(|o| mv(o, dst));
+                addr.iter_mut().chain(data.iter_mut()).for_each(|o| mv(o, src));
+            }
+            Fields::Exp { src: s, .. } => s.iter_mut().flatten().for_each(|o| mv(o, src)),
+            Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. } => {}
+        }
+    }
+}
+
 /// VOP3-only opcodes that take two sources (the rest take three).
 const VOP3_TWO_SOURCES: &[&str] = &[
     "v_add_f64",
@@ -685,7 +734,7 @@ fn scalar(code: u8, dwords: u8) -> Operand {
 
 fn vector(reg: u32, dwords: u8) -> Operand {
     Operand::Vector {
-        reg: reg as u8,
+        reg: (reg & 0xFF) as u16,
         dwords,
     }
 }

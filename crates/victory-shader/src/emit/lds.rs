@@ -138,6 +138,23 @@ thread_local! {
     static TEST_LDS_WRITE_ONLY_OK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    static KNOWN_WRITE_ONLY_RETRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Allows the write-only retry for one known shader on the current thread.
+/// The scope ends before the next translation starts.
+pub(super) fn with_known_write_only_retry<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            KNOWN_WRITE_ONLY_RETRY.set(self.0);
+        }
+    }
+    let _guard = Reset(KNOWN_WRITE_ONLY_RETRY.replace(true));
+    f()
+}
+
 #[cfg(test)]
 pub(super) fn with_test_write_only_ok<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
     struct Reset(Option<bool>);
@@ -150,12 +167,30 @@ pub(super) fn with_test_write_only_ok<T>(enabled: bool, f: impl FnOnce() -> T) -
     f()
 }
 
+thread_local! {
+    /// The write-only shortcut as a last resort ([`with_last_resort`]).
+    static LAST_RESORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` (a translation) with the write-only shortcut on, as `VICTORY_LDS_WRITE_ONLY_OK=1`
+/// has it: what a wave64 compute program falls back to on a 32-lane host when the proof the
+/// analysis asks for is missing and the program would otherwise be dropped (issue #1435).
+pub(super) fn with_last_resort<T>(f: impl FnOnce() -> T) -> T {
+    let before = LAST_RESORT.replace(true);
+    let out = f();
+    LAST_RESORT.set(before);
+    out
+}
+
 /// Opt-in 32-lane host compatibility switch (`VICTORY_LDS_WRITE_ONLY_OK=1`) that restores the
 /// legacy write-only shortcut for `!all` regions with no plain `ds_read*` (including non-plain-read
 /// LDS atomics and shared-base write-only regions). Always disabled on non-32-lane hosts.
 fn lds_write_only_ok() -> bool {
     if super::lower::host_max_wave() != 32 {
         return false;
+    }
+    if LAST_RESORT.get() {
+        return true;
     }
     #[cfg(test)]
     if let Some(enabled) = TEST_LDS_WRITE_ONLY_OK.get() {
@@ -332,6 +367,7 @@ pub(super) fn analyze(
     }
 
     let write_only_ok = lds_write_only_ok();
+    let known_retry = KNOWN_WRITE_ONLY_RETRY.get() && super::lower::host_max_wave() == 32;
     for r in 0..n {
         if region[r] != r {
             continue;
@@ -348,7 +384,9 @@ pub(super) fn analyze(
             let disjoint_ok = !region_has_cycle[r] && region_disjoint_ranges(&region_accesses[r]);
             let safe = disjoint_ok || region_lane_private(&region_accesses[r], cs.threads);
             if !safe {
-                if write_only_ok && !has_plain_read[r] {
+                if !has_plain_read[r]
+                    && (write_only_ok || known_retry && !has_provable_shared_waw(&region_accesses[r]))
+                {
                     continue;
                 }
                 return Err(if has_plain_read[r] {
@@ -369,6 +407,9 @@ pub(super) fn analyze(
                 }
                 if has_provable_shared_waw(&region_accesses[r]) {
                     return Err(Refusal::WriteWriteOverlap);
+                }
+                if known_retry {
+                    continue;
                 }
                 if region_has_cycle[r] {
                     return Err(Refusal::CyclicSharedWrite);
@@ -1013,7 +1054,7 @@ impl<'a> AddrCtx<'a> {
                 })
             }
             Operand::Vector { reg, dwords } => (0..dwords).all(|k| {
-                inst.read(Reg::V(reg + k))
+                inst.read(Reg::V(reg + u16::from(k)))
                     .is_some_and(|v| self.is_uniform_val_at(v, use_block))
             }),
             Operand::Attr { .. } => false,
@@ -1848,7 +1889,7 @@ fn is_group_uniform_val(
                 })
             }
             Operand::Vector { reg, dwords } => (0..dwords).all(|k| {
-                inst.read(Reg::V(reg + k)).is_some_and(|rv| {
+                inst.read(Reg::V(reg + u16::from(k))).is_some_and(|rv| {
                     is_group_uniform_val(
                         p,
                         st,
@@ -1922,7 +1963,7 @@ fn is_group_uniform_val(
         Fields::Valu(valu) => {
             let is_primary_dst = match valu.dst {
                 Some(Operand::Vector { reg, dwords }) => {
-                    (0..dwords).any(|k| inst.write(Reg::V(reg + k)) == Some(v))
+                    (0..dwords).any(|k| inst.write(Reg::V(reg + u16::from(k))) == Some(v))
                 }
                 Some(Operand::Scalar { code, dwords }) => {
                     (0..dwords).any(|k| inst.write(Reg::S(code + k)) == Some(v))
@@ -2979,6 +3020,10 @@ mod tests {
                     Err(super::Refusal::AtomicWithoutPlainRead)
                 );
                 assert_eq!(lowered_wave(kernel, [64, 1, 1], 1), 64);
+                super::with_known_write_only_retry(|| {
+                    assert_eq!(lowered_wave(kernel, [64, 1, 1], 1), 32);
+                });
+                assert_eq!(lowered_wave(kernel, [64, 1, 1], 1), 64);
             });
             with_write_only_ok(32, true, || {
                 assert!(run_analyze(kernel, [64, 1, 1], 1).is_ok());
@@ -3027,6 +3072,12 @@ mod tests {
                 Err(super::Refusal::WriteWriteOverlap)
             );
             assert_eq!(lowered_wave(&same_waw, [64, 1, 1], 1), 64);
+            super::with_known_write_only_retry(|| {
+                assert_eq!(
+                    run_analyze(&same_waw, [64, 1, 1], 1),
+                    Err(super::Refusal::WriteWriteOverlap)
+                );
+            });
         });
         with_write_only_ok(32, true, || {
             assert!(run_analyze(&same_waw, [64, 1, 1], 1).is_ok());
