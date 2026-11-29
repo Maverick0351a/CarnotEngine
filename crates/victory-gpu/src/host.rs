@@ -3000,6 +3000,7 @@ impl Deferred {
     /// Clears all recorded entries while preserving heap allocations for reuse.
     fn clear(&mut self) {
         give_chunks(std::mem::take(&mut self.plane_uploads));
+        give_uploads(std::mem::take(&mut self.pooled));
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
         self.copies.clear();
@@ -3018,6 +3019,9 @@ impl Deferred {
         self.texture_backs.clear();
         self.budget_zeroed = false;
         self.indirect_readable = 0;
+        self.detiles.clear();
+        self.placed_written.clear();
+        self.placed_cbv = None;
     }
 }
 
