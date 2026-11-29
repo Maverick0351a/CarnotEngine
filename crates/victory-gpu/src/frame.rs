@@ -14,6 +14,10 @@
 //! once); unset, the title's interval as before. The loader gives the title
 //! the matching frame rate too (`victory_loader::frame_rate`), as the title
 //! would otherwise keep to its 30 with a limiter of its own.
+//!
+//! `VICTORY_FRAME_INTERVAL_DRAWS=<n>` (with one of the two above; unset, as
+//! before): that interval only for frames of the world, the title's own
+//! 33.3 ms for the opening animation, videos and menus ([`frame_drew`]).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
@@ -95,6 +99,76 @@ fn interval_override() -> Option<Duration> {
         }
         interval
     })
+}
+
+/// `VICTORY_FRAME_INTERVAL_DRAWS=<n>`: with `VICTORY_FRAME_INTERVAL_MS` or
+/// `_US`, the interval asked for only after a frame that ran `n` draws or
+/// more, and the title's own 33.3 ms after the others (from the start, and
+/// again after [`FEW_IN_A_ROW`] of them in a row). Unset: the interval asked
+/// for on every frame, as before. 500 is the line [`crate::world_frame`]
+/// draws between the world and what comes before it.
+///
+/// The title's opening animation and videos are made for its 30 frames a
+/// second. Ticked at 60 (RX 7900 GRE under Wine, borntofrag34/VIctory-7900XTX
+/// run 98, frames compared one by one), 7 of 100 frames in a row of the
+/// animation were the frame before again, a hitch every fourteenth frame,
+/// and 58 of 100 of a video of 24 pictures a second, two and three ticks a
+/// picture by turns. With `=500` (run 100): 98 new frames of 100 and none
+/// shown twice, the world's frames as before; that branch's launcher has
+/// had it on since.
+fn interval_from_draws() -> Option<u64> {
+    static LEAST: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *LEAST.get_or_init(|| {
+        let spec = std::env::var("VICTORY_FRAME_INTERVAL_DRAWS").ok()?;
+        let least = spec.trim().parse::<u64>().ok();
+        match least {
+            Some(least) => tracing::info!(least, "the asked frame interval only for frames of that many draws or more (VICTORY_FRAME_INTERVAL_DRAWS)"),
+            None => tracing::warn!(spec, "VICTORY_FRAME_INTERVAL_DRAWS: expected a number of draws; ignored"),
+        }
+        least
+    })
+}
+
+/// The title's own interval of menus and videos.
+const THIRTIETH: Duration = Duration::from_micros(33_333);
+
+/// Frames in a row under the line before the title's own interval comes
+/// back: a frame of the world can count few draws (its lists may be
+/// translated into the frame after), and without this the clock changed
+/// 183 times in 100 s (run 99).
+const FEW_IN_A_ROW: u64 = 30;
+
+/// The interval after `few` frames in a row under the line, `fast` being
+/// the one asked for.
+fn by_draws(few: u64, fast: Duration) -> Duration {
+    if few >= FEW_IN_A_ROW { THIRTIETH.max(fast) } else { fast }
+}
+
+/// At a present: the frame ran `draws` draws on the host. The clock ticks by
+/// what [`interval_from_draws`] says of it from now on.
+pub(crate) fn frame_drew(draws: u64) {
+    let (Some(least), Some(fast)) = (interval_from_draws(), asked().or_else(interval_override)) else {
+        return;
+    };
+    // From the start as after many frames under the line: the opening.
+    static FEW: AtomicU64 = AtomicU64::new(u64::MAX / 2);
+    let few = if draws < least {
+        FEW.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        FEW.store(0, Ordering::Relaxed);
+        0
+    };
+    let wanted = by_draws(few, fast);
+    let mut clock = clock();
+    let Some(c) = clock.as_mut() else { return };
+    if c.interval == wanted {
+        return;
+    }
+    // As a new interval set by the title: from now, after the last tick
+    // handed out.
+    let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
+    *c = Clock { start: Instant::now(), interval: wanted, first };
+    tracing::info!(interval = ?wanted, draws, "frame interval by the frame's draws (VICTORY_FRAME_INTERVAL_DRAWS)");
 }
 
 /// Device method: a frame every `length` microseconds. The period is how
@@ -406,6 +480,20 @@ mod tests {
         assert_eq!(parse_ms("1001"), None);
         assert_eq!(parse_ms("NaN"), None);
         assert_eq!(parse_ms("fast"), None);
+    }
+
+    #[test]
+    fn few_draws_in_a_row_give_the_titles_interval_back() {
+        let sixty = Duration::from_micros(16_667);
+        assert_eq!(by_draws(0, sixty), sixty);
+        assert_eq!(by_draws(FEW_IN_A_ROW - 1, sixty), sixty);
+        assert_eq!(by_draws(FEW_IN_A_ROW, sixty), THIRTIETH);
+        assert_eq!(by_draws(u64::MAX / 2, sixty), THIRTIETH);
+        // Uncapped (0 or 1 ms): the videos still at 30.
+        assert_eq!(by_draws(FEW_IN_A_ROW, Duration::ZERO), THIRTIETH);
+        // An interval longer than the title's is kept.
+        let twentieth = Duration::from_millis(50);
+        assert_eq!(by_draws(FEW_IN_A_ROW, twentieth), twentieth);
     }
 
     #[test]
