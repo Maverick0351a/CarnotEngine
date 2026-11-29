@@ -658,7 +658,7 @@ pub(super) fn advisor_shown() -> &'static AtomicBool {
 }
 
 /// The explainer's box: what holds the frame rate back now, and what helps.
-const ADVISOR: Shape = Shape { columns: 68, lines: 9 };
+const ADVISOR: Shape = Shape { columns: 68, lines: 9, graphs: 0 };
 /// The lines [`advice`] may fill; the last two are the first start's ([`FIRST_START`]).
 const ADVICE_LINES: usize = 7;
 
@@ -913,7 +913,7 @@ impl Advisor {
                 lines.extend(FIRST_START.map(str::to_owned));
             }
             lines.resize(ADVISOR.lines as usize, String::new());
-            buffers.write(&lines);
+            buffers.write(&lines, &[]);
         }
         let (w, _) = size(ADVISOR, scale);
         buffers.copy(&list.list, back, (width.saturating_sub(w) / 2, 0), (width, height));

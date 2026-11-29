@@ -173,7 +173,7 @@ fn with_set_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate:
     if let Some(list) = list {
         list.title_call_keeping_mesh();
     }
-    with_state_on(list, this, f);
+    with_state_on(list, this, std::any::type_name_of_val(&f), f);
 }
 
 /// As [`with_state`], with `list`, the host list of `this` as it was taken.
