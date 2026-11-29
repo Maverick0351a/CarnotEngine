@@ -1334,7 +1334,7 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
             SizeInBytes: BLOCK,
             Properties: properties,
             Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::buffer_not_resident(),
         };
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
@@ -1344,9 +1344,9 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
             return None;
         }
         let heap = heap?;
-        let waited = crate::host::resident(device, &heap).and_then(|()| match kind {
+        let waited = crate::host::buffer_resident(device, &heap).and_then(|()| match kind {
             CpuBuffer::Upload => Ok(()),
-            CpuBuffer::Shared => crate::host::mapped(device),
+            CpuBuffer::Shared => crate::host::buffer_mapped(device),
         });
         if let Err(e) = waited {
             tracing::warn!(error = %e, ?kind, "a block of buffers is not resident");

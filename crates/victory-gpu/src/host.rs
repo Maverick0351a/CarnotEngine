@@ -268,16 +268,47 @@ pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
 
 /// [`not_resident`], [`resident`] and [`mapped`] for a plain buffer
 /// ([`wait_resident_buffers`]).
-fn buffer_not_resident() -> D3D12_HEAP_FLAGS {
+pub(crate) fn buffer_not_resident() -> D3D12_HEAP_FLAGS {
     if wait_resident_buffers() { not_resident() } else { D3D12_HEAP_FLAG_NONE }
 }
 
-fn buffer_resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+pub(crate) fn buffer_resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
     if wait_resident_buffers() { resident(device, object) } else { Ok(()) }
 }
 
-fn buffer_mapped(device: &ID3D12Device) -> windows::core::Result<()> {
+pub(crate) fn buffer_mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     if wait_resident_buffers() { mapped(device) } else { Ok(()) }
+}
+
+struct MappedBarrier<S> {
+    needed: std::sync::atomic::AtomicU64,
+    done: std::sync::atomic::AtomicU64,
+    state: Mutex<S>,
+}
+
+impl<S> MappedBarrier<S> {
+    const fn new(state: S) -> Self {
+        Self {
+            needed: std::sync::atomic::AtomicU64::new(0),
+            done: std::sync::atomic::AtomicU64::new(0),
+            state: Mutex::new(state),
+        }
+    }
+
+    fn wait<E>(&self, flush: impl FnOnce(&mut S) -> Result<(), E>) -> Result<bool, E> {
+        let ticket = self.needed.fetch_add(1, Ordering::AcqRel) + 1;
+        if self.done.load(Ordering::Acquire) >= ticket {
+            return Ok(false);
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.done.load(Ordering::Acquire) >= ticket {
+            return Ok(false);
+        }
+        let covered = self.needed.load(Ordering::Acquire);
+        flush(&mut state)?;
+        self.done.store(covered, Ordering::Release);
+        Ok(true)
+    }
 }
 
 /// How much new memory is made without zeros (`VICTORY_NOT_ZEROED`, default
@@ -317,71 +348,78 @@ struct Aside {
 // thread at a time (the lock).
 unsafe impl Send for Aside {}
 
-static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
+static ASIDE: MappedBarrier<Option<Aside>> = MappedBarrier::new(None);
 
 /// New memory of the card is mapped into its address space when this
 /// returns: a copy of a few bytes is sent to a queue of ours after the
 /// memory was made, which the system starts only when all mappings asked
 /// for so far are done, and waited for. (`MakeResident` came back before
 /// that: run n11 was lost as n08 was with it alone.) Best done off a hot
-/// path: a tenth of a millisecond to some.
+/// path: a tenth of a millisecond to some. Concurrent callers coalesce onto
+/// a single queue flush that starts after all of them arrived.
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
     }
     let started = std::time::Instant::now();
-    let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: plain object creation; the objects the list names are kept.
-    unsafe {
-        if aside.is_none() {
-            let buffer = |kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| -> windows::core::Result<ID3D12Resource> {
-                let mut made: Option<ID3D12Resource> = None;
-                device.CreateCommittedResource(
-                    &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
-                    D3D12_HEAP_FLAG_NONE,
-                    &D3D12_RESOURCE_DESC {
-                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                        Width: 256,
-                        Height: 1,
-                        DepthOrArraySize: 1,
-                        MipLevels: 1,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                        ..Default::default()
-                    },
-                    state,
-                    None,
-                    &mut made,
-                )?;
-                made.ok_or_else(windows::core::Error::empty)
-            };
-            let from = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)?;
-            let to = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
-            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_COPY,
-                ..Default::default()
-            })?;
-            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
-            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
-            list.CopyBufferRegion(&to, 0, &from, 0, 16);
-            list.Close()?;
-            *aside = Some(Aside {
-                queue,
-                list: list.cast()?,
-                fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
-                event: CreateEventW(None, false, false, None)?,
-                value: 0,
-                _keep: (allocator, [from, to]),
-            });
+    let flushed = ASIDE.wait(|aside| -> windows::core::Result<()> {
+        // SAFETY: plain object creation; the objects the list names are kept.
+        unsafe {
+            if aside.is_none() {
+                let buffer = |kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| -> windows::core::Result<ID3D12Resource> {
+                    let mut made: Option<ID3D12Resource> = None;
+                    device.CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: 256,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut made,
+                    )?;
+                    made.ok_or_else(windows::core::Error::empty)
+                };
+                let from = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+                let to = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
+                let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                    ..Default::default()
+                })?;
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+                list.CopyBufferRegion(&to, 0, &from, 0, 16);
+                list.Close()?;
+                *aside = Some(Aside {
+                    queue,
+                    list: list.cast()?,
+                    fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                    event: CreateEventW(None, false, false, None)?,
+                    value: 0,
+                    _keep: (allocator, [from, to]),
+                });
+            }
+            let Some(a) = aside.as_mut() else { return Ok(()) };
+            a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
+            a.value += 1;
+            a.queue.Signal(&a.fence, a.value)?;
+            if a.fence.GetCompletedValue() < a.value {
+                a.fence.SetEventOnCompletion(a.value, a.event)?;
+                WaitForSingleObject(a.event, INFINITE);
+            }
+            Ok(())
         }
-        let Some(a) = aside.as_mut() else { return Ok(()) };
-        a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
-        a.value += 1;
-        a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
-            a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
-        }
+    })?;
+    if !flushed {
+        MAPPED[3].fetch_add(1, Ordering::Relaxed);
+        return Ok(());
     }
     let us = started.elapsed().as_micros() as u64;
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
@@ -389,8 +427,9 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     MAPPED[2].fetch_max(us, Ordering::Relaxed);
     let n = MAPPED[0].load(Ordering::Relaxed);
     if n == 1 || n.is_multiple_of(200) {
+        let coalesced = MAPPED[3].load(Ordering::Relaxed);
         tracing::info!(
-            "new card memory waited for until it is mapped (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms",
+            "new card memory waited for until it is mapped (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times ({coalesced} coalesced), {:.1} ms, the longest {:.1} ms",
             MAPPED[1].load(Ordering::Relaxed) as f64 / 1000.0,
             MAPPED[2].load(Ordering::Relaxed) as f64 / 1000.0
         );
@@ -398,8 +437,8 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     Ok(())
 }
 
-/// Times, microseconds and the longest of [`mapped`].
-static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Times, microseconds, longest, and coalesced waiters of [`mapped`].
+static MAPPED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Runs `f` on the dedicated `COPY` queue under `ASIDE`'s lock, then signals
 /// and waits for completion so GPU page-table updates (`UpdateTileMappings`)
@@ -409,7 +448,7 @@ pub(crate) fn with_copy_queue_sync(
     f: impl FnOnce(&ID3D12CommandQueue),
 ) -> windows::core::Result<()> {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
-    let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut aside = ASIDE.state.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: plain queue/fence/event initialization and synchronous fence wait.
     unsafe {
         if aside.is_none() {
@@ -1542,6 +1581,92 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mapped_barrier_coalesces_concurrent_waiters() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let gate = Arc::new(super::MappedBarrier::new(()));
+        let in_first = Arc::new(Barrier::new(2));
+        let release_first = Arc::new(Barrier::new(2));
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let coalesced = Arc::new(AtomicUsize::new(0));
+
+        let g0 = gate.clone();
+        let inf = in_first.clone();
+        let rel = release_first.clone();
+        let fl0 = flushes.clone();
+        let t0 = std::thread::spawn(move || {
+            let ran = g0
+                .wait(|_| -> Result<(), ()> {
+                    fl0.fetch_add(1, Ordering::SeqCst);
+                    inf.wait();
+                    rel.wait();
+                    Ok(())
+                })
+                .unwrap();
+            assert!(ran);
+        });
+
+        in_first.wait();
+        let mut waiters = Vec::new();
+        for _ in 0..5 {
+            let g = gate.clone();
+            let fl = flushes.clone();
+            let co = coalesced.clone();
+            waiters.push(std::thread::spawn(move || {
+                let ran = g
+                    .wait(|_| -> Result<(), ()> {
+                        fl.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    })
+                    .unwrap();
+                if !ran {
+                    co.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        }
+        while gate.needed.load(Ordering::Acquire) < 6 {
+            std::thread::yield_now();
+        }
+        release_first.wait();
+        t0.join().unwrap();
+        for w in waiters {
+            w.join().unwrap();
+        }
+        assert_eq!(flushes.load(Ordering::SeqCst), 2);
+        assert_eq!(coalesced.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn mapped_barrier_flushes_late_arrival_and_retries_after_error() {
+        let gate = super::MappedBarrier::new(0usize);
+        let err = gate.wait(|n| {
+            *n += 1;
+            Err("transient")
+        });
+        assert_eq!(err, Err("transient"));
+        assert_eq!(gate.done.load(std::sync::atomic::Ordering::Acquire), 0);
+
+        let ran1 = gate
+            .wait(|n| -> Result<(), ()> {
+                *n += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert!(ran1);
+        let ran2 = gate
+            .wait(|n| -> Result<(), ()> {
+                *n += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert!(ran2);
+        assert_eq!(*gate.state.lock().unwrap(), 3);
+    }
+
     /// A failed call waits a second; a success clears the wait.
     #[test]
     fn swap_chain_failures_retry_once_per_second_and_success_clears_the_wait() {
