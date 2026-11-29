@@ -114,6 +114,10 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// Bytes of this copy whose GPU-visible side is system memory because no device-local side
+    /// was made, and why ([`crate::residency::Fallback`]); counted in [`crate::residency`] while
+    /// the copy lives. 0 when the GPU-visible side is device-local (or the copy is placed).
+    fallback: (u64, crate::residency::Fallback),
     /// With [`grow`]: the windows of the same memory this one took the place
     /// of, while anything still holds them (a descriptor slot made before, a
     /// pass's kept range, a list): what is brought up to date or written
@@ -552,6 +556,37 @@ fn reserve_card_copy_bytes(bytes: &AtomicU64, size: u64, most: u64) -> bool {
     true
 }
 
+/// Whether a title buffer's copy of `size` bytes is to have a device-local side, before one is
+/// allocated ([`card_room_for`]): exactly the checks `card_for` makes, without allocating. `Err`
+/// is why not: the copy then stays in system memory (or gets `VICTORY_CARD_ALL`'s second side),
+/// counted in [`crate::residency`].
+fn card_admission(size: u64) -> Result<(), crate::residency::Fallback> {
+    use crate::residency::Fallback;
+    if !cards() {
+        return Err(Fallback::SwitchOff);
+    }
+    let (least, most) = card_limits();
+    if !card_copy_size_allowed(size, least) {
+        return Err(Fallback::NotEligible);
+    }
+    let Some(host) = host() else {
+        return Err(Fallback::HostUnavailable);
+    };
+    if !host.card_ready() {
+        return Err(Fallback::HostUnavailable);
+    }
+    let hundredths = if card_room_kept_on() { 97 } else { 80 };
+    if let Some([budget, used, ..]) = host.video_memory()
+        && used + size > budget / 100 * hundredths
+    {
+        return Err(Fallback::Budget);
+    }
+    if CARD_BYTES[0].load(Ordering::Relaxed) + size > most {
+        return Err(Fallback::Cap);
+    }
+    Ok(())
+}
+
 /// [`card_for`] in the card's own memory.
 fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     if !cards() {
@@ -711,6 +746,39 @@ fn window_line(budget: u64, percent: u64, kept: u64, cap: u64) -> u64 {
     share(percent).saturating_sub(kept).min(cap).max(share(percent.min(80)))
 }
 
+/// Whether a window of `size` bytes is to have a device-local side, before one is allocated
+/// ([`window_room_for`]): exactly the checks it makes, without allocating. `Err` is why not.
+fn window_admission(size: u64) -> Result<(), crate::residency::Fallback> {
+    use crate::residency::Fallback;
+    let most = window_card_most();
+    if most == 0 || !cards() {
+        return Err(Fallback::SwitchOff);
+    }
+    let Some(host) = host() else {
+        return Err(Fallback::HostUnavailable);
+    };
+    if !host.card_ready() {
+        return Err(Fallback::HostUnavailable);
+    }
+    let memory = host.video_memory();
+    if let Some([budget, used, ..]) = memory
+        && (used + size
+            > window_line(
+                budget,
+                window_card_percent(budget),
+                card_room_kept() + crate::resource::targets_room_kept(memory),
+                crate::resource::room_line(budget),
+            )
+            || !crate::resource::card_copy_fits(budget, used, size))
+    {
+        return Err(Fallback::Budget);
+    }
+    if WINDOW_CARD_BYTES.load(Ordering::Relaxed) + size > most {
+        return Err(Fallback::Cap);
+    }
+    Ok(())
+}
+
 /// Bytes alive of windows' card sides ([`window_card_most`]).
 static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -757,8 +825,9 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
+    // The second side is system memory: it is counted in the placement ledger, not against
+    // the windows' device-local budget.
     let (buffer, _) = host.shared_buffer(size)?;
-    WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
     Some(buffer)
 }
 
@@ -4491,6 +4560,7 @@ impl Drop for Shadow {
             crate::inplace::gone(self.window, self.len);
             return;
         }
+        crate::residency::fallback_freed(self.fallback.0, self.fallback.1);
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
@@ -4508,7 +4578,9 @@ impl Drop for Shadow {
                 ARENA_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else if card.arena == Arena::Spilled {
                 ARENA_SPILLED_BYTES.fetch_sub(card.size, Ordering::Relaxed);
-            } else if window {
+            } else if window && self.fallback.0 == 0 {
+                // Only a device-local side is charged to the windows' budget: a window whose
+                // second side is system memory is in the placement ledger instead.
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
@@ -5289,6 +5361,7 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
+            fallback: (0, crate::residency::Fallback::ViewCopy),
             before_me: Mutex::default(),
             taken_over: Default::default(),
         }
@@ -7821,6 +7894,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }
+        let admission = card_admission(size);
         let (buffer, data, cpu) = buffer_sides(size, card_for, &CARD_BYTES[0])?;
         let card = cpu.map(|staging| {
             crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
@@ -7858,6 +7932,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
+        if crate::residency::class_of(&shadow.buffer) != crate::residency::HeapClass::DeviceLocal {
+            shadow.fallback = (size, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
+            crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);
+        }
         let shadow = Arc::new(shadow);
         if shadow.card.is_some() {
             carded(&shadow);
@@ -8342,6 +8420,8 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     }
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the CPU's side beside it. With `card_late`, later.
+    let card_late_blocked = card_late() > 0 && !windows_own();
+    let admission = if card_late_blocked { None } else { Some(window_admission(len)) };
     let card_side: fn(u64) -> Option<ID3D12Resource> =
         |len| if card_late() > 0 && !windows_own() { None } else { window_card_for(len) };
     let (buffer, data, cpu) = buffer_sides(len, card_side, &WINDOW_CARD_BYTES)?;
@@ -8373,6 +8453,12 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
+    if let Some(admission) = admission
+        && crate::residency::class_of(&shadow.buffer) != crate::residency::HeapClass::DeviceLocal
+    {
+        shadow.fallback = (len, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
+        crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);
+    }
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {
         carded(&shadow);
