@@ -7518,4 +7518,52 @@ float4 lit() : SV_Target { return 1.0; }
         resource_release(older_recent);
         resource_release(older_idle);
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn evict_dead_rt_slots_guards_expected_raw_and_unpins_matching_slot() {
+        let Some(_host) = crate::host::host() else {
+            return;
+        };
+        let null = std::ptr::null();
+        let target = ResourceDesc { flags: 4, ..texture(64, 64, 28, 1) };
+        let mut rt = null;
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &target, 0, null.cast(), &RESOURCE_IIDS[0], &mut rt),
+            S_OK
+        );
+        let copy = host_copy(rt).expect("host copy for RT");
+        let raw = windows::core::Interface::as_raw(&copy.texture) as usize;
+        drop(copy);
+
+        let (h, start) = crate::descriptor::test_view_heap(16);
+        let heap_at = h as usize;
+        crate::descriptor::create_srv(null, rt, std::ptr::null(), start);
+        let host_heap = crate::descriptor::heap(h).host().expect("host view heap");
+        assert!(host_heap.mirror(0, start, true).is_some(), "slot 0 mirrored");
+        assert!(host_heap.made(0), "slot 0 must be made before eviction");
+
+        // Discovery finds slot 0 for this dead RT candidate.
+        let mut raws = std::collections::HashMap::new();
+        raws.insert(raw, rt as usize);
+        let found = crate::descriptor::evictable_dead_rt_slots(&raws, 100, 10);
+        assert_eq!(found.get(&(rt as usize)).map(Vec::as_slice), Some([(heap_at, 0u32)].as_slice()));
+
+        // Mismatched `expected_raw` must leave a concurrently-reused slot untouched.
+        assert_eq!(
+            crate::descriptor::evict_dead_rt_slots(rt as usize, raw.wrapping_add(0x100), &[(heap_at, 0)]),
+            (0, false)
+        );
+        assert!(host_heap.made(0), "mismatched expected_raw must not evict live slot");
+
+        // Matching `expected_raw` resets the slot cleanly.
+        assert_eq!(
+            crate::descriptor::evict_dead_rt_slots(rt as usize, raw, &[(heap_at, 0)]),
+            (1, false)
+        );
+        assert!(!host_heap.made(0), "matching expected_raw must clear slot 0");
+
+        crate::descriptor::test_release_heap(h);
+        resource_release(rt);
+    }
 }

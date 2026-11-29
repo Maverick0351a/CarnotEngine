@@ -3557,3 +3557,20 @@ mod dynamic_slots_tests {
         release(h1);
     }
 }
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_view_heap(count: u32) -> (This, u64) {
+    let desc = HeapDesc { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 0 };
+    #[repr(C)]
+    struct Extended(HeapDesc, Placement);
+    let extended = Extended(desc, Placement { address: 0, size: 0 });
+    let mut h = std::ptr::null();
+    assert_eq!(create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], &mut h), crate::object::S_OK);
+    let start = heap(h).start;
+    (h, start)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_release_heap(h: This) {
+    release(h);
+}
