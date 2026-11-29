@@ -1118,12 +1118,22 @@ fn workers() -> bool {
                         if long {
                             set(THREAD_PRIORITY_NORMAL);
                         }
+                        // (`LONG_MS` is also the slow-list time for a worker to be held on the fast cores.)
+                        let hold = crate::cores::hold_long_on_fast_cores()
+                            && p.was_slow.load(Ordering::Relaxed)
+                            && super::library::slow_ms(&p.key) >= LONG_MS;
+                        if hold {
+                            crate::cores::hold_on_fast_cores(true);
+                        }
                         if !screens_only {
                             GENERAL_BUSY.fetch_add(1, Ordering::Relaxed);
                         }
                         p.make();
                         if !screens_only {
                             GENERAL_BUSY.fetch_sub(1, Ordering::Relaxed);
+                        }
+                        if hold {
+                            crate::cores::hold_on_fast_cores(false);
                         }
                         if long {
                             set(priority);

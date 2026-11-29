@@ -39,6 +39,14 @@ fn fast_of(sets: &[(u32, u8)]) -> Vec<u32> {
     if fast.len() == sets.len() { Vec::new() } else { fast }
 }
 
+/// The sets of the fastest class from logical processor `from` on, if there
+/// are slower ones too.
+fn fast_from(sets: &[(u32, u8, u8, u8)], from: u8) -> Vec<u32> {
+    let classes: Vec<(u32, u8)> = sets.iter().map(|c| (c.0, c.1)).collect();
+    let fast = fast_of(&classes);
+    sets.iter().filter(|c| c.2 >= from && fast.contains(&c.0)).map(|c| c.0).collect()
+}
+
 /// Group 0's last-level caches: the logical processors under each (a mask)
 /// and its bytes.
 fn last_level_caches() -> Vec<(usize, u32)> {
@@ -278,6 +286,53 @@ pub(crate) fn keep_off_the_frames_cores(what: &str) {
     // SAFETY: our own thread and a list of the system's own set ids.
     if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), rest.as_ptr(), rest.len() as u32) } == 0 {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept off the frames' cores");
+    }
+}
+
+/// `VICTORY_PIPELINE_FAST_CORES=n`: a pipeline worker making one that took
+/// 10 s or more before (the slow list's time) is kept on the fast cores from
+/// logical processor `n` on while it makes it, and let go after; the `n`
+/// below it are left to other programs. Unset: off. A program that takes
+/// minutes to translate can otherwise end up on a slow core.
+pub(crate) fn hold_long_on_fast_cores() -> bool {
+    long_from().is_some()
+}
+
+fn long_from() -> Option<u8> {
+    static FROM: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    *FROM.get_or_init(|| {
+        let v = std::env::var("VICTORY_PIPELINE_FAST_CORES").ok()?;
+        v.trim().parse().ok()
+    })
+}
+
+/// Keeps the calling thread on those cores (`hold`), or puts it back where
+/// [`keep_off_the_frames_cores`] had it.
+pub(crate) fn hold_on_fast_cores(hold: bool) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    static FAST: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    let fast = FAST.get_or_init(|| {
+        let from = long_from().unwrap_or(0);
+        let mut fast = fast_from(&cpu_sets(), from);
+        if let Some((_, rest)) = placed() {
+            fast.retain(|id| rest.contains(id));
+        }
+        tracing::info!(fast = fast.len(), from, "long pipelines are kept on the fast cores");
+        fast
+    });
+    if fast.is_empty() {
+        return;
+    }
+    let back = placed().map(|h| &h.1);
+    let (list, n) = match (hold, back) {
+        (true, _) => (fast.as_ptr(), fast.len() as u32),
+        (false, Some(rest)) => (rest.as_ptr(), rest.len() as u32),
+        (false, None) => (std::ptr::null(), 0),
+    };
+    // SAFETY: our own thread and a list of the system's own set ids (or none,
+    // which clears the selection).
+    if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), list, n) } == 0 {
+        tracing::warn!(hold, error = %std::io::Error::last_os_error(), "the pipeline worker's processors could not be set");
     }
 }
 
@@ -543,8 +598,17 @@ mod tests {
         assert_eq!(fast_of(&[(256, 1), (257, 1), (258, 0)]), [256, 257]);
         assert!(fast_of(&[(256, 0), (257, 0)]).is_empty());
         assert!(fast_of(&[]).is_empty());
+        assert_eq!(fast_from(&[(256, 1, 0, 0), (257, 1, 4, 2), (258, 0, 16, 8)], 4), [257]);
+        assert_eq!(fast_from(&[(256, 1, 0, 0), (257, 1, 4, 2), (258, 0, 16, 8)], 0), [256, 257]);
+        assert!(fast_from(&[(256, 0, 0, 0), (257, 0, 4, 2)], 0).is_empty());
         assert!(!cpu_sets().is_empty());
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
+        std::thread::spawn(|| {
+            hold_on_fast_cores(true);
+            hold_on_fast_cores(false);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
