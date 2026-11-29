@@ -43,7 +43,7 @@ fn run(size: [u32; 2], frames: u32, lifecycle: bool, focus_wait: std::time::Dura
     asked.framegen = true;
     asked.fsr_framegen = false;
     asked.present_hook = false;
-    load_and_init(&asked, false)?;
+    load_and_init(&asked, false, mfg_loaded())?;
     if !PLAN.get().is_some_and(|p| p.framegen) { return Err("FG unsupported".into()); }
     let host = crate::host::host().ok_or("no D3D12 host")?;
     CHECK_DEVICE.store(true, Relaxed);
@@ -148,7 +148,7 @@ fn run(size: [u32; 2], frames: u32, lifecycle: bool, focus_wait: std::time::Dura
             if let Some(s) = &sr {
                 *lock(&SUBMITTED) = Some(Noted { id:token.unwrap_or_else(||NEXT_ID.fetch_add(1,Relaxed)+1),
                     depth:Source::Fixed(s.depth.clone(),SHADER_READ),
-                    motion:Source::Fixed(s.motion.clone(),SHADER_READ),camera:s.camera,frame_ms:16.7 });
+                    motion:Source::Fixed(s.motion.clone(),SHADER_READ),camera:s.camera,frame_ms:16.7,view_space_to_meters:1.0,pose:None });
                 host.present_planes(&s.out, SHADER_READ, Some((&s.overlay, SHADER_READ)), frame, false)
                     .ok_or("combined present/resize failed")?;
             } else if let Some(fixture) = &fixture {
@@ -156,7 +156,7 @@ fn run(size: [u32; 2], frames: u32, lifecycle: bool, focus_wait: std::time::Dura
                 near:0.15, far:10_000.0, fov_y:1.0, reset:round==0, flags:plan::FFX_DEPTH_INVERTED };
             *lock(&SUBMITTED) = Some(Noted { id:NEXT_ID.fetch_add(1,Relaxed)+1,
                 depth:Source::Fixed(fixture.depth.clone(),SHADER_READ),
-                motion:Source::Fixed(fixture.motion.clone(),SHADER_READ),camera,frame_ms:16.7 });
+                motion:Source::Fixed(fixture.motion.clone(),SHADER_READ),camera,frame_ms:16.7,view_space_to_meters:1.0,pose:None });
             lock(&HUD_SUBMITTED).push(Copied { id:frame,target:fixture.base.as_raw() as usize,texture:fixture.hud.clone() });
             // (A synthetic frame, never a movie.)
             host.present_planes(&fixture.base, SHADER_READ, None, frame, false).ok_or("present/resize failed")?;

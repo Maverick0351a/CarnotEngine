@@ -31,7 +31,7 @@ fn run(output: [u32; 2], iterations: u32) -> Result<Vec<String>, String> {
     asked.framegen = false;
     asked.fsr_framegen = false;
     asked.present_hook = true;
-    load_and_init(&asked, false)?;
+    load_and_init(&asked, false, mfg_loaded())?;
     if !PLAN.get().is_some_and(|plan| plan.dlss) {
         return Err("DLSS SR unsupported".into());
     }
