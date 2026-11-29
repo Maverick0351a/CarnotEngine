@@ -783,6 +783,7 @@ fn card_late_windows() {
             touched: Default::default(),
             me: std::sync::OnceLock::new(),
             size: len,
+            arena: Arena::No,
         });
         for (to, from) in [
             (&shadow.used, &old.used),
