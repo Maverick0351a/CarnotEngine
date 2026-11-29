@@ -759,6 +759,7 @@ fn sweep() {
         trim_spare_chunks();
         crate::texback::trim_read_backs();
         send::trim();
+        crate::shadow::trim_snapshot_pool();
     }
     uav_pool::sweep_uav_spare();
     let video = host().and_then(|h| h.video_memory());
