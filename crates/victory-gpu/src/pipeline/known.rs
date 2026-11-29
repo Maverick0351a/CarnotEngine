@@ -20,7 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -66,7 +66,7 @@ fn book() -> Option<&'static Mutex<Book>> {
             }),
             walk_pipelines(&dir, |_, bytes| {
                 keys.extend(bytes.first_chunk::<16>().copied());
-            }),
+            }).ok()?,
         ];
         for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
             let path = dir.join(file);
@@ -171,31 +171,55 @@ fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
 
 /// Calls `f` with each pipeline's number and entry; where the last whole one
 /// ends.
-fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
-    let bytes = std::fs::read(dir.join(PIPELINES)).unwrap_or_default();
+fn walk_pipelines(dir: &Path, f: impl FnMut(usize, &[u8])) -> io::Result<u64> {
+    let file = match std::fs::File::open(dir.join(PIPELINES)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        other => other?,
+    };
+    let len = file.metadata()?.len();
+    // Snapshot the length: writers may append while warm workers scan.
+    scan_records(BufReader::with_capacity(64 << 10, file.take(len)), len, f)
+}
+
+fn scan_records(mut reader: impl BufRead, len: u64, mut f: impl FnMut(usize, &[u8])) -> io::Result<u64> {
+    let mut entry = Vec::new();
     let (mut at, mut n) = (0, 0);
-    while let Some(head) = bytes.get(at..at + 4) {
-        let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
-        let Some(entry) = bytes.get(at + 4..at + 4 + size) else { break };
-        f(n, entry);
-        (at, n) = (at + 4 + size, n + 1);
+    while len - at >= 4 {
+        let mut head = [0; 4];
+        reader.read_exact(&mut head)?;
+        let size = u32::from_le_bytes(head);
+        if u64::from(size) > len - at - 4 {
+            break; // Torn tail: never allocate from an unchecked length.
+        }
+        let size = size as usize;
+        if let Some(bytes) = reader.fill_buf()?.get(..size) {
+            f(n, bytes);
+            reader.consume(size);
+        } else {
+            // Only a record crossing a read boundary needs scratch space.
+            entry.resize(size, 0);
+            reader.read_exact(&mut entry)?;
+            f(n, &entry);
+        }
+        at += 4 + size as u64;
+        n += 1;
     }
-    at as u64
+    Ok(at)
 }
 
 /// How many pipelines are known in `dir`.
 pub fn count(dir: &Path) -> usize {
     let mut n = 0;
-    walk_pipelines(dir, |_, _| n += 1);
+    if walk_pipelines(dir, |_, _| n += 1).is_err() { return 0 }
     n
 }
 
 /// The key of each pipeline known in `dir`, as the early list has it.
 pub fn keys(dir: &Path) -> Vec<String> {
     let mut all = Vec::new();
-    walk_pipelines(dir, |_, e| {
+    if walk_pipelines(dir, |_, e| {
         all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
-    });
+    }).is_err() { all.clear() }
     all
 }
 
@@ -242,11 +266,11 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
-    walk_pipelines(dir, |n, bytes| {
+    if walk_pipelines(dir, |n, bytes| {
         if wanted.contains(&n) {
             entries.insert(n, bytes.to_vec());
         }
-    });
+    }).is_err() { return }
     let mut read = |hash: &[u8; 32]| {
         let &(_, at, len) = places.get(hash)?;
         let mut bytes = vec![0; len as usize];
@@ -471,6 +495,33 @@ mod tests {
     }
 
     #[test]
+    fn streamed_records_match_whole_records_at_every_truncation() {
+        let records: [&[u8]; 5] = [b"", b"abc", &[42; 173], b"", b"last"];
+        let full: Vec<u8> = records.iter().flat_map(|r| {
+            (r.len() as u32).to_le_bytes().into_iter().chain(r.iter().copied())
+        }).chain(u32::MAX.to_le_bytes()).collect();
+        for cap in [1, 4, 17, 256] {
+            for len in 0..=full.len() {
+                let mut end = 0;
+                let want = records.iter().take_while(|r| {
+                    if end + 4 + r.len() > len { return false }
+                    end += 4 + r.len(); true
+                }).count();
+                let mut count = 0;
+                let actual = scan_records(BufReader::with_capacity(cap, &full[..len]), len as u64, |i, row| {
+                    assert_eq!(i, count);
+                    assert_eq!(row, records[i]);
+                    count += 1;
+                }).unwrap();
+                assert_eq!((actual, count), (end as u64, want));
+            }
+        }
+        // A short read of a length-validated record is an I/O error, not a
+        // torn-tail offset that book() is allowed to truncate the file to.
+        assert!(scan_records(BufReader::new(&full[..7]), 17, |_, _| ()).is_err());
+    }
+
+    #[test]
     fn a_torn_end_is_not_read() {
         let dir = std::env::temp_dir().join(format!("victory-known-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -482,7 +533,7 @@ mod tests {
         std::fs::write(dir.join(PIPELINES), &bytes[..bytes.len() - 5]).unwrap();
         assert_eq!(count(&dir), 2);
         assert_eq!(keys(&dir)[1], "01".repeat(16));
-        assert_eq!(walk_pipelines(&dir, |_, _| ()), 48);
+        assert_eq!(walk_pipelines(&dir, |_, _| ()).unwrap(), 48);
         let mut shader = vec![5u8];
         shader.extend([9; 32]);
         shader.extend(4u32.to_le_bytes());
