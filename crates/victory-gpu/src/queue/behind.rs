@@ -619,13 +619,14 @@ impl Work for Job {
 
     fn go(self, forced: bool) {
         let began = Instant::now();
-        let _doing = crate::timeline::span(match self {
+        let operation = match self {
             Job::Run(..) => "the line: a submission",
             Job::Joined(..) => "the line: submissions joined",
             Job::Present(..) => "the line: a present",
             Job::Signal(..) => "the line: a signal",
             _ => "the line: a wait that is met",
-        });
+        };
+        let _doing = crate::timeline::span(operation);
         if forced {
             STATS[FORCED].fetch_add(1, Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -690,7 +691,11 @@ impl Work for Job {
         }
         // (The mark was this submission's alone.)
         crate::heap_marks::set_mark(0);
-        STATS[BUSY].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        let elapsed_us = began.elapsed().as_micros() as u64;
+        STATS[BUSY].fetch_add(elapsed_us, Relaxed);
+        if elapsed_us >= 10_000 && crate::host::submission_timing() {
+            tracing::info!(operation, elapsed_us, queued = QUEUED.load(Relaxed), forced, "slow submission worker job");
+        }
     }
 }
 
