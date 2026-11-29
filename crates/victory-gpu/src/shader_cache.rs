@@ -113,6 +113,17 @@ fn build() -> [u8; 32] {
             }
             bytes.push(0);
         }
+        // `VICTORY_BVH_MISS` is in that list by its value, but whether rays
+        // miss every node is that and the title's builder being off
+        // (`victory_shader::emit::bvh_miss`). `victory play` sets the switch
+        // always and the menu's RAY TRACING sets the builder: under one key
+        // a run with the builder was served the translations of the runs
+        // without it, and a run without it those of a run with. Keyed only
+        // where the switch is set: the caches of runs without it are what
+        // they were.
+        if std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1") {
+            bytes.extend_from_slice(if victory_shader::emit::bvh_miss() { b"rays miss every node\0".as_slice() } else { b"rays walk: the builder runs\0" });
+        }
         // So is whether pixel programs keep the console's early depth test
         // (`VICTORY_EARLY_DEPTH=1`): only while it is on, so that the
         // translations cached without it are still served without it.
@@ -669,5 +680,50 @@ mod tests {
         for name in KEYED.iter().chain(ELSEWHERE).chain(NOT_TRANSLATION) {
             assert!(read.contains(name), "{name} is not read by the translator any more");
         }
+    }
+
+    /// The key of a run with `vars` set (and the other names of `clear`
+    /// unset), from a process of its own: the key is made once a process.
+    fn key_with(test: &str, clear: &[&str], vars: &[(&str, &str)]) -> String {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([test, "--nocapture", "--test-threads=1"]).env(KEY_CHILD, "1");
+        for name in clear {
+            cmd.env_remove(name);
+        }
+        for (name, value) in vars {
+            cmd.env(name, value);
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.split_once("cache-key-of-child=").map(|(_, k)| k.to_owned()))
+            .expect("child printed its cache key")
+    }
+
+    const KEY_CHILD: &str = "VICTORY_CACHE_KEY_CHILD";
+
+    /// `victory play` sets `VICTORY_BVH_MISS=1` in every run, and the menu's
+    /// RAY TRACING sets `VICTORY_BVH_BUILDER=1` beside it, which turns the
+    /// misses off in the translator. The two runs had one key: each was
+    /// served the other's translations.
+    #[test]
+    fn the_builder_beside_bvh_miss_changes_the_shader_cache_key() {
+        const ME: &str = "the_builder_beside_bvh_miss_changes_the_shader_cache_key";
+        if std::env::var_os(KEY_CHILD).is_some() {
+            println!("\ncache-key-of-child={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let clear = ["VICTORY_BVH_MISS", "VICTORY_BVH_BUILDER", "VICTORY_BVH_NO_HIT"];
+        let miss = key_with(ME, &clear, &[("VICTORY_BVH_MISS", "1")]);
+        let miss_and_builder = key_with(ME, &clear, &[("VICTORY_BVH_MISS", "1"), ("VICTORY_BVH_BUILDER", "1")]);
+        let miss_builder_off = key_with(ME, &clear, &[("VICTORY_BVH_MISS", "1"), ("VICTORY_BVH_BUILDER", "0")]);
+        let neither = key_with(ME, &clear, &[]);
+        let builder_alone = key_with(ME, &clear, &[("VICTORY_BVH_BUILDER", "1")]);
+        assert_ne!(miss, miss_and_builder, "rays that miss every node and rays that walk are two translations");
+        assert_eq!(miss, miss_builder_off, "a builder that is off changes nothing");
+        assert_ne!(miss, neither);
+        assert_eq!(neither, builder_alone, "without the switch the builder changes no translation");
     }
 }

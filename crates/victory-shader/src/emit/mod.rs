@@ -315,6 +315,23 @@ pub fn bvh_no_hit() -> bool {
     })
 }
 
+/// Whether a ray's node test misses every node: `VICTORY_BVH_MISS=1`, and the
+/// title's structure builder off (`VICTORY_BVH_BUILDER=1`, the F1 menu's ray
+/// tracing: then the structures are real and the walk is the title's).
+/// Part of the translation: the shader cache keys on it (`victory-gpu`'s
+/// does), and on this, not on the switch's value alone, which stays what it
+/// was when the builder is turned on.
+pub fn bvh_miss() -> bool {
+    lower::intersect::bvh_miss()
+}
+
+/// The name of every `VICTORY_*` switch the translator's source reads (found
+/// by `build.rs`; its tests' own among them). For whoever keys a cache on a
+/// translation, to notice a switch that is not in the key yet.
+pub fn switches() -> impl Iterator<Item = &'static str> {
+    env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty())
+}
+
 /// Pure decision for [`bvh_no_hit`], for testing.
 pub(crate) fn bvh_no_hit_for(
     no_hit_env: Option<&std::ffi::OsStr>,

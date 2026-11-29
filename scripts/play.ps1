@@ -5,6 +5,9 @@
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
+# These are the settings docs\findings.md was measured with. scripts\play-foxhound.ps1 and victory.exe play set
+# more since (the heaps' records at the submit, write-combined copies left on the card, the texture pool's): to
+# compare with those, pass them with -More.
 param(
     [Parameter(Mandatory)][string]$Exe,
     [switch]$Safe,

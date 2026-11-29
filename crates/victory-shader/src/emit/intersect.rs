@@ -95,7 +95,9 @@ struct Ray {
 /// plants). Ported from rorodev6's victory-nvidia-megafork. Lowered as
 /// [`no_hit`] is: a box returns no child, anything else the triangle miss,
 /// and nothing is read, so a walk ends at its first node.
-fn bvh_miss() -> bool {
+/// Part of the translation: the shader cache keys on it
+/// ([`crate::emit::bvh_miss`]).
+pub(in crate::emit) fn bvh_miss() -> bool {
     #[cfg(test)]
     if TEST_MISS.get() {
         return true;
