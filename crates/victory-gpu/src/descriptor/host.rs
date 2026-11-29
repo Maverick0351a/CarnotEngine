@@ -43,7 +43,10 @@ impl Slots {
 
     fn put(&self, slot: u32) {
         if let Some(bits) = self.0.get(slot as usize / 64) {
-            bits.fetch_or(1 << (slot % 64), std::sync::atomic::Ordering::AcqRel);
+            let bit = 1u64 << (slot % 64);
+            if bits.load(std::sync::atomic::Ordering::Acquire) & bit == 0 {
+                bits.fetch_or(bit, std::sync::atomic::Ordering::AcqRel);
+            }
         }
     }
 
@@ -224,6 +227,7 @@ pub(crate) struct HostHeap {
     /// `SLOT_STRIDES_COUNT` dwords followed by the guest view addresses,
     /// its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
+    strides_wb: bool,
     /// Title slots with a nonzero guest address, including views whose
     /// physical host descriptor is deferred. Used to clear overwritten slots.
     addressed: Slots,
@@ -3074,11 +3078,11 @@ impl HostHeap {
             u64::from(step),
             sampler,
         ));
-        let strides = (!sampler)
+        let (strides, strides_wb) = (!sampler)
             .then(|| {
                 // Header, one address per fitted title slot, and a null sentinel.
                 let bytes = VIEW_ADDRESSES_OFFSET + (u64::from(count) + 2) * 8;
-                let (buffer, data) = host.upload_buffer(bytes)?;
+                let (buffer, data, wb) = host.upload_buffer_maybe_wb(bytes, crate::host::scratch_wb(host))?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
                     std::ptr::write_bytes(data, 0, bytes as usize);
@@ -3086,9 +3090,10 @@ impl HostHeap {
                     buffer.GetGPUVirtualAddress()
                 };
                 crate::host::name(&buffer, || "view strides and guest addresses by heap slot".to_owned());
-                Some((buffer, gpu, data as usize))
+                Some(((buffer, gpu, data as usize), wb))
             })
-            .flatten();
+            .flatten()
+            .map_or((None, false), |(s, wb)| (Some(s), wb));
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
         let h = HostHeap {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -3117,6 +3122,7 @@ impl HostHeap {
             next: Mutex::new(DynamicSlots::new(extra)),
             free: std::sync::atomic::AtomicU32::new(extra),
             strides,
+            strides_wb,
             addressed: Slots::new(if sampler { 0 } else { count as usize }),
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
@@ -4776,28 +4782,101 @@ impl HostHeap {
         // SAFETY: mirror callers bound index to the title slots. The header
         // and entries are aligned u64s. The final null entry is never written.
         unsafe {
-            let table = (*data as *mut u8).add(VIEW_ADDRESSES_OFFSET as usize).cast::<u64>();
-            table.add(index as usize + 1).write_volatile(address);
+            if self.strides_wb {
+                let table = (*data as *const u8).add(VIEW_ADDRESSES_OFFSET as usize).cast::<std::sync::atomic::AtomicU64>();
+                (*table.add(index as usize + 1)).store(address, Ordering::Release);
+            } else {
+                let table = (*data as *mut u8).add(VIEW_ADDRESSES_OFFSET as usize).cast::<u64>();
+                table.add(index as usize + 1).write_volatile(address);
+            }
         }
     }
 
     /// A raw CPU copy can change the guest address before a draw needs the
     /// physical descriptor. Re-read the current record under the slot lock.
+    #[cfg(test)]
     pub(super) fn copied_view_address(&self, index: u32, handle: u64) {
         let _held = self.made.lock(index);
         let mut record = [[0; 4]; 3];
         let (key, address) = if crate::host::read_into(handle as *const u8, record.as_flattened_mut())
             && let [VIEW_TAG, i, generation] = record.map(u32::from_le_bytes)
         {
-            let address = super::with_view_at(i, generation, view_address).flatten().unwrap_or(0);
+            let address = if self.strides.is_some() && index < self.count {
+                super::view_address_at(i, generation)
+            } else {
+                0
+            };
             (u64::from(generation) << 32 | u64::from(i), address)
         } else {
             (0, 0)
         };
-        if let Some(quick) = self.quick.get(index as usize)
-            && quick.load(Ordering::Acquire) != key
-        {
-            quick.store(0, Ordering::Release);
+        if let Some(quick) = self.quick.get(index as usize) {
+            let cur = quick.load(Ordering::Acquire);
+            if cur != 0 && cur != key {
+                quick.store(0, Ordering::Release);
+            }
+        }
+        self.write_view_address(index, address);
+    }
+
+    pub(super) fn copied_view_address_sync(&self, index: u32, handle: u64, seen: [u32; 3], in_place: bool) {
+        let seen_key = u64::from(seen[2]) << 32 | u64::from(seen[1]);
+        let has_table = self.strides.is_some() && index < self.count;
+        let quick_stale = self.quick.get(index as usize).is_some_and(|q| {
+            let cur = q.load(Ordering::Acquire);
+            cur != 0 && cur != seen_key
+        });
+        let seen_addr = if has_table {
+            super::view_address_at(seen[1], seen[2])
+        } else {
+            0
+        };
+        // Non-addressable views (e.g. placed textures) with no stale quick key
+        // and no previously published address need no lock or re-read.
+        // On write-back metadata memory, unchanged addresses also skip the lock.
+        if !quick_stale {
+            if seen_addr == 0 && !self.addressed.contains(index) {
+                return;
+            }
+            if self.strides_wb
+                && let Some((_, _, data)) = &self.strides
+                && index < self.count
+            {
+                // SAFETY: aligned u64 slot inside write-back mapped strides table.
+                let cur = unsafe {
+                    let table = (*data as *const u8).add(VIEW_ADDRESSES_OFFSET as usize).cast::<std::sync::atomic::AtomicU64>();
+                    (*table.add(index as usize + 1)).load(Ordering::Acquire)
+                };
+                if cur == seen_addr && (seen_addr == 0 || self.addressed.contains(index)) {
+                    return;
+                }
+            }
+        }
+        let _held = self.made.lock(index);
+        let mut record = [[0u8; 4]; 3];
+        let read_ok = if in_place && crate::safecopy::on() {
+            // SAFETY: 12 writable stack bytes; `safecopy::copy` handles unmapped pages cleanly.
+            unsafe { crate::safecopy::copy(record.as_mut_ptr().cast::<u8>(), handle as *const u8, 12) }
+        } else {
+            crate::host::read_into(handle as *const u8, record.as_flattened_mut())
+        };
+        let (key, address) = if read_ok && let [VIEW_TAG, i, generation] = record.map(u32::from_le_bytes) {
+            let address = if !has_table {
+                0
+            } else if [VIEW_TAG, i, generation] == seen && (generation >> super::KIND_SHIFT) != 0 {
+                seen_addr
+            } else {
+                super::view_address_at(i, generation)
+            };
+            (u64::from(generation) << 32 | u64::from(i), address)
+        } else {
+            (0, 0)
+        };
+        if let Some(quick) = self.quick.get(index as usize) {
+            let cur = quick.load(Ordering::Acquire);
+            if cur != 0 && cur != key {
+                quick.store(0, Ordering::Release);
+            }
         }
         self.write_view_address(index, address);
     }
@@ -5826,6 +5905,34 @@ pub(crate) fn view_address(view: &View) -> Option<u64> {
     };
     let address = u64::from(words[4]) | u64::from(words[5]) << 32;
     (address != 0).then_some(address)
+}
+
+pub(super) fn placed_shape_address_code(unordered: bool, resource: &[u32; 14], rest: &[u32; 14]) -> u64 {
+    const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    if !unordered && rest[1] == STRUCTURE {
+        return super::SHAPE_ADDR_FALLBACK;
+    }
+    if resource[0] != 1 {
+        return super::SHAPE_ADDR_NONE;
+    }
+    let words: &[u32; 10] = match rest[..10].try_into() {
+        Ok(w) => w,
+        Err(_) => return super::SHAPE_ADDR_NONE,
+    };
+    let offset = if unordered {
+        unordered_range(0, words).map(|(off, _)| off)
+    } else {
+        let desc = srv_desc(words);
+        let element = element_size(&desc);
+        // SAFETY: a buffer view's union member.
+        let buffer = unsafe { desc.Anonymous.Buffer };
+        buffer.FirstElement.checked_mul(element)
+    };
+    match offset {
+        None => super::SHAPE_ADDR_NONE,
+        Some(off) if off < (1u64 << 62) => (off << 2) | 3,
+        Some(_) => super::SHAPE_ADDR_FALLBACK,
+    }
 }
 
 /// The title memory the host slot of buffer view `view` is made on
@@ -9646,6 +9753,80 @@ void main() {
         heap.mirror(0, empty.as_ptr() as u64, false);
         assert!(heap.shows_none(0));
         assert_eq!([entry(1), entry(2), entry(3)], [0, 0, 0]);
+    }
+
+    #[test]
+    fn copied_view_address_sync_matches_view_address_across_placed_and_constant_views() {
+        let record = |view| {
+            let [i, generation] = crate::descriptor::words_for(view);
+            [VIEW_TAG, i, generation]
+        };
+        let base = 0x0000_0012_3456_7000u64;
+
+        let mut buf_res = [0u32; 14];
+        buf_res[0] = 1;
+        let mut srv_desc = [0u32; 16];
+        srv_desc[1] = 1;
+        srv_desc[4] = 5;
+        srv_desc[7] = 16;
+        srv_desc[10] = base as u32;
+        srv_desc[11] = (base >> 32) as u32;
+        let placed_srv = record(View::Placed(false, buf_res, srv_desc));
+        assert_eq!(crate::descriptor::view_address_at(placed_srv[1], placed_srv[2]), base + 80);
+
+        let mut uav_desc = [0u32; 16];
+        uav_desc[1] = 1;
+        uav_desc[2] = 7;
+        uav_desc[5] = 32;
+        uav_desc[10] = base as u32;
+        uav_desc[11] = (base >> 32) as u32;
+        let placed_uav = record(View::Placed(true, buf_res, uav_desc));
+        assert_eq!(crate::descriptor::view_address_at(placed_uav[1], placed_uav[2]), base + 224);
+
+        let mut tex_res = [0u32; 14];
+        tex_res[0] = 3;
+        let mut tex_desc = [0u32; 16];
+        tex_desc[1] = 4;
+        tex_desc[10] = base as u32;
+        tex_desc[11] = (base >> 32) as u32;
+        let placed_tex = record(View::Placed(false, tex_res, tex_desc));
+        assert_eq!(crate::descriptor::view_address_at(placed_tex[1], placed_tex[2]), 0);
+
+        let mut rt_desc = [0u32; 16];
+        rt_desc[1] = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+        let rt_addr = 0x0000_0024_68AC_F000u64;
+        rt_desc[4] = rt_addr as u32;
+        rt_desc[5] = (rt_addr >> 32) as u32;
+        let placed_rt = record(View::Placed(false, tex_res, rt_desc));
+        assert_eq!(crate::descriptor::view_address_at(placed_rt[1], placed_rt[2]), rt_addr);
+
+        let constant = record(View::Constant(0x0000_0010_4321_0000, 256));
+        assert_eq!(crate::descriptor::view_address_at(constant[1], constant[2]), 0x0000_0010_4321_0000);
+
+        let Some(heap) = HostHeap::new(false, 2) else { return };
+        let (_, _, data) = heap.strides.as_ref().expect("mapped view metadata");
+        let entry = |index: usize| unsafe {
+            ((*data as *const u8).add(VIEW_ADDRESSES_OFFSET as usize) as *const u64)
+                .add(index)
+                .read_volatile()
+        };
+
+        heap.copied_view_address_sync(0, placed_tex.as_ptr() as u64, placed_tex, true);
+        assert_eq!(entry(1), 0);
+        assert!(!heap.addressed.contains(0));
+
+        heap.copied_view_address_sync(0, placed_srv.as_ptr() as u64, placed_srv, true);
+        assert_eq!(entry(1), base + 80);
+        assert!(heap.addressed.contains(0));
+
+        heap.quick_is(0, u64::from(placed_srv[2]) << 32 | u64::from(placed_srv[1]));
+        heap.copied_view_address_sync(0, placed_srv.as_ptr() as u64, placed_srv, true);
+        assert_eq!(heap.quick[0].load(Ordering::Acquire), u64::from(placed_srv[2]) << 32 | u64::from(placed_srv[1]));
+
+        heap.copied_view_address_sync(0, placed_tex.as_ptr() as u64, placed_tex, true);
+        assert_eq!(entry(1), 0);
+        assert!(!heap.addressed.contains(0));
+        assert_eq!(heap.quick[0].load(Ordering::Acquire), 0);
     }
 
     #[test]
