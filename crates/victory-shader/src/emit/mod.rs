@@ -721,7 +721,7 @@ fn emit_strict(
         let wide_on = lower::wave_wide_on();
         if !splits.is_empty() && (!halves || lower::wave_state_wide_on(native)) {
             let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
-            match widen(c, native, p, Some(&splits), why, false, wide_on) {
+            match widen(c, native, p, Some(&splits), why, WidenMode::All, wide_on) {
                 Ok((shader, wave)) if !(halves && wave == Some(64)) => {
                     if why {
                         eprintln!("SCALAR-SPLITS {} branches taken wave-wide", splits.len());

@@ -2079,8 +2079,8 @@ fn widen_takes_scalar_splits_only_when_asked() {
     let c = dxbc::Container::parse(&container).unwrap();
     let ir = spill::build(&native).unwrap();
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
-    let off = super::widen(&c, &native, &ir, None, false, false, false).map(|(s, _)| s.dxil);
-    let on = super::widen(&c, &native, &ir, Some(&[]), false, false, false).map(|(s, _)| s.dxil);
+    let off = super::widen(&c, &native, &ir, None, false, super::WidenMode::All, false).map(|(s, _)| s.dxil);
+    let on = super::widen(&c, &native, &ir, Some(&[]), false, super::WidenMode::All, false).map(|(s, _)| s.dxil);
     let plain = structure::structure(&ir).map(|st| lower::scalar_splits(&ir, &st));
     lower::TEST_HOST_WAVE.set(was);
     assert!(matches!(plain, Ok(Some(ref s)) if !s.is_empty()), "the program has a scalar split: {plain:?}");
