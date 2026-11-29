@@ -1592,6 +1592,23 @@ fn evaluated(code: i32) -> Option<bool> {
     }
 }
 
+/// Whether `slDLSSGGetState` filled the state it returned `code` for: on 0,
+/// and on [`OUT_OF_VRAM`], which it returns like the evaluation does, with
+/// the state read and the card's memory past its budget. #856, an RTX 5060
+/// 8 GB past its budget: 39 with `presented=2` and `generate_max=5` in every
+/// sampled call. Taken as a failure, 3X was cut to 2X ("more frames asked
+/// than this card generates") and no generated frame was counted.
+fn state_read(code: i32) -> bool {
+    matches!(code, 0 | OUT_OF_VRAM)
+}
+
+/// The most frames frame generation makes for each rendered one, from a state
+/// `slDLSSGGetState` returned `code` for: its `num_frames_to_generate_max`,
+/// or one where it read nothing ([`state_read`]).
+fn most_generated(code: i32, max: u32) -> u32 {
+    if state_read(code) { max.max(1) } else { 1 }
+}
+
 /// The DLSS evaluation of `textures` recorded into the open command list
 /// `list`: the mode whose render size holds the title's, the options, the
 /// frame's constants (frame `id` of the upscaling's viewport), the textures
@@ -2143,7 +2160,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             let mut state = abi::DlssgState::default();
             // SAFETY: a structure to fill, no options.
             let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
-            let most = if code == 0 { state.num_frames_to_generate_max.max(1) } else { 1 };
+            let most = most_generated(code, state.num_frames_to_generate_max);
             if generated > most {
                 tracing::warn!(asked = generated + 1, given = most + 1, "DLSS Frame Generation: more frames asked than this card generates");
                 generated = most;
@@ -2332,7 +2349,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
                 );
             }
         }
-        if code == 0 {
+        if state_read(code) {
             FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
@@ -2838,7 +2855,7 @@ mod tests {
 
 #[cfg(test)]
 mod failing_tests {
-    use super::{OUT_OF_VRAM, abi, dlss_failing, evaluated, past_budget};
+    use super::{OUT_OF_VRAM, abi, dlss_failing, evaluated, most_generated, past_budget, state_read};
 
     #[test]
     fn an_upscaling_with_the_card_past_its_budget_is_recorded() {
@@ -2852,6 +2869,24 @@ mod failing_tests {
         }
         assert_eq!(past_budget(0, 15.0), "");
         assert_eq!(past_budget(15, 15.0), "; 1.00 of them with the card's memory past its budget");
+    }
+
+    /// Frame generation's state read with the card past its memory budget
+    /// (39) is read like an ok one: the frames the card makes are not cut to
+    /// one, and the frames shown are counted. #856: an RTX 5060 8 GB got 39 with
+    /// `generate_max=5` and `presented=2` in every sampled call, and 3X became
+    /// 2X with no generated frame counted.
+    #[test]
+    fn frame_generation_state_read_past_the_budget_counts() {
+        assert!(state_read(0));
+        assert!(state_read(OUT_OF_VRAM));
+        for code in [15, 20, 25] {
+            assert!(!state_read(code), "{}", abi::result_name(code));
+        }
+        assert_eq!(most_generated(0, 5), 5);
+        assert_eq!(most_generated(OUT_OF_VRAM, 5), 5);
+        assert_eq!(most_generated(15, 5), 1);
+        assert_eq!(most_generated(0, 0), 1);
     }
 
     #[test]
