@@ -1646,6 +1646,233 @@ extern "system" fn clear_dsv(
     let _ = (this, handle, flags, depth, stencil, count, rects);
 }
 
+/// What a clear of an unordered access view sets: four integers or four
+/// floats.
+#[derive(Clone, Copy)]
+enum ClearValues {
+    Uint([u32; 4]),
+    Float([f32; 4]),
+}
+
+/// `ClearUnorderedAccessViewUint` (0x1a8) and `…Float` (0x1b0), `(view in
+/// the current heap, view's CPU handle, resource, values, rectangle count,
+/// rectangles)`: a texture's unordered access view set to
+/// `values`, on the host list at its place in the title's. The view is the
+/// one the title recorded at its CPU handle. The host takes a clear's views
+/// from heaps of ours ([`ClearViews`]), the shader-visible one put on the
+/// list for the clear; the title's heaps, root signatures and pipeline go
+/// back after, as for any external pass. The texture is the host's from
+/// then on (what the title's memory holds is older).
+///
+/// shortcut: a buffer's view is not cleared (logged once): a buffer's host
+/// copy mirrors title memory by address, which this does not reach; add
+/// it when a title clears one.
+extern "system" fn clear_uav_uint(
+    this: This,
+    _gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    // SAFETY: the title passes four integers (null is tolerated).
+    if let Some(&values) = unsafe { values.as_ref() } {
+        clear_uav(this, cpu, resource, ClearValues::Uint(values), count, rects);
+    }
+}
+
+/// See [`clear_uav_uint`].
+extern "system" fn clear_uav_float(
+    this: This,
+    _gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [f32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    // SAFETY: the title passes four floats (null is tolerated).
+    if let Some(&values) = unsafe { values.as_ref() } {
+        clear_uav(
+            this,
+            cpu,
+            resource,
+            ClearValues::Float(values),
+            count,
+            rects,
+        );
+    }
+}
+
+fn clear_uav(
+    this: This,
+    cpu: u64,
+    resource: This,
+    values: ClearValues,
+    count: u32,
+    rects: *const Rect,
+) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::RECT;
+        let Some(crate::descriptor::View::Unordered(viewed, _, desc)) =
+            crate::descriptor::view(cpu)
+        else {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    cpu,
+                    "a clear of an unordered access view not recorded here: not done"
+                )
+            });
+            return;
+        };
+        let resource = if resource.is_null() {
+            viewed
+        } else {
+            resource as usize
+        };
+        let rects: Vec<RECT> = if count > 0 && !rects.is_null() {
+            // SAFETY: the title passes `count` rectangles, laid out as the host's.
+            unsafe { std::slice::from_raw_parts(rects.cast::<RECT>(), count as usize) }.to_vec()
+        } else {
+            Vec::new()
+        };
+        external(
+            this,
+            Box::new(move |list| clear_uav_on_host(list, resource as This, desc, values, &rects)),
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = (this, cpu, resource, values, count, rects);
+}
+
+/// The views clears take: a ring of slots in a shader-visible heap and the
+/// same in a CPU-only one (the host's clear takes both). A slot comes round
+/// again after `ClearViews::SLOTS` clears, long after the frames in flight
+/// that could read it.
+#[cfg(windows)]
+struct ClearViews {
+    shader: windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap,
+    cpu: windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap,
+    step: u32,
+    next: u32,
+}
+
+#[cfg(windows)]
+impl ClearViews {
+    const SLOTS: u32 = 4096;
+}
+
+#[cfg(windows)]
+fn clear_uav_on_host(
+    list: &crate::host::HostList,
+    resource: This,
+    desc: Option<[u32; 10]>,
+    values: ClearValues,
+    rects: &[windows::Win32::Foundation::RECT],
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        D3D12_GPU_DESCRIPTOR_HANDLE,
+    };
+    static VIEWS: std::sync::Mutex<Option<ClearViews>> = std::sync::Mutex::new(None);
+    const UNORDERED: u32 = 0x8;
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    if crate::resource::host_resource(resource).is_none() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!("a clear of a buffer's unordered access view: not done"));
+        return false;
+    }
+    // A clear of some rectangles keeps the rest: the texture's contents first.
+    if crate::external::prepare_input(list, resource).is_none() {
+        return false;
+    }
+    let Some((texture, state)) = crate::external::host_texture(list, resource, UNORDERED) else {
+        return false;
+    };
+    if state != UNORDERED {
+        return false;
+    }
+    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    if views.is_none() {
+        let heap = |flags| {
+            // SAFETY: a plain heap description.
+            unsafe {
+                host.device.CreateDescriptorHeap::<windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap>(
+                    &D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: ClearViews::SLOTS,
+                        Flags: flags,
+                        NodeMask: 0,
+                    },
+                )
+            }
+        };
+        match (
+            heap(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE),
+            heap(D3D12_DESCRIPTOR_HEAP_FLAG_NONE),
+        ) {
+            (Ok(shader), Ok(cpu)) => {
+                // SAFETY: a plain query.
+                let step = unsafe {
+                    host.device
+                        .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                };
+                *views = Some(ClearViews {
+                    shader,
+                    cpu,
+                    step,
+                    next: 0,
+                });
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                tracing::warn!(error = %e, "clears of unordered access views: no heap for their views");
+                return false;
+            }
+        }
+    }
+    let Some(v) = views.as_mut() else {
+        return false;
+    };
+    let offset = (v.next % ClearViews::SLOTS) * v.step;
+    v.next = v.next.wrapping_add(1);
+    let desc = desc.map(|d| crate::descriptor::host::uav_desc(&d));
+    let desc = desc.as_ref().map(std::ptr::from_ref);
+    // SAFETY: an open list, a live texture in the unordered access state,
+    // slots of our heaps no frame in flight reads.
+    unsafe {
+        let at = |heap: &windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap| {
+            D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr + offset as usize,
+            }
+        };
+        let (shader_cpu, cpu) = (at(&v.shader), at(&v.cpu));
+        host.device
+            .CreateUnorderedAccessView(&texture, None, desc, shader_cpu);
+        host.device
+            .CreateUnorderedAccessView(&texture, None, desc, cpu);
+        let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: v.shader.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(offset),
+        };
+        list.list.SetDescriptorHeaps(&[Some(v.shader.clone())]);
+        match values {
+            ClearValues::Uint(values) => list
+                .list
+                .ClearUnorderedAccessViewUint(gpu, cpu, &texture, &values, rects),
+            ClearValues::Float(values) => list
+                .list
+                .ClearUnorderedAccessViewFloat(gpu, cpu, &texture, &values, rects),
+        }
+    }
+    crate::external::output_written(resource);
+    true
+}
+
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
@@ -1749,6 +1976,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
     f[9] = object::ignore as *const (); // 0x48 allocation callback
     Table(f)
 };
+const _: () = assert!(object::slots(&ALLOCATOR_FUNCTIONS) >= object::console_slots::ALLOCATOR);
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     crate::pipeline::bound(pipeline);
@@ -1868,9 +2096,117 @@ extern "system" fn sample_mask_x(this: This, mask: u64) {
 }
 
 /// Draw state the host has no use for (root signatures: ours come with
-/// the pipeline; depth order and shading rate hints): any arguments,
+/// the pipeline): any arguments,
 /// nothing returned.
 extern "system" fn ignored_state(_: This) {}
+
+/// The distinct values a state the host does not apply has been set to,
+/// the first eight: the same value again costs two loads.
+struct Noted {
+    last: std::sync::atomic::AtomicU64,
+    any: std::sync::atomic::AtomicBool,
+    seen: std::sync::Mutex<Vec<u64>>,
+}
+
+impl Noted {
+    const fn new() -> Noted {
+        Noted {
+            last: std::sync::atomic::AtomicU64::new(0),
+            any: std::sync::atomic::AtomicBool::new(false),
+            seen: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// True the first time `value` is set, for the first eight values.
+    fn first(&self, value: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.any.load(Relaxed) && self.last.load(Relaxed) == value {
+            return false;
+        }
+        self.last.store(value, Relaxed);
+        self.any.store(true, Relaxed);
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() >= 8 || seen.contains(&value) {
+            return false;
+        }
+        seen.push(value);
+        true
+    }
+}
+
+/// `SetPixelShaderDepthForceZOrderX(ForceOrder)` (0x248, newer lists
+/// 0x258). The host has no such switch, so it is not
+/// applied; each value the title sets is logged once, to show whether it
+/// forces the order at all. Which value a list starts with is not
+/// known, so both are logged.
+// shortcut: not applied.
+extern "system" fn depth_force_z_order_x(_: This, force: i32) {
+    static NOTED: Noted = Noted::new();
+    if NOTED.first(force as u32 as u64) {
+        tracing::warn!(
+            force,
+            "SetPixelShaderDepthForceZOrderX: a depth order the host does not apply"
+        );
+    }
+}
+
+/// `RSSetShadingRate(baseShadingRate, combiners)` (0x3e0, newer lists
+/// 0x3f0): `combiners` is null or two
+/// `D3D12_SHADING_RATE_COMBINER`s. Not applied; each distinct setting
+/// other than 1x1 with pass-through combiners (`D3D12_SHADING_RATE_1X1`,
+/// `D3D12_SHADING_RATE_COMBINER_PASSTHROUGH`, both 0), D3D12's reset
+/// state, is logged once (the first eight), to show whether the title
+/// shades coarsely at all.
+// shortcut: not applied; every pixel is shaded at full rate.
+extern "system" fn shading_rate(_: This, rate: u32, combiners: *const [u32; 2]) {
+    static NOTED: Noted = Noted::new();
+    // SAFETY: the title passes null or two combiners.
+    let [first, second] = unsafe { combiners.as_ref() }.copied().unwrap_or([0, 0]);
+    let setting =
+        u64::from(rate) | u64::from(first & 0xffff) << 16 | u64::from(second & 0xffff) << 32;
+    if setting != 0 && NOTED.first(setting) {
+        tracing::warn!(
+            rate = format_args!("{rate:#x}"),
+            combiners = ?[first, second],
+            "RSSetShadingRate: a shading rate the host does not apply"
+        );
+    }
+}
+
+/// The distinct masks [`sample_mask_x`] has seen, the first eight.
+static SAMPLE_MASKS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// `OMSetSampleMaskX(QuadSampleMask)` (newer lists, 0x470): the
+/// samples a 2x2 quad's pixels may write. The host's mask is its
+/// pipeline's, so this one is not applied. Which value means "every
+/// sample" is not documented, so none is assumed: each distinct value the
+/// title sets is logged once (the first eight), to show whether it masks
+/// samples at all.
+// shortcut: not applied; apply it through the pipeline's sample mask if a
+// title is seen to rely on it.
+extern "system" fn sample_mask_x(_: This, mask: u64) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    // The title sets it in every state flush: the same value again costs
+    // two loads.
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static ANY: AtomicBool = AtomicBool::new(false);
+    static FULL: AtomicBool = AtomicBool::new(false);
+    if FULL.load(Relaxed) || (ANY.load(Relaxed) && LAST.load(Relaxed) == mask) {
+        return;
+    }
+    LAST.store(mask, Relaxed);
+    ANY.store(true, Relaxed);
+    let mut seen = SAMPLE_MASKS.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&mask) {
+        return;
+    }
+    seen.push(mask);
+    FULL.store(seen.len() >= 8, Relaxed);
+    tracing::warn!(
+        mask = format_args!("{mask:#018x}"),
+        "OMSetSampleMaskX: a quad sample mask the host does not apply"
+    );
+}
 
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
@@ -2613,7 +2949,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 52] = [
+const METHODS: [(usize, *const ()); 54] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -2654,6 +2990,8 @@ const METHODS: [(usize, *const ()); 52] = [
     (50, state::targets as *const ()),            // 0x190
     (51, clear_dsv as *const ()),                 // 0x198
     (52, clear_rtv as *const ()),                 // 0x1a0
+    (53, clear_uav_uint as *const ()),            // 0x1a8
+    (54, clear_uav_float as *const ()),           // 0x1b0
     (59, execute_indirect as *const ()),          // 0x1d8 indirect
     (60, copy_memory as *const ()),               // 0x1e0
     (68, state::depth_bounds as *const ()),       // 0x220 depth bounds
@@ -2661,10 +2999,10 @@ const METHODS: [(usize, *const ()); 52] = [
     (70, write64 as *const ()),                   // 0x230
     (71, wait_value as *const ()),                // 0x238, 32 bits
     (72, wait_value64 as *const ()),              // 0x240, 64 bits
-    (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
+    (73, depth_force_z_order_x as *const ()),     // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
-    (124, ignored_state as *const ()),            // 0x3e0 shading rate
+    (124, shading_rate as *const ()),             // 0x3e0 shading rate
     (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
@@ -2684,10 +3022,13 @@ const MORE_METHODS: [(usize, *const ()); 9] = [
 /// Newer titles' lists have two more methods in the console part of the
 /// base list, after the clears (0x198/0x1a0 as before) and before
 /// ExecuteIndirect, which moved from 0x1d8 to 0x1e8: every slot from 0x1d8
-/// on is two later (taken here as starting exactly at 0x1d8). Inferred from
-/// The title's call shapes: ExecuteIndirect 0x1e8, bottom-of-pipe
-/// writes 0x238/0x240, waits 0x248/0x250, depth bounds 0x230, shading rate
-/// 0x3f0/0x400, syncs 0x418/0x420, ResetX 0x458 (asserts on failure).
+/// on is two later. First inferred from the title's call shapes, now as
+/// the console's `ID3D12GraphicsCommandList8` has it
+/// (the test `newer_list_slots_are_where_the_console_puts_them` names each one
+/// we fill): ExecuteIndirect 0x1e8, bottom-of-pipe writes 0x238/0x240,
+/// waits 0x248/0x250, depth bounds 0x230, `RSSetShadingRate` 0x3f0
+/// (`RSSetShadingRateX` 0x400 is not written), syncs 0x418/0x420, ResetX
+/// 0x458 (asserts on failure).
 const fn newer_slot(slot: usize) -> usize {
     if slot >= 59 { slot + 2 } else { slot }
 }
@@ -2727,16 +3068,142 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+const _: () = assert!(object::slots(&LIST_FUNCTIONS) >= object::console_slots::LIST);
+const _: () = assert!(object::slots(&NEWER_LIST_FUNCTIONS) >= object::console_slots::LIST);
 /// Of lists whose calls are written down.
 #[cfg(windows)]
 static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 #[cfg(windows)]
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
+#[cfg(windows)]
+const _: () = assert!(object::slots(&THIN_FUNCTIONS) >= object::console_slots::LIST);
+#[cfg(windows)]
+const _: () = assert!(object::slots(&NEWER_THIN_FUNCTIONS) >= object::console_slots::LIST);
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// Every slot a newer list fills sits where
+    /// the console's `ID3D12GraphicsCommandList8` puts
+    /// the method it answers, named here by that method's name.
+    #[test]
+    fn newer_list_slots_are_where_the_console_puts_them() {
+        let at = |offset: usize| NEWER_LIST_FUNCTIONS.0[offset / 8];
+        #[rustfmt::skip]
+        let slots = [
+            (0x0, list_query as *const (), "QueryInterface"),
+            (0x8, object::add_ref as *const (), "AddRef"),
+            (0x10, list_release as *const (), "Release"),
+            (0x38, object::parent_device as *const (), "GetDevice"),
+            (0x40, list_type as *const (), "GetType"),
+            (0x48, close as *const (), "Close"),
+            (0x50, reset as *const (), "Reset"),
+            (0x60, state::draw as *const (), "DrawInstanced"),
+            (0x68, state::draw_indexed as *const (), "DrawIndexedInstanced"),
+            (0x70, state::dispatch as *const (), "Dispatch"),
+            (0x78, copy_buffer_region as *const (), "CopyBufferRegion"),
+            (0x80, copy_texture_region as *const (), "CopyTextureRegion"),
+            (0x88, copy_resource as *const (), "CopyResource"),
+            (0x98, resolve as *const (), "ResolveSubresource"),
+            (0xa0, state::topology as *const (), "IASetPrimitiveTopology"),
+            (0xa8, state::viewports as *const (), "RSSetViewports"),
+            (0xb0, state::scissors as *const (), "RSSetScissorRects"),
+            (0xb8, state::blend_factor as *const (), "OMSetBlendFactor"),
+            (0xc0, state::stencil_ref as *const (), "OMSetStencilRef"),
+            (0xc8, set_pipeline as *const (), "SetPipelineState"),
+            (0xd0, barrier as *const (), "ResourceBarrier"),
+            (0xe0, query_mark as *const (), "BeginQuery"),
+            (0xe8, query_mark as *const (), "EndQuery"),
+            (0xf0, resolve_queries as *const (), "ResolveQueryData"),
+            (0x100, state::heaps as *const (), "SetDescriptorHeaps"),
+            (0x108, ignored_state as *const (), "SetComputeRootSignature"),
+            (0x110, ignored_state as *const (), "SetGraphicsRootSignature"),
+            (0x118, state::compute_table as *const (), "SetComputeRootDescriptorTable"),
+            (0x120, state::graphics_table as *const (), "SetGraphicsRootDescriptorTable"),
+            (0x128, state::compute_constant as *const (), "SetComputeRoot32BitConstant"),
+            (0x130, state::graphics_constant as *const (), "SetGraphicsRoot32BitConstant"),
+            (0x138, state::compute_constants as *const (), "SetComputeRoot32BitConstants"),
+            (0x140, state::graphics_constants as *const (), "SetGraphicsRoot32BitConstants"),
+            (0x148, state::compute_view as *const (), "SetComputeRootConstantBufferView"),
+            (0x150, state::graphics_view as *const (), "SetGraphicsRootConstantBufferView"),
+            (0x158, state::compute_view as *const (), "SetComputeRootShaderResourceView"),
+            (0x160, state::graphics_view as *const (), "SetGraphicsRootShaderResourceView"),
+            (0x168, state::compute_view as *const (), "SetComputeRootUnorderedAccessView"),
+            (0x170, state::graphics_view as *const (), "SetGraphicsRootUnorderedAccessView"),
+            (0x178, state::index_buffer as *const (), "IASetIndexBuffer"),
+            (0x180, state::vertex_buffers as *const (), "IASetVertexBuffers"),
+            (0x190, state::targets as *const (), "OMSetRenderTargets"),
+            (0x198, clear_dsv as *const (), "ClearDepthStencilView"),
+            (0x1a0, clear_rtv as *const (), "ClearRenderTargetView"),
+            (0x1a8, clear_uav_uint as *const (), "ClearUnorderedAccessViewUint"),
+            (0x1b0, clear_uav_float as *const (), "ClearUnorderedAccessViewFloat"),
+            (0x1e8, execute_indirect as *const (), "ExecuteIndirect"),
+            (0x1f0, copy_memory as *const (), "CopyMemoryToMemoryX"),
+            (0x230, state::depth_bounds as *const (), "OMSetDepthBoundsX"),
+            (0x238, write32 as *const (), "Write32BitValueBottomOfPipeX"),
+            (0x240, write64 as *const (), "Write64BitValueBottomOfPipeX"),
+            (0x248, wait_value as *const (), "Wait32BitValueX"),
+            (0x250, wait_value64 as *const (), "Wait64BitValueX"),
+            (0x258, depth_force_z_order_x as *const (), "SetPixelShaderDepthForceZOrderX"),
+            (0x280, dispatch_x as *const (), "DispatchX"),
+            (0x2a8, copy_texture_region_x as *const (), "CopyTextureRegionX"),
+            (0x2b0, copy_resource_x as *const (), "CopyResourceX"),
+            (0x320, state::dispatch_mesh_x as *const (), "DispatchMeshX"),
+            (0x328, driver_hint as *const (), "DriverHintX"),
+            (0x3f0, shading_rate as *const (), "RSSetShadingRate"),
+            (0x408, state::dispatch_mesh as *const (), "DispatchMesh"),
+            (0x418, sync as *const (), "SyncTopOfPipeX"),
+            (0x420, sync as *const (), "SyncBottomOfPipeX"),
+            (0x458, reset_x as *const (), "ResetX"),
+            (0x470, sample_mask_x as *const (), "OMSetSampleMaskX"),
+            (0x490, barrier_groups as *const (), "Barrier"),
+            (0x4a0, allocate_upload as *const (), "AllocateFromCommandAllocatorX"),
+        ];
+        for (offset, method, name) in slots {
+            assert_eq!(at(offset), method, "{name} at {offset:#x}");
+        }
+        // Thin lists start from the same table: their 0x470 is the same.
+        #[cfg(windows)]
+        assert_eq!(
+            NEWER_THIN_FUNCTIONS.0[0x470 / 8],
+            sample_mask_x as *const ()
+        );
+    }
+
+    /// A state value is noted the first time it is set, for the first
+    /// eight values; the depth order and shading rate slots take theirs
+    /// (null combiners too) without applying them.
+    #[test]
+    fn unapplied_states_are_noted_once_each() {
+        let noted = Noted::new();
+        let firsts: Vec<bool> = [3, 3, 4, 3, 4].map(|v| noted.first(v)).into();
+        assert_eq!(firsts, [true, false, true, false, false]);
+        // Eight in all.
+        assert_eq!((10..20).filter(|&v| noted.first(v)).count(), 6);
+        let list = std::ptr::null();
+        depth_force_z_order_x(list, 1);
+        depth_force_z_order_x(list, 0);
+        shading_rate(list, 0, std::ptr::null());
+        shading_rate(list, 0x5, &[1, 0]);
+        shading_rate(list, 0x5, std::ptr::null());
+    }
+
+    /// Each distinct quad sample mask is noted once; the same one again
+    /// adds nothing.
+    #[test]
+    fn sample_masks_are_noted_once_each() {
+        let list = std::ptr::null();
+        for mask in [0xffff, 0xffff, 1, 0xffff, 1] {
+            sample_mask_x(list, mask);
+        }
+        let seen = SAMPLE_MASKS.lock().unwrap().clone();
+        for mask in [0xffff, 1] {
+            assert_eq!(seen.iter().filter(|&&m| m == mask).count(), 1, "{mask:#x}");
+        }
+        assert!(seen.len() <= 8);
+    }
 
     /// Only the oldest idle lists, those past the age, are stale (memory
     /// stack by skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0).

@@ -47,6 +47,33 @@ pub fn image_path(base: usize) -> Option<PathBuf> {
         .map(|(_, p)| p.clone())
 }
 
+/// The title image (main image or a title DLL we mapped) that `address`
+/// lies in, by each image's `SizeOfImage`. The host loader does not know
+/// these images, so it cannot answer this itself.
+pub fn image_containing(address: usize) -> Option<usize> {
+    let size = |base: usize| -> usize {
+        // SAFETY: a mapped image keeps its headers: `e_lfanew` at 0x3c, and
+        // the 64-bit optional header's `SizeOfImage` at NT headers + 0x50.
+        unsafe {
+            let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
+            ((nt + 0x50) as *const u32).read_unaligned() as usize
+        }
+    };
+    let bases: Vec<usize> = {
+        let paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+        paths.iter().map(|(b, _)| *b).chain(main_image()).collect()
+    };
+    bases
+        .into_iter()
+        .find(|&base| address >= base && address - base < size(base))
+}
+
+/// The folder of the title's executable, where its DLLs are; none before
+/// the main image is mapped.
+pub fn title_dir() -> Option<PathBuf> {
+    Some(image_path(main_image()?)?.parent()?.to_owned())
+}
+
 /// The title image whose original file is called `file` (any case).
 pub fn image_named(file: &str) -> Option<usize> {
     let paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
@@ -122,6 +149,12 @@ impl Title {
     /// data directory, never the cache.
     pub fn saves(&self) -> PathBuf {
         self.storage.with_file_name("saves")
+    }
+
+    /// Where screenshots the title takes go (`XAppCaptureTakeScreenshot`):
+    /// beside the saves.
+    pub fn screenshots(&self) -> PathBuf {
+        self.storage.with_file_name("screenshots")
     }
 }
 

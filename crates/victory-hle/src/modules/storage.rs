@@ -87,7 +87,8 @@ pub struct SpaceInfo {
     pub total: u64,
 }
 
-fn used_bytes(dir: &Path) -> u64 {
+/// The bytes of every file under `dir`.
+pub(crate) fn used_bytes(dir: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
@@ -161,7 +162,7 @@ extern "system" fn prompt_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     xasync::XAsyncGetResult(block, (&raw const PROMPT).cast(), 0, none, none.cast())
 }
 
-static VTABLE: Methods<8> = Methods([
+static VTABLE: Methods<9> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -170,6 +171,7 @@ static VTABLE: Methods<8> = Methods([
     space_info as *const (),       // 0x28
     prompt_for_space as *const (), // 0x30
     prompt_result as *const (),    // 0x38
+    missing::<8> as *const (), // 0x40 XPersistentLocalStorageMountForPackage
 ]);
 
 #[cfg(test)]
@@ -236,5 +238,17 @@ mod tests {
             assert_eq!(xasync::XAsyncGetStatus(&mut block, true), expect);
             assert_eq!(result(this, &mut block), expect, "{bytes} bytes");
         }
+    }
+}
+
+/// Sizes and offsets as the GDK 2610 headers lay them out (a C++ probe
+/// compiled against them).
+#[cfg(test)]
+mod abi {
+    use super::*;
+
+    #[test]
+    fn layouts_match_the_gdk() {
+        assert_layout!(SpaceInfo, 32, { available_free: 0, total_free: 8, used: 16, total: 24 });
     }
 }

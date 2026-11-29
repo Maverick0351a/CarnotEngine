@@ -742,6 +742,158 @@ pub(crate) extern "system" fn create_compute_x(
     create_compute(this, desc, iid, out)
 }
 
+/// One stage of a deserialize description: the native code and its
+/// metadata, each a pointer and a byte count.
+#[repr(C)]
+pub(crate) struct DeserializedStage {
+    code: *const u8,
+    code_size: usize,
+    metadata: *const u8,
+    metadata_size: usize,
+}
+
+/// What device method 0x218 (`DeserializeComputePipelineStateX`) takes: the
+/// root signature, the pipeline's register packet and metadata, then the
+/// compute stage.
+#[repr(C)]
+pub(crate) struct DeserializeCompute {
+    root: This,
+    packet: *const u8,
+    packet_size: usize,
+    metadata: *const u8,
+    metadata_size: usize,
+    cs: DeserializedStage,
+}
+
+/// The kinds of an `FSPX` blob's entries that a compute pipeline has: the
+/// register packet, the pipeline metadata, the code and its metadata.
+const FSPX_KINDS: [u32; 4] = [0, 1, 6, 7];
+
+/// The parts of a pipeline the console serialized, put back the way its
+/// compiler stores them in a shader container: an `FSPX` blob (the four
+/// parts, kinds [`FSPX_KINDS`], each 16-byte aligned) as the data of an
+/// `ACCC` part, alone in a `DXBC` container. The translator reads that as
+/// it reads the FidelityFX shaders that come as such containers
+/// (`victory_shader::native::fspx_program`). The container's digest is the
+/// blob's BLAKE3, cut to 16 bytes: no console compiler computed it.
+pub(crate) fn fspx_container(parts: [&[u8]; 4]) -> Vec<u8> {
+    const HEADER: usize = 16;
+    let align = |n: usize| n.next_multiple_of(16);
+    let mut blob = vec![0u8; align(HEADER + 16 * parts.len())];
+    let mut entries = Vec::with_capacity(parts.len());
+    for (kind, part) in FSPX_KINDS.into_iter().zip(parts) {
+        entries.push((kind, blob.len(), part.len()));
+        blob.extend_from_slice(part);
+        blob.resize(align(blob.len()), 0);
+    }
+    let total = blob.len();
+    blob[0..4].copy_from_slice(b"FSPX");
+    blob[4..8].copy_from_slice(&1u32.to_le_bytes());
+    blob[8..12].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    blob[12..16].copy_from_slice(&(total as u32).to_le_bytes());
+    for (i, (kind, offset, size)) in entries.into_iter().enumerate() {
+        let at = HEADER + 16 * i;
+        blob[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+        blob[at + 4..at + 8].copy_from_slice(&(offset as u32).to_le_bytes());
+        blob[at + 8..at + 12].copy_from_slice(&(size as u32).to_le_bytes());
+    }
+    // DXBC: magic, digest, version 1.0, total size, one part at 0x24.
+    const PART: usize = 0x24;
+    let size = PART + 8 + blob.len();
+    let mut container = Vec::with_capacity(size);
+    container.extend_from_slice(b"DXBC");
+    container.extend_from_slice(&blake3::hash(&blob).as_bytes()[..16]);
+    container.extend_from_slice(&1u16.to_le_bytes());
+    container.extend_from_slice(&0u16.to_le_bytes());
+    container.extend_from_slice(&(size as u32).to_le_bytes());
+    container.extend_from_slice(&1u32.to_le_bytes());
+    container.extend_from_slice(&(PART as u32).to_le_bytes());
+    container.extend_from_slice(b"ACCC");
+    container.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+    container.extend_from_slice(&blob);
+    container
+}
+
+/// Whether compute pipelines the console serialized are loaded
+/// (`VICTORY_DESERIALIZE_COMPUTE=1`). Off by default: refused, the title
+/// builds those pipelines itself, from shaders that translate. Loaded, many
+/// of its own compute pipelines (not only FidelityFX's) came from console
+/// code the translator does not take, and their dispatches were dropped:
+/// the scene stayed grey behind the interface (2026-11-28).
+fn deserialize_compute_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DESERIALIZE_COMPUTE").is_some_and(|v| v == "1"))
+}
+
+/// Device method 0x218 `DeserializeComputePipelineStateX(desc, iid, out)`:
+/// a compute pipeline from the parts `SerializeComputePipelineStateX` gave
+/// on a console. The title's FidelityFX upscaler loads its pipelines this
+/// way, from the same `FSPX` parts its shader containers carry, so they
+/// become such a container ([`fspx_container`]) and a pipeline like any
+/// other. Like [`create_compute`], the root signature is the one the list
+/// binds. Only with [`deserialize_compute_on`]; otherwise refused as an
+/// unloaded pipeline is ([`crate::device::unknown_pipeline`]).
+pub(crate) extern "system" fn deserialize_compute(
+    this: This,
+    desc: *const DeserializeCompute,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { *out = std::ptr::null() };
+    }
+    if !deserialize_compute_on() {
+        return crate::device::unknown_pipeline::<0x218>(this, desc.cast(), iid, out);
+    }
+    load_compute(desc, iid, out)
+}
+
+/// [`deserialize_compute`]'s loading. A description with a part missing,
+/// or whose program does not read, fails as a bad argument with `out` null.
+fn load_compute(desc: *const DeserializeCompute, iid: *const Iid, out: *mut This) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { *out = std::ptr::null() };
+    }
+    // SAFETY: the title passes a description (null is tolerated).
+    let Some(d) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    let part = |at: *const u8, size: usize| -> Option<&[u8]> {
+        // SAFETY: the title passes `size` bytes at each part.
+        (!at.is_null() && size > 0).then(|| unsafe { std::slice::from_raw_parts(at, size) })
+    };
+    let parts = [
+        part(d.packet, d.packet_size),
+        part(d.metadata, d.metadata_size),
+        part(d.cs.code, d.cs.code_size),
+        part(d.cs.metadata, d.cs.metadata_size),
+    ];
+    let [
+        Some(packet),
+        Some(metadata),
+        Some(code),
+        Some(code_metadata),
+    ] = parts
+    else {
+        tracing::warn!("DeserializeComputePipelineStateX: a part is missing");
+        return E_INVALIDARG;
+    };
+    let container = fspx_container([packet, metadata, code, code_metadata]);
+    if let Err(e) = victory_shader::native::fspx_program(&container[0x2c..]) {
+        tracing::warn!(%e, "DeserializeComputePipelineStateX: the program does not read");
+        return E_INVALIDARG;
+    }
+    hand_out(
+        vec![shader("compute", &container)],
+        #[cfg(windows)]
+        None,
+        iid,
+        out,
+    )
+}
+
 /// A pipeline described as a stream: its size and the subobjects, each a
 /// type then its data, padded to 8 bytes.
 #[repr(C)]
@@ -837,14 +989,43 @@ extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Pipeline>(this)
 }
 
+/// `GetInformationX(type, options, blob)` (0x58): the console
+/// driver's facts about the pipeline's own native shader, its scratch size
+/// per wave (type 0) or its symbol table (type 1). The host's translated
+/// shaders have neither, so this fails with the blob null, as `_Out_`
+/// asks (the generic stub left it as the caller had it); each type is
+/// logged once. AMD's upscaler asks on Series S.
+extern "system" fn information_x(
+    _: This,
+    kind: u32,
+    _options: u64,
+    out: *mut *mut std::ffi::c_void,
+) -> HRESULT {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static ASKED: AtomicU32 = AtomicU32::new(0);
+    if !out.is_null() {
+        // SAFETY: the caller's out pointer.
+        unsafe { out.write(std::ptr::null_mut()) };
+    }
+    if kind < 32 && ASKED.fetch_or(1 << kind, Ordering::Relaxed) & (1 << kind) == 0 {
+        tracing::info!(
+            kind,
+            "GetInformationX: the console shader's information is not known here"
+        );
+    }
+    object::E_NOTIMPL
+}
+
 /// IUnknown 3, object 4, device child 1, pipeline 3.
 static FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<PIPELINE, 24>());
     f[0] = query as *const ();
     f[2] = release as *const ();
     f[7] = object::parent_device as *const (); // 0x38
+    f[11] = information_x as *const (); // 0x58
     Table(f)
 };
+const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::PIPELINE);
 
 #[cfg(windows)]
 pub(crate) mod host;
@@ -888,6 +1069,28 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    /// `GetInformationX` (slot 0x58) fails for both of its types and leaves
+    /// the blob null, whatever the caller's pointer held.
+    #[test]
+    fn information_is_refused_with_a_null_blob() {
+        type Info =
+            extern "system" fn(super::This, u32, u64, *mut *mut std::ffi::c_void) -> super::HRESULT;
+        // SAFETY: slot 0x58 holds `information_x`, of this signature.
+        let info: Info = unsafe { std::mem::transmute(super::FUNCTIONS.0[0x58 / 8]) };
+        for kind in [0, 1] {
+            let mut blob = std::ptr::dangling_mut::<std::ffi::c_void>();
+            assert_eq!(
+                info(std::ptr::null(), kind, 0, &mut blob),
+                crate::object::E_NOTIMPL
+            );
+            assert!(blob.is_null());
+        }
+        assert_eq!(
+            info(std::ptr::null(), 0, 0, std::ptr::null_mut()),
+            crate::object::E_NOTIMPL
+        );
+    }
+
     #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
@@ -907,6 +1110,148 @@ mod tests {
             .iter()
             .map(|s| (s.stage, s.container.clone()))
             .collect()
+    }
+
+    /// A compute pipeline's serialized parts, made up: an 8x4x2 group of
+    /// wave32 lanes, two code dwords, no resources (the metadata's records
+    /// end at once with the hash record).
+    fn compute_parts() -> [Vec<u8>; 4] {
+        let mut packet = vec![0u8; 0x1c];
+        for (i, n) in [8u16, 4, 2].into_iter().enumerate() {
+            packet[0x0c + 2 * i..0x0e + 2 * i].copy_from_slice(&n.to_le_bytes());
+        }
+        packet[0x12..0x14].copy_from_slice(&(1u16 << 4).to_le_bytes());
+        packet[0x14..0x18].copy_from_slice(&3u32.to_le_bytes());
+        packet[0x18..0x1c].copy_from_slice(&0x90u32.to_le_bytes());
+        let metadata = vec![7u8; 20];
+        let code = [0xbf81_0000u32, 0xbf81_0000]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect::<Vec<u8>>();
+        let mut code_metadata = vec![0u8; 0x18 + 32];
+        code_metadata[0..4].copy_from_slice(&0x403u32.to_le_bytes());
+        code_metadata[4..8].copy_from_slice(&((0x18 + 32 - 0x14) as u32).to_le_bytes());
+        code_metadata[8..12].copy_from_slice(&2u32.to_le_bytes());
+        code_metadata[0x18] = 0x43;
+        [packet, metadata, code, code_metadata]
+    }
+
+    /// The parts come back as the compiler's own containers carry them: the
+    /// translator's reader finds the same program in them.
+    #[test]
+    fn serialized_compute_parts_read_as_a_shader_container() {
+        let parts = compute_parts();
+        let container = fspx_container([&parts[0], &parts[1], &parts[2], &parts[3]]);
+        let c = victory_shader::Container::parse(&container).unwrap();
+        assert_eq!(c.parts.len(), 1);
+        let accc = c.part(victory_shader::FourCC::ACCC).unwrap();
+        let programs = victory_shader::native_programs(accc.data).unwrap();
+        assert_eq!(programs.len(), 1);
+        let p = &programs[0];
+        assert!(!p.wave64);
+        assert_eq!(p.vgprs, 32);
+        assert_eq!(p.code, parts[2]);
+        match &p.io {
+            victory_shader::native::StageIo::Cs(cs) => {
+                assert_eq!(cs.threads, [8, 4, 2]);
+                assert_eq!(cs.rsrc2, 0x90);
+            }
+            other => panic!("not a compute program: {other:?}"),
+        }
+    }
+
+    /// `DeserializeComputePipelineStateX` makes a pipeline of that container;
+    /// one with a part missing or a program that does not read fails with
+    /// `out` null.
+    #[test]
+    fn serialized_compute_pipelines_load() {
+        let parts = compute_parts();
+        let stage = |code: &[u8], meta: &[u8]| DeserializedStage {
+            code: code.as_ptr(),
+            code_size: code.len(),
+            metadata: meta.as_ptr(),
+            metadata_size: meta.len(),
+        };
+        let desc = |cs| DeserializeCompute {
+            root: std::ptr::null(),
+            packet: parts[0].as_ptr(),
+            packet_size: parts[0].len(),
+            metadata: parts[1].as_ptr(),
+            metadata_size: parts[1].len(),
+            cs,
+        };
+        let mut p = std::ptr::dangling();
+        let whole = desc(stage(&parts[2], &parts[3]));
+        assert_eq!(
+            load_compute(&whole, &PIPELINE_IIDS[0], &mut p),
+            S_OK
+        );
+        let expected = fspx_container([&parts[0], &parts[1], &parts[2], &parts[3]]);
+        assert_eq!(shaders(p), [("compute", expected)]);
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
+
+        let mut q = std::ptr::dangling();
+        let no_code = desc(stage(&[], &parts[3]));
+        assert_eq!(
+            load_compute(&no_code, &PIPELINE_IIDS[0], &mut q),
+            E_INVALIDARG
+        );
+        assert!(q.is_null());
+        // The code's size disagrees with its metadata.
+        let short = desc(stage(&parts[2][..4], &parts[3]));
+        let mut r = std::ptr::dangling();
+        assert_eq!(
+            load_compute(&short, &PIPELINE_IIDS[0], &mut r),
+            E_INVALIDARG
+        );
+        assert!(r.is_null());
+    }
+
+    /// Every `FSPX` blob in the title's FidelityFX upscaler, taken apart
+    /// into the parts a deserialize description holds and put back with
+    /// [`fspx_container`], reads as the same program as the blob itself.
+    /// `VICTORY_FFX_DLL` names the DLL (`amd_fidelityfx_upscaler_xbox.dll`).
+    #[test]
+    #[ignore = "needs the title's FidelityFX upscaler: set VICTORY_FFX_DLL"]
+    fn the_upscalers_serialized_pipelines_read_back() {
+        let path = std::env::var_os("VICTORY_FFX_DLL").expect("VICTORY_FFX_DLL");
+        let image = std::fs::read(path).unwrap();
+        let le32 =
+            |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+        let mut checked = 0;
+        let mut at = 0;
+        while let Some(found) = image[at..].windows(4).position(|w| w == b"FSPX") {
+            let start = at + found;
+            at = start + 4;
+            let Some(blob) = image.get(start..start + le32(&image, start + 12)) else {
+                continue;
+            };
+            let part = |kind: usize| {
+                (0..le32(blob, 8))
+                    .map(|i| 16 + 16 * i)
+                    .find(|&e| le32(blob, e) == kind)
+                    .map(|e| {
+                        let (offset, size) = (le32(blob, e + 4), le32(blob, e + 8));
+                        &blob[offset..offset + size]
+                    })
+            };
+            let (Some(packet), Some(metadata), Some(code), Some(meta)) =
+                (part(0), part(1), part(6), part(7))
+            else {
+                continue;
+            };
+            let original = victory_shader::native::fspx_program(blob).unwrap();
+            let container = fspx_container([packet, metadata, code, meta]);
+            let back = victory_shader::native::fspx_program(&container[0x2c..]).unwrap();
+            assert_eq!(
+                format!("{back:?}"),
+                format!("{original:?}"),
+                "blob at {start:#x}"
+            );
+            checked += 1;
+        }
+        assert!(checked > 0, "no FSPX blob found");
+        println!("{checked} serialized pipelines read back");
     }
 
     #[test]

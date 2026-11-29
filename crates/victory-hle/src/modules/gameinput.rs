@@ -1067,6 +1067,44 @@ extern "system" fn device_status(this: *const Device) -> u32 {
 // drives them without a redistributable is Windows.Gaming.Input (WinRT
 // `Gamepad.Vibration`), which needs WinRT bindings this crate lacks outside
 // diagnostics builds; the title sends trigger levels in slot 0x50.
+/// `GameInputBatteryState`: four rates and capacities, then the status.
+#[repr(C)]
+struct BatteryState {
+    charge_rate: f32,
+    max_charge_rate: f32,
+    remaining_capacity: f32,
+    full_charge_capacity: f32,
+    status: i32,
+}
+
+/// `GetBatteryState`: XInput does not say, so the status is
+/// `GameInputBatteryUnknown` with no figures.
+extern "system" fn battery_state(_: *const Device, out: *mut BatteryState) {
+    const UNKNOWN: i32 = -1;
+    if !out.is_null() {
+        // SAFETY: the title passes room for the structure.
+        unsafe {
+            out.write(BatteryState {
+                charge_rate: 0.0,
+                max_charge_rate: 0.0,
+                remaining_capacity: 0.0,
+                full_charge_capacity: 0.0,
+                status: UNKNOWN,
+            });
+        }
+    }
+}
+
+/// `IsForceFeedbackMotorPoweredOn`: no force-feedback motors are reported.
+extern "system" fn motor_powered_on(_: *const Device, _motor: u32) -> bool {
+    false
+}
+
+/// `AcquireExclusiveRawDeviceAccess`: raw device access is not offered.
+extern "system" fn exclusive_raw_access(_: *const Device, _timeout_us: u64) -> bool {
+    false
+}
+
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -1107,9 +1145,9 @@ static DEVICE: Table<21> = Table([
     add_ref as *const (),             // 0x10 Release
     device_info as *const (),         // 0x18
     device_status as *const (),       // 0x20
-    unsupported::<0x28> as *const (), // battery
+    battery_state as *const (),       // 0x28 battery
     unsupported::<0x30> as *const (), // force feedback
-    unsupported::<0x38> as *const (), //
+    motor_powered_on as *const (),    // 0x38 force feedback motor powered on
     unsupported::<0x40> as *const (), //
     unsupported::<0x48> as *const (), // haptics
     set_rumble as *const (),          // 0x50
@@ -1122,7 +1160,7 @@ static DEVICE: Table<21> = Table([
     unsupported::<0x88> as *const (), //
     unsupported::<0x90> as *const (), //
     unsupported::<0x98> as *const (), //
-    unsupported::<0xa0> as *const (), //
+    exclusive_raw_access as *const (), // 0xa0 exclusive raw device access
 ]);
 
 fn reading<'a>(this: *const Reading) -> &'a Reading {
@@ -1196,6 +1234,16 @@ extern "system" fn mouse_state(this: *const Reading, out: *mut MouseState) -> bo
     }
     false
 }
+/// `GetRawReport`: no raw reports; the out pointer is cleared so a title
+/// never reads a stale one.
+extern "system" fn raw_report(_: *const c_void, out: *mut *mut c_void) -> bool {
+    if !out.is_null() {
+        // SAFETY: the title passes room for a pointer or null.
+        unsafe { out.write(std::ptr::null_mut()) };
+    }
+    false
+}
+
 /// Kinds our devices do not have: no count, no state.
 extern "system" fn nothing(_: *const c_void) -> usize {
     0
@@ -1209,7 +1257,7 @@ static READING: Table<25> = Table([
     sequence_number as *const (),   // 0x20
     reading_timestamp as *const (), // 0x28
     reading_device as *const (),    // 0x30
-    nothing as *const (),           // 0x38 raw report
+    raw_report as *const (),        // 0x38 raw report
     nothing as *const (),           // 0x40 controller axes, buttons, switches
     nothing as *const (),           // 0x48
     nothing as *const (),           // 0x50
@@ -2113,5 +2161,47 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+}
+
+/// Sizes and offsets as the GDK 2610 headers lay them out (a C++ probe
+/// compiled against them).
+#[cfg(test)]
+mod abi {
+    use super::*;
+
+    #[test]
+    fn layouts_match_the_gdk() {
+        assert_layout!(PadState, 28, {
+            buttons: 0, left_trigger: 4, right_trigger: 8, left_x: 12, left_y: 16, right_x: 20,
+            right_y: 24,
+        });
+        assert_layout!(KeyState, 12, { scan_code: 0, code_point: 4, virtual_key: 8, dead_key: 9 });
+        assert_layout!(MouseState, 40, {
+            buttons: 0, position_x: 8, position_y: 16, wheel_x: 24, wheel_y: 32,
+        });
+        assert_layout!(BatteryState, 20, {
+            charge_rate: 0, max_charge_rate: 4, remaining_capacity: 8, full_charge_capacity: 12,
+            status: 16,
+        });
+        assert_layout!(DeviceInfo, 320, {
+            size: 0, vendor: 4, product: 6, revision: 8, interface: 10, collection: 11, usage: 12,
+            versions: 16, id: 32, root_id: 64, family: 96, capabilities: 100, supported_input: 104,
+            rumble_motors: 108, rest: 112,
+        });
+    }
+}
+
+#[cfg(test)]
+mod raw {
+    use super::*;
+
+    /// No raw reports: false, and the title's pointer is cleared.
+    #[test]
+    fn raw_reports_are_absent_and_cleared() {
+        let mut report = 0x1234 as *mut c_void;
+        assert!(!raw_report(std::ptr::null(), &mut report));
+        assert!(report.is_null());
+        assert!(!raw_report(std::ptr::null(), std::ptr::null_mut()));
     }
 }

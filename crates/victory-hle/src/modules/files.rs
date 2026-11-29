@@ -404,6 +404,17 @@ pub extern "system" fn GetFileAttributesW(path: *const u16) -> u32 {
     host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(p.ptr())
 }
 
+/// A file for the host's crash report, by its host path when it is on a
+/// virtual drive; the host would not find the title's.
+pub extern "system" fn WerRegisterFile(path: *const u16, kind: u32, flags: u32) -> i32 {
+    let p = wide(path);
+    host!("kernel32.dll", "WerRegisterFile": extern "system" fn(*const u16, u32, u32) -> i32)(
+        p.ptr(),
+        kind,
+        flags,
+    )
+}
+
 pub extern "system" fn GetDiskFreeSpaceExW(
     path: *const u16,
     available: *mut u64,
@@ -429,13 +440,7 @@ pub extern "system" fn GetDiskFreeSpaceW(
     clusters: *mut u32,
 ) -> i32 {
     let mut p = wide(root);
-    if let Some(host) = &mut p.1
-        && let [letter, colon, sep, ..] = host[..]
-        && colon == u16::from(b':')
-        && SEPARATORS.contains(&sep)
-    {
-        *host = vec![letter, colon, sep, 0];
-    }
+    host_volume_root(&mut p.1);
     host!("kernel32.dll", "GetDiskFreeSpaceW": extern "system" fn(*const u16, *mut u32, *mut u32, *mut u32, *mut u32) -> i32)(
         p.ptr(),
         sectors_per_cluster,
@@ -494,6 +499,485 @@ pub extern "system" fn SetCurrentDirectoryA(path: *const c_char) -> i32 {
             )
         }
     }
+}
+
+// The rest of the path-taking file API the console exports. A narrow call
+// whose results hold no text goes to the host's wide twin with the path
+// decoded as the host would (the ANSI code page); one that hands text back
+// (find data, volume names, search results) goes to the host's narrow
+// function with the rewritten path in the ANSI code page.
+
+/// A title's narrow path as a wide host path: rewritten when it is on a
+/// virtual drive, else decoded as the host would. `None` for null.
+fn narrow_wide(path: *const c_char) -> Option<Vec<u16>> {
+    if path.is_null() {
+        return None;
+    }
+    narrow(path).or_else(|| {
+        // SAFETY: the title passes a NUL-terminated path.
+        let bytes = unsafe { CStr::from_ptr(path) }.to_bytes_with_nul();
+        let len = i32::try_from(bytes.len()).ok()?;
+        // SAFETY: sizing call, then a call with room for `n` units.
+        unsafe {
+            let n = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
+            let mut wide = vec![0u16; usize::try_from(n).ok()?];
+            MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
+            Some(wide)
+        }
+    })
+}
+
+fn wide_ptr(path: &Option<Vec<u16>>) -> *const u16 {
+    path.as_ref().map_or(std::ptr::null(), |p| p.as_ptr())
+}
+
+/// The host path in the ANSI code page, NUL-terminated, when `path` is on
+/// a virtual drive (for narrow host calls that hand text back).
+fn narrow_host(path: *const c_char) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Globalization::WideCharToMultiByte;
+    let wide = narrow(path)?;
+    let len = i32::try_from(wide.len()).ok()?;
+    // SAFETY: sizing call, then a call with room for `n` bytes; `wide` ends
+    // in its NUL, which is converted too.
+    unsafe {
+        let n = WideCharToMultiByte(CP_ACP, 0, wide.as_ptr(), len, std::ptr::null_mut(), 0, std::ptr::null(), std::ptr::null_mut());
+        let mut out = vec![0u8; usize::try_from(n).ok()?];
+        WideCharToMultiByte(CP_ACP, 0, wide.as_ptr(), len, out.as_mut_ptr(), n, std::ptr::null(), std::ptr::null_mut());
+        Some(out)
+    }
+}
+
+fn narrow_ptr(host: &Option<Vec<u8>>, title: *const c_char) -> *const c_char {
+    host.as_ref().map_or(title, |p| p.as_ptr().cast())
+}
+
+/// A volume root on a virtual drive (`G:\`) as the root of the host volume
+/// its folder is on (`C:\`); calls that want a root refuse a folder.
+fn host_volume_root(path: &mut Option<Vec<u16>>) {
+    if let Some(host) = path
+        && let [letter, colon, sep, ..] = host[..]
+        && colon == u16::from(b':')
+        && SEPARATORS.contains(&sep)
+    {
+        *host = vec![letter, colon, sep, 0];
+    }
+}
+
+pub extern "system" fn SetCurrentDirectoryW(path: *const u16) -> i32 {
+    let p = wide(path);
+    host!("kernel32.dll", "SetCurrentDirectoryW": extern "system" fn(*const u16) -> i32)(p.ptr())
+}
+
+pub extern "system" fn CreateDirectoryA(path: *const c_char, security: *const c_void) -> i32 {
+    let p = narrow_wide(path);
+    host!("kernel32.dll", "CreateDirectoryW": extern "system" fn(*const u16, *const c_void) -> i32)(
+        wide_ptr(&p),
+        security,
+    )
+}
+
+pub extern "system" fn CreateDirectoryExW(
+    template: *const u16,
+    path: *const u16,
+    security: *const c_void,
+) -> i32 {
+    let (template, path) = (wide(template), wide(path));
+    host!("kernel32.dll", "CreateDirectoryExW": extern "system" fn(*const u16, *const u16, *const c_void) -> i32)(
+        template.ptr(),
+        path.ptr(),
+        security,
+    )
+}
+
+pub extern "system" fn CreateDirectoryExA(
+    template: *const c_char,
+    path: *const c_char,
+    security: *const c_void,
+) -> i32 {
+    let (template, path) = (narrow_wide(template), narrow_wide(path));
+    host!("kernel32.dll", "CreateDirectoryExW": extern "system" fn(*const u16, *const u16, *const c_void) -> i32)(
+        wide_ptr(&template),
+        wide_ptr(&path),
+        security,
+    )
+}
+
+pub extern "system" fn RemoveDirectoryA(path: *const c_char) -> i32 {
+    let p = narrow_wide(path);
+    host!("kernel32.dll", "RemoveDirectoryW": extern "system" fn(*const u16) -> i32)(wide_ptr(&p))
+}
+
+pub extern "system" fn SetFileAttributesA(path: *const c_char, attributes: u32) -> i32 {
+    let p = narrow_wide(path);
+    host!("kernel32.dll", "SetFileAttributesW": extern "system" fn(*const u16, u32) -> i32)(
+        wide_ptr(&p),
+        attributes,
+    )
+}
+
+/// The attribute data holds no text, so the wide call fills it the same.
+pub extern "system" fn GetFileAttributesExA(
+    path: *const c_char,
+    level: i32,
+    info: *mut c_void,
+) -> i32 {
+    let p = narrow_wide(path);
+    host!("kernel32.dll", "GetFileAttributesExW": extern "system" fn(*const u16, i32, *mut c_void) -> i32)(
+        wide_ptr(&p),
+        level,
+        info,
+    )
+}
+
+pub extern "system" fn GetDiskFreeSpaceExA(
+    path: *const c_char,
+    available: *mut u64,
+    total: *mut u64,
+    free: *mut u64,
+) -> i32 {
+    let p = narrow_wide(path);
+    host!("kernel32.dll", "GetDiskFreeSpaceExW": extern "system" fn(*const u16, *mut u64, *mut u64, *mut u64) -> i32)(
+        wide_ptr(&p),
+        available,
+        total,
+        free,
+    )
+}
+
+/// See [`GetDiskFreeSpaceW`].
+pub extern "system" fn GetDiskFreeSpaceA(
+    root: *const c_char,
+    sectors_per_cluster: *mut u32,
+    bytes_per_sector: *mut u32,
+    free_clusters: *mut u32,
+    clusters: *mut u32,
+) -> i32 {
+    let mut p = narrow(root);
+    host_volume_root(&mut p);
+    match p {
+        Some(p) => host!("kernel32.dll", "GetDiskFreeSpaceW": extern "system" fn(*const u16, *mut u32, *mut u32, *mut u32, *mut u32) -> i32)(
+            p.as_ptr(),
+            sectors_per_cluster,
+            bytes_per_sector,
+            free_clusters,
+            clusters,
+        ),
+        None => host!("kernel32.dll", "GetDiskFreeSpaceA": extern "system" fn(*const c_char, *mut u32, *mut u32, *mut u32, *mut u32) -> i32)(
+            root,
+            sectors_per_cluster,
+            bytes_per_sector,
+            free_clusters,
+            clusters,
+        ),
+    }
+}
+
+/// A virtual drive's root answers as the host volume its folder is on.
+pub extern "system" fn GetDriveTypeW(root: *const u16) -> u32 {
+    let mut p = wide(root);
+    host_volume_root(&mut p.1);
+    host!("kernel32.dll", "GetDriveTypeW": extern "system" fn(*const u16) -> u32)(p.ptr())
+}
+
+/// See [`GetDriveTypeW`].
+pub extern "system" fn GetDriveTypeA(root: *const c_char) -> u32 {
+    let mut p = narrow(root);
+    host_volume_root(&mut p);
+    match p {
+        Some(p) => host!("kernel32.dll", "GetDriveTypeW": extern "system" fn(*const u16) -> u32)(p.as_ptr()),
+        None => host!("kernel32.dll", "GetDriveTypeA": extern "system" fn(*const c_char) -> u32)(root),
+    }
+}
+
+/// A virtual drive's root answers as the host volume its folder is on.
+pub extern "system" fn GetVolumeInformationW(
+    root: *const u16,
+    name: *mut u16,
+    name_size: u32,
+    serial: *mut u32,
+    max_component: *mut u32,
+    flags: *mut u32,
+    file_system: *mut u16,
+    file_system_size: u32,
+) -> i32 {
+    let mut p = wide(root);
+    host_volume_root(&mut p.1);
+    host!("kernel32.dll", "GetVolumeInformationW": extern "system" fn(*const u16, *mut u16, u32, *mut u32, *mut u32, *mut u32, *mut u16, u32) -> i32)(
+        p.ptr(),
+        name,
+        name_size,
+        serial,
+        max_component,
+        flags,
+        file_system,
+        file_system_size,
+    )
+}
+
+/// See [`GetVolumeInformationW`]; names come back in the ANSI code page.
+pub extern "system" fn GetVolumeInformationA(
+    root: *const c_char,
+    name: *mut c_char,
+    name_size: u32,
+    serial: *mut u32,
+    max_component: *mut u32,
+    flags: *mut u32,
+    file_system: *mut c_char,
+    file_system_size: u32,
+) -> i32 {
+    let mut p = narrow_host(root);
+    if let Some(host) = &mut p
+        && let [letter, b':', sep, ..] = host[..]
+        && (sep == b'\\' || sep == b'/')
+    {
+        *host = vec![letter, b':', sep, 0];
+    }
+    host!("kernel32.dll", "GetVolumeInformationA": extern "system" fn(*const c_char, *mut c_char, u32, *mut u32, *mut u32, *mut u32, *mut c_char, u32) -> i32)(
+        narrow_ptr(&p, root),
+        name,
+        name_size,
+        serial,
+        max_component,
+        flags,
+        file_system,
+        file_system_size,
+    )
+}
+
+/// The volume path comes back as the host's.
+pub extern "system" fn GetVolumePathNameW(path: *const u16, out: *mut u16, len: u32) -> i32 {
+    let p = wide(path);
+    host!("kernel32.dll", "GetVolumePathNameW": extern "system" fn(*const u16, *mut u16, u32) -> i32)(
+        p.ptr(),
+        out,
+        len,
+    )
+}
+
+/// See [`GetVolumePathNameW`].
+pub extern "system" fn GetVolumePathNameA(path: *const c_char, out: *mut c_char, len: u32) -> i32 {
+    let p = narrow_host(path);
+    host!("kernel32.dll", "GetVolumePathNameA": extern "system" fn(*const c_char, *mut c_char, u32) -> i32)(
+        narrow_ptr(&p, path),
+        out,
+        len,
+    )
+}
+
+/// The name made comes back as a host path, which the title can use as it
+/// is.
+pub extern "system" fn GetTempFileNameW(
+    path: *const u16,
+    prefix: *const u16,
+    unique: u32,
+    out: *mut u16,
+) -> u32 {
+    let p = wide(path);
+    host!("kernel32.dll", "GetTempFileNameW": extern "system" fn(*const u16, *const u16, u32, *mut u16) -> u32)(
+        p.ptr(),
+        prefix,
+        unique,
+        out,
+    )
+}
+
+/// Both the folders searched and the file may be on a virtual drive; what
+/// is found comes back as a host path.
+pub extern "system" fn SearchPathW(
+    folders: *const u16,
+    file: *const u16,
+    extension: *const u16,
+    len: u32,
+    out: *mut u16,
+    file_part: *mut *mut u16,
+) -> u32 {
+    let (folders, file) = (wide(folders), wide(file));
+    host!("kernel32.dll", "SearchPathW": extern "system" fn(*const u16, *const u16, *const u16, u32, *mut u16, *mut *mut u16) -> u32)(
+        folders.ptr(),
+        file.ptr(),
+        extension,
+        len,
+        out,
+        file_part,
+    )
+}
+
+/// See [`SearchPathW`].
+pub extern "system" fn SearchPathA(
+    folders: *const c_char,
+    file: *const c_char,
+    extension: *const c_char,
+    len: u32,
+    out: *mut c_char,
+    file_part: *mut *mut c_char,
+) -> u32 {
+    let (f, n) = (narrow_host(folders), narrow_host(file));
+    host!("kernel32.dll", "SearchPathA": extern "system" fn(*const c_char, *const c_char, *const c_char, u32, *mut c_char, *mut *mut c_char) -> u32)(
+        narrow_ptr(&f, folders),
+        narrow_ptr(&n, file),
+        extension,
+        len,
+        out,
+        file_part,
+    )
+}
+
+/// The find data holds names, so this stays narrow.
+pub extern "system" fn FindFirstFileA(path: *const c_char, data: *mut c_void) -> Handle {
+    let p = narrow_host(path);
+    host!("kernel32.dll", "FindFirstFileA": extern "system" fn(*const c_char, *mut c_void) -> Handle)(
+        narrow_ptr(&p, path),
+        data,
+    )
+}
+
+/// See [`FindFirstFileA`].
+pub extern "system" fn FindFirstFileExA(
+    path: *const c_char,
+    level: i32,
+    data: *mut c_void,
+    search: i32,
+    filter: *mut c_void,
+    flags: u32,
+) -> Handle {
+    let p = narrow_host(path);
+    host!("kernel32.dll", "FindFirstFileExA": extern "system" fn(*const c_char, i32, *mut c_void, i32, *mut c_void, u32) -> Handle)(
+        narrow_ptr(&p, path),
+        level,
+        data,
+        search,
+        filter,
+        flags,
+    )
+}
+
+pub extern "system" fn MoveFileW(from: *const u16, to: *const u16) -> i32 {
+    let (from, to) = (wide(from), wide(to));
+    host!("kernel32.dll", "MoveFileW": extern "system" fn(*const u16, *const u16) -> i32)(
+        from.ptr(),
+        to.ptr(),
+    )
+}
+
+pub extern "system" fn MoveFileA(from: *const c_char, to: *const c_char) -> i32 {
+    let (from, to) = (narrow_wide(from), narrow_wide(to));
+    host!("kernel32.dll", "MoveFileW": extern "system" fn(*const u16, *const u16) -> i32)(
+        wide_ptr(&from),
+        wide_ptr(&to),
+    )
+}
+
+pub extern "system" fn MoveFileExA(from: *const c_char, to: *const c_char, flags: u32) -> i32 {
+    let (from, to) = (narrow_wide(from), narrow_wide(to));
+    host!("kernel32.dll", "MoveFileExW": extern "system" fn(*const u16, *const u16, u32) -> i32)(
+        wide_ptr(&from),
+        wide_ptr(&to),
+        flags,
+    )
+}
+
+pub extern "system" fn CopyFileW(from: *const u16, to: *const u16, fail_if_exists: i32) -> i32 {
+    let (from, to) = (wide(from), wide(to));
+    host!("kernel32.dll", "CopyFileW": extern "system" fn(*const u16, *const u16, i32) -> i32)(
+        from.ptr(),
+        to.ptr(),
+        fail_if_exists,
+    )
+}
+
+pub extern "system" fn CopyFileA(from: *const c_char, to: *const c_char, fail_if_exists: i32) -> i32 {
+    let (from, to) = (narrow_wide(from), narrow_wide(to));
+    host!("kernel32.dll", "CopyFileW": extern "system" fn(*const u16, *const u16, i32) -> i32)(
+        wide_ptr(&from),
+        wide_ptr(&to),
+        fail_if_exists,
+    )
+}
+
+pub extern "system" fn CopyFileExW(
+    from: *const u16,
+    to: *const u16,
+    progress: *const c_void,
+    data: *mut c_void,
+    cancel: *mut i32,
+    flags: u32,
+) -> i32 {
+    let (from, to) = (wide(from), wide(to));
+    host!("kernel32.dll", "CopyFileExW": extern "system" fn(*const u16, *const u16, *const c_void, *mut c_void, *mut i32, u32) -> i32)(
+        from.ptr(),
+        to.ptr(),
+        progress,
+        data,
+        cancel,
+        flags,
+    )
+}
+
+pub extern "system" fn CopyFileExA(
+    from: *const c_char,
+    to: *const c_char,
+    progress: *const c_void,
+    data: *mut c_void,
+    cancel: *mut i32,
+    flags: u32,
+) -> i32 {
+    let (from, to) = (narrow_wide(from), narrow_wide(to));
+    host!("kernel32.dll", "CopyFileExW": extern "system" fn(*const u16, *const u16, *const c_void, *mut c_void, *mut i32, u32) -> i32)(
+        wide_ptr(&from),
+        wide_ptr(&to),
+        progress,
+        data,
+        cancel,
+        flags,
+    )
+}
+
+pub extern "system" fn CopyFile2(from: *const u16, to: *const u16, params: *const c_void) -> i32 {
+    let (from, to) = (wide(from), wide(to));
+    host!("kernel32.dll", "CopyFile2": extern "system" fn(*const u16, *const u16, *const c_void) -> i32)(
+        from.ptr(),
+        to.ptr(),
+        params,
+    )
+}
+
+pub extern "system" fn ReplaceFileW(
+    replaced: *const u16,
+    replacement: *const u16,
+    backup: *const u16,
+    flags: u32,
+    exclude: *mut c_void,
+    reserved: *mut c_void,
+) -> i32 {
+    let (replaced, replacement, backup) = (wide(replaced), wide(replacement), wide(backup));
+    host!("kernel32.dll", "ReplaceFileW": extern "system" fn(*const u16, *const u16, *const u16, u32, *mut c_void, *mut c_void) -> i32)(
+        replaced.ptr(),
+        replacement.ptr(),
+        backup.ptr(),
+        flags,
+        exclude,
+        reserved,
+    )
+}
+
+pub extern "system" fn ReplaceFileA(
+    replaced: *const c_char,
+    replacement: *const c_char,
+    backup: *const c_char,
+    flags: u32,
+    exclude: *mut c_void,
+    reserved: *mut c_void,
+) -> i32 {
+    let (replaced, replacement, backup) =
+        (narrow_wide(replaced), narrow_wide(replacement), narrow_wide(backup));
+    host!("kernel32.dll", "ReplaceFileW": extern "system" fn(*const u16, *const u16, *const u16, u32, *mut c_void, *mut c_void) -> i32)(
+        wide_ptr(&replaced),
+        wide_ptr(&replacement),
+        wide_ptr(&backup),
+        flags,
+        exclude,
+        reserved,
+    )
 }
 
 // The C runtime (ucrtbase, which the title's CRT imports bind to).
@@ -714,6 +1198,8 @@ pub(crate) fn module() -> HleModule {
             "kernelbase.dll",
             "api-ms-win-core-file-*",
             "api-ms-win-core-processenvironment-*",
+            "api-ms-win-core-kernel32-legacy-*",
+            "api-ms-win-core-windowserrorreporting-*",
             "ucrtbase.dll",
             "api-ms-win-crt-stdio-*",
             "api-ms-win-crt-filesystem-*",
@@ -735,11 +1221,42 @@ pub(crate) fn module() -> HleModule {
             hle_export!(GetFileAttributesW),
             hle_export!(GetFileAttributesExW),
             hle_export!(GetDiskFreeSpaceExW),
+            hle_export!(WerRegisterFile),
             hle_export!(GetDiskFreeSpaceW),
             hle_export!(FindFirstFileW),
             hle_export!(FindFirstFileExW),
             hle_export!(MoveFileExW),
             hle_export!(SetCurrentDirectoryA),
+            hle_export!(SetCurrentDirectoryW),
+            hle_export!(CreateDirectoryA),
+            hle_export!(CreateDirectoryExA),
+            hle_export!(CreateDirectoryExW),
+            hle_export!(RemoveDirectoryA),
+            hle_export!(SetFileAttributesA),
+            hle_export!(GetFileAttributesExA),
+            hle_export!(GetDiskFreeSpaceA),
+            hle_export!(GetDiskFreeSpaceExA),
+            hle_export!(GetDriveTypeA),
+            hle_export!(GetDriveTypeW),
+            hle_export!(GetVolumeInformationA),
+            hle_export!(GetVolumeInformationW),
+            hle_export!(GetVolumePathNameA),
+            hle_export!(GetVolumePathNameW),
+            hle_export!(GetTempFileNameW),
+            hle_export!(SearchPathA),
+            hle_export!(SearchPathW),
+            hle_export!(FindFirstFileA),
+            hle_export!(FindFirstFileExA),
+            hle_export!(MoveFileA),
+            hle_export!(MoveFileW),
+            hle_export!(MoveFileExA),
+            hle_export!(CopyFileA),
+            hle_export!(CopyFileW),
+            hle_export!(CopyFileExA),
+            hle_export!(CopyFileExW),
+            hle_export!(CopyFile2),
+            hle_export!(ReplaceFileA),
+            hle_export!(ReplaceFileW),
             hle_export!(_wfopen),
             hle_export!(_wfopen_s),
             hle_export!(_wfsopen),
@@ -823,6 +1340,29 @@ mod tests {
         String::from_utf16_lossy(&v[..v.len() - 1])
     }
 
+    /// A file registered for the crash report on a virtual drive is
+    /// registered by its host path: the host then unregisters that path.
+    #[test]
+    fn crash_report_files_are_registered_by_their_host_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let letter = mount(dir.path()).unwrap();
+        let host = dir.path().join("title.log");
+        std::fs::write(&host, b"log").unwrap();
+        type Unregister = extern "system" fn(*const u16) -> i32;
+        let unregister = crate::host::function("kernel32.dll", "WerUnregisterFile").unwrap();
+        // SAFETY: the host's `WerUnregisterFile(PCWSTR)`.
+        let unregister = unsafe { std::mem::transmute::<usize, Unregister>(unregister) };
+        let host = w(&host.to_string_lossy());
+        // WerRegFileTypeOther, no flags.
+        let virtual_path = w(&format!(r"{letter}:\title.log"));
+        assert_eq!(WerRegisterFile(virtual_path.as_ptr(), 2, 0), 0);
+        assert_eq!(unregister(host.as_ptr()), 0, "registered by the host path");
+        assert_ne!(unregister(host.as_ptr()), 0, "and only once");
+        let dll = "api-ms-win-core-windowserrorreporting-l1-1-0.dll";
+        let ours = WerRegisterFile as *const () as usize;
+        assert_eq!(crate::registry::lookup(dll, "WerRegisterFile"), Some(ours));
+    }
+
     #[test]
     fn rewrites_only_paths_on_mounted_drives() {
         let dir = tempfile::tempdir().unwrap();
@@ -870,6 +1410,64 @@ mod tests {
             verbatim(&w(r"\\server\share\")[..15], &w("/x/../../y")[..10]),
             w(r"\\?\UNC\server\share\y")[..22].to_vec()
         );
+    }
+
+    /// The calls bound since: copies, moves, narrow directories and find,
+    /// and roots that answer as the host volume.
+    #[test]
+    fn more_of_the_file_api_reaches_virtual_drives() {
+        let dir = tempfile::tempdir().unwrap();
+        let letter = mount(dir.path()).unwrap();
+        let a = |s: &str| std::ffi::CString::new(format!("{letter}:{s}")).unwrap();
+        let wv = |s: &str| w(&format!("{letter}:{s}"));
+        assert_ne!(CreateDirectoryA(a(r"\d").as_ptr(), std::ptr::null()), 0);
+        assert!(dir.path().join("d").is_dir());
+        std::fs::write(dir.path().join("d").join("one.txt"), b"1").unwrap();
+        assert_ne!(CopyFileA(a(r"\d\one.txt").as_ptr(), a(r"\d\two.txt").as_ptr(), 1), 0);
+        assert_ne!(CopyFileW(wv(r"\d\two.txt").as_ptr(), wv(r"\three.txt").as_ptr(), 1), 0);
+        assert_ne!(MoveFileW(wv(r"\three.txt").as_ptr(), wv(r"\four.txt").as_ptr()), 0);
+        assert_ne!(MoveFileExA(a(r"\four.txt").as_ptr(), a(r"\d\four.txt").as_ptr(), 0), 0);
+        let names = |d: &Path| {
+            let mut n: Vec<_> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name()).collect();
+            n.sort();
+            n
+        };
+        assert_eq!(names(&dir.path().join("d")), ["four.txt", "one.txt", "two.txt"]);
+        assert_eq!(names(dir.path()), ["d"]);
+
+        // Narrow find data comes back narrow.
+        let mut data = [0u8; 320];
+        let find = FindFirstFileA(a(r"\d\one*").as_ptr(), data.as_mut_ptr().cast());
+        assert_ne!(find as isize, -1);
+        // `WIN32_FIND_DATAA::cFileName` is at 0x2c.
+        assert_eq!(&data[0x2c..0x2c + 8], b"one.txt\0");
+        // SAFETY: a find handle we opened.
+        unsafe { windows_sys::Win32::Storage::FileSystem::FindClose(find) };
+
+        // A virtual root is the host volume's: a fixed drive, as `C:\` is.
+        const DRIVE_FIXED: u32 = 3;
+        assert_eq!(GetDriveTypeW(wv("\\").as_ptr()), DRIVE_FIXED);
+        assert_eq!(GetDriveTypeA(a("\\").as_ptr()), DRIVE_FIXED);
+        let mut fs = [0u16; 32];
+        assert_ne!(
+            GetVolumeInformationW(
+                wv("\\").as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                fs.as_mut_ptr(),
+                32,
+            ),
+            0
+        );
+
+        assert_eq!(RemoveDirectoryA(a(r"\empty").as_ptr()), 0, "nothing to remove");
+        // The template is a directory on the virtual drive too.
+        assert_ne!(CreateDirectoryExW(wv(r"\d").as_ptr(), wv(r"\empty").as_ptr(), std::ptr::null()), 0);
+        assert_ne!(RemoveDirectoryA(a(r"\empty").as_ptr()), 0);
+        assert!(!dir.path().join("empty").exists());
     }
 
     /// A title run by its file name alone has an empty folder: the drive
