@@ -3309,6 +3309,7 @@ pub(crate) fn scratch_wb(host: &Host) -> bool {
 /// Picks a kept chunk of `size` bytes from `spare`: write-combined callers
 /// (`wb == false`) only take write-combined chunks; write-back callers prefer
 /// write-back chunks and reuse write-combined fallback chunks when none exist.
+#[allow(dead_code)]
 fn take_spare_wb<T>(spare: &mut Spare<T>, size: u64, wb: bool, is_wb: impl Fn(&T) -> bool) -> Option<T> {
     spare
         .take_if(size, |t| is_wb(t) == wb)
@@ -9159,10 +9160,10 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
-        let mut timing = (late && submission_timing()).then(|| SubmissionTiming::new(called, runs.len(), parts.len() + 1));
+        let mut sub_timing = (late && submission_timing()).then(|| SubmissionTiming::new(called, runs.len(), parts.len() + 1));
         let mut next = |name| {
             stage.next(name);
-            if let Some(timing) = &mut timing {
+            if let Some(timing) = &mut sub_timing {
                 timing.next(name);
             }
         };
@@ -16013,13 +16014,13 @@ impl Host {
             let capture = read_now
                 .then(|| {
                     if composed {
-                        crate::barstat::rb(&list, &[transition(
+                        crate::barstat::rb(list, &[transition(
                             &back,
                             D3D12_RESOURCE_STATE_COPY_DEST,
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
                         )]);
                         let res = crate::capture::read_back(&self.device, list, &back);
-                        crate::barstat::rb(&list, &[transition(
+                        crate::barstat::rb(list, &[transition(
                             &back,
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
                             D3D12_RESOURCE_STATE_COPY_DEST,
@@ -16924,6 +16925,7 @@ impl Host {
     /// least after a moment (the card retires what it holds meanwhile).
     /// `None` only when not even the least fits: the caller skips the fetch
     /// (`crate::fetchmem::skipped`). The buffer, its mapping and its size.
+    #[allow(dead_code)]
     fn fetch_buffer(&self, total: u64) -> Option<(ID3D12Resource, usize, u64)> {
         crate::fetchmem::buffer(
             total,

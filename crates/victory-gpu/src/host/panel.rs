@@ -146,7 +146,7 @@ fn graph_lit(graphs: &[Vec<f32>], shape: Shape, x: u32, below: u32) -> bool {
         return false;
     }
     if within == GRAPH - 1 {
-        return x % 2 == 0;
+        return x.is_multiple_of(2);
     }
     let Some(samples) = graphs.get(i) else {
         return false;

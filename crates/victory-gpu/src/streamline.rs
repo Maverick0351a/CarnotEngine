@@ -3931,10 +3931,7 @@ mod framegen_tests {
         // Multi-frame generation (up to 6X) presents up to 5 synthesized frames per engine
         // frame. In DXGI flip-discard mode, at least 8 swap chain buffers are required so that
         // the GPU and compositor never run out of back buffers while presenting.
-        assert!(
-            crate::host::BUFFERS >= 8,
-            "swap chain buffer count must be at least 8 to prevent DXGI flip-discard starvation"
-        );
+        const { assert!(crate::host::BUFFERS >= 8, "swap chain buffer count must be at least 8 to prevent DXGI flip-discard starvation") };
     }
 
     #[test]
