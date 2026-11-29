@@ -177,9 +177,12 @@ colour and alpha: its size is not the back buffer's at a 1440p output.
 generation's constants get them in order (near 0.15, far 10000), and the
 projection made of them; DLSS Super Resolution's are as before.
 
-**Windowed and full screen.** With frame generation the system's Alt+Enter is
-not taken for the window (`DXGI_MWA_NO_ALT_ENTER`): Streamline wants frame
-generation off across such a change. When the presented size or format
+**Windowed and full screen.** The system's Alt+Enter is not taken for the
+window on any swap chain the host makes (`DXGI_MWA_NO_ALT_ENTER`): Streamline
+wants frame generation off across such a change, and FidelityFX's frame
+interpolation swap chain hangs in exclusive full screen. Alt+Enter toggles
+borderless full screen; exclusive full screen isn't used. The swap chain
+keeps its size and the system scales it to the window. When the presented size or format
 changes, frame generation is switched off before the swap chain's buffers are
 made again, and on again at the next present with an upscaling.
 

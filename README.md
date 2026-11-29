@@ -462,7 +462,8 @@ fork has always had; its options:
 
 What the F1 menu saved (`victory-settings.txt`) goes over these at every start;
 delete that file to go back to them. Full screen: start the game, then run
-`.\scripts\fullscreen.ps1` in another window. Logs go to
+`.\scripts\fullscreen.ps1` in another window. Alt+Enter toggles borderless
+full screen; exclusive full screen isn't used. Logs go to
 `%LOCALAPPDATA%\victory\logs`, saves to `%LOCALAPPDATA%\victory\data`.
 
 `Play-MyRig.cmd` (`scripts\play-rig.ps1`) is a wrapper around `victory.exe play`
