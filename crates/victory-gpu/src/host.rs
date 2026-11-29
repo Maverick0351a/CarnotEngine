@@ -741,6 +741,11 @@ fn sweep() {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
+    let mut reclaimed_request = false;
+    if crate::draw::take_idle_reclaim_request() {
+        crate::resource::let_go_idle();
+        reclaimed_request = true;
+    }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -767,7 +772,9 @@ fn sweep() {
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
-    crate::resource::let_go_idle();
+    if !reclaimed_request {
+        crate::resource::let_go_idle();
+    }
 }
 
 /// Once a second at info: the process's committed memory and the card's

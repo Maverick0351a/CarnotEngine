@@ -8,7 +8,7 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// 人脸重定位计算 CS_DefragHeap_ComputeRelocations 的调度统计。
 /// Direct dispatches of CS_DefragHeap_ComputeRelocations, the groups they named,
@@ -1108,6 +1108,42 @@ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
 /// Passes that made no texture because the card had no room
 /// (`crate::resource::room`), for the memory line.
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
+/// The last time an exhausted texture queue asked for idle reclamation.
+static LAST_IDLE_RECLAIM: AtomicU64 = AtomicU64::new(0);
+static IDLE_RECLAIM_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+fn idle_reclaim_due(now: u64, last: u64) -> bool {
+    now.saturating_sub(last) >= 250
+}
+
+pub(crate) fn request_idle_reclaim() {
+    let now = crate::host::now_ms();
+    let last = LAST_IDLE_RECLAIM.load(Ordering::Relaxed);
+    if idle_reclaim_due(now, last)
+        && LAST_IDLE_RECLAIM
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        IDLE_RECLAIM_REQUESTED.store(true, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn take_idle_reclaim_request() -> bool {
+    IDLE_RECLAIM_REQUESTED.swap(false, Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod idle_reclaim_tests {
+    use super::idle_reclaim_due;
+
+    #[test]
+    fn idle_reclaim_is_throttled_for_250_ms() {
+        assert!(!idle_reclaim_due(249, 0));
+        assert!(idle_reclaim_due(250, 0));
+        assert!(idle_reclaim_due(500, 250));
+        assert!(!idle_reclaim_due(200, 250));
+    }
+}
 
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
@@ -3970,6 +4006,9 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room(memory);
+        if !room {
+            request_idle_reclaim();
+        }
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
