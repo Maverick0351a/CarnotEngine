@@ -5538,7 +5538,13 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(
+        &self,
+        list: &HostList,
+        u: &UsedResource,
+        compute: bool,
+        flusher: &mut Option<crate::descriptor::host::QueueFlusher<'static>>,
+    ) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
@@ -5580,7 +5586,11 @@ impl State {
         if key.is_some() {
             TESTED_DEPTH.set((depth_before.0, false));
         }
-        if let Some(mut view) = host.mirror(index, handle, true) {
+        if !flusher.as_ref().is_some_and(|f| f.same_host(host)) {
+            *flusher = Some(crate::descriptor::host::QueueFlusher::new(host));
+        }
+        let batch = flusher.as_mut().expect("flusher initialized");
+        if let Some((mut view, mut already_tabled)) = batch.mirror_tabled(index, handle) {
             // A slot made on a window a longer one took the place of is made
             // again on the longer one here, as the pass over the heap does
             // for the slots it looks at (`crate::shadow::grow`): the pass
@@ -5591,18 +5601,23 @@ impl State {
             // after the copy back and a refresh: a frame late.
             if host.shows_taken_over(index) {
                 host.make_again(index);
-                match host.mirror(index, handle, true) {
-                    Some(again) => view = again,
+                match batch.mirror_tabled(index, handle) {
+                    Some((again, tabled)) => {
+                        view = again;
+                        already_tabled = tabled;
+                    }
                     None => return,
                 }
                 crate::shadow::GROWN[2].fetch_add(1, Ordering::Relaxed);
             }
             readable(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
-            if crate::descriptor::host::is_texture_view(&view) {
-                host.texture_slot_tabled(index, true);
-            } else {
-                host.slot_tabled(index);
+            if !already_tabled {
+                if crate::descriptor::host::is_texture_view(&view) {
+                    host.texture_slot_tabled(index, true);
+                } else {
+                    host.slot_tabled(index);
+                }
             }
             if let Some(key) = key {
                 let depth = TESTED_DEPTH.get().1;
@@ -5662,10 +5677,13 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("tables.check", &mut mark);
-        for &(g, e) in &plan.direct {
-            let group = &plan.groups[g];
-            if !selected_slot(&fresh, group.slot) {
-                self.table_entry(list, &group.entries[e], compute);
+        {
+            let mut flusher: Option<crate::descriptor::host::QueueFlusher<'static>> = None;
+            for &(g, e) in &plan.direct {
+                let group = &plan.groups[g];
+                if !selected_slot(&fresh, group.slot) {
+                    self.table_entry(list, &group.entries[e], compute, &mut flusher);
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
