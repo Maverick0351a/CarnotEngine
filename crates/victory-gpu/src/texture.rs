@@ -606,16 +606,20 @@ pub(crate) fn let_go() -> [u64; 2] {
 /// texture makes a staging buffer anew, detiles and uploads once more.
 /// Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    let_go_staging(crate::host::ram_idle_ms(crate::residency::headroom()));
+}
+
+/// [`let_go_idle`] with the idle time given; how many went and their bytes.
+pub(crate) fn let_go_staging(idle_ms: u64) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(map) = map.as_mut() else {
-        return;
+        return (0, 0);
     };
     if map.is_empty() {
-        return;
+        return (0, 0);
     }
-    let idle_ms = crate::host::ram_idle_ms(crate::residency::headroom());
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
     // running.
@@ -634,6 +638,7 @@ pub(crate) fn let_go_idle() {
     if went > 0 {
         crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
     }
+    (went, bytes)
 }
 
 /// Textures the host GPU wrote by a copy or resolve: their contents are on

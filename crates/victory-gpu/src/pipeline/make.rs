@@ -452,14 +452,35 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         let frame = crate::frame::current();
         p.asked_frame.store(frame, Ordering::Relaxed);
         start(p, REQUESTED);
-        if p.graphics.is_none() && compute_waits() {
+        if p.graphics.is_none() && compute_waits() && compute_room(frame) {
             // Made here, or waited for while a worker makes it.
+            let began = Instant::now();
             p.make();
+            compute_spent(frame, began.elapsed());
         } else {
             wait(p, crate::frame::current());
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// The host pipeline if it is made; otherwise queues it (on first use) and
+/// returns `None` at once, for a draw that has another pipeline to fall back
+/// on meanwhile.
+pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if p.left_out.is_some() {
+        return None;
+    }
+    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+        super::library::note_used(&p.key);
+    }
+    match p.made.get() {
+        Some(made) => made.as_ref(),
+        None => {
+            start(p, REQUESTED);
+            None
+        }
+    }
 }
 
 /// Whether a dispatch waits for its compute pipeline until it is made,
@@ -477,6 +498,46 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// against a picture wrong until the scene ends.
 /// On by default; `VICTORY_PIPELINE_COMPUTE_WAIT=0`: within the budget, as
 /// before.
+fn compute_waits_most() -> Duration {
+    static MOST: OnceLock<Duration> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let ms = std::env::var("VICTORY_PIPELINE_COMPUTE_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3000);
+        Duration::from_millis(ms)
+    })
+}
+
+/// The frame [`compute_spent`] counts for, and what its dispatches waited
+/// for their compute pipelines so far.
+static COMPUTE_SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+
+/// Whether a dispatch of `frame` may still wait for its compute pipeline
+/// until it is made: a frame waits at most [`compute_waits_most`] for all of
+/// them together (`VICTORY_PIPELINE_COMPUTE_WAIT_MS`, 3000), then within the
+/// ordinary budget. On a first run, with nothing in the pipeline library,
+/// one frame of the prologue met dozens of compute programs and made them
+/// one after the other for over 30 s; the title's own watchdog ends the game
+/// when its frames stop that long (the access violation at
+/// `+0x23cf683`, #1031, #1428).
+fn compute_room(frame: u64) -> bool {
+    let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    if spent.0 != frame {
+        *spent = (frame, Duration::ZERO);
+    }
+    spent.1 < compute_waits_most()
+}
+
+/// `took` was waited by a dispatch of `frame` for its compute pipeline.
+fn compute_spent(frame: u64, took: Duration) {
+    let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    if spent.0 != frame {
+        *spent = (frame, Duration::ZERO);
+    }
+    spent.1 += took;
+    if spent.1 >= compute_waits_most() && spent.1 - took < compute_waits_most() {
+        tracing::info!(frame, waited_ms = spent.1.as_millis() as u64, "compute pipelines: this frame waited its most for them; the rest are made by the workers");
+    }
+}
+
 fn compute_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_COMPUTE_WAIT").is_none_or(|v| v != "0"))
@@ -915,6 +976,10 @@ mod tests {
                 ambient: None,
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                masked: false,
+                #[cfg(windows)]
+                masked_twin: OnceLock::new(),
             })
         };
         let head = Pending::new(vec![shader(HEAD_BLEND_SHAPE_MAP)], None);
@@ -1132,6 +1197,8 @@ mod tests {
                 container: name.to_vec(),
                 ambient: None,
                 translated: OnceLock::from(None),
+                masked: false,
+                masked_twin: OnceLock::new(),
             })
         };
         let skip_dead_only = DeadRtPolicy {
