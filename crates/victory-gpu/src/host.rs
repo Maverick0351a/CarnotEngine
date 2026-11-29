@@ -13514,6 +13514,10 @@ mod present_aside {
         tearing: bool,
         frame: u64,
         copy: Option<Copy>,
+        /// For the trace ([`trace_to`]): when it was handed over, and how long the wait for
+        /// the present before it took.
+        handed: u64,
+        waited: u64,
     }
     // SAFETY: the swap chain, the queue of its own and that queue's list are used by one
     // thread at a time: whoever hands a present over waits for it (`wait`) before using them.
@@ -13541,13 +13545,53 @@ mod present_aside {
         *ON.get_or_init(|| std::env::var_os("VICTORY_PRESENT_QUEUE").is_some_and(|v| v == "1"))
     }
 
+    /// `VICTORY_PRESENT_TRACE=<file>`: a line a present for frame pacing, in microseconds since
+    /// the first: the frame, when it was handed over, how long the submitting thread waited for
+    /// the present before it, when the copy began, when `Present` was called and when it
+    /// returned, and the swap chain's count of presents and of refreshes at the last one shown.
+    fn trace_to() -> Option<&'static std::path::Path> {
+        static TO: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+        TO.get_or_init(|| std::env::var_os("VICTORY_PRESENT_TRACE").filter(|v| !v.is_empty()).map(Into::into)).as_deref()
+    }
+
+    /// Microseconds since the first call.
+    fn stamp() -> u64 {
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+    }
+
+    /// How long the last [`wait`] took, for the trace.
+    static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn traced(row: [u64; 8]) {
+        static ROWS: Mutex<Vec<[u64; 8]>> = Mutex::new(Vec::new());
+        let Some(to) = trace_to() else { return };
+        let mut rows = ROWS.lock().unwrap_or_else(|e| e.into_inner());
+        rows.push(row);
+        if rows.len() >= 128 {
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(to) {
+                let mut text = String::with_capacity(rows.len() * 64);
+                for r in rows.iter() {
+                    text.push_str(&format!("{},{},{},{},{},{},{},{}\n", r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]));
+                }
+                let _ = file.write_all(text.as_bytes());
+            }
+            rows.clear();
+        }
+    }
+
     /// Waits until the present handed over last has returned. Whether a present that may tear
     /// was refused since the last call.
     pub(super) fn wait() -> bool {
+        let began = trace_to().map(|_| stamp());
         let mut s = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let state = s.get_or_insert_with(State::default);
             if !state.busy {
+                if let Some(began) = began {
+                    WAITED.fetch_add(stamp() - began, std::sync::atomic::Ordering::Relaxed);
+                }
                 return std::mem::take(&mut state.refused);
             }
             s = STATE.1.wait(s).unwrap_or_else(|e| e.into_inner());
@@ -13556,10 +13600,14 @@ mod present_aside {
 
     /// Hands a present of `chain` to the thread (after [`wait`]: none is under way).
     pub(super) fn hand(chain: IDXGISwapChain3, tearing: bool, frame: u64) {
-        hand_job(Job { chain, tearing, frame, copy: None });
+        hand_job(Job { chain, tearing, frame, copy: None, handed: 0, waited: 0 });
     }
 
-    fn hand_job(job: Job) {
+    fn hand_job(mut job: Job) {
+        if trace_to().is_some() {
+            job.handed = stamp();
+            job.waited = WAITED.swap(0, std::sync::atomic::Ordering::Relaxed);
+        }
         static STARTED: std::sync::Once = std::sync::Once::new();
         static THREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         STARTED.call_once(|| {
@@ -13611,6 +13659,7 @@ mod present_aside {
 
     /// The present itself; whether one that may tear was refused (and made again without).
     fn present(job: &Job) -> bool {
+        let began = trace_to().map(|_| stamp());
         if let Some(c) = &job.copy {
             let copied = copy_in(&job.chain, c);
             if let Err(e) = &copied {
@@ -13618,8 +13667,25 @@ mod present_aside {
                 SAID.call_once(|| tracing::warn!(error = %e, frame = job.frame, "a frame could not be copied to the back buffer on the swap chain's queue (logged once)"));
             }
         }
+        let called = began.map(|_| stamp());
         // SAFETY: the swap chain's own call, by the one thread that uses it now.
         let shown = unsafe { job.chain.Present(0, if job.tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }) };
+        if let (Some(began), Some(called)) = (began, called) {
+            let returned = stamp();
+            let mut statistics = windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS::default();
+            // SAFETY: a plain query of the swap chain this thread uses now.
+            let _ = unsafe { job.chain.GetFrameStatistics(&mut statistics) };
+            traced([
+                job.frame,
+                job.handed,
+                job.waited,
+                began,
+                called,
+                returned,
+                u64::from(statistics.PresentCount),
+                u64::from(statistics.PresentRefreshCount),
+            ]);
+        }
         let mut refused = false;
         if shown.is_err() && job.tearing {
             tracing::warn!(code = %shown, frame = job.frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
@@ -13767,6 +13833,8 @@ mod present_aside {
                     at: self.at,
                     from: from.clone(),
                 }),
+                handed: 0,
+                waited: 0,
             });
         }
     }
