@@ -3257,6 +3257,23 @@ pub(crate) fn late_free_present() -> bool {
     late_stage() > 2
 }
 
+/// The sweep of [`late_free_present`] goes on with flights in the air
+/// (`VICTORY_SWEEP_AHEAD=1`; off by default): no settle every second and a
+/// half to make a moment with nothing in the air for it.
+///
+/// That settle stood the submitting thread until the card had run all it
+/// was given.
+///
+/// Why it holds: each part of the sweep lets go only of what no list holds
+/// (a list in the air keeps what it names until it is settled and reset)
+/// and drops it by [`retire`], which waits for the submissions running.
+/// With `VICTORY_UPCOPY_CHECK=1` the settle stays: its look needs the card
+/// at rest.
+fn sweep_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_AHEAD").is_some_and(|v| v == "1"))
+}
+
 /// The relay's first stage (`VICTORY_RELAY=1`; off by default; it turns
 /// [`late`] on at stage 3 unless `VICTORY_LATE_WAIT` says another stage,
 /// and is off with it, in the timing run and with kept snapshots).
@@ -6738,6 +6755,13 @@ impl Host {
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
+            sweep();
+            SWEPT.store(now_ms(), Ordering::Relaxed);
+        } else if late_free_present()
+            && now_ms() > SWEPT.load(Ordering::Relaxed) + self.sweep_every_ms()
+            && sweep_ahead()
+            && !upcheck::on()
+        {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + self.sweep_every_ms() {
