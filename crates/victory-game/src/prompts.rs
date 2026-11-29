@@ -9,6 +9,7 @@
 //! title's animated prompts keep their own pictures.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use victory_core::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
@@ -136,17 +137,34 @@ pub(crate) struct Glyph {
 }
 
 /// What a key cap shows for a virtual key; `None` for a key without one.
+/// Mouse buttons (virtual keys 1, 2, 4, 5 and 6) and the modifiers are there
+/// for the mouse and keyboard bindings ([`use_bound_keys`]); the stand-in
+/// pad binds none of them.
 fn key_label(virtual_key: u8) -> Option<&'static str> {
     const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const DIGITS: &str = "0123456789";
     Some(match virtual_key {
+        0x01 => "LMB",
+        0x02 => "RMB",
+        0x04 => "MMB",
+        0x05 => "M4",
+        0x06 => "M5",
         VK_BACK => "\u{232B}",
         VK_TAB => "Tab",
         VK_RETURN => "\u{21B5}",
+        0x10 | 0xA0 | 0xA1 => "Shift",
+        0x11 | 0xA2 | 0xA3 => "Ctrl",
+        0x12 | 0xA4 | 0xA5 => "Alt",
         VK_ESCAPE => "Esc",
+        0x20 => "Space",
         VK_LEFT => "\u{2190}",
         VK_UP => "\u{2191}",
         VK_RIGHT => "\u{2192}",
         VK_DOWN => "\u{2193}",
+        b'0'..=b'9' => {
+            let at = usize::from(virtual_key - b'0');
+            DIGITS.get(at..=at)?
+        }
         b'A'..=b'Z' => {
             let at = usize::from(virtual_key - b'A');
             LETTERS.get(at..=at)?
@@ -155,8 +173,40 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
     })
 }
 
+/// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
+/// when it is on: the prompts show those in place of the stand-in pad's.
+static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
+
+/// Has the prompts show `keys` (each control's keys, first choice first)
+/// instead of the stand-in pad's. Called before the hook is placed; `false`
+/// when keys were given already. A control that none of its keys can name
+/// (bound to the mouse wheel, or not at all: the right stick is the mouse)
+/// keeps its gamepad picture.
+pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
+    BOUND_KEYS.set(keys).is_ok()
+}
+
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    controls.iter().map(|&control| key_label(fallback_key(control))).collect()
+    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
+}
+
+/// [`input_labels`] with the bound keys given: with them, a control shows
+/// the first of its keys that has a label; without, the stand-in pad's key.
+fn labels_for(
+    bound: Option<&[(PadControl, Vec<u8>)]>,
+    controls: &[PadControl],
+) -> Option<Vec<&'static str>> {
+    controls
+        .iter()
+        .map(|&control| match bound {
+            Some(bound) => bound
+                .iter()
+                .filter(|(bound_to, _)| *bound_to == control)
+                .flat_map(|(_, keys)| keys)
+                .find_map(|&key| key_label(key)),
+            None => key_label(fallback_key(control)),
+        })
+        .collect()
 }
 
 /// The key cap: a rounded square, clockwise.
@@ -923,6 +973,24 @@ mod tests {
         assert_eq!(key_label(0x1B), Some("Esc"));
         assert_eq!(key_label(b'Q'), Some("Q"));
         assert_eq!(key_label(0x70), None);
+    }
+
+    #[test]
+    fn bound_keys_name_each_control_by_its_first_key_with_a_label() {
+        use super::labels_for;
+        let bound = vec![
+            (PadControl::A, vec![0x0E, 0x10, 0x0D]),
+            (PadControl::RightTrigger, vec![0x01]),
+            (PadControl::X, vec![0x20]),
+            (PadControl::Y, vec![b'5']),
+        ];
+        assert_eq!(labels_for(Some(&bound), &[PadControl::A]), Some(vec!["Shift"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger]), Some(vec!["LMB"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y]), Some(vec!["Space", "5"]));
+        // Not bound (the right stick is the mouse): the gamepad picture stays.
+        assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), None);
+        // Without bindings, the stand-in pad's keys.
+        assert_eq!(labels_for(None, &[PadControl::A]), Some(vec!["\u{21B5}"]));
     }
 
     fn line(x: i32, y: i32) -> Edge {
