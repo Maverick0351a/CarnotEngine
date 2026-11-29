@@ -471,6 +471,16 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        Self::build(shaders, g, None)
+    }
+
+    /// Only a queued game pipeline has a later demand on which to retry.
+    /// Offline warmers and direct callers retain their usual failure diagnostics.
+    pub(super) fn build(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        mut driver_oom: Option<&mut bool>,
+    ) -> Option<HostPipeline> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
@@ -646,7 +656,7 @@ impl HostPipeline {
             Ok(root) => root,
             Err(e) => {
                 let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
-                super::refused::failed("root signature", shaders, &e, &dxils);
+                super::refused::failed("root signature", shaders, &e, &dxils, driver_oom.as_deref_mut());
                 return None;
             }
         };
@@ -688,7 +698,9 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 Err(e) => {
                     let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
-                    super::refused::failed("compute", shaders, &e, &dxils);
+                    if super::refused::failed("compute", shaders, &e, &dxils, driver_oom.as_deref_mut()) {
+                        return None;
+                    }
                     // SAFETY: as above.
                     super::refused::retry(shaders, &dxils, || unsafe { host.device.CreateComputePipelineState(&desc) })?
                 }
@@ -773,7 +785,7 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 Err(e) => {
                     let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
-                    super::refused::failed("mesh", shaders, &e, &dxils);
+                    super::refused::failed("mesh", shaders, &e, &dxils, driver_oom.as_deref_mut());
                     return None;
                 }
             };
@@ -867,7 +879,9 @@ impl HostPipeline {
             )
         };
         let mut made = make(&desc, &name(rect_gs.as_ref()));
-        if made.is_err() && rect_gs.is_some() && !crate::memguard::deferred() {
+        if made.as_ref().is_err_and(|e| driver_oom.is_none() || e.code() != windows::Win32::Foundation::E_OUTOFMEMORY)
+            && rect_gs.is_some() && !crate::memguard::deferred()
+        {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
             host.log_messages();
@@ -879,7 +893,9 @@ impl HostPipeline {
             Ok(pso) => pso,
             Err(e) => {
                 let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
-                super::refused::failed("graphics", shaders, &e, &dxils);
+                if super::refused::failed("graphics", shaders, &e, &dxils, driver_oom.as_deref_mut()) {
+                    return None;
+                }
                 if depth_bounds {
                     return None;
                 }

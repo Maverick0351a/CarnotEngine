@@ -76,6 +76,8 @@ pub(crate) struct Pending {
     /// Until when (`crate::host::now_ms`) a compile put off for the PC's low
     /// memory is not tried again.
     retry_at: AtomicU64,
+    /// This key exhausted memory inside D3D; its rebuilds share a rate limit.
+    driver_oom: AtomicBool,
     /// The first frame whose draw of this pass over the screen was dropped
     /// after the whole wait (`u64::MAX`: none, or already drawn since).
     screen_dropped: AtomicU64,
@@ -375,6 +377,7 @@ impl Pending {
             waiters: AtomicU32::new(0),
             building: Mutex::new(()),
             retry_at: AtomicU64::new(0),
+            driver_oom: AtomicBool::new(false),
         }
     }
 
@@ -389,23 +392,34 @@ impl Pending {
     }
 
     fn make(&self) {
-        self.make_with(|| {
+        self.make_with(|driver_oom| {
             let began = Instant::now();
-            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+            let made = HostPipeline::build(&self.shaders, self.graphics.as_deref(), Some(driver_oom));
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
         });
     }
 
-    fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
+    fn make_with(&self, build: impl FnOnce(&mut bool) -> Option<HostPipeline>) {
         {
             let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
-            if self.made.get().is_none() {
+            if self.made.get().is_none() && self.retry_blocked() {
+                // A queued worker or synchronous caller may arrive after another
+                // has deferred this same object. Release the queue entry as well.
+                let _ = self.queue_state.compare_exchange(MAKING, NOT_QUEUED, Ordering::Relaxed, Ordering::Relaxed);
+            } else if self.made.get().is_none() {
+                let mut driver_oom = false;
                 crate::memguard::take_deferred();
                 // A failed translation must complete this queue entry and wake its waiters:
                 // a panic left `made` empty for ever and the worker thread gone with it.
-                let (built, deferred) = match catch_unwind(AssertUnwindSafe(build)) {
-                    Ok(pipeline) => (pipeline, crate::memguard::take_deferred()),
+                let (built, deferred) = match catch_unwind(AssertUnwindSafe(|| build(&mut driver_oom))) {
+                    Ok(pipeline) => {
+                        let guarded = crate::memguard::take_deferred();
+                        if driver_oom && pipeline.is_none() {
+                            self.driver_oom.store(true, Ordering::Relaxed);
+                        }
+                        (pipeline, guarded || driver_oom)
+                    }
                     Err(_) => {
                         tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
                         crate::memguard::take_deferred();
@@ -413,7 +427,7 @@ impl Pending {
                     }
                 };
                 if !settle(&self.made, built, deferred) && self.made.get().is_none() {
-                    self.defer();
+                    self.defer(driver_oom);
                 }
             }
         }
@@ -427,10 +441,21 @@ impl Pending {
 /// is tried again.
 const RETRY_AFTER_MS: u64 = 1000;
 
+/// Across the process, at most four new attempts per second on keys previously
+/// refused by D3D for memory. New keys and cache hits do not need a retry slot.
+const DRIVER_RETRY_INTERVAL_MS: u64 = 250;
+static NEXT_DRIVER_RETRY: AtomicU64 = AtomicU64::new(0);
+
+fn reserve_driver_retry(next: &AtomicU64, now: u64) -> bool {
+    let at = next.load(Ordering::Relaxed);
+    now >= at && next.compare_exchange(at, now.saturating_add(DRIVER_RETRY_INTERVAL_MS),
+                                       Ordering::Relaxed, Ordering::Relaxed).is_ok()
+}
+
 /// Records what a build gave in `slot`, once: true if it was recorded. A build
 /// that gave nothing because the memory guard put off its compile (`deferred`)
 /// is not recorded: the pipeline is not refused, only not made yet, and the
-/// next ask makes it. (A refusal of the host's own is recorded for the run.)
+/// next ask makes it. (Other refusals are recorded for the run.)
 fn settle<T>(slot: &OnceLock<Option<T>>, built: Option<T>, deferred: bool) -> bool {
     if deferred && built.is_none() {
         return false;
@@ -443,19 +468,40 @@ impl Pending {
     /// tried again.
     fn retry_waits(&self) -> bool {
         let at = self.retry_at.load(Ordering::Relaxed);
-        at != 0 && crate::host::now_ms() < at
+        if at == 0 {
+            return false;
+        }
+        let now = crate::host::now_ms();
+        now < at || (self.driver_oom.load(Ordering::Relaxed) && now < NEXT_DRIVER_RETRY.load(Ordering::Relaxed))
+    }
+
+    /// Called under this pipeline's build lock, so duplicate worker/draw asks
+    /// cannot bypass its pause or spend a second global retry token.
+    fn retry_blocked(&self) -> bool {
+        let at = self.retry_at.load(Ordering::Relaxed);
+        if at == 0 {
+            return false;
+        }
+        let now = crate::host::now_ms();
+        now < at || (self.driver_oom.load(Ordering::Relaxed) && !reserve_driver_retry(&NEXT_DRIVER_RETRY, now))
     }
 
     /// The build was put off for the PC's low memory: queued again by the next
     /// ask after [`RETRY_AFTER_MS`], not recorded as refused.
-    fn defer(&self) {
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    fn defer(&self, driver_oom: bool) {
+        static GUARD: AtomicU64 = AtomicU64::new(0);
+        static DRIVER: AtomicU64 = AtomicU64::new(0);
+        let (counter, reason) = if driver_oom {
+            (&DRIVER, "D3D12 returned E_OUTOFMEMORY")
+        } else {
+            (&GUARD, "memory guard")
+        };
+        let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
         if n == 1 || n.is_power_of_two() {
             tracing::warn!(
                 shaders = ?self.shaders,
-                so_far = n,
-                "host pipeline not made: the PC is short of memory (memory guard); it is tried again {RETRY_AFTER_MS} ms later, its draws are dropped until then"
+                so_far = n, reason,
+                "host pipeline not made: {reason}; it is tried again {RETRY_AFTER_MS} ms later, its draws are dropped until then"
             );
         }
         self.retry_at.store(crate::host::now_ms() + RETRY_AFTER_MS, Ordering::Relaxed);
@@ -995,7 +1041,13 @@ fn screen_wait_once() -> bool {
 fn wait_for_pipeline(p: &Pending, started: Instant, budget: Duration) -> bool {
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() && !p.retry_waits() {
+    // A driver-retry worker can release its claim because another key took the
+    // shared slot. The cooldown can expire before the waiter runs again;
+    // only a future demand can queue another attempt.
+    while p.made.get().is_none()
+        && !p.retry_waits()
+        && !(p.driver_oom.load(Ordering::Relaxed) && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED)
+    {
         let rest = budget.saturating_sub(started.elapsed());
         if rest.is_zero() {
             return true;
@@ -1929,7 +1981,7 @@ mod tests {
     fn a_pipeline_whose_compile_was_put_off_for_memory_is_made_later() {
         let p = Arc::new(Pending::new(Vec::new(), None));
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        p.make_with(|| {
+        p.make_with(|_| {
             // What the gate does on this thread when it will not start a compile.
             let low = Some(crate::memguard::Figures { physical: 1 << 35, free_physical: 1 << 36, free_commit: 1 << 30 });
             crate::memguard::refuse_compile("a test", crate::memguard::Verdict::Commit, low);
@@ -1949,7 +2001,7 @@ mod tests {
         p.retry_at.store(0, Ordering::Relaxed);
         assert!(!p.retry_waits());
         let mut ran = false;
-        p.make_with(|| {
+        p.make_with(|_| {
             ran = true;
             None
         });
@@ -1957,12 +2009,173 @@ mod tests {
         assert!(matches!(p.made.get(), Some(None)), "now recorded (here: the host had no pipeline for no shaders)");
     }
 
+    #[test]
+    fn actual_driver_allocation_error_leaves_the_pipeline_retryable() {
+        use windows::core::Error;
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+        // The driver retry rate is shared between workers. Isolate this test.
+        const CHILD: &str = "VICTORY_TEST_DRIVER_PSO_OOM";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "pipeline::make::tests::actual_driver_allocation_error_leaves_the_pipeline_retryable", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(result.status.success(), "{}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+            return;
+        }
+        if crate::host::host().is_none() {
+            return; // No D3D12 device on this test host.
+        }
+        let oom = Error::from_hresult(E_OUTOFMEMORY);
+        assert!(!super::super::refused::failed("compute", &[], &oom, &[], None),
+                "a caller without a pending retry must see the failure");
+        let p = Pending::new(Vec::new(), None);
+        p.make_with(|driver_oom| {
+            super::super::refused::failed("compute", &[], &Error::from_hresult(E_OUTOFMEMORY), &[], Some(driver_oom));
+            None
+        });
+        assert!(p.made.get().is_none(), "driver OOM permanently poisoned this pipeline");
+        assert!(p.retry_waits());
+        p.make_with(|_| panic!("immediate worker/draw duplicate reached compilation"));
+        assert!(p.made.get().is_none());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while p.retry_waits() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut retried = false;
+        p.make_with(|_| { retried = true; None });
+        assert!(retried, "a later demand should be allowed to enter the compiler");
+        let bad = Pending::new(Vec::new(), None);
+        bad.make_with(|driver_oom| {
+            super::super::refused::failed("mesh", &[], &Error::from_hresult(E_INVALIDARG), &[], Some(driver_oom));
+            None
+        });
+        assert!(matches!(bad.made.get(), Some(None)));
+    }
+
+    #[test]
+    fn driver_retry_slot_is_shared_across_contending_workers() {
+        let next = AtomicU64::new(0);
+        let until = super::DRIVER_RETRY_INTERVAL_MS;
+        let granted = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| { if super::reserve_driver_retry(&next, 1000) { granted.fetch_add(1, Ordering::Relaxed); } });
+            }
+        });
+        assert_eq!(granted.load(Ordering::Relaxed), 1);
+        assert!(!super::reserve_driver_retry(&next, 1000 + until - 1));
+        assert!(super::reserve_driver_retry(&next, 1000 + until));
+    }
+
+    #[test]
+    fn an_already_admitted_builder_rechecks_after_the_first_builder_defers() {
+        let p = Pending::new(Vec::new(), None);
+        let first_holds_build_lock = std::sync::Barrier::new(2);
+        let second_saw_no_cooldown = std::sync::Barrier::new(2);
+        std::thread::scope(|threads| {
+            let first = threads.spawn(|| p.make_with(|_| {
+                first_holds_build_lock.wait();
+                second_saw_no_cooldown.wait();
+                crate::memguard::refuse_compile("test", crate::memguard::Verdict::Commit, None);
+                None
+            }));
+            first_holds_build_lock.wait();
+            assert!(!p.retry_waits());
+            second_saw_no_cooldown.wait();
+            let mut ran = false;
+            p.make_with(|_| { ran = true; None });
+            first.join().unwrap();
+            assert!(!ran, "the second caller repeated the deferred build");
+            assert!(p.made.get().is_none());
+        });
+    }
+
+    #[test]
+    fn a_queued_worker_honours_a_deferral_by_the_asking_thread() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&p, REQUESTED, false), Some(true));
+        // A compute dispatch queued the job, then tried it on the asking thread.
+        p.make_with(|_| {
+            crate::memguard::refuse_compile("test", crate::memguard::Verdict::Commit, None);
+            None
+        });
+        assert!(p.retry_waits());
+        // Keep that pause in force independent of the test runner's scheduling.
+        p.retry_at.store(u64::MAX, Ordering::Relaxed);
+        let worker = queue.pop(false, 1).expect("the original queue entry");
+        let mut attempts = 0;
+        worker.make_with(|_| { attempts += 1; None });
+        assert_eq!(attempts, 0, "a second builder ran during the cooldown");
+        assert!(p.made.get().is_none(), "the result must stay retryable");
+
+        // The stale worker claim must also be released, or future requests skip it.
+        p.retry_at.store(0, Ordering::Relaxed);
+        assert_eq!(queue.push_as(&p, REQUESTED, false), Some(true));
+        queue.pop(false, 1).unwrap().make_with(|_| { attempts += 1; None });
+        assert_eq!(attempts, 1);
+        assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    #[test]
+    fn a_waiter_wakes_when_the_driver_defers_a_live_pipeline() {
+        let p = Pending::new(Vec::new(), None);
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        std::thread::scope(|threads| {
+            let (starting, started) = std::sync::mpsc::channel();
+            let pending = &p;
+            let waiter = threads.spawn(move || {
+                starting.send(()).unwrap();
+                super::wait_for_pipeline(pending, Instant::now(), Duration::from_secs(2))
+            });
+            started.recv().unwrap();
+            p.make_with(|driver_oom| {
+                *driver_oom = true;
+                None
+            });
+            assert!(!waiter.join().unwrap(), "driver deferral should finish the wait before timeout");
+        });
+    }
+
+    #[test]
+    fn an_expired_global_driver_retry_with_no_worker_is_not_waited_for() {
+        // Isolate the process-wide retry limiter from other pipeline tests.
+        const CHILD: &str = "VICTORY_TEST_IDLE_DRIVER_RETRY";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "pipeline::make::tests::an_expired_global_driver_retry_with_no_worker_is_not_waited_for"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            return;
+        }
+        let p = Pending::new(Vec::new(), None);
+        p.driver_oom.store(true, Ordering::Relaxed);
+        p.retry_at.store(1, Ordering::Relaxed);
+        while crate::host::now_ms() <= 1 {
+            std::thread::yield_now();
+        }
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        super::NEXT_DRIVER_RETRY.store(u64::MAX, Ordering::Relaxed);
+        p.make_with(|_| panic!("a worker entered during another key's retry slot"));
+        assert!(p.made.get().is_none());
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        // The caller resumes after the slot expired. No new request has queued a job.
+        super::NEXT_DRIVER_RETRY.store(0, Ordering::Relaxed);
+        assert!(!p.retry_waits());
+        assert!(!super::wait_for_pipeline(&p, Instant::now(), Duration::ZERO),
+                "an idle deferred key has no worker to wait for");
+    }
+
+
     /// A panic after a compile was put off on the thread is a failure of its
     /// own, recorded, not a pause.
     #[test]
     fn a_panicking_build_is_recorded_even_after_a_put_off_compile() {
         let p = Arc::new(Pending::new(Vec::new(), None));
-        p.make_with(|| {
+        p.make_with(|_| {
             crate::memguard::refuse_compile("a test", crate::memguard::Verdict::Commit, None);
             panic!("synthetic build panic after a compile was put off")
         });
@@ -1993,15 +2206,15 @@ mod tests {
         let failed = bad.clone();
         let next = good.clone();
         let worker = std::thread::spawn(move || {
-            failed.make_with(|| panic!("synthetic pipeline build panic"));
-            next.make_with(|| None);
+            failed.make_with(|_| panic!("synthetic pipeline build panic"));
+            next.make_with(|_| None);
         });
 
         worker.join().expect("the pipeline worker should survive");
         assert!(matches!(bad.made.get(), Some(None)));
         assert!(matches!(good.made.get(), Some(None)));
 
-        bad.make_with(|| panic!("the refused pipeline should stay complete"));
+        bad.make_with(|_| panic!("the refused pipeline should stay complete"));
         assert!(matches!(bad.made.get(), Some(None)));
     }
 

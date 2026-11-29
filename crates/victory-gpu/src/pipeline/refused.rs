@@ -218,20 +218,34 @@ fn key(shaders: &[std::sync::Arc<Shader>]) -> String {
 
 /// Logs a pipeline the host refused, once per key, and counts it by reason.
 /// `stage` is the part that refused it (compute, graphics, mesh, stream,
-/// root signature).
+/// root signature). A queued build supplies its own failure flag. Return
+/// true when that build should retry later and skip synchronous fallback.
 pub(crate) fn failed(
     stage: &'static str,
     shaders: &[std::sync::Arc<Shader>],
     error: &windows::core::Error,
     code: &[&[u8]],
-) {
-    let key = key(shaders);
+    driver_oom: Option<&mut bool>,
+) -> bool {
+    // The allocation guard deliberately returns the same HRESULT as the driver.
+    // It already marked this worker and logged the admission refusal.
+    let oom = error.code() == windows::Win32::Foundation::E_OUTOFMEMORY;
+    if oom && driver_oom.is_some() && crate::memguard::deferred() {
+        return true;
+    }
     let hr = error.code().0 as u32;
     let host = crate::host::host();
     let removed = host
         // SAFETY: a plain query of the device.
         .and_then(|h| unsafe { h.device.GetDeviceRemovedReason() }.err())
         .map(|e| e.code().0 as u32);
+    if let Some(mark) = driver_oom
+        && oom && host.is_some() && removed.is_none()
+    {
+        *mark = true;
+        return true;
+    }
+    let key = key(shaders);
     let messages = host.and_then(|h| h.log_messages());
     let lacks = lacks(code);
     let reason = if !lacks.is_empty() {
@@ -262,6 +276,7 @@ pub(crate) fn failed(
             "host pipeline failed (logged once per key)"
         );
     }
+    false
 }
 
 /// The result of a `VICTORY_SHADER_CAPS` retry.
