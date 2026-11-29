@@ -3018,9 +3018,10 @@ pub(crate) fn let_go_idle() {
                         && crate::host::references(&host.texture) == 1
                 });
                 if free {
+                    let Some(copy) = r.take_unmapped_host(&mut made) else { continue };
                     crate::texture::unstage(at as This);
                     r.host.wanted.store(u32::MAX, Relaxed);
-                    made.take()
+                    Some(copy)
                 } else {
                     None
                 }
@@ -3197,9 +3198,10 @@ pub(crate) fn let_go_idle() {
                         && crate::host::references(&host.texture) == 1
                 });
                 if idle {
+                    let Some(copy) = r.take_unmapped_host(&mut made) else { continue };
                     r.host.used.store(0, Relaxed);
                     r.host.twin_tried.store(false, Relaxed);
-                    made.take()
+                    Some(copy)
                 } else {
                     None
                 }
@@ -3326,11 +3328,22 @@ pub(crate) fn slot_evict_line() {
     if slot_evict_settings().is_none() {
         return;
     }
-    let counts = SLOT_EVICT.each_ref().map(|c| c.swap(0, Relaxed));
+    // The independent lifetime report also reads these counters.
+    static LAST: std::sync::Mutex<[u64; 8]> = std::sync::Mutex::new([0; 8]);
+    let counts = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        eviction_delta(&mut last, SLOT_EVICT.each_ref().map(|c| c.load(Relaxed)))
+    };
     let state = SLOT_STATE.each_ref().map(|c| c.load(Relaxed));
     if let Some(text) = slot_evict_text(counts, state) {
         tracing::info!("{text}");
     }
+}
+
+#[cfg(windows)]
+fn eviction_delta(last: &mut [u64; 8], totals: [u64; 8]) -> [u64; 8] {
+    let before = std::mem::replace(last, totals);
+    std::array::from_fn(|i| totals[i].wrapping_sub(before[i]))
 }
 
 /// [`slot_evict_line`]'s text from [`SLOT_EVICT`]'s counts since the last
@@ -4323,7 +4336,27 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     (r.desc.dimension == BUFFER).then(|| (r.data(), r.desc.width))
 }
 
+// Keep the nonblocking remap guard through detachment, but not through staging cleanup.
+#[cfg(windows)]
+fn take_if_unmapped<T>(at: usize, len: usize, slot: &mut Option<T>) -> Option<T> {
+    if at == 0 || len == 0 || at.checked_add(len).is_none() {
+        return None;
+    }
+    let reading = crate::watch::title_memory_reading_of_now(at, len)?;
+    if !crate::texture::wholly_unmapped(at, len, &reading) {
+        return None;
+    }
+    slot.take()
+}
+
 impl Resource {
+    #[cfg(windows)]
+    fn take_unmapped_host(&self, made: &mut Option<Made>) -> Option<Made> {
+        let Backing::Address(address) = self.backing else { return None };
+        let size = usize::try_from(layout_footprint(&self.desc, &texture_layout(&self.desc)?)?.size).ok()?;
+        take_if_unmapped(address as usize, size, made)
+    }
+
     fn data(&self) -> *mut u8 {
         match self.backing {
             Backing::Committed(ref memory) => memory.ptr.as_ptr(),
@@ -5147,6 +5180,11 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn the_slot_eviction_line_tells_what_eviction_did() {
+        let mut last = [0; 8];
+        let cumulative = [3, 12_000_000, 7, 2, 1, 50, 1, 0];
+        assert_eq!(eviction_delta(&mut last, cumulative), cumulative);
+        assert_eq!(eviction_delta(&mut last, cumulative), [0; 8]);
+        assert_eq!(last, cumulative);
         assert_eq!(slot_evict_text([0; 8], [1, 5, 2, 40]), None);
         // 50 tenths of a second away for the two made again.
         let text = slot_evict_text([3, 12_000_000, 7, 2, 1, 50, 1, 0], [1, 5, 2, 40]).unwrap();
@@ -5167,6 +5205,28 @@ mod tests {
         }
         // Only made again, nothing let go this time: still told.
         assert!(slot_evict_text([0, 0, 0, 1, 0, 30, 0, 0], [0, 0, 0, 0]).is_some_and(|t| t.contains("Evicting: no")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn idle_detach_keeps_a_mapped_middle_page() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE,
+            PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const PAGE: usize = 4096;
+        // SAFETY: only operate on our own three-page test reservation.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_NOACCESS);
+            assert!(!base.is_null());
+            let middle = base.byte_add(PAGE);
+            assert_eq!(VirtualAlloc(middle, PAGE, MEM_COMMIT, PAGE_READWRITE), middle);
+            let mut owner = Some(7);
+            assert_eq!(take_if_unmapped(base as usize, 3 * PAGE, &mut owner), None);
+            assert_eq!(owner, Some(7));
+            assert_ne!(VirtualFree(middle, PAGE, MEM_DECOMMIT), 0);
+            assert_eq!(take_if_unmapped(base as usize, 3 * PAGE, &mut owner), Some(7));
+            assert_eq!(owner, None);
+            assert_ne!(VirtualFree(base, 0, MEM_RELEASE), 0);
+        }
     }
 
     /// Between the lines nothing starts; over the high one eviction starts
