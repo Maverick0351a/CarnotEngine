@@ -37,7 +37,9 @@ impl Player {
     }
 
     /// Where pieces begin in a card buffer, and those the host layer's
-    /// compares look at in a submission.
+    /// compares look at in a submission. (`COMPARE_BATCH` reads spans from its
+    /// jobs buffer rather than inline constants; capture with
+    /// `VICTORY_CARD_BATCH=0` when running upcopies analysis.)
     fn declared(&self, lists: &[Vec<Cmd>]) -> HashMap<u32, (u64, HashSet<u64>)> {
         let compares = self.pipelines_named(COMPARE);
         let mut out: HashMap<u32, (u64, HashSet<u64>)> = HashMap::new();

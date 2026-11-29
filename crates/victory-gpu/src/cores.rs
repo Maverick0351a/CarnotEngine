@@ -39,6 +39,14 @@ fn fast_of(sets: &[(u32, u8)]) -> Vec<u32> {
     if fast.len() == sets.len() { Vec::new() } else { fast }
 }
 
+/// The sets of the fastest class from logical processor `from` on, if there
+/// are slower ones too.
+fn fast_from(sets: &[(u32, u8, u8, u8)], from: u8) -> Vec<u32> {
+    let classes: Vec<(u32, u8)> = sets.iter().map(|c| (c.0, c.1)).collect();
+    let fast = fast_of(&classes);
+    sets.iter().filter(|c| c.2 >= from && fast.contains(&c.0)).map(|c| c.0).collect()
+}
+
 /// Group 0's last-level caches: the logical processors under each (a mask)
 /// and its bytes.
 fn last_level_caches() -> Vec<(usize, u32)> {
@@ -145,7 +153,15 @@ static SUBMIT_SET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 static PROCESS_SETS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
 
 /// The whole process, the title's threads too, on the part with the larger cache ([`halves`]),
-/// unless `VICTORY_CACHE_CORES=0` or the process was started with an affinity mask.
+/// with `VICTORY_CACHE_CORES=1` (off by default), unless the process was started with an
+/// affinity mask.
+///
+/// Off by default: on a 9950X3D with an RTX 5080 (Series X, 1440p, DLSS Performance, RT off,
+/// `main` at `923e38c`, the prologue's cutscenes then a minute on Jason's boat, runs
+/// alternating in one afternoon), placed: median 27.9 / 28.8 / 24.9 fps, cutscenes 36.2 / 40.2 /
+/// 34.9, the boat 43.2 / 43.2 / 41.1; not placed: median 38.8 / 37.9, cutscenes 53.1 / 54.0, the
+/// boat 39.3 / 39.0. The boat gains about 9 %, the rest loses more: the title's threads, which
+/// stream and animate in cutscenes, are short of processors on one half.
 pub(crate) fn place_process() {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask, SetProcessDefaultCpuSets};
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -167,8 +183,8 @@ pub(crate) fn place_process() {
         let lps = sets.iter().filter(|s| proc_sets.contains(&s.0)).fold(0usize, |m, s| m | 1 << s.2);
         let every = sets.iter().fold(0usize, |m, s| m | 1 << s.2);
         let on = format!("{lps:#x}");
-        if std::env::var_os("VICTORY_CACHE_CORES").is_some_and(|v| v == "0") {
-            tracing::info!(on, "VICTORY_CACHE_CORES=0: the process is not put on the logical processors under the larger cache");
+        if std::env::var_os("VICTORY_CACHE_CORES").is_none_or(|v| v != "1") {
+            tracing::info!(on, "the process is not put on the logical processors under the larger cache (VICTORY_CACHE_CORES=1: it is)");
             return;
         }
         let (mut ours, mut all) = (0usize, 0usize);
@@ -192,7 +208,7 @@ pub(crate) fn place_process() {
             others = rest.len(),
             submit_core = ?mode,
             submit_set = carved.unwrap_or(0),
-            "the process runs on the logical processors under the larger cache, pipeline makers, DirectStorage and the runtime's background compiles on the others (VICTORY_CACHE_CORES=0: not)"
+            "the process runs on the logical processors under the larger cache, pipeline makers, DirectStorage and the runtime's background compiles on the others (VICTORY_CACHE_CORES=1)"
         );
         let watch = std::thread::Builder::new().name("victory-cores".to_owned()).spawn(|| {
             keep_off_the_frames_cores("victory-cores");
@@ -270,6 +286,53 @@ pub(crate) fn keep_off_the_frames_cores(what: &str) {
     // SAFETY: our own thread and a list of the system's own set ids.
     if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), rest.as_ptr(), rest.len() as u32) } == 0 {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept off the frames' cores");
+    }
+}
+
+/// `VICTORY_PIPELINE_FAST_CORES=n`: a pipeline worker making one that took
+/// 10 s or more before (the slow list's time) is kept on the fast cores from
+/// logical processor `n` on while it makes it, and let go after; the `n`
+/// below it are left to other programs. Unset: off. A program that takes
+/// minutes to translate can otherwise end up on a slow core.
+pub(crate) fn hold_long_on_fast_cores() -> bool {
+    long_from().is_some()
+}
+
+fn long_from() -> Option<u8> {
+    static FROM: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    *FROM.get_or_init(|| {
+        let v = std::env::var("VICTORY_PIPELINE_FAST_CORES").ok()?;
+        v.trim().parse().ok()
+    })
+}
+
+/// Keeps the calling thread on those cores (`hold`), or puts it back where
+/// [`keep_off_the_frames_cores`] had it.
+pub(crate) fn hold_on_fast_cores(hold: bool) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    static FAST: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    let fast = FAST.get_or_init(|| {
+        let from = long_from().unwrap_or(0);
+        let mut fast = fast_from(&cpu_sets(), from);
+        if let Some((_, rest)) = placed() {
+            fast.retain(|id| rest.contains(id));
+        }
+        tracing::info!(fast = fast.len(), from, "long pipelines are kept on the fast cores");
+        fast
+    });
+    if fast.is_empty() {
+        return;
+    }
+    let back = placed().map(|h| &h.1);
+    let (list, n) = match (hold, back) {
+        (true, _) => (fast.as_ptr(), fast.len() as u32),
+        (false, Some(rest)) => (rest.as_ptr(), rest.len() as u32),
+        (false, None) => (std::ptr::null(), 0),
+    };
+    // SAFETY: our own thread and a list of the system's own set ids (or none,
+    // which clears the selection).
+    if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), list, n) } == 0 {
+        tracing::warn!(hold, error = %std::io::Error::last_os_error(), "the pipeline worker's processors could not be set");
     }
 }
 
@@ -428,6 +491,104 @@ impl Priority {
     }
 }
 
+/// `VICTORY_CPU_LOG=1`: once a second, for the title memory copies and the
+/// heap pass, the time each thread spent at them by the logical processor it
+/// was on when a piece ended (`GetCurrentProcessorNumber`), and the share of
+/// it on the fast cores. Off by default.
+pub(crate) mod log {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, LazyLock, Mutex};
+
+    pub(crate) const COPIES: usize = 0;
+    pub(crate) const HEAP: usize = 1;
+    const WHAT: [&str; 2] = ["copies", "heap pass"];
+    const CPUS: usize = 64;
+
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_CPU_LOG").is_some_and(|v| v == "1"));
+
+    struct Thread {
+        name: String,
+        micros: [[AtomicU64; CPUS]; 2],
+    }
+
+    static THREADS: Mutex<Vec<Arc<Thread>>> = Mutex::new(Vec::new());
+
+    thread_local! {
+        static THIS: Arc<Thread> = {
+            let this = Arc::new(Thread {
+                name: std::thread::current().name().unwrap_or("title").to_owned(),
+                micros: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+            });
+            THREADS.lock().unwrap_or_else(|e| e.into_inner()).push(this.clone());
+            this
+        };
+    }
+
+    /// `us` spent at `what` by the calling thread.
+    pub(crate) fn note(what: usize, us: u64) {
+        if !*ON {
+            return;
+        }
+        static WATCHER: std::sync::Once = std::sync::Once::new();
+        WATCHER.call_once(|| {
+            std::thread::Builder::new().name("victory-cpu-log".into()).spawn(watch).ok();
+        });
+        // SAFETY: no arguments; the calling thread's processor number.
+        let cpu = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessorNumber() } as usize;
+        THIS.with(|t| t.micros[what][cpu.min(CPUS - 1)].fetch_add(us, Ordering::Relaxed));
+    }
+
+    fn watch() {
+        let sets = super::cpu_sets();
+        let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
+        let fast = |cpu: usize| sets.iter().any(|c| c.2 as usize == cpu && c.1 == best);
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let threads = THREADS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            for (what, name) in WHAT.iter().enumerate() {
+                let (mut all, mut on_fast) = (0u64, 0u64);
+                let mut by = std::collections::BTreeMap::<&str, ([u64; CPUS], usize)>::new();
+                for t in &threads {
+                    let taken: Vec<u64> = t.micros[what].iter().map(|m| m.swap(0, Ordering::Relaxed)).collect();
+                    if taken.iter().all(|&us| us == 0) {
+                        continue;
+                    }
+                    let entry = by.entry(&t.name).or_insert(([0; CPUS], 0));
+                    entry.1 += 1;
+                    for (cpu, &us) in taken.iter().enumerate() {
+                        entry.0[cpu] += us;
+                        all += us;
+                        if fast(cpu) {
+                            on_fast += us;
+                        }
+                    }
+                }
+                if all == 0 {
+                    continue;
+                }
+                let threads: Vec<String> = by
+                    .iter()
+                    .map(|(name, (cpus, n))| {
+                        let at: Vec<String> = cpus
+                            .iter()
+                            .enumerate()
+                            .filter(|&(_, &us)| us >= 100)
+                            .map(|(cpu, &us)| format!("{cpu}:{:.1}", us as f64 / 1e3))
+                            .collect();
+                        format!("{name} x{n} {:.1} ms [{}]", cpus.iter().sum::<u64>() as f64 / 1e3, at.join(" "))
+                    })
+                    .collect();
+                tracing::info!(
+                    "cpu {name} {:.1} ms, {:.0}% on the fast cores: {}",
+                    all as f64 / 1e3,
+                    on_fast as f64 * 100.0 / all as f64,
+                    threads.join("; ")
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,8 +598,17 @@ mod tests {
         assert_eq!(fast_of(&[(256, 1), (257, 1), (258, 0)]), [256, 257]);
         assert!(fast_of(&[(256, 0), (257, 0)]).is_empty());
         assert!(fast_of(&[]).is_empty());
+        assert_eq!(fast_from(&[(256, 1, 0, 0), (257, 1, 4, 2), (258, 0, 16, 8)], 4), [257]);
+        assert_eq!(fast_from(&[(256, 1, 0, 0), (257, 1, 4, 2), (258, 0, 16, 8)], 0), [256, 257]);
+        assert!(fast_from(&[(256, 0, 0, 0), (257, 0, 4, 2)], 0).is_empty());
         assert!(!cpu_sets().is_empty());
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
+        std::thread::spawn(|| {
+            hold_on_fast_cores(true);
+            hold_on_fast_cores(false);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

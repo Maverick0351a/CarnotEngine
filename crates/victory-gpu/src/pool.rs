@@ -45,12 +45,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let host_low = crate::residency::host_room_low();
     let limit = if host_low { SPARE } else { spares(memory, crate::host::keep_freed() && !pressure) };
-    SPARES.store(limit, Ordering::Relaxed);
+    let texture_limit = texture_spares(memory, limit, spare_scale().then(ahead));
+    SPARES.store(texture_limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
     if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, limit, true);
+        pool.reclaim(tick, texture_limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
@@ -79,6 +80,27 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         if ASKED.fetch_add(1, Ordering::Relaxed).is_multiple_of(5) {
             stats();
         }
+    }
+}
+
+/// Caps empty texture blocks by the DXGI budget only with VICTORY_SPARE_SCALE=1.
+fn spare_scale() -> bool {
+    static SCALE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| std::env::var_os("VICTORY_SPARE_SCALE").is_some_and(|v| v == "1"))
+}
+
+fn texture_spares(memory: Option<[u64; 4]>, limit: usize, ripe_ahead: Option<usize>) -> usize {
+    match (memory, ripe_ahead) {
+        (Some([budget, ..]), Some(ripe_ahead)) => {
+            // Ripe::now and Pool::rested share SPARES. Keep the ripe target and the
+            // staging ceiling; the upload and shared buffer ceilings are lower still.
+            let scaled = (budget / 32 / BLOCK)
+                .max(ripe_ahead as u64)
+                .max(STAGING_KEPT as u64)
+                .min(SPARE_KEPT as u64);
+            limit.min(scaled as usize)
+        }
+        _ => limit,
     }
 }
 
@@ -113,6 +135,8 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_POOL").is_none_or(|v| v != "0"))
 }
 
+const DEFAULT_RIPE_BLOCKS: usize = 12;
+
 /// How many blocks of textures are made ahead, so that one has been there
 /// for a while when its first piece is taken (`VICTORY_RIPE_BLOCKS`, 12;
 /// 0: none, and new blocks are used at once, as before).
@@ -127,7 +151,12 @@ pub(crate) fn on() -> bool {
 /// no such lists: pieces are cut from those first.
 fn ahead() -> usize {
     static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *AHEAD.get_or_init(|| std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(12))
+    *AHEAD.get_or_init(|| {
+        std::env::var("VICTORY_RIPE_BLOCKS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(DEFAULT_RIPE_BLOCKS)
+    })
 }
 
 /// Submissions begun and finished ([`crate::host::submissions`]), and how
@@ -777,6 +806,10 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 /// 64 KiB multiples have none of that, for some memory (at most 60 KiB a
 /// small texture).
 fn small_placement() -> bool {
+    // `VICTORY_HOT_AB` file: new placements only (each piece keeps the alignment it was made with).
+    if let Some(v) = crate::hot::over("VICTORY_POOL_SMALL") {
+        return v != "0";
+    }
     #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(on) = crate::ab::pick("VICTORY_POOL_SMALL") {
         return on;
@@ -1014,7 +1047,7 @@ pub(crate) unsafe fn texture(
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::fresh(1),
         };
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
@@ -1089,7 +1122,14 @@ pub(crate) unsafe fn texture(
 /// them.
 pub(crate) fn buffers_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BUFFER_POOL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| {
+        // Off on a small host by default: the pool's 64 MiB L0 blocks sit
+        // there until they are empty whole (a single cached piece pins one),
+        // and with under 24 GiB of RAM the L0 caches of ours add up past
+        // the 8 GiB Windows gives the card (issue #1520). A switch decides
+        // as before.
+        std::env::var_os("VICTORY_BUFFER_POOL").map_or_else(|| !crate::residency::small_host_ram(), |v| v != "0")
+    })
 }
 
 /// The largest buffer [`cpu_buffer`] cuts from a block; larger ones are
@@ -1452,6 +1492,62 @@ mod tests {
         assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
+    }
+
+    #[test]
+    fn empty_texture_blocks_scale_only_when_opted_in() {
+        for (gib, without_ripe, with_ripe) in [
+            (1u64, 8, 12),
+            (8, 8, 12),
+            (12, 8, 12),
+            (16, 8, 12),
+            (24, 12, 12),
+            (32, 16, 16),
+            (256, SPARE_KEPT, SPARE_KEPT),
+        ] {
+            let budget = gib << 30;
+            for (percent, legacy) in [(84, SPARE_KEPT), (85, SPARE), (86, SPARE)] {
+                let memory = Some([budget, (budget * percent).div_ceil(100), 0, 0]);
+                let limit = spares(memory, true);
+                for (ripe_ahead, expected) in [
+                    (None, legacy),
+                    (Some(0), legacy.min(without_ripe)),
+                    (Some(DEFAULT_RIPE_BLOCKS), legacy.min(with_ripe)),
+                    (Some(16), legacy.min(without_ripe.max(16))),
+                ] {
+                    let texture_limit = texture_spares(memory, limit, ripe_ahead);
+                    assert_eq!(texture_limit, expected, "{gib} GiB at {percent}%, ripe={ripe_ahead:?}");
+                    if let Some(ripe) = ripe_ahead {
+                        assert_eq!(ripe.min(texture_limit), ripe.min(limit));
+                    }
+                }
+                // room() selects SPARE under host pressure even when the card has room.
+                assert_eq!(texture_spares(memory, SPARE, Some(DEFAULT_RIPE_BLOCKS)), SPARE);
+            }
+        }
+        assert_eq!(texture_spares(None, SPARE, Some(DEFAULT_RIPE_BLOCKS)), SPARE);
+        assert_eq!(
+            texture_spares(Some([8 << 30, 1 << 30, 0, 0]), SPARE_KEPT, Some(SPARE_KEPT + 1)),
+            SPARE_KEPT
+        );
+    }
+
+    #[test]
+    fn texture_scaling_does_not_trim_more_staging_or_buffer_blocks() {
+        let memory = Some([8 << 30, 1 << 30, 0, 0]);
+        let limit = spares(memory, true);
+        let scaled = texture_spares(memory, limit, Some(0)); // Lowest cap with room.
+        for (most, expected) in [(SPARE_KEPT, scaled), (STAGING_KEPT, STAGING_KEPT), (BUFFERS_KEPT, BUFFERS_KEPT)] {
+            let mut pool = Pool::new(most);
+            for i in 0..SPARE_KEPT {
+                pool.add(i, 0);
+            }
+            pool.reclaim(0, limit, true);
+            assert_eq!(pool.blocks(), most);
+            // The per-allocation rested() path passes the shared limit to reclaim.
+            pool.reclaim(0, scaled, false);
+            assert_eq!(pool.blocks(), expected);
+        }
     }
 
     #[test]

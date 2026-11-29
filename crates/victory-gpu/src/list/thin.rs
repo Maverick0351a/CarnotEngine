@@ -302,6 +302,9 @@ struct Inner {
     translated: u64,
     /// Threads waiting in [`Recording::caught_up`].
     waiters: u32,
+    /// Microseconds of translation so far.
+    #[cfg(feature = "diagnostics")]
+    us: u64,
 }
 
 impl Recording {
@@ -385,8 +388,13 @@ impl Recording {
         #[cfg(test)]
         let (calls, closed) = tests::translate(back, stream);
         span.end();
+        let us = began.elapsed().as_micros() as u64;
         STATS[0].fetch_add(calls, Relaxed);
-        STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        STATS[1].fetch_add(us, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        if repeat::on() {
+            held(&self.inner).us += us;
+        }
         closed
     }
 
@@ -404,9 +412,15 @@ impl Recording {
             inner.closed = true;
             let kept = std::mem::take(&mut inner.kept);
             crate::timeline::point("recording closed", std::ptr::from_ref(self) as u64);
+            #[cfg(feature = "diagnostics")]
+            let us = std::mem::take(&mut inner.us);
             self.done.store(true, Release);
             self.moved.notify_all();
             drop(inner);
+            #[cfg(feature = "diagnostics")]
+            if repeat::on() {
+                repeat::closed(&kept, us);
+            }
             give_back(kept);
             STATS[2].fetch_add(1, Relaxed);
             // (Not in the tests, which have no line.)
@@ -525,6 +539,10 @@ pub(crate) fn line(frames: f64) {
         s[5] / 1000.0,
         in_order()
     );
+    #[cfg(feature = "diagnostics")]
+    if repeat::on() {
+        repeat::line(frames);
+    }
 }
 
 #[inline]
@@ -1080,6 +1098,141 @@ const MINE: [(usize, *const ()); 50] = [
     (130, sync as *const ()),
     (137, list_reset_x as *const ()),
 ];
+
+/// `VICTORY_THIN_REPEAT=1`: counts what of each translated list came one to
+/// three frames before word for word (an upload's block left out): whole
+/// lists, lists of the same calls with other words, single calls, and draws
+/// with the calls since the draw before. What translating a list once and
+/// running it again could save. Off by default; it only counts.
+#[cfg(feature = "diagnostics")]
+mod repeat {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_REPEAT").is_some_and(|v| v == "1"))
+    }
+
+    /// Lists, again, their us; same calls again; calls, again; indirect, again;
+    /// draws, again; draws with their state again, the calls of those.
+    static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+
+    /// Hash to the frame it was last seen in.
+    #[derive(Default)]
+    struct Seen {
+        frame: u64,
+        lists: HashMap<u64, u64>,
+        shapes: HashMap<u64, u64>,
+        calls: HashMap<u64, u64>,
+        groups: HashMap<u64, u64>,
+    }
+    static SEEN: LazyLock<Mutex<Seen>> = LazyLock::new(Mutex::default);
+
+    fn mix(h: u64, w: u64) -> u64 {
+        (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95)
+    }
+
+    /// Seen in one of the three frames before `now`.
+    fn again(m: &mut HashMap<u64, u64>, h: u64, now: u64) -> bool {
+        m.insert(h, now).is_some_and(|f| f < now && f + 3 >= now)
+    }
+
+    fn is_draw(op: u64) -> bool {
+        [Plain::DRAW, Plain::DRAW_INDEXED, Plain::DISPATCH, Plain::DISPATCH_X, Plain::DISPATCH_MESH]
+            .into_iter()
+            .chain([Plain::DISPATCH_MESH_X, Plain::EXECUTE_INDIRECT])
+            .any(|p| p as u64 == op)
+    }
+
+    /// A list closed after `us` microseconds of translation; `kept` its words.
+    pub(super) fn closed(kept: &[Vec<u64>], us: u64) {
+        let (mut list, mut shape, mut group, mut in_group) = (0u64, 0u64, 0u64, 0u64);
+        let mut calls: Vec<(u64, u64)> = Vec::new();
+        let mut groups: Vec<(u64, u64)> = Vec::new();
+        for stream in kept {
+            let mut i = 0;
+            while i < stream.len() {
+                let head = stream[i];
+                let (op, len) = (head & 0xffff, (head >> 16) as usize);
+                let w = &stream[i + 1..i + 1 + len];
+                i += 1 + len;
+                if op == UPLOAD {
+                    continue;
+                }
+                let call = w.iter().fold(mix(0, head), |h, &x| mix(h, x));
+                list = mix(list, call);
+                shape = mix(shape, op);
+                group = mix(group, call);
+                in_group += 1;
+                calls.push((call, op));
+                if is_draw(op) {
+                    groups.push((group, in_group));
+                    (group, in_group) = (0, 0);
+                }
+            }
+        }
+        let now = crate::queue::presented();
+        let mut seen = held(&SEEN);
+        let s = &mut *seen;
+        if s.frame != now {
+            s.frame = now;
+            for m in [&mut s.lists, &mut s.shapes, &mut s.calls, &mut s.groups] {
+                m.retain(|_, f| *f + 3 >= now);
+            }
+        }
+        let mut c = [0u64; 12];
+        c[0] = 1;
+        if again(&mut s.lists, list, now) {
+            c[1] = 1;
+            c[2] = us;
+        }
+        c[3] = again(&mut s.shapes, shape, now) as u64;
+        for &(h, op) in &calls {
+            let a = again(&mut s.calls, h, now) as u64;
+            c[4] += 1;
+            c[5] += a;
+            if op == Plain::EXECUTE_INDIRECT as u64 {
+                c[6] += 1;
+                c[7] += a;
+            }
+            if is_draw(op) {
+                c[8] += 1;
+                c[9] += a;
+            }
+        }
+        for &(h, n) in &groups {
+            if again(&mut s.groups, h, now) {
+                c[10] += 1;
+                c[11] += n;
+            }
+        }
+        drop(seen);
+        for (k, v) in c.into_iter().enumerate() {
+            COUNTS[k].fetch_add(v, Relaxed);
+        }
+    }
+
+    pub(super) fn line(frames: f64) {
+        let c: Vec<f64> = COUNTS.iter().map(|c| c.swap(0, Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "translated lists word for word as one to three frames before, per frame (VICTORY_THIN_REPEAT): lists {:.1} of {:.1} ({:.1} ms of translation), same calls {:.1}; calls {:.0} of {:.0}, indirect {:.0} of {:.0}, draws {:.0} of {:.0}; draws with the calls in front {:.0} ({:.0} calls)",
+            c[1],
+            c[0],
+            c[2] / 1000.0,
+            c[3],
+            c[5],
+            c[4],
+            c[7],
+            c[6],
+            c[9],
+            c[8],
+            c[10],
+            c[11]
+        );
+    }
+}
 
 #[cfg(test)]
 mod tests {

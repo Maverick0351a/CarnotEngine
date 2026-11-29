@@ -50,7 +50,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
@@ -498,6 +498,55 @@ fn same_name(name: &str) -> MutexGuard<'static, ()> {
     LOADING[at % LOADING.len()].lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Set while a save serialises the library.
+static SAVING: AtomicBool = AtomicBool::new(false);
+
+/// `VICTORY_LIBRARY_LOADS=N`: at most N loads in the driver at once (with
+/// many workers loading from one library, single loads blocked for
+/// seconds). Unset, 0 or not a number: no limit.
+fn load_turn() -> Option<LoadTurn> {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        std::env::var("VICTORY_LIBRARY_LOADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    });
+    if most == 0 {
+        return None;
+    }
+    let mut loading = LOADING.lock().unwrap_or_else(|e| e.into_inner());
+    while *loading >= most {
+        loading = LOAD_DONE.wait(loading).unwrap_or_else(|e| e.into_inner());
+    }
+    *loading += 1;
+    Some(LoadTurn)
+}
+
+static LOADING: Mutex<usize> = Mutex::new(0);
+static LOAD_DONE: Condvar = Condvar::new();
+
+struct LoadTurn;
+
+impl Drop for LoadTurn {
+    fn drop(&mut self) {
+        *LOADING.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        LOAD_DONE.notify_one();
+    }
+}
+
+/// `VICTORY_LIBRARY_LOAD_HOLD=1`: a load waits while a save serialises,
+/// instead of going into the driver beside it (most slow loads we logged
+/// overlapped a save).
+fn hold_for_save() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_LOAD_HOLD").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_LIBRARY_SAVE_QUIET=ms`: a save on the clock waits until no
+/// load has run for that long; the save at exit does not.
+fn save_quiet_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| std::env::var("VICTORY_LIBRARY_SAVE_QUIET").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
 /// With `VICTORY_LIBRARY_LOCK=1`: held by every library call, as before.
 fn one_call() -> Option<MutexGuard<'static, ()>> {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -540,27 +589,29 @@ fn null_when_empty(bytes: &[u8]) -> *const std::ffi::c_void {
     bytes.as_ptr().cast()
 }
 
+/// A host library of `bytes`, which must outlive it.
+fn make(device: &ID3D12Device1, bytes: &[u8]) -> windows::core::Result<ID3D12PipelineLibrary1> {
+    let pointer = null_when_empty(bytes);
+    let mut library: Option<ID3D12PipelineLibrary> = None;
+    // SAFETY: the caller keeps the bytes beside the library.
+    unsafe {
+        (Interface::vtable(device).CreatePipelineLibrary)(
+            Interface::as_raw(device),
+            pointer,
+            bytes.len(),
+            &ID3D12PipelineLibrary::IID,
+            (&raw mut library).cast(),
+        )
+        .ok()?;
+    }
+    library.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))?.cast()
+}
+
 /// The library in `blob`, or an empty one if the host rejects the blob (an
 /// adapter or driver change, damage).
 fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
-    let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
-        let pointer = null_when_empty(bytes);
-        let mut library: Option<ID3D12PipelineLibrary> = None;
-        // SAFETY: the bytes outlive the library (kept beside it).
-        unsafe {
-            (Interface::vtable(device).CreatePipelineLibrary)(
-                Interface::as_raw(device),
-                pointer,
-                bytes.len(),
-                &ID3D12PipelineLibrary::IID,
-                (&raw mut library).cast(),
-            )
-            .ok()?;
-        }
-        library.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))?.cast()
-    };
     if !blob.bytes().is_empty() {
-        match make(blob.bytes()) {
+        match make(device, blob.bytes()) {
             Ok(library) => {
                 let bytes = blob.bytes().len();
                 BLOB.store(bytes as u64, Ordering::Relaxed);
@@ -586,7 +637,7 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
     // The rejected bytes are let go (a mapped file is unmapped) before the
     // empty library is made: nothing reads them any more.
     drop(blob);
-    let library = make(&[]).ok()?;
+    let library = make(device, &[]).ok()?;
     Some(Library {
         library,
         _blob: Blob::None,
@@ -609,6 +660,97 @@ pub(crate) fn warm() -> bool {
     OPENED.load(Ordering::Relaxed) == 2
 }
 
+/// `VICTORY_LIBRARY_SHARDS=n` (2 to 16): loads spread over `n` host
+/// libraries by name, so that they do not all wait in one library object's
+/// own synchronisation. The first is the library; the others are made from
+/// its bytes when the library is loaded, read only. A name missing from its
+/// copy (stored since the start) is loaded from the library, and stores and
+/// saves only go to the library, so every load returns the pipeline the
+/// library holds. Off by default (one library, as before). Measured: 16
+/// workers in library loads of 8 to 57 s each, on about one core.
+fn shard_count() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_LIBRARY_SHARDS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|n| (2..=16).contains(n))
+            .unwrap_or(1)
+    })
+}
+
+struct Shard(ID3D12PipelineLibrary1);
+// SAFETY: as for `Library`: a free-threaded D3D12 object.
+unsafe impl Send for Shard {}
+// SAFETY: as above.
+unsafe impl Sync for Shard {}
+
+static SHARDS: OnceLock<Vec<Shard>> = OnceLock::new();
+static SHARD_LOADS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static SHARD_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// The copies of the library besides the first, made once from its bytes.
+fn shards(library: &'static Library) -> &'static [Shard] {
+    SHARDS.get_or_init(|| {
+        let n = shard_count();
+        let bytes = library._blob.bytes();
+        if n < 2 || bytes.is_empty() {
+            return Vec::new();
+        }
+        let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
+            return Vec::new();
+        };
+        let mut all = Vec::new();
+        let began = std::time::Instant::now();
+        for _ in 1..n {
+            // The library's bytes live as long as it does: for the run.
+            match make(&device, bytes) {
+                Ok(copy) => all.push(Shard(copy)),
+                Err(e) => {
+                    tracing::warn!(error = %e, made = all.len() + 1, "a copy of the host pipeline library was refused: fewer shards");
+                    break;
+                }
+            }
+        }
+        tracing::info!(
+            shards = all.len() + 1,
+            bytes = bytes.len(),
+            ms = began.elapsed().as_millis() as u64,
+            "host pipeline library shards made (VICTORY_LIBRARY_SHARDS)"
+        );
+        all
+    })
+}
+
+/// Which of the `n` libraries loads `name` (a hash in hex; 0: the library).
+fn shard_of(name: &str, n: usize) -> usize {
+    name.get(..8).and_then(|h| u32::from_str_radix(h, 16).ok()).map_or(0, |h| h as usize % n)
+}
+
+/// Loads `name` from its shard, or from the library when the shard does not
+/// have it.
+fn load_sharded(
+    library: &'static Library,
+    name: PCWSTR,
+    text: &str,
+    load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    let copies = shards(library);
+    let at = shard_of(text, copies.len() + 1);
+    let done = SHARD_LOADS[at].fetch_add(1, Ordering::Relaxed) + 1;
+    if done % 500 == 0 {
+        let per: Vec<u64> = (0..=copies.len()).map(|i| SHARD_LOADS[i].load(Ordering::Relaxed)).collect();
+        tracing::info!(?per, missed = SHARD_MISSES.load(Ordering::Relaxed), "host pipeline library shard loads");
+    }
+    if at == 0 {
+        return load(&library.library, name);
+    }
+    load(&copies[at - 1].0, name).or_else(|_| {
+        SHARD_MISSES.fetch_add(1, Ordering::Relaxed);
+        load(&library.library, name)
+    })
+}
+
 /// A pipeline's name in the library: the hash of what its host
 /// description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
@@ -629,28 +771,74 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
     h.finalize().to_hex()[..32].to_owned()
 }
 
+/// `VICTORY_LIBRARY_LOADS=never`: nothing is loaded from the library, every
+/// pipeline is made and stored, for telling the driver's loads apart from
+/// its compiles when a run stalls in them. Unset: loads as before.
+fn never_load() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LIBRARY_LOADS").is_ok_and(|v| v.trim() == "never"))
+}
+
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
 pub(crate) fn pipeline(
     name: &str,
-    load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
+        // The driver's compiler takes gigabytes for a big program, and where
+        // it finds no memory it ends the process: not started while the PC is
+        // short (`crate::compilemem`); the maker is told, and makes the
+        // pipeline again later.
+        let Some(_permit) = crate::compilemem::begin(name) else {
+            return Err(crate::memguard::refusal());
+        };
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
     let began = std::time::Instant::now();
-    let loaded = {
-        let _all = one_call();
-        let _one = same_name(name);
-        let _call = call("load", name);
-        load(&library.library, PCWSTR(wide.as_ptr()))
+    let (loaded, named, held, during_save) = if never_load() {
+        let none = std::time::Duration::ZERO;
+        (Err(windows::core::Error::new(windows::Win32::Foundation::E_INVALIDARG, "VICTORY_LIBRARY_LOADS=never")), none, none, false)
+    } else {
+        let loaded = {
+            let _turn = load_turn();
+            let _all = one_call();
+            let _one = same_name(name);
+            let named = began.elapsed();
+            let _save = hold_for_save().then(|| library.saving.read().unwrap_or_else(|e| e.into_inner()));
+            let held = began.elapsed();
+            let during_save = SAVING.load(Ordering::Relaxed);
+            let _call = call("load", name);
+            let loaded = if shard_count() > 1 {
+                load_sharded(library, PCWSTR(wide.as_ptr()), name, load)
+            } else {
+                load(&library.library, PCWSTR(wide.as_ptr()))
+            };
+            (loaded, named, held, during_save)
+        };
+        // The load read the library's file (see `trim`).
+        LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
+        TRIMMED.store(false, Ordering::Relaxed);
+        loaded
     };
-    // The load read the library's file (see `trim`).
-    LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
-    TRIMMED.store(false, Ordering::Relaxed);
+    let load_took = began.elapsed();
+    if load_took >= std::time::Duration::from_secs(2) {
+        // Splits a slow load into the wait for a turn and the same name,
+        // the wait for a save, and the driver's own call.
+        tracing::info!(
+            name,
+            ms = load_took.as_millis() as u64,
+            name_wait_ms = named.as_millis() as u64,
+            save_wait_ms = (held - named).as_millis() as u64,
+            call_ms = (load_took - held).as_millis() as u64,
+            during_save = during_save || SAVING.load(Ordering::Relaxed),
+            loaded = loaded.is_ok(),
+            "pipeline library: slow load"
+        );
+    }
     let refused = match loaded {
         Ok(pso) => {
             LOADED.fetch_add(1, Ordering::Relaxed);
@@ -666,6 +854,9 @@ pub(crate) fn pipeline(
     };
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
+        let Some(_permit) = crate::compilemem::begin(name) else {
+            return Err(crate::memguard::refusal());
+        };
         let _call = call("make", name);
         create()?
     };
@@ -694,6 +885,18 @@ pub(crate) fn pipeline(
     Ok(pso)
 }
 
+/// Whether a load from the library is running on any thread.
+fn loads_running() -> bool {
+    CALLS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c.1 == "load")
+}
+
+/// `VICTORY_LIBRARY_SAVE_AFTER_LOADS=1`: [`save_while_busy`] waits for a
+/// moment no load runs. Off by default.
+fn save_after_loads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_SAVE_AFTER_LOADS").is_some_and(|v| v == "1"))
+}
+
 /// As [`save`], from a worker while more pipelines are still queued.
 ///
 /// Every save serialises the whole library (over a gigabyte once it is warm)
@@ -704,12 +907,36 @@ pub(crate) fn pipeline(
 /// seconds (default 180; 20 as before); the save when the queue runs dry and
 /// the one at exit are as they were.
 pub(crate) fn save_while_busy() {
+    // Not while a load is in the driver: the serialise waits for it and every
+    // load after waits behind the serialise. One run's second save held 20.8 s
+    // for 26 MB and the title froze 15 s; its first, between loads, took
+    // 35 ms. The save is left for a later pipeline, still due.
+    if save_after_loads() && loads_running() {
+        return;
+    }
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     static EVERY: OnceLock<std::time::Duration> = OnceLock::new();
     let every = *EVERY.get_or_init(|| {
         let secs = std::env::var("VICTORY_LIBRARY_SAVE_BUSY_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(180);
         std::time::Duration::from_secs(secs)
     });
+    // A cold run is one burst from start to end, so it saved nothing until
+    // its first 180 s: one made 708 pipelines, died 43 s into the game and
+    // left the library as it was at launch (8,262 bytes), and the next run
+    // was cold again. With VICTORY_LIBRARY_SAVE_MADE=N a library that was
+    // under 64 MB at launch is saved in a burst too, once N pipelines were
+    // added (at most every 20 s).
+    static MADE_EVERY: OnceLock<u64> = OnceLock::new();
+    let made_every = *MADE_EVERY.get_or_init(|| {
+        let n = std::env::var("VICTORY_LIBRARY_SAVE_MADE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        let dir = DIR.get();
+        let at_launch = dir.and_then(|d| std::fs::metadata(d.join(LIBRARY_FILE)).ok()).map_or(0, |m| m.len());
+        if at_launch < 64 << 20 { n } else { 0 }
+    });
+    if made_every > 0 && library().is_some_and(|l| l.added.load(Ordering::Relaxed) >= made_every) {
+        save(false);
+        return;
+    }
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         match *last {
@@ -790,6 +1017,10 @@ pub(crate) fn save(now: bool) {
         if !now && last.is_some_and(|t| t.elapsed() < every) {
             return;
         }
+        let quiet = save_quiet_ms();
+        if !now && quiet > 0 && crate::host::now_ms() < LOADED_AT.load(Ordering::Relaxed) + quiet {
+            return;
+        }
         *last = Some(std::time::Instant::now());
     }
     if let Err(e) = std::fs::create_dir_all(dir) {
@@ -819,7 +1050,10 @@ pub(crate) fn save(now: bool) {
             // SAFETY: a plain query.
             let size = unsafe { library.library.GetSerializedSize() };
             let _call = call("serialise", "the whole library");
-            if let Err(e) = serialise(&library.library, &tmp, size) {
+            SAVING.store(true, Ordering::Relaxed);
+            let serialised = serialise(&library.library, &tmp, size);
+            SAVING.store(false, Ordering::Relaxed);
+            if let Err(e) = serialised {
                 tracing::warn!(error = %e, "host pipeline library not serialised");
                 let _ = std::fs::remove_file(&tmp);
                 return;
@@ -1035,10 +1269,22 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
         // SAFETY: a buffer of the size the library asks for.
         return unsafe { library.Serialize(file.bytes_mut()) }.map_err(failed);
     }
-    let mut bytes = vec![0u8; size];
+    // The library is about 1.7 GB on NVIDIA (each pipeline's machine code):
+    // an allocation of that size that cannot fail aborted the whole process
+    // ("memory allocation of 2650101862 bytes failed", RTX 4050 Laptop).
+    // Refused, the save waits for a later one and the pipelines stay added.
+    let mut bytes = zeroed(size).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
     // SAFETY: a buffer of the size the library asks for.
     unsafe { library.Serialize(&mut bytes) }.map_err(failed)?;
     std::fs::write(tmp, &bytes)
+}
+
+/// `n` zero bytes, or `None` when the host has no memory for them.
+fn zeroed(n: usize) -> Option<Vec<u8>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    v.resize(n, 0);
+    Some(v)
 }
 
 /// Renames the written library `tmp` over the library's file in `dir`. This
@@ -1096,6 +1342,12 @@ fn slow_ones() -> std::sync::MutexGuard<'static, Option<std::collections::HashMa
 /// an earlier run.
 pub(crate) fn slow(key: &str) -> bool {
     slow_ones().as_ref().is_some_and(|s| s.contains_key(key))
+}
+
+/// The longest making the title pipeline with `key` took, in ms (0 if it is
+/// not a slow one).
+pub(crate) fn slow_ms(key: &str) -> u64 {
+    slow_ones().as_ref().and_then(|s| s.get(key).copied()).unwrap_or(0)
 }
 
 /// The title pipeline with `key` took `ms` to make. One listed as slow that
@@ -1170,6 +1422,26 @@ pub(crate) fn note_used(key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A size the host cannot give is refused, not fatal; others are zeros.
+    #[test]
+    fn a_save_buffer_the_host_cannot_give_is_refused() {
+        assert!(zeroed(usize::MAX / 2).is_none());
+        assert_eq!(zeroed(100).as_deref(), Some(&[0u8; 100][..]));
+    }
+
+    /// Names spread over the shards by their first hex digits; a name that
+    /// is not hex, and one shard, go to the library.
+    #[test]
+    fn names_spread_over_the_shards() {
+        let mut seen = [0u32; 4];
+        for i in 0..400u32 {
+            seen[shard_of(&name("graphics", &i.to_le_bytes(), &[], ""), 4)] += 1;
+        }
+        assert!(seen.iter().all(|&n| n > 60), "{seen:?}");
+        assert_eq!(shard_of("not hex at all", 4), 0);
+        assert_eq!(shard_of("ffffffff00", 1), 0);
+    }
 
     #[test]
     fn only_large_libraries_of_runs_that_reached_the_world_are_rebuilt() {

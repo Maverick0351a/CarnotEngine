@@ -518,6 +518,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         tracing::warn!(size, "XMemAllocDefault: the host heap is out of memory");
         return block.cast();
     }
+    victory_gpu::procmem::heap_block(layout.size(), true);
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
     unsafe {
@@ -543,6 +544,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         }
         let user = address.cast::<u8>();
         let header = user.sub(HEADER).cast::<AllocHeader>().read();
+        victory_gpu::procmem::heap_block(header.layout.size(), false);
         if header.reservation.is_null() {
             dealloc(user.sub(header.layout.align()), header.layout);
         } else {
@@ -1053,6 +1055,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         size as u64,
         section.native_gpu_importable(),
     );
+    victory_gpu::procmem::section_made(size as u64);
     let mut table = page_table_mut();
     let Some(first) = table.take(n) else {
         drop(table);

@@ -23,10 +23,14 @@ mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
+mod cardmeter;
+#[cfg(windows)]
 mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod memprobe;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
@@ -100,6 +104,8 @@ mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
 #[cfg(windows)]
+pub mod procmem;
+#[cfg(windows)]
 mod primitive;
 pub mod query;
 pub mod queue;
@@ -107,6 +113,9 @@ pub mod queue;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+mod fetchmem;
+mod memguard;
+mod compilemem;
 pub mod resource;
 pub mod save_share;
 pub mod root;
@@ -130,6 +139,7 @@ pub mod start_notice;
 #[cfg(windows)]
 pub mod streamline;
 mod switch;
+mod hot;
 // Also in builds with the `ab` feature alone (A/B in a release build).
 #[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
 mod ab;
@@ -142,6 +152,8 @@ pub mod timeline;
 pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod facewatch;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]

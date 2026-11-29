@@ -33,6 +33,7 @@ pub(super) use branch_state::scalar_splits;
 /// DexNom PR 62's size handle (AMD compiler crash on RDNA 4).
 #[path = "lower/amd.rs"]
 pub(super) mod amd;
+mod memory;
 
 type Why = &'static str;
 
@@ -435,6 +436,10 @@ struct Lower<'a> {
     /// exchange dwords ([`Self::exchange_dword`], made in the entry block).
     pair_waves: u32,
     pair_base: Option<V>,
+    /// With `pairs`: per IR block whether every thread of the group runs it, once (no lane
+    /// branch, wave-wide branch or loop between it and the entry; no loop a lane can be cut out
+    /// of). None without `pairs`, or when not known.
+    group_blocks: Option<Vec<bool>>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
@@ -583,6 +588,53 @@ fn all_lane_blocks_of(st: &Structured, group: bool) -> Option<Vec<bool>> {
         }
     }
     Some(all)
+}
+
+/// Per IR block: whatever the branches decide, a thread that runs to an end passes it exactly
+/// once – every way from the entry to an end goes through it (it post-dominates the entry) and
+/// no way leads from it back to it (it is on no cycle). None with an indirect exit.
+pub(super) fn once_per_thread(st: &Structured) -> Option<Vec<bool>> {
+    let n = st.exits.len();
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (b, e) in st.exits.iter().enumerate() {
+        match *e {
+            LaneExit::Jump(t) => succ[b].push(t),
+            LaneExit::Branch { taken, not_taken, .. } => {
+                succ[b].push(taken);
+                succ[b].push(not_taken);
+            }
+            LaneExit::End => {}
+            LaneExit::Indirect => return None,
+        }
+    }
+    // the blocks reachable from `from` (not counting `from` unless a way leads back), not
+    // going through `cut`
+    let reach = |from: usize, cut: Option<usize>| {
+        let mut seen = vec![false; n];
+        let mut stack: Vec<usize> = succ[from].clone();
+        while let Some(b) = stack.pop() {
+            if b >= n || seen[b] || Some(b) == cut {
+                continue;
+            }
+            seen[b] = true;
+            stack.extend(succ[b].iter().copied());
+        }
+        seen
+    };
+    let ends: Vec<usize> = (0..n).filter(|&b| matches!(st.exits[b], LaneExit::End)).collect();
+    Some(
+        (0..n)
+            .map(|b| {
+                let on_cycle = reach(b, None)[b];
+                // (the entry itself is passed by every thread)
+                let post_dominates = b == 0 || {
+                    let without = reach(0, Some(b));
+                    !ends.iter().any(|&e| e != b && (e == 0 || without[e]))
+                };
+                !on_cycle && post_dominates
+            })
+            .collect(),
+    )
 }
 
 /// Every per-lane branch (by its block) with its region: the blocks reachable from it that do
@@ -852,6 +904,7 @@ fn need(block: usize) {
 /// wave-uniform data in VGPRs and fetches it with `v_readfirstlane`.
 /// shortcut: a value joined by a phi counts only where every predecessor is a block all lanes
 /// run (no lane branch can have split the arriving lanes); loop-carried values never do.
+/// With [`uniform_loads_on`] a buffer load's result counts too.
 fn lane_uniform(
     p: &Program,
     st: &Structured,
@@ -861,9 +914,67 @@ fn lane_uniform(
 ) -> HashSet<Value> {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let mut same: HashSet<Value> = HashSet::new();
-    for b in crate::ir::reverse_postorder(&p.blocks) {
+    let loads = uniform_loads_on();
+    let writes = |inst: &Inst| {
+        matches!(inst.fields, Fields::Buffer { .. } | Fields::Image { .. } | Fields::Flat { .. })
+            && (inst.name().contains("store") || inst.name().contains("atomic"))
+    };
+    // other waves of the dispatch write too, between the two halves' loads: a load counts only
+    // from a table slot no write of the program takes its descriptor from
+    let mut defs: HashMap<Value, (&Inst, i32)> = HashMap::new();
+    for block in &p.blocks {
+        for inst in &block.insts {
+            for (k, w) in inst.writes.iter().enumerate() {
+                defs.insert(w.1, (inst, 4 * k as i32));
+            }
+        }
+    }
+    let slot = |inst: &Inst, rsrc: &Operand| {
+        let Operand::Scalar { code, .. } = *rsrc else { return None };
+        let &(def, at) = defs.get(&inst.read(Reg::S(code))?)?;
+        let Fields::Smem { base: Operand::Scalar { code: base, .. }, offset, soffset, .. } = def.fields else {
+            return None;
+        };
+        if !def.name().starts_with("s_load") && !def.name().starts_with("s_buffer_load") {
+            return None;
+        }
+        let soffset = match soffset {
+            Operand::Scalar { code, .. } if code != NULL => def.read(Reg::S(code)),
+            _ => None,
+        };
+        Some((def.read(Reg::S(base)), def.read(Reg::S(base + 1)), offset + at, soffset))
+    };
+    let mut slots = Vec::new();
+    let mut blind = false;
+    for inst in p.blocks.iter().flat_map(|b| &b.insts).filter(|inst| loads && writes(inst)) {
+        match &inst.fields {
+            Fields::Buffer { rsrc, .. } | Fields::Image { rsrc, .. } => match slot(inst, rsrc) {
+                Some(s) => slots.push(s),
+                None => blind = true,
+            },
+            _ => blind = true,
+        }
+    }
+    // per block: a memory write of the program may have run by its end (loops come round)
+    let mut wrote = vec![false; p.blocks.len()];
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    while loads {
+        let mut more = false;
+        for &b in &order {
+            let w = p.blocks[b].preds.iter().any(|&q| wrote[q]) || p.blocks[b].insts.iter().any(writes);
+            if w && !wrote[b] {
+                wrote[b] = true;
+                more = true;
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    for b in order {
         let block = &p.blocks[b];
         let whole = block.preds.iter().all(|&q| all.get(q).copied().unwrap_or(false));
+        let mut dirty = block.preds.iter().any(|&q| wrote[q]);
         for phi in &block.phis {
             if matches!(phi.reg, Reg::V(_)) && whole && phi.args.iter().all(|a| same.contains(a)) {
                 same.insert(phi.value);
@@ -871,6 +982,8 @@ fn lane_uniform(
         }
         for (i, inst) in block.insts.iter().enumerate() {
             let name = inst.name();
+            let wrote_before = dirty;
+            dirty |= writes(inst);
             if st.guards[b][i].is_some() {
                 continue; // lanes outside EXEC keep another value
             }
@@ -923,6 +1036,39 @@ fn lane_uniform(
                     // destination register and `addtid` adds the lane index, so both are left out.
                     inst.read(Reg::V(*reg)).is_some_and(|x| same.contains(&x))
                 }
+                // the two host waves of a console wave load at different times: the same bytes
+                // only from a slot nothing here writes, before this wave's own writes, not glc
+                Fields::Buffer { addr, rsrc, soffset, offen, idxen, lds: false, tfe: false, cache, .. }
+                    if loads
+                        && !wrote_before
+                        && !cache.glc
+                        && !blind
+                        && name.starts_with("buffer_load")
+                        && slot(inst, rsrc).is_some_and(|s| !slots.contains(&s)) =>
+                {
+                    let mut ops = vec![*rsrc, *soffset];
+                    if *offen || *idxen {
+                        ops.push(*addr);
+                    }
+                    ops.iter().all(|op| match *op {
+                        Operand::Vector { reg, dwords } => {
+                            let end = reg.saturating_add(dwords);
+                            let read: Vec<Value> = inst
+                                .reads
+                                .iter()
+                                .filter(|r| matches!(r.0, Reg::V(x) if x >= reg && x < end))
+                                .map(|r| r.1)
+                                .collect();
+                            !read.is_empty() && read.iter().all(|x| same.contains(x))
+                        }
+                        Operand::Scalar { code, dwords } if code != NULL => {
+                            (code..code.saturating_add(dwords)).all(|c| {
+                                inst.read(Reg::S(c)).is_none_or(|x| !is_mask(x) || same.contains(&x))
+                            })
+                        }
+                        _ => true,
+                    })
+                }
                 _ => false,
             };
             if alike {
@@ -931,6 +1077,17 @@ fn lane_uniform(
         }
     }
     same
+}
+
+/// `VICTORY_UNIFORM_LOADS=1`: [`lane_uniform`] also takes what a buffer load reads from an
+/// address made of values every lane holds alike, so a `v_readfirstlane` of it needs no exchange
+/// of the two host waves (an LDS store and load between two group barriers). Only where every
+/// write of the program takes its descriptor from a known table slot, none the load's: two slots
+/// holding one buffer would let another wave's write land between the halves. Off by default
+/// until a game run has tried it.
+fn uniform_loads_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UNIFORM_LOADS").is_some_and(|v| v == "1"))
 }
 
 /// What a register value holds, for [`wave_local`].
@@ -2470,7 +2627,9 @@ impl<'a> Lower<'a> {
         // do not run, and all of them in a program with a loop closed by a
         // plain jump (a lane still in it at the iteration limit leaves the
         // program there, `abort_block`).
-        let fence_only: HashSet<usize> = if insts().any(|i| i.name() == "s_barrier") {
+        // A loop closed by a plain jump: a lane still in it at the iteration limit leaves the
+        // program there (`abort_block`), so no block is sure to see every thread of the group.
+        let cut_short = {
             let order = crate::ir::reverse_postorder(&p.blocks);
             let mut place = vec![usize::MAX; p.blocks.len()];
             for (n, &b) in order.iter().enumerate() {
@@ -2480,12 +2639,19 @@ impl<'a> Lower<'a> {
                 let at = |b: usize| place.get(b).copied().unwrap_or(usize::MAX);
                 at(from) != usize::MAX && at(to) <= at(from)
             };
-            let cut_short = x
-                .st
-                .exits
-                .iter()
-                .enumerate()
-                .any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)));
+            x.st.exits.iter().enumerate().any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)))
+        };
+        // With console waves meeting on their own: the IR blocks every thread of the group runs
+        // once, where a group barrier waits for no one who does not come (as the title's own
+        // `s_barrier` there).
+        let group_blocks = if pairs.is_some() && !cut_short {
+            all_lane_blocks_of(x.st, true)
+                .zip(once_per_thread(x.st))
+                .map(|(all, once)| all.iter().zip(&once).map(|(&a, &o)| a && o).collect())
+        } else {
+            None
+        };
+        let fence_only: HashSet<usize> = if insts().any(|i| i.name() == "s_barrier") {
             // (with console waves meeting on their own, a branch one takes wave-wide may be
             // taken another way by the others)
             let all = all_lane_blocks_of(x.st, pairs.is_some());
@@ -2647,6 +2813,7 @@ impl<'a> Lower<'a> {
             lds_looped: lds_order.looped.clone(),
             pair_waves,
             pair_base: None,
+            group_blocks,
             flat: None,
             no_barrier,
             fence_only,
@@ -6053,11 +6220,19 @@ impl<'a> Lower<'a> {
             return Ok((lo, hi));
         }
         if self.pairs.is_some() {
-            if at != self.cur {
-                // (the meeting would split a block lowered already)
+            if at == self.cur {
+                return Ok(self.exchange_pairs(&[mine])[0]);
+            }
+            // The meeting would split a block lowered already. Where that block is one every
+            // thread of the group runs once ([`Self::group_blocks`]: e.g. a ballot in the block
+            // before a skip that only the first lane takes, read there by `s_bcnt1`), every
+            // console wave is there: the group barriers of the exchange below wait for no one
+            // who does not come, and each console wave has its own pair of dwords.
+            let ir = (0..self.tail.len()).find(|&b| self.tail[b] == Some(at));
+            let whole_group = ir.is_some_and(|b| self.group_blocks.as_ref().is_some_and(|g| g.get(b).copied().unwrap_or(false)));
+            if !whole_group {
                 return Err("a lane mask exchanged after its block, in a group of several console waves");
             }
-            return Ok(self.exchange_pairs(&[mine])[0]);
         }
         // the pair of dwords of this thread's console wave: its half's, then both
         let (lds, pair) = self.exchange_storage(at, slot, 2);
@@ -7350,7 +7525,9 @@ impl<'a> Lower<'a> {
         use super::bitcode::Rmw;
         let rmw = match op.as_str() {
             "add_u32" => Some(Rmw::Add),
-            "sub_u32" => Some(Rmw::Sub),
+            // (a compare-exchange loop below: the card's compiler refuses an atomic
+            // subtraction on LDS, and an addition of the negated data too)
+            "sub_u32" => None,
             "and_b32" => Some(Rmw::And),
             "or_b32" => Some(Rmw::Or),
             "xor_b32" => Some(Rmw::Xor),
@@ -7401,6 +7578,7 @@ impl<'a> Lower<'a> {
         }
         let at = self.begin_guarded(guard);
         let r = match rmw {
+            None if op == "sub_u32" => self.lds_sub(p, v0),
             Some(op) => self.s.m.atomic(self.cur, op, p, v0),
             // Compare with data0, store data1.
             None => self

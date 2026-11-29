@@ -484,10 +484,70 @@ pub(crate) fn queued() -> u64 {
 /// For the frame-rate line.
 #[cfg(windows)]
 pub(crate) fn behind_line(frames: f64) {
+    census_line(frames);
     if behind::on() {
         crate::list::thin::line(frames);
         behind::line(frames);
     }
+}
+
+/// Whether each queue's submissions are counted for the frame-rate line
+/// (`VICTORY_QUEUE_CENSUS=1`): how much of its work the title gives its
+/// compute and copy queues, which all run on our one direct queue.
+fn census() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_CENSUS").is_some_and(|v| v == "1"))
+}
+
+/// The queues the title submitted to, in the order it first did: address,
+/// kind, then submissions and lists since the last line.
+/// shortcut: a queue let go of keeps its row, and one made later at the
+/// same address is counted in it.
+#[cfg(windows)]
+static CENSUS: std::sync::Mutex<Vec<(usize, u32, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(windows)]
+fn count_submission(this: This, lists: u32) {
+    let mut rows = lock(&CENSUS);
+    let at = this as usize;
+    match rows.iter_mut().find(|r| r.0 == at) {
+        Some(row) => {
+            row.2 += 1;
+            row.3 += u64::from(lists);
+        }
+        None => rows.push((at, queue(this).kind, 1, u64::from(lists))),
+    }
+}
+
+fn kind_name(kind: u32) -> String {
+    match kind {
+        0 => "direct".into(),
+        2 => "compute".into(),
+        3 => "copy".into(),
+        k => format!("kind {k}"),
+    }
+}
+
+#[cfg(windows)]
+fn census_line(frames: f64) {
+    if !census() {
+        return;
+    }
+    let mut rows = lock(&CENSUS);
+    let each: Vec<String> = rows
+        .iter_mut()
+        .enumerate()
+        .map(|(i, r)| {
+            let (submissions, lists) = (std::mem::take(&mut r.2), std::mem::take(&mut r.3));
+            format!(
+                "{} {i} {:.1} submissions {:.1} lists",
+                kind_name(r.1),
+                submissions as f64 / frames,
+                lists as f64 / frames
+            )
+        })
+        .collect();
+    tracing::info!("the title's queues per frame (VICTORY_QUEUE_CENSUS=1): {}", each.join(", "));
 }
 
 /// Whether a queue may pass `wait`: memory holds the value, or, with
@@ -575,7 +635,11 @@ pub(crate) extern "system" fn create_x(
     let Some(&x) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    tracing::debug!(desc = ?x, "console command queue");
+    if census() {
+        tracing::info!(kind = %kind_name(x.kind), engine_or_pipe = x.engine_or_pipe, queue = x.queue, flags = x.flags, "the title makes a queue (all run on our one direct queue)");
+    } else {
+        tracing::debug!(desc = ?x, "console command queue");
+    }
     let desc = QueueDesc {
         kind: x.kind,
         priority: 0,
@@ -610,12 +674,17 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         return;
     }
     let _called = crate::timeline::span("the title's ExecuteCommandLists");
+    #[cfg(windows)]
+    if census() && !this.is_null() {
+        count_submission(this, count);
+    }
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
     #[cfg(windows)]
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        crate::list::check_put(lists, "ExecuteCommandLists");
         if behind::on() && !this.is_null() {
             behind::submit(this, lists);
             return;
@@ -1202,11 +1271,65 @@ fn show_planes(
     let Some(host) = crate::host::host() else {
         return;
     };
+    if held(what.frame) {
+        return;
+    }
     let shown = host.present_planes(texture, state, overlay, what.frame, what.video);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]
     let _ = (shown, what.resource);
+}
+
+/// Whether frame `frame` is not shown, so the last frame shown stays on
+/// screen: draws were dropped since then (their pipelines not made yet) and
+/// that frame had none. On a library that lacks the title's pipelines such
+/// frames came out black. At most
+/// `VICTORY_HOLD_DROPPED_MS` (2 s) of frames in a row are held; after that
+/// they are shown with what they have, as before, until a whole one comes.
+/// A run that drops no draw shows every frame as before.
+/// Counted since the last frame shown, not per frame: with `VICTORY_THIN`
+/// the next frame's lists can be translated before this one is shown, so
+/// their drops may hold a whole frame, but a frame with drops is never
+/// taken for a whole one. A dispatch the title runs once stays dropped
+/// (`VICTORY_PIPELINE_COMPUTE_WAIT`). `VICTORY_HOLD_DROPPED=1`: on.
+#[cfg(windows)]
+fn held(frame: u64) -> bool {
+    use std::time::{Duration, Instant};
+    static MOST: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        std::env::var_os("VICTORY_HOLD_DROPPED").is_some_and(|v| v == "1").then(|| {
+            let millis = std::env::var("VICTORY_HOLD_DROPPED_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2_000);
+            tracing::info!(millis, "frames with dropped draws are held after a whole one");
+            Duration::from_millis(millis)
+        })
+    });
+    let Some(most) = most else {
+        return false;
+    };
+    // Drops counted so far, whether the last frame shown had none, and
+    // when the frames held in a row began and how many.
+    static LAST: std::sync::Mutex<(u64, bool, Option<(Instant, u64)>)> = std::sync::Mutex::new((0, false, None));
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let all = crate::draw::dropped_all();
+    let dropped = all - last.0;
+    last.0 = all;
+    if dropped == 0 || !last.1 {
+        if let Some((began, frames)) = last.2.take() {
+            tracing::info!(frame, frames, ms = began.elapsed().as_millis() as u64, whole = dropped == 0, "frames with dropped draws held");
+        }
+        last.1 = dropped == 0;
+        return false;
+    }
+    let (began, frames) = last.2.get_or_insert((Instant::now(), 0));
+    if began.elapsed() < most {
+        *frames += 1;
+        return true;
+    }
+    tracing::info!(frame, frames = *frames, ms = began.elapsed().as_millis() as u64, "frames with dropped draws held to the limit; shown again as they are");
+    last.2 = None;
+    last.1 = false;
+    false
 }
 
 /// Diagnostics: logs a presented frame that is black after one that was

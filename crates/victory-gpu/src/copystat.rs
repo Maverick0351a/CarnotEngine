@@ -134,8 +134,23 @@ pub(crate) enum C {
     GroupsEndWrites,
     GroupsBeginWrites,
     GroupsOther,
+    /// Root views bound as the list bound them before, and looked up
+    /// (`draw.rs` `State::root_view`, `VICTORY_ROOT_SAME`).
+    RootSameHit,
+    RootSameMiss,
+    /// Bytes of host copy the root SRV tables asked to be brought up to
+    /// date, and of those left out as an earlier tail of the list covered
+    /// them (`draw.rs` `refresh_tail`, `VICTORY_ROOT_TAILS`).
+    RootTailAsked,
+    RootTailCovered,
+    /// Windows given their side on the card late (`shadow.rs`
+    /// `card_late_windows`, `VICTORY_CARD_WINDOWS_LATE`), and their bytes;
+    /// and the times one due found no room.
+    CardLateMoved,
+    CardLateMovedBytes,
+    CardLateRefused,
 }
-const COUNTERS: usize = 80;
+const COUNTERS: usize = 128;
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -530,7 +545,7 @@ mod own_tests {
     /// and only for at least this block).
     #[test]
     fn a_block_is_counted_while_it_lives() {
-        let block = vec![1u8; 8 << 20];
+        let block = std::hint::black_box(vec![1u8; 8 << 20]);
         assert!(owned(3) >= 8 << 20);
         assert!(owned(7) >= 1);
         drop(block);
@@ -538,33 +553,10 @@ mod own_tests {
     }
 }
 
-/// The process's memory in bytes: in physical memory, and committed
-/// (private bytes).
-pub(crate) fn process_memory() -> (u64, u64) {
-    use windows_sys::Win32::System::ProcessStatus::{
-        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut c = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
-}
-
-/// The PC's memory in bytes: physical memory free, and what is left to
-/// commit.
-fn system_memory() -> (u64, u64) {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    unsafe { GlobalMemoryStatusEx(&mut m) };
-    (m.ullAvailPhys, m.ullAvailPageFile)
-}
+// The process's and the PC's memory in bytes live in procmem, which the
+// always-on process memory: line uses too.
+pub(crate) use crate::procmem::process_memory;
+use crate::procmem::system_memory;
 
 /// Whether the address space is walked for the memory map line
 /// ([`log_memory_map`]). On by default (this module is in diagnostics
@@ -757,12 +749,128 @@ fn log_memory_map() {
         groups.len(),
         biggest.join("; ")
     );
+    log_console_private(&regions, &whole);
+}
+
+/// Splits the title's heaps of [`log_memory_map`] (private memory at console
+/// addresses) by who made them. The title's allocations from
+/// `XMemVirtualAlloc` at an address of our choosing are write-watched, as are
+/// the arenas of lists' uploads and of memory read by address; what is not
+/// was made by someone else (the driver, a library, a call that went round
+/// the runtime). With the card's buffers off this kind grew from 3 to 33 GB
+/// in 20 minutes of play, about 265 MB a heavy frame, while the title asked
+/// for no memory. Then the others by whole size
+/// and protection, the biggest of them, and what came, grew and went since
+/// the last map.
+fn log_console_private(regions: &[(usize, usize, usize, bool, u32, u32)], whole: &HashMap<usize, usize>) {
+    use windows_sys::Win32::System::Memory::{GetWriteWatch, MEM_PRIVATE};
+    const HOST: usize = 1 << 40;
+    let mb = |v: u64| v >> 20;
+    // Committed bytes and the first committed region's protection, by allocation.
+    let mut allocations: HashMap<usize, (u64, u32, usize)> = HashMap::new();
+    for r in regions.iter().filter(|r| r.3 && r.0 < HOST && r.4 == MEM_PRIVATE) {
+        allocations.entry(r.0).or_insert((0, r.5, r.1)).0 += r.2 as u64;
+    }
+    let watched = |at: usize| {
+        let mut address = std::ptr::null_mut();
+        let mut count = 1usize;
+        let mut granularity = 0u32;
+        // SAFETY: a read of one committed page's state, without a reset
+        // (flags 0); fails on memory that is not write-watched.
+        unsafe { GetWriteWatch(0, at as *const _, 4096, &mut address, &mut count, &mut granularity) == 0 }
+    };
+    let (mut ours, mut ours_bytes) = (0u64, 0u64);
+    let mut others: HashMap<usize, (u64, u32, usize)> = HashMap::new();
+    for (&base, &(bytes, protect, first)) in &allocations {
+        if watched(first) {
+            ours += 1;
+            ours_bytes += bytes;
+        } else {
+            others.insert(base, (bytes, protect, whole.get(&base).copied().unwrap_or(0)));
+        }
+    }
+    let group = |list: &mut dyn Iterator<Item = (usize, u32, u64)>, most: usize| -> (usize, usize, String) {
+        let mut groups: HashMap<(usize, u32), (u64, u64)> = HashMap::new();
+        for (size, protect, bytes) in list {
+            let g = groups.entry((size, protect)).or_default();
+            g.0 += 1;
+            g.1 += bytes;
+        }
+        let n = groups.len();
+        let mut groups: Vec<_> = groups.into_iter().collect();
+        groups.sort_by_key(|g| std::cmp::Reverse(g.1.1));
+        let text: Vec<String> = groups
+            .iter()
+            .take(most)
+            .map(|&((size, protect), (n, bytes))| {
+                format!("{n} of {:.2} MB protection {protect:#x}: {} MB", size as f64 / (1 << 20) as f64, mb(bytes))
+            })
+            .collect();
+        (n, text.len(), text.join("; "))
+    };
+    let others_bytes: u64 = others.values().map(|o| o.0).sum();
+    let (kinds, shown, by_size) = group(&mut others.values().map(|&(bytes, protect, size)| (size, protect, bytes)), 12);
+    let mut biggest: Vec<(&usize, &(u64, u32, usize))> = others.iter().collect();
+    biggest.sort_by_key(|(_, o)| std::cmp::Reverse(o.0));
+    let biggest: Vec<String> = biggest
+        .iter()
+        .take(8)
+        .map(|&(base, &(bytes, protect, size))| {
+            format!("{:#x}: {} of {} MB, protection {protect:#x}", *base, mb(bytes), mb(size as u64))
+        })
+        .collect();
+    tracing::info!(
+        "memory map, the title's heaps by maker: write-watched (the title's allocations, our arenas) {ours} \
+         allocations, {} MB; others {} allocations, {} MB, by size and protection, the {shown} biggest groups of \
+         {kinds}: {by_size}; the biggest: {}",
+        mb(ours_bytes),
+        others.len(),
+        mb(others_bytes),
+        biggest.join("; ")
+    );
+    static BEFORE: Mutex<Option<HashMap<usize, (u64, u32, usize)>>> = Mutex::new(None);
+    let mut before = BEFORE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(was) = before.as_ref() {
+        let came: Vec<(usize, u32, u64)> = others
+            .iter()
+            .filter(|(base, _)| !was.contains_key(base))
+            .map(|(_, &(bytes, protect, size))| (size, protect, bytes))
+            .collect();
+        let came_bytes: u64 = came.iter().map(|c| c.2).sum();
+        let (mut grew, mut grew_bytes) = (0u64, 0u64);
+        for (base, o) in &others {
+            if let Some(w) = was.get(base)
+                && o.0 > w.0
+            {
+                grew += 1;
+                grew_bytes += o.0 - w.0;
+            }
+        }
+        let (mut went, mut went_bytes) = (0u64, 0u64);
+        for (base, w) in was {
+            if !others.contains_key(base) {
+                went += 1;
+                went_bytes += w.0;
+            }
+        }
+        let (_, _, came_by_size) = group(&mut came.iter().copied(), 8);
+        tracing::info!(
+            "memory map, the title's heaps not write-watched since the last map: {} allocations came, {} MB \
+             ({came_by_size}); {grew} grew by {} MB; {went} went, {} MB",
+            came.len(),
+            mb(came_bytes),
+            mb(grew_bytes),
+            mb(went_bytes)
+        );
+    }
+    *before = Some(others);
 }
 
 /// Logs where the memory is: the process and the PC, then what this crate
 /// holds by kind (alive now), then the host buffers made since the start.
 fn log_memory() {
     use std::sync::atomic::Ordering::Relaxed;
+    crate::memprobe::start();
     let mb = |v: u64| v as f64 / (1 << 20) as f64;
     let (working, private) = process_memory();
     let (free, left) = system_memory();
@@ -1032,6 +1140,18 @@ fn log_heap_elsewhere() {
         named[7],
         elsewhere.saturating_sub(named.iter().sum()),
         HEAP_MADE_AGAIN_NULL.load(Relaxed),
+    );
+    let [taken, not_made, below, below_unsized, above] = crate::shadow::window_trim();
+    tracing::info!(
+        "memory, windows cut nearer: {taken} asks of draws took a longer window of their cell instead of \
+         making the cell's own ({:.0} MB not made, since the start); of the windows alive, {:.0} MB lie \
+         below the lowest ask's 256 KiB step ({:.0} MB of them in windows asked for without a length: \
+         VICTORY_WINDOW_TAILS=1) and {:.0} MB past the highest ask's 1 MiB line in windows only asked for \
+         with a length (VICTORY_WINDOW_KB=1024)",
+        mb(not_made),
+        mb(below),
+        mb(below_unsized),
+        mb(above),
     );
 }
 
@@ -1461,6 +1581,16 @@ pub(crate) fn log(frames: f64) {
         c[C::GroupsEndWrites as usize],
         c[C::GroupsBeginWrites as usize],
         c[C::GroupsOther as usize]
+    );
+    tracing::info!(
+        "  root views, per frame: {:.0} bound as the list bound them before, {:.0} looked up (VICTORY_ROOT_SAME)",
+        c[C::RootSameHit as usize],
+        c[C::RootSameMiss as usize]
+    );
+    tracing::info!(
+        "  root SRV tables, per frame: {:.0} bytes of host copy asked, {:.0} of them left out as an earlier tail covered them (VICTORY_ROOT_TAILS)",
+        c[C::RootTailAsked as usize],
+        c[C::RootTailCovered as usize]
     );
     let barriers = GROUP_BARRIERS.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut barriers: Vec<_> = barriers.into_iter().flatten().collect();

@@ -182,6 +182,15 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
+    /// Whether its vertices carry bone indices or weights: a skinned mesh,
+    /// in the title a person's skin, hair, clothes, or body.
+    pub(crate) fn skinned(&self) -> bool {
+        self.names.iter().any(|n| {
+            let n = n.to_bytes();
+            n.eq_ignore_ascii_case(b"BLENDINDICES") || n.eq_ignore_ascii_case(b"BLENDWEIGHT")
+        })
+    }
+
     /// Whether the draws are a pass over the screen: no vertex input, no
     /// depth or stencil, a target. Such passes fill tables once; their shaders
     /// are few. (After Belobug/VIctory-Belobug-AMD 18e57db8.)
@@ -634,7 +643,8 @@ impl HostPipeline {
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "host root signature refused");
+                let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
+                super::refused::failed("root signature", shaders, &e, &dxils);
                 return None;
             }
         };
@@ -675,9 +685,10 @@ impl HostPipeline {
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "host pipeline refused");
-                    host.log_messages();
-                    return None;
+                    let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
+                    super::refused::failed("compute", shaders, &e, &dxils);
+                    // SAFETY: as above.
+                    super::refused::retry(shaders, &dxils, || unsafe { host.device.CreateComputePipelineState(&desc) })?
                 }
             };
             tracing::info!(?shaders, "host pipeline");
@@ -754,8 +765,8 @@ impl HostPipeline {
             let pso = match mesh_pipeline(&host.device, &root, ms, ps, g, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
-                    host.log_messages();
+                    let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
+                    super::refused::failed("mesh", shaders, &e, &dxils);
                     return None;
                 }
             };
@@ -849,7 +860,7 @@ impl HostPipeline {
             )
         };
         let mut made = make(&desc, &name(rect_gs.as_ref()));
-        if made.is_err() && rect_gs.is_some() {
+        if made.is_err() && rect_gs.is_some() && !crate::memguard::deferred() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
             host.log_messages();
@@ -860,9 +871,13 @@ impl HostPipeline {
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "host pipeline refused");
-                host.log_messages();
-                return None;
+                let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
+                super::refused::failed("graphics", shaders, &e, &dxils);
+                if depth_bounds {
+                    return None;
+                }
+                // SAFETY: as above.
+                super::refused::retry(shaders, &dxils, || unsafe { host.device.CreateGraphicsPipelineState(&desc) })?
             }
         };
         tracing::info!(?shaders, "host pipeline");
@@ -1533,7 +1548,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vs = compile(&dxc, dir.path(), VS, "vs_6_5");
         let ps = compile(&dxc, dir.path(), PS, "ps_6_5");
-        let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
+        // Heap-indexed root signatures need shader model 6.6; the test binary
+        // runs on the in-box D3D12 runtime, which refuses them without it.
+        let Ok((root, root_blob)) = root_signature(&host.device, &[], &[], false) else {
+            eprintln!("no heap-indexed root signatures on this runtime; skipped");
+            return;
+        };
 
         let mut g = GraphicsState::default();
         // Subobject 21 (`DEPTH_STENCIL1`) enables depth bounds.

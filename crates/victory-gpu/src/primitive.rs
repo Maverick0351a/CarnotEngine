@@ -172,8 +172,13 @@ fn f32_to_half(v: f32) -> u16 {
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
     let man = bits & 0x7f_ffff;
+    // Keep NaNs distinct from infinities, including payloads whose
+    // significant bits would otherwise all disappear during narrowing.
+    if v.is_nan() {
+        return sign | 0x7e00 | (man >> 13) as u16;
+    }
     if exp >= 31 {
-        return sign | 0x7c00; // too large: infinity
+        return sign | 0x7c00; // infinity or overflow
     }
     if exp <= 0 {
         if exp < -10 {
@@ -193,7 +198,10 @@ fn f32_to_half(v: f32) -> u16 {
     // Rounded to nearest: a carry out of the mantissa is added into the
     // exponent (`2 - 2^-12` is 2.0); at most it reaches infinity, 0x7c00.
     let half = (exp as u32) << 10;
-    sign | (half + ((man + 0x1000) >> 13)) as u16
+    let q = man >> 13;
+    let r = man & 0x1fff;
+    let rounded = q + u32::from(r > 0x1000 || (r == 0x1000 && (q & 1) != 0));
+    sign | (half + rounded) as u16
 }
 
 #[cfg(test)]
@@ -324,6 +332,38 @@ mod tests {
         assert_eq!(f32_to_half(2f32.powi(-26)), 0x0000);
         assert_eq!(f32_to_half(1.5), 0x3e00);
         assert_eq!(half_to_f32(0x0001), 2f32.powi(-24));
+    }
+
+    #[test]
+    fn half_conversion_preserves_all_finite_encodings_and_special_classes() {
+        for h in 0..=u16::MAX {
+            let back = f32_to_half(half_to_f32(h));
+            if h & 0x7c00 == 0x7c00 && h & 0x03ff != 0 {
+                assert_eq!(back & 0x8000, h & 0x8000, "{h:#06x}");
+                assert_eq!(back & 0x7c00, 0x7c00);
+                assert_ne!(back & 0x03ff, 0, "NaN became infinity");
+            } else {
+                assert_eq!(back, h, "{h:#06x}");
+            }
+        }
+        for bits in [0x7f80_0001, 0xff80_0001, 0x7fc0_0000, 0xffc0_0000] {
+            assert!(half_to_f32(f32_to_half(f32::from_bits(bits))).is_nan());
+        }
+    }
+
+    #[test]
+    fn half_normal_midpoints_round_to_nearest_even() {
+        // Every adjacent positive finite half pair, including the
+        // subnormal/normal boundary. Midpoints are exact f32 values.
+        for lower in 0u16..0x7bff {
+            let upper = lower + 1;
+            let midpoint = (half_to_f32(lower) + half_to_f32(upper)) * 0.5;
+            let expected = if lower & 1 == 0 { lower } else { upper };
+            assert_eq!(f32_to_half(midpoint), expected, "{lower:#06x}");
+            assert_eq!(f32_to_half(-midpoint), expected | 0x8000);
+        }
+        assert_eq!(f32_to_half(65520.0), 0x7c00);
+        assert_eq!(f32_to_half(-65520.0), 0xfc00);
     }
 
     #[test]

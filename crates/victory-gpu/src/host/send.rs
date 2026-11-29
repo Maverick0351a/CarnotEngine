@@ -160,9 +160,28 @@ unsafe impl Send for Memory {}
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
-/// At most this much is kept (of the card's memory, with [`on_card`]).
+/// At most this much is kept (of the card's memory, with [`on_card`]); a
+/// fraction of it on a small host: these sit in L0, and with under 24 GiB of
+/// RAM the L0 caches of ours add up past the 8 GiB Windows gives the card
+/// (issue #1520).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    match (on_card(), crate::residency::small_host_ram()) {
+        (true, true) => 64 << 20,
+        (true, false) => 256 << 20,
+        (false, true) => 128 << 20,
+        (false, false) => 768 << 20,
+    }
+}
+
+/// Under host memory pressure the spares go down to a hot floor, all gone
+/// when commit is critical (as the copy sources' spares are, `spare_trim_to`
+/// in `host.rs`). The sweep calls this with the others.
+pub(super) fn trim() {
+    let floor = if crate::residency::critical_commit() { 0 } else { 16 << 20 };
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    while spare.iter().map(|m| m.size).sum::<u64>() > floor && !spare.is_empty() {
+        spare.remove(0);
+    }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
