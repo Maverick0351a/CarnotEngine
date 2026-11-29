@@ -79,30 +79,50 @@ struct Pass {
     pso: ID3D12PipelineState,
 }
 
+/// `VICTORY_SEND_PASS_ASIDE=1` (off without it): the pass is made on a
+/// thread of ours at the first ask, and until it is, [`take`] has nothing
+/// and the copies go up the plain way, so the submission never waits in the
+/// driver for it.
 fn pass(host: &Host) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| {
-        let code = compile(SCATTER, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
-        // SAFETY: the code lives through the calls; the root signature is
-        // inside it.
-        unsafe {
-            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
-            let pso: ID3D12PipelineState = host
-                .device
-                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: code.as_ptr().cast(),
-                        BytecodeLength: code.len(),
-                    },
-                    ..Default::default()
-                })
-                .ok()?;
-            name(&pso, || "victory: changed words sent to the card".into());
-            Some(Pass { root, pso })
-        }
-    })
-    .as_ref()
+    static ASIDE: OnceLock<bool> = OnceLock::new();
+    if *ASIDE.get_or_init(|| std::env::var_os("VICTORY_SEND_PASS_ASIDE").is_some_and(|v| v == "1")) {
+        static ASKED: std::sync::Once = std::sync::Once::new();
+        ASKED.call_once(|| {
+            let spawned = std::thread::Builder::new().name("victory-send-pass".into()).spawn(|| {
+                let began = std::time::Instant::now();
+                PASS.get_or_init(|| super::host().and_then(make_pass));
+                tracing::info!(ms = began.elapsed().as_millis() as u64, "the send pass is made aside");
+            });
+            if spawned.is_err() {
+                let _ = PASS.set(None);
+            }
+        });
+        return PASS.get()?.as_ref();
+    }
+    PASS.get_or_init(|| make_pass(host)).as_ref()
+}
+
+fn make_pass(host: &Host) -> Option<Pass> {
+    let code = compile(SCATTER, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
+    // SAFETY: the code lives through the calls; the root signature is
+    // inside it.
+    unsafe {
+        let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
+        let pso: ID3D12PipelineState = host
+            .device
+            .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
+                ..Default::default()
+            })
+            .ok()?;
+        name(&pso, || "victory: changed words sent to the card".into());
+        Some(Pass { root, pso })
+    }
 }
 
 /// Memory a submission's sends come from, mapped.
