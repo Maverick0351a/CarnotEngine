@@ -779,7 +779,7 @@ fn sweep() {
         }
         trim_spare_uploads();
         trim_spare_chunks();
-        crate::texback::trim_read_backs();
+        crate::texback::sweep_read_backs();
         send::trim();
     }
     uav_pool::sweep_uav_spare();
@@ -5638,6 +5638,7 @@ fn late_helper() {
         let Some(target) = target else {
             let mut helping = crate::timeline::span("helper: landed lists reset and given back");
             land();
+            bury(FINISHED.load(Ordering::Acquire));
             helping.next("helper: looking at what queues hold");
             crate::queue::release_held(false);
             continue;
@@ -5658,6 +5659,7 @@ fn late_helper() {
             host.settle(&mut submitted, WHY_CARD_DONE);
         }
         land();
+        bury(FINISHED.load(Ordering::Acquire));
         crate::queue::release_held(false);
     }
 }
@@ -8026,6 +8028,7 @@ impl Host {
                     for detached in &mut flight.lists {
                         detached.release_tables();
                         detached.release_scratch();
+                        detached.host().recycle_read_backs();
                     }
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
@@ -8043,7 +8046,7 @@ impl Host {
         let retire_started = trace.then(Instant::now);
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
-            bury(last);
+            uav_pool::drain_retired_uavs(last);
         }
         let retire_time = retire_started.map(|start| start.elapsed());
         stage.next("landing: the rest");
@@ -8406,6 +8409,7 @@ impl Host {
         if !apart {
             let _landing = crate::timeline::span("landed lists reset and given back");
             land();
+            bury(FINISHED.load(Ordering::Acquire));
         }
         AFTER_SEND.fetch_add(after.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
@@ -8564,6 +8568,7 @@ impl Host {
             // comes here, so each still sees title memory, fences and
             // bottom-of-pipe values as after a settle.
             relay_wait(why, |line| line.line.is_empty() && !line.settling);
+            bury(FINISHED.load(Ordering::Acquire));
             return;
         }
         let was_working = working(true);

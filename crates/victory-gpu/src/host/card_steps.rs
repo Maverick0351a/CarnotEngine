@@ -1465,13 +1465,15 @@ impl Taken {
 
     /// The submission has run and landed: the list and its buffer are free.
     pub(super) fn landed(self) {
-        if let Some(back) = &self.own.back {
-            late::landed(&self.sent, back);
+        if late::on() {
+            if let Some(back) = &self.own.back {
+                late::landed(&self.sent, back);
+            }
+            late::landed_cpu(&self.cpu);
         }
-        late::landed_cpu(&self.cpu);
         // The host copies its steps held go; its commands stay until the
         // next use resets it.
-        drop(std::mem::take(&mut *self.own.list.deferred()));
+        self.own.list.deferred().clear();
         POOL.lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
     }
 }
