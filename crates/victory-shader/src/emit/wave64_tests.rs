@@ -2311,6 +2311,7 @@ fn nv05d1_whole_wave_readlane_refusal() {
     }
 
     assert_eq!(refused, 7);
+}
 
 // ---- The pair form: a half that left is not waited for, a pair that runs out stores
 // ---- nothing more, and programs another form takes do not change (`lower/pair.rs`).
