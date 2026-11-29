@@ -1164,11 +1164,65 @@ fn show_planes(
     let Some(host) = crate::host::host() else {
         return;
     };
+    if held(what.frame) {
+        return;
+    }
     let shown = host.present_planes(texture, state, overlay, what.frame, what.video);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]
     let _ = (shown, what.resource);
+}
+
+/// Whether frame `frame` is not shown, so the last frame shown stays on
+/// screen: draws were dropped since then (their pipelines not made yet) and
+/// that frame had none. On a library that lacks the title's pipelines such
+/// frames came out black. At most
+/// `VICTORY_HOLD_DROPPED_MS` (2 s) of frames in a row are held; after that
+/// they are shown with what they have, as before, until a whole one comes.
+/// A run that drops no draw shows every frame as before.
+/// Counted since the last frame shown, not per frame: with `VICTORY_THIN`
+/// the next frame's lists can be translated before this one is shown, so
+/// their drops may hold a whole frame, but a frame with drops is never
+/// taken for a whole one. A dispatch the title runs once stays dropped
+/// (`VICTORY_PIPELINE_COMPUTE_WAIT`). `VICTORY_HOLD_DROPPED=1`: on.
+#[cfg(windows)]
+fn held(frame: u64) -> bool {
+    use std::time::{Duration, Instant};
+    static MOST: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        std::env::var_os("VICTORY_HOLD_DROPPED").is_some_and(|v| v == "1").then(|| {
+            let millis = std::env::var("VICTORY_HOLD_DROPPED_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2_000);
+            tracing::info!(millis, "frames with dropped draws are held after a whole one");
+            Duration::from_millis(millis)
+        })
+    });
+    let Some(most) = most else {
+        return false;
+    };
+    // Drops counted so far, whether the last frame shown had none, and
+    // when the frames held in a row began and how many.
+    static LAST: std::sync::Mutex<(u64, bool, Option<(Instant, u64)>)> = std::sync::Mutex::new((0, false, None));
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let all = crate::draw::dropped_all();
+    let dropped = all - last.0;
+    last.0 = all;
+    if dropped == 0 || !last.1 {
+        if let Some((began, frames)) = last.2.take() {
+            tracing::info!(frame, frames, ms = began.elapsed().as_millis() as u64, whole = dropped == 0, "frames with dropped draws held");
+        }
+        last.1 = dropped == 0;
+        return false;
+    }
+    let (began, frames) = last.2.get_or_insert((Instant::now(), 0));
+    if began.elapsed() < most {
+        *frames += 1;
+        return true;
+    }
+    tracing::info!(frame, frames = *frames, ms = began.elapsed().as_millis() as u64, "frames with dropped draws held to the limit; shown again as they are");
+    last.2 = None;
+    last.1 = false;
+    false
 }
 
 /// Diagnostics: logs a presented frame that is black after one that was
