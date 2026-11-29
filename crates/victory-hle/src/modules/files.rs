@@ -521,6 +521,102 @@ pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> Fi
     )
 }
 
+/// The file offset an OVERLAPPED asks for (0 without one).
+fn overlapped_offset(overlapped: *mut c_void) -> u64 {
+    if overlapped.is_null() {
+        return 0;
+    }
+    // SAFETY: the title's OVERLAPPED: Offset and OffsetHigh at 16 and 20.
+    unsafe {
+        (overlapped as *const u8)
+            .add(16)
+            .cast::<u64>()
+            .read_unaligned()
+    }
+}
+
+/// `VICTORY_READ_BOUNCE=1`: a read of 64 KiB or more goes through a buffer of ours, 8 MiB at a
+/// time, and is copied into the title's memory from user mode.
+///
+/// The title reads its 271 MiB shader database (the start's `fxdb`, read by title+0x313fc0
+/// into pages it mapped with `XMemMapPhysicalPagesScatter`) in one `ReadFile`. On a Ryzen 7
+/// 5700X with Windows 10, whole runs of 512 KiB and 1 MiB of it held zeros right after a read
+/// that reported every byte, with the views committed and writable and the file holding
+/// bytes there; the loader then read a size of 0 and stopped at its own breakpoint
+/// (title+0x22106e0) about 2 s into the start, in streaks of hours. Read through this buffer,
+/// no run of zeros was left in 8 starts out of 8.
+///
+/// Synchronous as the title's own reads are: an asynchronous handle's read is waited for.
+fn bounced_read(
+    file: *mut c_void,
+    buffer: *mut u8,
+    len: u32,
+    read: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, SetLastError};
+    let host_read = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32);
+    let get_result = host!("kernel32.dll", "GetOverlappedResult": extern "system" fn(*mut c_void, *mut c_void, *mut u32, i32) -> i32);
+    const CHUNK: usize = 8 << 20;
+    let mut tmp = vec![0u8; CHUNK.min(len as usize)];
+    let mut offset = overlapped_offset(overlapped);
+    let mut total: u32 = 0;
+    while total < len {
+        let want = ((len - total) as usize).min(CHUNK) as u32;
+        let mut got: u32 = 0;
+        // OVERLAPPED: Internal, InternalHigh, Offset and OffsetHigh, hEvent (none: the handle).
+        let mut ov: [u64; 4] = [0, 0, offset, 0];
+        let ov_ptr: *mut c_void = if overlapped.is_null() {
+            std::ptr::null_mut()
+        } else {
+            ov.as_mut_ptr().cast()
+        };
+        let mut ok = host_read(file, tmp.as_mut_ptr(), want, &mut got, ov_ptr);
+        // SAFETY: plain call.
+        if ok == 0 && !ov_ptr.is_null() && unsafe { GetLastError() } == ERROR_IO_PENDING {
+            ok = get_result(file, ov_ptr, &mut got, 1);
+        }
+        if ok == 0 {
+            // SAFETY: plain call.
+            let error = unsafe { GetLastError() };
+            if total > 0 {
+                break;
+            }
+            // SAFETY: plain call.
+            unsafe { SetLastError(error) };
+            return 0;
+        }
+        if got == 0 {
+            break;
+        }
+        // From user mode: a guarded block faults into the guard as the title's own writes do.
+        // SAFETY: `got` bytes of ours into the title's buffer, which holds `len`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(tmp.as_ptr(), buffer.add(total as usize), got as usize)
+        };
+        total += got;
+        offset += u64::from(got);
+        if got < want {
+            break;
+        }
+    }
+    if !read.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { *read = total };
+    }
+    if !overlapped.is_null() {
+        // The title's OVERLAPPED says it is done, with how much.
+        // SAFETY: its Internal (status) and InternalHigh (bytes).
+        unsafe {
+            (overlapped as *mut u64).write_unaligned(0);
+            (overlapped as *mut u64)
+                .add(1)
+                .write_unaligned(u64::from(total));
+        }
+    }
+    1
+}
+
 // Kernel reads into title memory. The GPU side leaves blocks of title GPU
 // buffers read-only to see the title's next write, and the kernel's writes
 // fail there instead of faulting into its handler; the title's
@@ -536,9 +632,16 @@ pub extern "system" fn ReadFile(
     overlapped: *mut c_void,
 ) -> i32 {
     let writing = victory_gpu::kernel_writing(buffer as usize, len as usize);
-    let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
-        file, buffer, len, read, overlapped,
-    );
+    static BOUNCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let bounce =
+        *BOUNCE.get_or_init(|| std::env::var_os("VICTORY_READ_BOUNCE").is_some_and(|v| v == "1"));
+    let done = if bounce && len >= 0x10000 {
+        bounced_read(file, buffer, len, read, overlapped)
+    } else {
+        host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
+            file, buffer, len, read, overlapped,
+        )
+    };
     // The call's error is the title's to ask for.
     // SAFETY: plain calls.
     let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
