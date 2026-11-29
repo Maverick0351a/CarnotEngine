@@ -282,8 +282,11 @@ fn place(name: &str) -> io::Result<Option<PathBuf>> {
     if parts.iter().any(|p| is_settings(p)) {
         return Ok(None);
     }
-    match parts.iter().take(2).position(|p| PARTS.iter().any(|k| p.eq_ignore_ascii_case(k))) {
-        Some(at) => Ok(Some(parts[at..].iter().collect::<PathBuf>())),
+    // The part as [`PARTS`] names it: a zip's `Saves` was found here, but [`unzip`] looks
+    // for the import's `saves` by its exact name and refused it ("no save in that zip").
+    let part = parts.iter().take(2).enumerate().find_map(|(at, p)| PARTS.iter().find(|k| p.eq_ignore_ascii_case(k)).map(|k| (at, *k)));
+    match part {
+        Some((at, part)) => Ok(Some(std::iter::once(part).chain(parts[at + 1..].iter().copied()).collect::<PathBuf>())),
         None => Ok(inside_saves(&parts)),
     }
 }
@@ -360,7 +363,11 @@ fn unzip(bytes: &[u8], to: &Path) -> io::Result<()> {
     let mut placed = Vec::new();
     for (name, data) in zip::read(bytes)? {
         if let Some(at) = place(&name)? {
-            placed.push((name.ends_with('/'), at, data));
+            let folder = name.ends_with('/');
+            if !folder && at.components().count() == 1 {
+                return Err(bad(format!("{name}: expected a save directory")));
+            }
+            placed.push((folder, at, data));
         }
     }
     if !placed.iter().any(|(_, at, _)| at.starts_with(NEEDED)) {
@@ -384,24 +391,50 @@ fn unzip(bytes: &[u8], to: &Path) -> io::Result<()> {
 /// place at the next start ([`start`]).
 pub fn stage(data: &Path, share: &Path, name: &str) -> io::Result<()> {
     let from = share.join(name);
-    let pending = data.join(PENDING);
-    if pending.exists() {
-        std::fs::remove_dir_all(&pending)?;
+    let is_zip = from.is_file();
+    if !is_zip && !from.join(NEEDED).is_dir() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("{} has no save", from.display())));
     }
-    let done = if from.is_file() {
-        std::fs::read(&from).and_then(|bytes| unzip(&bytes, &pending))
-    } else if from.join(NEEDED).is_dir() {
-        PARTS.iter().filter(|p| from.join(p).is_dir()).try_for_each(|p| copy_dir(&from.join(p), &pending.join(p), false))
+
+    // Prepare the replacement alongside the pending import so promotion can use a rename.
+    std::fs::create_dir_all(data)?;
+    let scratch = tempfile::Builder::new().prefix("import-staging-").tempdir_in(data)?;
+    let replacement = scratch.path().join("replacement");
+    if is_zip {
+        unzip(&std::fs::read(&from)?, &replacement)?;
     } else {
-        Err(io::Error::new(io::ErrorKind::NotFound, format!("{} has no save", from.display())))
-    };
-    if done.is_err() {
-        let _ = std::fs::remove_dir_all(&pending);
+        for part in PARTS {
+            let source = from.join(part);
+            if part == NEEDED || source.is_dir() {
+                copy_dir(&source, &replacement.join(part), false)?;
+            }
+        }
     }
-    done
+
+    let pending = data.join(PENDING);
+    let previous = scratch.path().join("previous");
+    let had_previous = match std::fs::rename(&pending, &previous) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    if let Err(error) = std::fs::rename(&replacement, &pending) {
+        if had_previous && let Err(restore_error) = std::fs::rename(&previous, &pending) {
+            let preserved = scratch.keep().join("previous");
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "could not stage replacement ({error}). Could not restore the previous import ({restore_error}). It is kept at {}",
+                    preserved.display(),
+                ),
+            ));
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
-/// Moves the game's settings containers in `old` (the save being replaced) to the same places
+/// Copies the game's settings containers in `old` (the save being replaced) to the same places
 /// in `new` (the import, which has none), so the player's settings outlast the import.
 fn keep_settings(old: &Path, new: &Path) -> io::Result<()> {
     for entry in std::fs::read_dir(old)? {
@@ -412,10 +445,7 @@ fn keep_settings(old: &Path, new: &Path) -> io::Result<()> {
         let target = new.join(entry.file_name());
         if is_settings(&entry.file_name().to_string_lossy()) {
             if !target.exists() {
-                std::fs::create_dir_all(new)?;
-                if std::fs::rename(entry.path(), &target).is_err() {
-                    copy_dir(&entry.path(), &target, true)?;
-                }
+                copy_dir(&entry.path(), &target, true)?;
             }
         } else {
             keep_settings(&entry.path(), &target)?;
@@ -438,6 +468,31 @@ pub fn apply(data: &Path, share: &Path, stamp: &str) -> io::Result<Option<PathBu
     if !staged(data) {
         return Ok(None);
     }
+
+    let parts: Vec<_> = PARTS
+        .into_iter()
+        .filter(|&part| part == NEEDED || pending.join(part).is_dir())
+        .collect();
+    let work = tempfile::Builder::new().prefix("import-apply-").tempdir_in(data)?;
+    let prepared = work.path().join("prepared");
+    let previous = work.path().join("previous");
+    std::fs::create_dir(&previous)?;
+    let mut originals = Vec::with_capacity(parts.len());
+    for &part in &parts {
+        let old = data.join(part);
+        let next = prepared.join(part);
+        copy_dir(&pending.join(part), &next, false)?;
+        match std::fs::metadata(&old) {
+            Ok(metadata) if metadata.is_dir() => {
+                keep_settings(&old, &next)?;
+                originals.push(part);
+            }
+            Ok(_) => return Err(bad(format!("{}: expected a save directory", old.display()))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+
     let name = format!("backup before import {stamp}");
     let backup = if data.join(NEEDED).is_dir() {
         match export(data, share, &name) {
@@ -448,23 +503,43 @@ pub fn apply(data: &Path, share: &Path, stamp: &str) -> io::Result<Option<PathBu
     } else {
         None
     };
-    for part in PARTS {
-        let new = pending.join(part);
-        if !new.is_dir() {
-            continue;
+
+    // Retain the original directories and the queued import until every
+    // replacement is in place. Reverse only the renames that succeeded.
+    let mut moves = Vec::with_capacity(2 * parts.len() + 1);
+    let mut move_path = |from: PathBuf, to: PathBuf| -> io::Result<()> {
+        std::fs::rename(&from, &to)?;
+        moves.push((from, to));
+        Ok(())
+    };
+    let applied = (|| {
+        for part in originals {
+            move_path(data.join(part), previous.join(part))?;
         }
-        let old = data.join(part);
-        if old.is_dir() {
-            keep_settings(&old, &new)?;
+        for part in parts {
+            move_path(prepared.join(part), data.join(part))?;
         }
-        if old.exists() {
-            std::fs::remove_dir_all(&old)?;
+        move_path(pending, work.path().join("queued"))
+    })();
+    if let Err(error) = applied {
+        let mut restore_error = None;
+        for (from, to) in moves.into_iter().rev() {
+            if let Err(error) = std::fs::rename(to, from) {
+                let _ = restore_error.get_or_insert(error);
+            }
         }
-        if std::fs::rename(&new, &old).is_err() {
-            copy_dir(&new, &old, true)?;
+        if let Some(restore_error) = restore_error {
+            let recovery = work.keep();
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "could not apply the import ({error}). Could not restore a directory ({restore_error}). Recovery files are at {}",
+                    recovery.display(),
+                ),
+            ));
         }
+        return Err(error);
     }
-    std::fs::remove_dir_all(&pending)?;
     Ok(Some(backup.unwrap_or_else(|| data.join(PARTS[0]))))
 }
 
@@ -485,8 +560,8 @@ pub fn start(data: &Path, game: &Path) -> Option<String> {
             Some(format!("save imported (the save it replaced was zipped to {})", backup.display()))
         }
         Err(e) => {
-            tracing::warn!(error = %e, "save import: not put in place; the save is as it was");
-            Some(format!("the save import failed ({e}); the save is as it was"))
+            tracing::warn!(error = %e, "save import could not be applied");
+            Some(format!("the save import failed ({e})"))
         }
     }
 }
@@ -512,6 +587,86 @@ mod tests {
     }
 
     const SLOT: &str = "saves/0009000000000001/00000000-0000-0000-0000-00007952987a/Player~333dc56ddffd8ea0/v34/0";
+
+    #[test]
+    fn a_failed_import_keeps_the_pending_save() {
+        let data = tempfile::tempdir().unwrap();
+        let share = tempfile::tempdir().unwrap();
+        put(&share.path().join("first").join(SLOT), "first progress");
+        put(&share.path().join("first/storage/cache"), "first storage");
+        put(&share.path().join("second").join(SLOT), "second progress");
+        let entries = [
+            (SLOT.to_owned(), b"partial progress".to_vec()),
+            (format!("{SLOT}/child"), b"cannot be extracted".to_vec()),
+        ];
+        let bytes = zip::write(&entries, (0, 0)).unwrap();
+        std::fs::write(share.path().join("damaged.zip"), bytes).unwrap();
+
+        stage(data.path(), share.path(), "first").unwrap();
+        assert!(stage(data.path(), share.path(), "damaged.zip").is_err());
+        assert!(staged(data.path()));
+        let pending = data.path().join(PENDING);
+        assert_eq!(read(&pending.join(SLOT)), "first progress");
+        assert_eq!(read(&pending.join("storage/cache")), "first storage");
+
+        stage(data.path(), share.path(), "second").unwrap();
+        apply(data.path(), share.path(), "retry").unwrap().unwrap();
+        assert_eq!(read(&data.path().join(SLOT)), "second progress");
+        assert!(!data.path().join("storage/cache").exists());
+    }
+
+    #[test]
+    fn a_file_named_saves_is_not_a_save_folder() {
+        let data = tempfile::tempdir().unwrap();
+        let share = tempfile::tempdir().unwrap();
+        let entries = [("saves".to_owned(), b"not a folder".to_vec())];
+        let bytes = zip::write(&entries, (0, 0)).unwrap();
+        std::fs::write(share.path().join("invalid.zip"), bytes).unwrap();
+
+        let error = stage(data.path(), share.path(), "invalid.zip").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(!data.path().join(PENDING).exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_storage_directory_leaves_the_live_and_queued_saves_intact() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        let data = tempfile::tempdir().unwrap();
+        let share = tempfile::tempdir().unwrap();
+        let settings = format!("saves/{USER}/{SCID}/{SETTINGS}~0123456789abcdef/v1/0");
+        let live_storage = data.path().join("storage/cache");
+        put(&data.path().join(SLOT), "current progress");
+        put(&data.path().join(&settings), "current settings");
+        put(&live_storage, "current storage");
+        put(&share.path().join("replacement").join(SLOT), "replacement progress");
+        put(&share.path().join("replacement/storage/cache"), "replacement storage");
+        stage(data.path(), share.path(), "replacement").unwrap();
+
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(data.path().join("storage"))
+            .unwrap();
+        assert!(apply(data.path(), share.path(), "locked").is_err());
+        assert_eq!(read(&data.path().join(SLOT)), "current progress");
+        assert_eq!(read(&data.path().join(&settings)), "current settings");
+        assert_eq!(read(&live_storage), "current storage");
+        assert!(staged(data.path()));
+        drop(held);
+
+        put(&data.path().join(&settings), "updated settings");
+        apply(data.path(), share.path(), "unlocked").unwrap().unwrap();
+        assert_eq!(read(&data.path().join(SLOT)), "replacement progress");
+        assert_eq!(read(&data.path().join(&settings)), "updated settings");
+        assert_eq!(read(&live_storage), "replacement storage");
+        assert!(!staged(data.path()));
+    }
 
     #[test]
     fn an_exported_zip_imports_on_another_pc_and_the_old_save_is_kept() {
@@ -584,6 +739,34 @@ mod tests {
         std::fs::write(share.join("not a zip.zip"), b"hello").unwrap();
         assert!(stage(&data, &share, "not a zip.zip").is_err());
         assert!(!staged(&data));
+        for f in [data, share] {
+            let _ = std::fs::remove_dir_all(f);
+        }
+    }
+
+    /// A zip whose parts are named in other letters (`Saves`, `STORAGE`, as a player may
+    /// name the folders they zip) imports, into the parts as the game names them.
+    #[test]
+    fn a_zip_with_its_parts_named_in_capitals_imports() {
+        let (data, share) = (folder("capitals"), folder("share-capitals"));
+        let slot = SLOT.strip_prefix("saves/").unwrap();
+        let zipped = zip::write(
+            &[
+                (format!("my save/Saves/{slot}"), b"progress".to_vec()),
+                ("my save/STORAGE/settings/a".to_owned(), b"storage".to_vec()),
+            ],
+            (0, 0),
+        )
+        .unwrap();
+        std::fs::write(share.join("capitals.zip"), zipped).unwrap();
+        stage(&data, &share, "capitals.zip").unwrap();
+        assert!(staged(&data));
+        apply(&data, &share, "t").unwrap();
+        assert_eq!(read(&data.join(SLOT)), "progress");
+        assert_eq!(read(&data.join("storage/settings/a")), "storage");
+        let names: Vec<String> = std::fs::read_dir(&data).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert!(names.contains(&"saves".to_owned()) && names.contains(&"storage".to_owned()), "{names:?}");
+        assert_eq!(place("Saves/a").unwrap(), Some(PathBuf::from("saves/a")));
         for f in [data, share] {
             let _ = std::fs::remove_dir_all(f);
         }

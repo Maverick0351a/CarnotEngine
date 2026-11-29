@@ -3,8 +3,10 @@
 //! chose ([`victory_gpu::console`]).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::ffi::c_void;
+
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, Object, add_ref, missing, put_string,
+    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put_string, with_spare,
 };
 
 pub const PROVIDER: Guid = Guid::new(
@@ -114,16 +116,35 @@ extern "system" fn analytics_info(_: This, out: *mut AnalyticsInfo) -> *mut Anal
     out
 }
 
-static VTABLE: Methods<6> = Methods([
+/// `XSystemHandleTrack`: a debug aid that reports runtime handles as they
+/// are made and closed. None are reported here.
+extern "system" fn handle_track(_: This, _callback: *const (), _context: *mut c_void) -> HRESULT {
+    tracing::debug!("XSystemHandleTrack: runtime handles are not reported");
+    S_OK
+}
+
+/// `XSystemIsHandleValid`: runtime handles are not tracked, so every one is
+/// taken as valid.
+extern "system" fn is_handle_valid(_: This, _handle: *const c_void) -> bool {
+    true
+}
+
+/// `XSystemAllowFullDownloadBandwidth`: downloads are the host's.
+extern "system" fn allow_full_download_bandwidth(_: This, _enable: bool) {}
+
+static VTABLE: Methods<17> = with_spare([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
     console_id as *const (), // 0x18, by the older table; titles seen do not call it
     sandbox_id as *const (), // 0x20
     device_id as *const (),  // 0x28
+    handle_track as *const (), // 0x30 XSystemHandleTrack
+    is_handle_valid as *const (), // 0x38 XSystemIsHandleValid
+    allow_full_download_bandwidth as *const (), // 0x40 XSystemAllowFullDownloadBandwidth
 ]);
 
-static ANALYTICS_VTABLE: Methods<4> = Methods([
+static ANALYTICS_VTABLE: Methods<12> = with_spare([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -270,7 +291,13 @@ mod device_type {
     pub(crate) fn module() -> HleModule {
         HleModule {
             name: "device type",
-            dlls: &["advapi32.dll", "api-ms-win-core-registry-*"],
+            // The host has these in kernelbase.dll, whose handle a title that
+            // loads the API set by name gets (`GetProcAddress`).
+            dlls: &[
+                "advapi32.dll",
+                "kernelbase.dll",
+                "api-ms-win-core-registry-*",
+            ],
             exports: vec![
                 hle_export!(RegOpenKeyW),
                 hle_export!(RegOpenKeyExW),
@@ -371,6 +398,16 @@ mod tests {
     use crate::modules::xgameruntime::{S_OK, method};
 
     #[test]
+    fn the_system_table_has_room_after_its_last_method() {
+        crate::modules::xgameruntime::assert_room(&super::VTABLE, 9);
+    }
+
+    #[test]
+    fn the_analytics_table_has_room_after_its_last_method() {
+        crate::modules::xgameruntime::assert_room(&super::ANALYTICS_VTABLE, 4);
+    }
+
+    #[test]
     fn identity_strings_fit_the_documented_sizes() {
         type Get = extern "system" fn(This, usize, *mut u8, *mut usize) -> HRESULT;
         let this: This = &OBJECT;
@@ -396,5 +433,18 @@ mod tests {
         assert_eq!(size_of::<AnalyticsInfo>(), 0x90);
         assert_eq!(info.os.build, 22000);
         assert_eq!(&info.form[..14], b"Xbox Series X\0");
+    }
+}
+
+/// Sizes and offsets as the GDK 2610 headers lay them out (a C++ probe
+/// compiled against them).
+#[cfg(test)]
+mod abi {
+    use super::*;
+
+    #[test]
+    fn layouts_match_the_gdk() {
+        assert_layout!(Version, 8, { major: 0, minor: 2, build: 4, revision: 6 });
+        assert_layout!(AnalyticsInfo, 144, { os: 0, hosting_os: 8, family: 16, form: 80 });
     }
 }

@@ -52,13 +52,18 @@ type SerializeVersioned =
 
 /// An export of the host's `d3d12.dll` in System32, looked up once.
 fn host_export(cache: &OnceLock<Option<usize>>, name: &CStr) -> Option<usize> {
+    system_export(cache, "d3d12.dll", name)
+}
+
+/// An export of the System32 DLL `dll`, looked up once.
+fn system_export(cache: &OnceLock<Option<usize>>, dll: &str, name: &CStr) -> Option<usize> {
     *cache.get_or_init(|| {
         #[cfg(windows)]
         {
             use windows_sys::Win32::System::LibraryLoader::{
                 GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
             };
-            let dll: Vec<u16> = "d3d12.dll".encode_utf16().chain([0]).collect();
+            let dll: Vec<u16> = dll.encode_utf16().chain([0]).collect();
             // SAFETY: a NUL-terminated name; System32 only.
             let module = unsafe {
                 LoadLibraryExW(
@@ -154,19 +159,65 @@ pub extern "system" fn create_deserializer(
     iid: *const Iid,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
+    deserializer(&FUNCTION, c"D3D12CreateRootSignatureDeserializer", blob, size, iid, out)
+}
+
+/// `d3d12_xs!D3D12CreateVersionedRootSignatureDeserializer` (the
+/// same arguments as the unversioned one): the host's, for the same reason.
+/// Its object's table (IUnknown, `GetRootSignatureDescAtVersion`,
+/// `GetUnconvertedRootSignatureDesc`) and interface id (7f91ce67-...) are
+/// the console's `ID3D12VersionedRootSignatureDeserializer`.
+pub extern "system" fn create_versioned_deserializer(
+    blob: *const u8,
+    size: usize,
+    iid: *const Iid,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
+    deserializer(&FUNCTION, c"D3D12CreateVersionedRootSignatureDeserializer", blob, size, iid, out)
+}
+
+fn deserializer(
+    cache: &OnceLock<Option<usize>>,
+    name: &CStr,
+    blob: *const u8,
+    size: usize,
+    iid: *const Iid,
+    out: *mut *mut c_void,
+) -> HRESULT {
     // The host dereferences the interface id without checking it, so a null
     // one is answered here instead of crashing there; an empty blob is
     // malformed and rejected the same way.
     if blob.is_null() || size == 0 || iid.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
-    static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
-    let Some(address) = host_export(&FUNCTION, c"D3D12CreateRootSignatureDeserializer") else {
-        tracing::warn!("no host d3d12.dll to deserialize root signatures");
+    let Some(address) = host_export(cache, name) else {
+        tracing::warn!(?name, "no host d3d12.dll to deserialize root signatures");
         return E_NOTIMPL;
     };
     // SAFETY: the export has this signature; it takes what the title passed.
     unsafe { std::mem::transmute::<usize, Deserialize>(address)(blob, size, iid, out) }
+}
+
+/// `d3d12_xs!D3D10CreateBlob(size, out)`: a blob of `size` bytes, made by
+/// the host's `D3DCreateBlob` (`d3dcompiler_47.dll`). Its object is the one
+/// the host's serializers above hand out as the console's blob (IUnknown,
+/// `GetBufferPointer`, `GetBufferSize`).
+pub extern "system" fn create_blob(size: usize, out: *mut *mut c_void) -> HRESULT {
+    type Create = unsafe extern "system" fn(usize, *mut *mut c_void) -> HRESULT;
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
+    let Some(address) = system_export(&FUNCTION, "d3dcompiler_47.dll", c"D3DCreateBlob") else {
+        tracing::warn!("no host d3dcompiler_47.dll to make blobs");
+        // SAFETY: checked non-null.
+        unsafe { out.write(std::ptr::null_mut()) };
+        return E_NOTIMPL;
+    };
+    // SAFETY: the export has this signature; it takes what the title passed.
+    unsafe { std::mem::transmute::<usize, Create>(address)(size, out) }
 }
 
 #[repr(C)]
@@ -214,6 +265,7 @@ static FUNCTIONS: Table<24> = {
     f[7] = object::parent_device as *const (); // 0x38
     Table(f)
 };
+const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::ROOT_SIGNATURE);
 
 #[cfg(test)]
 mod tests {
@@ -320,6 +372,36 @@ mod tests {
             E_INVALIDARG
         );
         assert!(out.is_null());
+    }
+
+    #[test]
+    fn versioned_deserializer_creation_rejects_missing_arguments() {
+        let iid = ROOT_SIGNATURE_IIDS[0];
+        let mut out = std::ptr::null_mut();
+        let create = create_versioned_deserializer;
+        assert_eq!(create(std::ptr::null(), BLOB.len(), &iid, &mut out), E_INVALIDARG);
+        assert_eq!(create(BLOB.as_ptr(), BLOB.len(), std::ptr::null(), &mut out), E_INVALIDARG);
+        assert_eq!(create(BLOB.as_ptr(), 0, &iid, &mut out), E_INVALIDARG);
+        assert!(out.is_null());
+    }
+
+    /// A blob holds the bytes asked for, read back through its own table
+    /// (GetBufferPointer 0x18, GetBufferSize 0x20).
+    #[cfg(windows)]
+    #[test]
+    fn blobs_have_the_size_asked_for() {
+        use crate::object::slot;
+        assert_eq!(create_blob(16, std::ptr::null_mut()), E_INVALIDARG);
+        let mut blob = std::ptr::null_mut();
+        assert_eq!(create_blob(48, &mut blob), crate::object::S_OK);
+        let blob = blob.cast_const().cast::<Object>();
+        let data = slot::<extern "system" fn(This) -> *mut u8>(blob, 0x18)(blob);
+        let size = slot::<extern "system" fn(This) -> usize>(blob, 0x20)(blob);
+        assert!(!data.is_null());
+        assert_eq!(size, 48);
+        // SAFETY: the blob's 48 bytes.
+        unsafe { data.write_bytes(0xab, 48) };
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(blob, 0x10)(blob), 0);
     }
 
     #[test]

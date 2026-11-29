@@ -66,18 +66,79 @@ pub(crate) struct Table<const N: usize>(pub [*const (); N]);
 // SAFETY: function addresses only.
 unsafe impl<const N: usize> Sync for Table<N> {}
 
+/// The number of slots in `table`, for the compile-time checks against
+/// [`console_slots`].
+pub(crate) const fn slots<const N: usize>(_: &Table<N>) -> usize {
+    N
+}
+
+/// Slots in each object's method table as the console lays it out
+/// (its methods and its base interfaces', IUnknown first), at the newest
+/// interface level it has.
+/// A table of ours that is shorter sends a call to a later method through
+/// whatever memory follows it, so each table asserts it is at least this
+/// long.
+pub(crate) mod console_slots {
+    /// `ID3D12Device11`.
+    pub(crate) const DEVICE: usize = 139;
+    /// `ID3D12CommandQueue`: `EnableLiveDebuggingX` 0x120 and
+    /// `WaitX` 0x128 are the last two.
+    pub(crate) const QUEUE: usize = 38;
+    /// `ID3D12CommandAllocator`.
+    pub(crate) const ALLOCATOR: usize = 10;
+    /// `ID3D12GraphicsCommandList8`.
+    pub(crate) const LIST: usize = 150;
+    /// `ID3D12DescriptorHeap`.
+    pub(crate) const DESCRIPTOR_HEAP: usize = 12;
+    /// `ID3D12Fence1`.
+    pub(crate) const FENCE: usize = 13;
+    /// `ID3D12Heap1`.
+    pub(crate) const HEAP: usize = 11;
+    /// `ID3D12Resource2`.
+    pub(crate) const RESOURCE: usize = 20;
+    /// `ID3D12RootSignature`.
+    pub(crate) const ROOT_SIGNATURE: usize = 9;
+    /// `ID3D12QueryHeap`.
+    pub(crate) const QUERY_HEAP: usize = 8;
+    /// `ID3D12CommandSignature`.
+    pub(crate) const COMMAND_SIGNATURE: usize = 8;
+    /// `ID3D12PipelineState`.
+    pub(crate) const PIPELINE: usize = 14;
+    /// `IDXGIDevice2`.
+    pub(crate) const DXGI_DEVICE: usize = 17;
+    /// `IDXGIAdapter2`.
+    pub(crate) const ADAPTER: usize = 12;
+    /// `IDXGIFactory2`.
+    pub(crate) const FACTORY: usize = 25;
+    /// `IDXGIOutput`.
+    pub(crate) const OUTPUT: usize = 22;
+}
+
 pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// A reference more to `this` only while it still has one: `false` if it is
-/// being released (its count reached 0). From CuteBooty/victory-8gb (after
-/// fxceless, victory-fork d4a528ba), for [`crate::resource::alias_of`].
+/// being released (its count reached 0) or would overflow `u32::MAX`. From
+/// CuteBooty/victory-8gb (after fxceless, victory-fork d4a528ba), for
+/// [`crate::resource::alias_of`].
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn add_ref_alive(this: This) -> bool {
     // SAFETY: `this` is one of our objects, not freed yet.
     let refs = &unsafe { &*this }.refs;
-    refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then(|| n + 1)).is_ok()
+    refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        if n > 0 { n.checked_add(1) } else { None }
+    })
+    .is_ok()
+}
+
+/// Whether `this` still has at least one live reference: `false` once its
+/// count has reached 0 and it is being released.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_alive(this: This) -> bool {
+    // SAFETY: `this` is one of our objects, not freed yet.
+    unsafe { &*this }.refs.load(Ordering::Acquire) > 0
 }
 
 pub(crate) extern "system" fn release(this: This) -> u32 {
@@ -297,25 +358,45 @@ const MAX_SLOTS: usize = 160;
 static REPORTED: [[AtomicBool; MAX_SLOTS]; KINDS.len()] =
     [const { [const { AtomicBool::new(false) }; MAX_SLOTS] }; KINDS.len()];
 
+/// The four registers a win64 method call carries its first arguments in,
+/// as hex. A report of an unexpected slot can then tell a call passing an
+/// interface GUID or a module address from one passing flags, a count or an
+/// out pointer, without a local patch to this stub.
+fn argument_text(args: [usize; 4]) -> String {
+    format!(
+        "{:#x} {:#x} {:#x} {:#x}",
+        args[0], args[1], args[2], args[3]
+    )
+}
+
 /// Logged once per slot, with the caller's offset in its module (the title
-/// image for title calls). Wrong for a slot that returns a value instead of
-/// an `HRESULT`.
-extern "system" fn missing<const KIND: usize, const SLOT: usize>() -> HRESULT {
+/// image for title calls) and the four argument registers. Wrong for a slot
+/// that returns a value instead of an `HRESULT`; and a call made with fewer
+/// real arguments shows whatever its registers held (on win64 all four are
+/// registers, so reading them never touches the caller's stack).
+extern "system" fn missing<const KIND: usize, const SLOT: usize>(
+    this: This,
+    second: usize,
+    third: usize,
+    fourth: usize,
+) -> HRESULT {
     if !REPORTED[KIND][SLOT].swap(true, Ordering::Relaxed) {
+        let args = argument_text([this as usize, second, third, fourth]);
         tracing::warn!(
             object = KINDS[KIND],
             slot = format_args!("{:#x}", SLOT * 8),
-            caller = caller(),
+            caller = caller(1),
+            args = %args,
             "method not implemented"
         );
     }
     E_NOTIMPL
 }
 
-/// The return address of whoever called our caller, as `+offset` into its
-/// module.
+/// A return address `up` frames above our caller (1: whoever called our
+/// caller), as `+offset` into its module.
 #[inline(never)]
-fn caller() -> String {
+pub(crate) fn caller(up: u32) -> String {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
@@ -324,8 +405,8 @@ fn caller() -> String {
             GetModuleHandleExW,
         };
         let mut frame = std::ptr::null_mut();
-        // SAFETY: room for one frame; skips this function and its caller.
-        if unsafe { RtlCaptureStackBackTrace(2, 1, &mut frame, std::ptr::null_mut()) } == 1 {
+        // SAFETY: room for one frame; skips this function and `up` callers.
+        if unsafe { RtlCaptureStackBackTrace(1 + up, 1, &mut frame, std::ptr::null_mut()) } == 1 {
             let mut module = std::ptr::null_mut();
             // SAFETY: looks up the module holding the address, no reference.
             let found = unsafe {
@@ -385,6 +466,22 @@ pub(crate) fn slot<F: Copy>(object: This, offset: usize) -> F {
     let f = unsafe { *(*object).functions.add(offset / 8) };
     // SAFETY: the caller names the slot's signature.
     unsafe { std::mem::transmute_copy(&f) }
+}
+
+/// The eight entries after the table's first `old_len` (what it had before
+/// they were added) are there, are all different and are the table's
+/// logging, failing ones, [`missing`]. They are compared, not called, so that
+/// the slots they stand for are not marked as reported.
+#[cfg(test)]
+pub(crate) fn assert_room<const KIND: usize, const N: usize>(table: &Table<N>, old_len: usize) {
+    assert!(N >= old_len + 8, "{N} entries, {old_len} before");
+    let all = missing_table::<KIND, N>();
+    let spare = &table.0[old_len..old_len + 8];
+    for (i, &entry) in spare.iter().enumerate() {
+        assert!(!entry.is_null(), "entry {}", old_len + i);
+        assert!(entry == all[old_len + i], "entry {}", old_len + i);
+        assert!(!spare[..i].contains(&entry), "entry {i} repeats");
+    }
 }
 
 #[cfg(test)]
@@ -528,6 +625,14 @@ mod tests {
     }
 
     #[test]
+    fn unimplemented_calls_report_their_argument_registers() {
+        assert_eq!(
+            argument_text([0x1234_0000, 0x0, 0xdead_beef_cafe, 0xffff_ffff_ffff_fff6]),
+            "0x12340000 0x0 0xdeadbeefcafe 0xfffffffffffffff6"
+        );
+    }
+
+    #[test]
     fn guids_round_trip_through_text() {
         let g = guid(
             0x189819f1,
@@ -569,5 +674,25 @@ mod tests {
         );
         assert!(found.is_null());
         slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence);
+    }
+
+    #[test]
+    fn add_ref_alive_and_is_alive_check_refcount_bounds() {
+        static TABLE: Table<0> = Table([]);
+        let object = Object::new(&TABLE);
+        let this: This = &object;
+        assert!(!is_alive(this));
+        assert!(!add_ref_alive(this));
+        assert_eq!(object.refs.load(Ordering::Relaxed), 0);
+
+        object.refs.store(1, Ordering::Relaxed);
+        assert!(is_alive(this));
+        assert!(add_ref_alive(this));
+        assert_eq!(object.refs.load(Ordering::Relaxed), 2);
+
+        object.refs.store(u32::MAX, Ordering::Relaxed);
+        assert!(is_alive(this));
+        assert!(!add_ref_alive(this));
+        assert_eq!(object.refs.load(Ordering::Relaxed), u32::MAX);
     }
 }

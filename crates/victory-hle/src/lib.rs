@@ -11,23 +11,54 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+/// Asserts a struct's size and field offsets: the numbers a C++ probe
+/// prints for the struct titles pass
+/// (`sizeof`/`offsetof`).
+#[cfg(test)]
+macro_rules! assert_layout {
+    ($t:ty, $size:expr, { $($field:ident: $offset:expr),* $(,)? }) => {{
+        assert_eq!(::core::mem::size_of::<$t>(), $size, "size of {}", stringify!($t));
+        $(
+            assert_eq!(
+                ::core::mem::offset_of!($t, $field),
+                $offset,
+                "{}.{}",
+                stringify!($t),
+                stringify!($field)
+            );
+        )*
+    }};
+}
+
 mod host;
 mod image_watch;
+#[cfg(windows)]
+pub use victory_gpu::frame::decline_coupled_interval;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
 
+pub mod awake;
 pub mod modules;
+#[cfg(windows)]
+pub mod mousehook;
 mod registry;
 pub mod runtime;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::console;
+/// The title's acceleration-structure builder, watched for sizes answered
+/// at its call (`VICTORY_BVH_SIZE_ANSWER`).
+#[cfg(windows)]
+pub use victory_gpu::dxr;
 /// DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`).
 #[cfg(windows)]
 pub use victory_gpu::streamline;
 pub use victory_gpu::save_share;
+/// Lines the start adds to the notice at the top of the picture.
+#[cfg(windows)]
+pub use victory_gpu::start_notice;
 #[cfg(windows)]
 pub use victory_gpu::reserve_upload_space;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -35,6 +66,8 @@ pub use victory_gpu::replay;
 
 #[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;
+#[cfg(windows)]
+pub use victory_gpu::heap_hooks;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
@@ -107,6 +140,25 @@ mod tests {
             r.classify("api-ms-win-core-synch-l1-1-0.dll", &name("Sleep")),
             None
         );
+    }
+
+    /// ExitProcess is an exit a title can reach without the CRT's exit:
+    /// it must be ours, so the loader's process-detach notices run before
+    /// the host ends the process.
+    #[test]
+    fn exit_process_resolves_to_our_export() {
+        let r = HleResolver::default();
+        for dll in [
+            "kernel32.dll",
+            "kernelbase.dll",
+            "api-ms-win-core-processthreads-l1-1-0.dll",
+        ] {
+            assert_eq!(
+                r.classify(dll, &name("ExitProcess")),
+                Some(Provenance::Hle),
+                "{dll}"
+            );
+        }
     }
 
     #[cfg(windows)]

@@ -100,8 +100,8 @@ fn buddies(a: u64, b: u64) -> bool {
 pub(crate) enum Sym {
     Unknown,
     K(u32),
-    /// The lane's own value of a VGPR value from before the section.
-    Own(Value),
+    /// A VGPR value from before the section and its original lane.
+    Own(Value, u32),
     /// A uniform value from before the section.
     Uni(Value),
     /// `op` over `lanes` of `mask ? src : ident` (`op` none: one lane).
@@ -195,7 +195,7 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
                 && let Some(l) = lane_number(lane)
                 && let Some(&sym) = left.get(l as usize)
                 // (a lane's own value stays a lane read)
-                && !matches!(sym, Sym::Own(_))
+                && !matches!(sym, Sym::Own(_, _))
                 && let Some(shape) = single(sym, wave)
             {
                 reads.insert(w, shape);
@@ -375,6 +375,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
             }
             continue;
         };
+        let f16_inline = name == "v_add_f16";
         let lanes = |op: &Operand,
                      vec: &HashMap<Value, Vec<Sym>>,
                      uni: &HashMap<Value, Sym>|
@@ -385,13 +386,16 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
                     Some(x) => vec
                         .get(&x)
                         .cloned()
-                        .unwrap_or_else(|| (0..wave).map(|_| Sym::Own(x)).collect()),
+                        .unwrap_or_else(|| (0..wave).map(|l| Sym::Own(x, l)).collect()),
                     None => one(Sym::Unknown),
                 },
                 Operand::Scalar { code, .. } if code != NULL => match inst.read(Reg::S(code)) {
                     Some(x) => one(uni.get(&x).copied().unwrap_or(Sym::Uni(x))),
                     None => one(Sym::Unknown),
                 },
+                Operand::Const(c @ 240..=248) if f16_inline => {
+                    one(Sym::K(super::lower::inline_f16(c)))
+                }
                 Operand::Const(c) => one(crate::resource::inline(c).map_or(Sym::Unknown, Sym::K)),
                 Operand::Literal(x) => one(Sym::K(x)),
                 _ => one(Sym::Unknown),
@@ -601,7 +605,9 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
                 let b = src(1).unwrap_or_default();
                 (0..wave as usize)
                     .map(|l| match (a[l], b.get(l).copied(), mask) {
-                        (Sym::K(ident), Some(Sym::Own(x)), Some(m)) if masked.contains(&m) => {
+                        (Sym::K(ident), Some(Sym::Own(x, source_lane)), Some(m))
+                            if source_lane == l as u32 && masked.contains(&m) =>
+                        {
                             Sym::Red {
                                 op: None,
                                 src: x,
@@ -722,7 +728,7 @@ fn single(s: Sym, wave: u32) -> Option<Shape> {
     let all = u64::MAX >> (64 - wave);
     match s {
         Sym::K(k) => Some(Shape::K(k)),
-        Sym::Own(x) | Sym::Uni(x) => Some(Shape::Value(x)),
+        Sym::Uni(x) => Some(Shape::Value(x)),
         Sym::Red {
             op: Some(op),
             src,
@@ -764,6 +770,16 @@ fn shapes(
 
 fn per_lane(lanes: &[Sym], all: u64) -> Option<Shape> {
     let first = lanes[0];
+
+    // A vector copy is an identity only when every lane retains
+    // its own source. A broadcast or shuffle is not that copy.
+    if let Sym::Own(x, 0) = first
+        && lanes.iter().enumerate().all(|(l, &s)| {
+            s == Sym::Own(x, l as u32)
+        })
+    {
+        return Some(Shape::Value(x));
+    }
     let own = |l: usize, s: Sym| match s {
         Sym::Red {
             op: None,
@@ -782,7 +798,7 @@ fn per_lane(lanes: &[Sym], all: u64) -> Option<Shape> {
     if lanes.iter().all(|&s| s == first) {
         return match first {
             Sym::K(k) => Some(Shape::K(k)),
-            Sym::Uni(x) | Sym::Own(x) => Some(Shape::Value(x)),
+            Sym::Uni(x) => Some(Shape::Value(x)),
             Sym::Red {
                 op: Some(op),
                 src,
@@ -921,6 +937,189 @@ mod tests {
             .flat_map(u32::to_le_bytes)
             .collect();
         crate::ir::build(&code, wave64, 256).unwrap()
+    }
+
+    // NV05A: synthetic lane provenance audit.
+    #[test]
+    fn nv05a_uniform_readlane_control() {
+        for wave64 in [false, true] {
+            let save_op = if wave64 { 0x25 } else { 0x3D };
+            let restore_op = if wave64 { 0x04 } else { 0x03 };
+            let lane: u16 = if wave64 { 63 } else { 31 };
+
+            let mut words = vec![
+                sop1(0, save_op, 193),
+                vop1(7, 0x01, 135),
+            ];
+
+            words.extend(vop3(6, 0x360, 263, 128 + lane, 0));
+            words.push(sop1(EXEC, restore_op, 0));
+            words.push(vop1(8, 0x01, 6));
+
+            let p = build(&words, wave64);
+            let insts = &p.blocks[0].insts;
+
+            let read = insts.iter()
+                .find(|i| i.name() == "v_readlane_b32")
+                .expect("readlane instruction");
+
+            let value = read.write(Reg::S(6))
+                .expect("readlane scalar result");
+
+            let found = sections(&p, 0);
+
+            let sec = found.get(&0)
+                .expect("whole-wave section");
+
+            assert_eq!(
+                sec.shapes.get(&value),
+                Some(&Shape::K(7)),
+                "uniform source must remain constant"
+            );
+        }
+    }
+
+    #[test]
+    fn nv05a_readlane_does_not_become_own_lane() {
+        let mut defects = Vec::new();
+
+        for wave64 in [false, true] {
+            let save_op = if wave64 { 0x25 } else { 0x3D };
+            let restore_op = if wave64 { 0x04 } else { 0x03 };
+
+            for lane in [0u16, 15, 31, 63] {
+                if !wave64 && lane >= 32 {
+                    continue;
+                }
+
+                let mut words = vec![
+                    sop1(0, save_op, 193),
+                    vop1(7, 0x01, 256),
+                ];
+
+                words.extend(vop3(
+                    6, 0x360, 263, 128 + lane, 0
+                ));
+
+                words.push(sop1(EXEC, restore_op, 0));
+
+                // Consume the scalar result.
+                words.push(vop1(8, 0x01, 6));
+
+                // Keep v7 as an ordinary vector register.
+                words.push(vop1(9, 0x01, 263));
+
+                let p = build(&words, wave64);
+                let insts = &p.blocks[0].insts;
+
+                let read = insts.iter()
+                    .find(|i| i.name() == "v_readlane_b32")
+                    .expect("readlane must survive IR unspill");
+
+                assert!(
+                    read.read(Reg::V(7)).is_some(),
+                    "readlane must consume the vector source"
+                );
+
+                let value = read.write(Reg::S(6))
+                    .expect("readlane scalar result");
+
+                let found = sections(&p, 0);
+
+                assert_eq!(found.len(), 1);
+
+                let sec = found.get(&0)
+                    .expect("whole-wave section");
+
+                let shape = sec.shapes.get(&value);
+
+
+                if shape.is_some() {
+                    defects.push(format!(
+                        "wave64={wave64}, lane={lane}, shape={shape:?}"
+                    ));
+                }
+            }
+        }
+
+        assert!(
+            defects.is_empty(),
+            "NV05A_LANE_PROVENANCE: {defects:?}"
+        );
+    }
+
+    #[test]
+    fn nv05b_symbolic_lane_provenance() {
+        let src = Value(1);
+
+        for wave in [32u32, 64u32] {
+            let all = u64::MAX >> (64 - wave);
+
+            let identity: Vec<_> = (0..wave)
+                .map(|l| Sym::Own(src, l))
+                .collect();
+
+            assert_eq!(
+                per_lane(&identity, all),
+                Some(Shape::Value(src))
+            );
+
+            // A lane-specific VGPR value cannot be emitted
+            // as an ordinary scalar or lane-local value.
+            for lane in 0..wave {
+                assert_eq!(
+                    single(Sym::Own(src, lane), wave),
+                    None
+                );
+
+                let broadcast =
+                    vec![Sym::Own(src, lane); wave as usize];
+
+                assert_eq!(
+                    per_lane(&broadcast, all),
+                    None
+                );
+            }
+
+            let shuffled: Vec<_> = (0..wave)
+                .map(|l| Sym::Own(src, l ^ 1))
+                .collect();
+
+            assert_eq!(
+                per_lane(&shuffled, all),
+                None
+            );
+
+            let mut mixed = identity.clone();
+            mixed[wave as usize - 1] = Sym::Own(src, 0);
+
+            assert_eq!(
+                per_lane(&mixed, all),
+                None
+            );
+
+            // Genuine uniform sources remain supported.
+            let uniform =
+                vec![Sym::Uni(src); wave as usize];
+
+            assert_eq!(
+                per_lane(&uniform, all),
+                Some(Shape::Value(src))
+            );
+
+            assert_eq!(
+                single(Sym::Uni(src), wave),
+                Some(Shape::Value(src))
+            );
+
+            let constant =
+                vec![Sym::K(7); wave as usize];
+
+            assert_eq!(
+                per_lane(&constant, all),
+                Some(Shape::K(7))
+            );
+        }
     }
 
     #[test]
@@ -1287,6 +1486,69 @@ mod tests {
                 .collect();
             bad_ident[0] = red(None, v0, m0, 1, 1);
             assert_eq!(per_lane(&bad_ident, all), None);
+        }
+    }
+
+    #[test]
+    fn v_add_f16_inline_float_constants_are_not_zero_identity() {
+        // Wave32 f16 sum reduction with an extra `v_add_f16 v1, <const>, v1`
+        // step: 0 (code 128) is a true additive identity, whereas inline float
+        // constants (240..=248: 0.5, -0.5, 1.0, ..., 1/(2*pi)) are non-zero
+        // f16 values on GFX10 and must not be decoded as f32 bits whose low 15
+        // bits happen to be zero.
+        let run = |src_const: u16| -> (Option<Shape>, Value, Value) {
+            let mut w = vec![sop1(0, 0x3D, 193)]; // s_or_saveexec_b32 s0, -1
+            w.extend(vop3(1, 0x101, 128, 256, 0)); // v_cndmask_b32 v1, 0, v0, s0
+            w.push(vop2(1, 0x32, src_const, 1)); // v_add_f16 v1, <const>, v1
+            for ctrl in [0x00B1u16, 0x004E, 0x0164, 0x0168] {
+                w.push(vop2(1, 0x32, 0xFA, 1));
+                w.push(dpp16(1, ctrl, 0xF, 0xF, false));
+            }
+            w.extend(vop3(2, 0x378, 257, 128, 128)); // v_permlanex16_b32 v2, v1, 0, 0
+            w.push(vop2(1, 0x32, 258, 1)); // v_add_f16 v1, v2, v1
+            w.extend(vop3(1, 0x360, 257, 128 + 31, 0)); // v_readlane_b32 s1, v1, 31
+            w.push(sop1(EXEC, 0x03, 0)); // s_mov_b32 exec_lo, s0
+
+            let p = build(&w, false);
+            let insts = &p.blocks[0].insts;
+            let saved = insts[0].write(Reg::S(0)).unwrap();
+            let v0_in = insts[1].read(Reg::V(0)).unwrap();
+            let s1 = insts[insts.len() - 3].write(Reg::S(1)).unwrap();
+            let sec = &sections(&p, 0)[&0];
+            (sec.shapes.get(&s1).copied(), v0_in, saved)
+        };
+
+        let (zero_shape, v0_in, saved) = run(128);
+        assert_eq!(
+            zero_shape,
+            Some(Shape::Active(Op::AddH, v0_in, saved, 0))
+        );
+        for c in 240..=248u16 {
+            let (shape, _, _) = run(c);
+            assert_eq!(shape, None, "inline float const {c} was treated as identity");
+        }
+
+        // Also verify `v_add_f16 v1, <const>, 0` preserves the exact GFX10 f16
+        // inline constant bits (not the f32 bits whose low half is zero).
+        let expected_f16: [u32; 9] = [
+            0x3800, 0xB800, 0x3C00, 0xBC00, 0x4000, 0xC000, 0x4400, 0xC400, 0x3118,
+        ];
+        for (i, &want) in expected_f16.iter().enumerate() {
+            let c = 240u16 + i as u16;
+            let w = [
+                sop1(0, 0x3D, 193), // s_or_saveexec_b32 s0, -1
+                vop1(2, 0x01, 128), // v_mov_b32 v2, 0
+                vop2(1, 0x32, c, 2), // v_add_f16 v1, <const>, v2
+                sop1(EXEC, 0x03, 0), // s_mov_b32 exec_lo, s0
+            ];
+            let p = build(&w, false);
+            let v1 = p.blocks[0].insts[2].write(Reg::V(1)).unwrap();
+            let sec = &sections(&p, 0)[&0];
+            assert_eq!(
+                sec.shapes.get(&v1),
+                Some(&Shape::K(want)),
+                "inline float const {c} decoded with wrong f16 bits"
+            );
         }
     }
 }

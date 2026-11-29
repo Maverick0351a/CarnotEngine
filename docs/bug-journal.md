@@ -1,5 +1,43 @@
 # GPU residency bug journal
 
+## 2026-11-29, local time
+
+- **#1496, a refused first upload does not spend the window.** The first-upload window set
+  itself to the cap whole when its first request came in past the cap: the request was
+  refused, but the smaller faces of the same window were starved for the window's rest. A
+  refused request spends nothing now, and those faces still go. The past-budget guard that
+  shares this reproduction — first uploads fit a free range that exists now — is on main
+  already (`pool::texture_widest_free`).
+
+## 2026-11-28, local time
+
+- **#1520, small hosts of RAM: the L0 caches of ours scaled down, the windows cap back by
+  itself.** A 16 GB PC reached Windows' 8 GiB shared-memory cap in ~95 s of world load
+  (`0x8007000E` on a host command list): the launcher's under-24-GB auto of 85a529b was
+  lost when the script became a shim (22c6be2), and the L0 caches added since only know the
+  32 GiB line (`limited_host_ram`). New `residency::small_host_ram()` (< 24 GiB; unreadable
+  RAM is not small), and every default it sizes keeps its switch: the buffer pool off (a
+  64 MiB L0 block sits there until it is empty whole), `VICTORY_UPLOAD_POOL_MB` 128 (was
+  1024), `VICTORY_EXACT_POOL_MB` 64 (was 256), `VICTORY_BUFFERS_AHEAD` 512 (was 4096) with
+  its refill paused while the memory is pressured or commit critical, the submission send
+  spares 128 MiB (was 768) and trimmed by the sweep with the copy sources' spares. The
+  windows cap (`VICTORY_WINDOWS_BAR_MB`) is 3072 on a small host by itself again, at the
+  window reader in `shadow.rs`, so every start path gets it; an explicit value decides as
+  before. While the memory is short the spares keep a 16 MiB hot floor, all gone only when
+  commit is critical: on a 16 GB PC the pressure never clears, and wiping whole at 1 Hz
+  made each second's first copies wait for fresh allocations. `victory-gpu` lib suite
+  552 passed, 0 failed, 43 ignored (three new tests, one reshaped for the small host).
+
+- **The two-plane present fallbacks locked themselves out.** The three error paths of
+  `present_planes` — the composer not made (before and after a resize) and a composite
+  recording that failed — "dropped" the presenter by dropping the `&mut Option<Presenter>`
+  they had of it, which does nothing, and then recursed into `present_planes`, which locks
+  the presenter mutex again: the thread hung instead of showing the base plane
+  (`std::mem::drop` on a reference; three of Clippy's warnings). The mutex guard goes back
+  before the fallback now (`drop(presentation)`); the three warnings are gone, and with
+  them the last easy self-deadlock on the present path. Found reading the warnings of a
+  plain `cargo check` of the tree.
+
 ## 2026-11-25, Pacific time
 
 - **15:38, source verification.** The default `Play-VIctory.cmd` and its `fast` selector use the same local release. Its SHA-256 matches the build from `pareto-rtx-fast` at `fabb872`. The live window showed 81.4 ms/frame for an interval with 4,463 draws/frame. This observation has no controlled scene match.

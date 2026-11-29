@@ -2,11 +2,12 @@
 //! GPU yet, so only signals (the title's, later our queues') move one.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
+use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
 pub(crate) const FENCE_IIDS: [Iid; 5] = [
@@ -39,6 +40,18 @@ struct Fence {
     waiters: Mutex<Vec<(u64, usize)>>,
 }
 
+/// Live fences by the address of their value, which titles also write
+/// through a list's bottom-of-pipe writes ([`written`]).
+static LIVE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+impl Drop for Fence {
+    fn drop(&mut self) {
+        LIVE.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&((&raw const self.value) as usize));
+    }
+}
+
 fn fence<'a>(this: This) -> &'a Fence {
     // SAFETY: called from fence methods only.
     unsafe { &*this.cast::<Fence>() }
@@ -58,6 +71,9 @@ pub(crate) extern "system" fn create(
         flags,
         waiters: Mutex::new(Vec::new()),
     });
+    LIVE.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((&raw const fence.value) as usize, &raw const *fence as usize);
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
 
@@ -82,6 +98,48 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
+
+/// A queued wait or signal can outlive the title's last reference to its
+/// fence: this keeps the fence until the command has run or its queue has
+/// thrown it away. (The queues held fence addresses, and a fence the title
+/// released was read after it was freed.)
+#[cfg(windows)]
+pub(crate) struct FenceRef(usize);
+
+#[cfg(windows)]
+impl FenceRef {
+    /// A reference to `this`, which the caller holds one to.
+    pub(crate) fn retain(this: This) -> Self {
+        object::add_ref(this);
+        Self(this as usize)
+    }
+
+    pub(crate) fn as_this(&self) -> This {
+        self.0 as This
+    }
+
+    /// Holds no fence: a place taker for a job being rebuilt, never asked.
+    pub(crate) const fn none() -> Self {
+        Self(0)
+    }
+}
+
+/// Another reference to the same fence.
+#[cfg(windows)]
+impl Clone for FenceRef {
+    fn clone(&self) -> Self {
+        if self.0 == 0 { Self(0) } else { Self::retain(self.as_this()) }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            release(self.as_this());
+        }
+    }
+}
 pub(crate) extern "system" fn completed(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
@@ -105,39 +163,82 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     crate::timeline::told("an event asked for", this as usize, value);
     if event.is_null() {
         drop(waiters);
-        block_until(fence, value);
-        return S_OK;
+        return block_until(this, value);
     }
     waiters.push((value, event as usize));
     S_OK
 }
 
-/// After this long a blocking wait says so in the log, once, and runs what
-/// queues still hold as a present would: the thread blocked here cannot
-/// present.
-const BLOCKED_LONG: std::time::Duration = std::time::Duration::from_secs(2);
+/// What a blocking wait failed with before it blocked, and still fails with
+/// when `VICTORY_FENCE_WAIT_MS` limits it and the limit passes.
+const WAIT_FAILED: HRESULT = E_NOTIMPL;
 
-/// A null event: the call "will not return until the specified fence
-/// value(s) have been reached" (`ID3D12Fence::SetEventOnCompletion`). It
-/// waits in slices, and between them sends on and settles what may set the
-/// value: submissions sent to the card and not waited for
-/// (`crate::host::late`), and what queues hold behind a wait.
-fn block_until(fence: &Fence, value: u64) {
-    let start = std::time::Instant::now();
-    let mut said = false;
-    loop {
-        #[cfg(windows)]
+/// `SetEventOnCompletion` without an event: the caller's thread blocks until
+/// the fence reaches `value`, as D3D12 has it (no timeout).
+///
+/// What can move the fence meanwhile: another thread's signal, a queue's
+/// held work once its own waits are met ([`crate::queue::release_held`]),
+/// and, with submissions sent to the card and not waited for
+/// (`crate::host::late`), their settling. If none of that gets it there
+/// within [`FORCE_AFTER`], what queues still hold is run the way a present
+/// runs it ([`crate::queue::force_held`]), and the wait goes on.
+///
+/// `VICTORY_FENCE_WAIT_MS=n` gives up after `n` ms with [`WAIT_FAILED`]
+/// (for finding a wait nothing meets; unset, it waits as long as it takes).
+#[cfg(windows)]
+fn block_until(this: This, value: u64) -> HRESULT {
+    use std::time::{Duration, Instant};
+    const FORCE_AFTER: Duration = Duration::from_millis(250);
+    static LIMIT: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_FENCE_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .map(Duration::from_millis)
+    });
+    let fence = fence(this);
+    let reached = || fence.value.load(Ordering::Acquire) >= value;
+    let settle = || {
         if crate::host::late() {
-            crate::queue::before_sync();
             crate::host::settle_for_fence();
         }
+    };
+    // What the title gave its queues before goes to the card first.
+    crate::queue::before_sync();
+    settle();
+    crate::queue::release_held(false);
+    let start = Instant::now();
+    let mut forced = false;
+    let mut told = Duration::ZERO;
+    loop {
         let current = fence.value.load(Ordering::Acquire);
         if current >= value {
-            return;
+            return S_OK;
         }
-        #[cfg(windows)]
-        // SAFETY: waits on the fence's value until a write wakes it
-        // (`WakeByAddressAll`) or 10 ms pass.
+        let waited = start.elapsed();
+        if let Some(limit) = limit
+            && waited >= limit
+        {
+            tracing::warn!(value, current, ?waited, "blocking fence wait gave up (VICTORY_FENCE_WAIT_MS)");
+            return WAIT_FAILED;
+        }
+        if !forced && waited >= FORCE_AFTER {
+            forced = true;
+            tracing::warn!(
+                value,
+                current,
+                "blocking fence wait not met: what queues hold runs now, as at a present"
+            );
+            crate::queue::force_held();
+            settle();
+            continue;
+        }
+        if waited >= told + Duration::from_secs(5) {
+            told = waited;
+            tracing::warn!(value, current, ?waited, "a blocking fence wait is still waiting");
+        }
+        // SAFETY: waits on the fence's value until a signal wakes it
+        // (`WakeByAddressAll` in `set`) or 10 ms pass.
         unsafe {
             windows_sys::Win32::System::Threading::WaitOnAddress(
                 (&raw const fence.value).cast(),
@@ -146,24 +247,19 @@ fn block_until(fence: &Fence, value: u64) {
                 10,
             );
         }
-        #[cfg(not(windows))]
-        std::thread::sleep(std::time::Duration::from_millis(1));
-        if fence.value.load(Ordering::Acquire) >= value {
-            return;
-        }
-        #[cfg(windows)]
-        crate::queue::release_held(false);
-        if !said && start.elapsed() >= BLOCKED_LONG {
-            said = true;
-            tracing::warn!(
-                value,
-                now = fence.value.load(Ordering::Acquire),
-                "a blocking fence wait has not been met for two seconds: what queues hold runs, and the wait goes on"
-            );
-            #[cfg(windows)]
-            crate::queue::release_forced();
+        if !reached() {
+            settle();
+            crate::queue::release_held(false);
         }
     }
+}
+
+/// Without a host nothing but another thread's signal moves a fence; the
+/// wait is refused rather than blocking for good.
+#[cfg(not(windows))]
+fn block_until(_: This, value: u64) -> HRESULT {
+    tracing::warn!(value, "blocking fence wait without a host");
+    WAIT_FAILED
 }
 /// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {
@@ -185,6 +281,31 @@ pub(crate) fn set(this: This, value: u64) {
     unsafe {
         windows_sys::Win32::System::Threading::WakeByAddressAll((&raw const fence.value).cast());
     }
+}
+/// A list's bottom-of-pipe write of `bytes` at `at` has landed
+/// (`crate::queue::Written::write`). If it went into a fence's value (the
+/// console hands out its address), the events waiting for what the fence
+/// holds now are set, as a signal sets them.
+pub(crate) fn written(at: usize, bytes: usize) {
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((&start, &fence)) = live.range(..at + bytes).next_back() else {
+        return;
+    };
+    if start + size_of::<u64>() <= at {
+        return;
+    }
+    // SAFETY: a live fence: one being dropped is taken off the list first,
+    // under the lock held here.
+    let fence = unsafe { &*(fence as *const Fence) };
+    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    let value = fence.value.load(Ordering::Acquire);
+    waiters.retain(|&(wanted, event)| {
+        let reached = wanted <= value;
+        if reached {
+            set_event(event);
+        }
+        !reached
+    });
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
@@ -217,6 +338,7 @@ static FUNCTIONS: Table<24> = {
     f[12] = gpu_address as *const (); // 0x60
     Table(f)
 };
+const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::FENCE);
 
 #[cfg(test)]
 mod tests {
@@ -250,6 +372,18 @@ mod tests {
         let at = slot::<extern "system" fn(This) -> u64>(f, 0x60)(f);
         // SAFETY: the fence's value.
         assert_eq!(unsafe { *(at as *const u64) }, 5);
+        // Without an event the wait blocks until another thread's signal.
+        assert_eq!(wait(f, 5, std::ptr::null_mut()), S_OK, "already reached");
+        let shared = f as usize;
+        let signaller = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            signal(shared as This, 9)
+        });
+        let started = std::time::Instant::now();
+        assert_eq!(wait(f, 9, std::ptr::null_mut()), S_OK);
+        assert!(started.elapsed() >= std::time::Duration::from_millis(40));
+        assert_eq!(signaller.join().unwrap(), S_OK);
+        assert_eq!(slot::<extern "system" fn(This) -> u64>(f, 0x40)(f), 9);
         // SAFETY: ours.
         unsafe { CloseHandle(event) };
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
@@ -324,5 +458,41 @@ mod tests {
         assert_eq!(slot::<Flags>(queried, 0x58)(queried), 0x2);
         assert_eq!(slot::<Release>(queried, 0x10)(queried), 1);
         assert_eq!(slot::<Release>(f, 0x10)(f), 0);
+    }
+
+    /// A list's bottom-of-pipe write at the fence's GPU address sets the
+    /// events waiting for the value it writes, as a signal does.
+    #[cfg(windows)]
+    #[test]
+    fn a_write_at_the_fence_address_sets_waiting_events() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let wait = slot::<extern "system" fn(This, u64, *mut c_void) -> HRESULT>(f, 0x48);
+        let at = slot::<extern "system" fn(This) -> u64>(f, 0x60)(f) as *mut u8;
+        // SAFETY: plain auto-reset events.
+        let events = [(); 2].map(|()| unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) });
+        assert!(events.iter().all(|e| !e.is_null()));
+        assert_eq!(wait(f, 5, events[0]), S_OK);
+        assert_eq!(wait(f, 9, events[1]), S_OK);
+        // SAFETY (below): valid events.
+        let set = |e| unsafe { WaitForSingleObject(e, 0) } == WAIT_OBJECT_0;
+
+        crate::queue::Written::Value(5).write(at, 8);
+        assert_eq!(completed(f), 5);
+        assert!(set(events[0]), "the event for 5 is set");
+        assert!(!set(events[1]), "the event for 9 is not");
+        // Four bytes, the low half of the value.
+        crate::queue::Written::Value(9).write(at, 4);
+        assert_eq!(completed(f), 9);
+        assert!(set(events[1]), "the event for 9 is set");
+
+        for e in events {
+            // SAFETY: ours.
+            unsafe { CloseHandle(e) };
+        }
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
     }
 }

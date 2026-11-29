@@ -1,14 +1,15 @@
 //! XUser: one offline local user, signed in, never a guest, with every
 //! privilege. Served as the user provider's objects from `QueryApiImpl`;
-//! adding a user completes through `xasync` like any other async call. No
-//! input device is associated with the user (there are none, `gameinput`).
+//! adding a user completes through `xasync` like any other async call. The
+//! input devices `gameinput` hands out are the user's.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
 
 use super::xasync::{self, AsyncBlock, ProviderData};
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, put_string, text, token,
+    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, put_string, text,
+    token, with_spare,
 };
 
 /// The user provider.
@@ -247,6 +248,90 @@ extern "system" fn token_result(
     xasync::XAsyncGetResult(block, (&raw const TOKEN).cast(), size, buffer, used)
 }
 
+/// `XUserGetMaxUsers`: one, the only user there is.
+extern "system" fn max_users(_: This, out: *mut u32) -> HRESULT {
+    put(out, 1)
+}
+
+/// The same as [`token_async`] with UTF-16 strings: the token comes from
+/// the service, so the call fails through the block.
+#[allow(clippy::too_many_arguments)]
+extern "system" fn token_utf16_async(
+    _: This,
+    _: Handle,
+    _options: u32,
+    _method: *const u16,
+    _url: *const u16,
+    _header_count: usize,
+    _headers: *const c_void,
+    _body_size: usize,
+    _body: *const c_void,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    tracing::info!("token and signature (UTF-16): offline");
+    xasync::finished(block, (&raw const TOKEN).cast(), FAILED_TO_GET_TOKEN)
+}
+
+/// `XUserResolveIssueWithUi(Utf16)Async(user, url, block)`: nothing comes
+/// to resolve, as with privileges; done at once.
+extern "system" fn resolve_issue_async(
+    _: This,
+    _: Handle,
+    _url: *const c_void,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    xasync::finished(block, (&raw const RESOLVE).cast(), S_OK)
+}
+
+/// Fails for a gamer picture: they come from the service, and the header
+/// documents no error of its own for one that cannot be had.
+const NO_PICTURE: HRESULT = 0x8000_4005_u32 as i32;
+static PICTURE: u8 = 0;
+
+extern "system" fn picture_async(
+    _: This,
+    _: Handle,
+    _size: u32,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    xasync::finished(block, (&raw const PICTURE).cast(), NO_PICTURE)
+}
+extern "system" fn picture_size(_: This, block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
+    xasync::XAsyncGetResultSize(block, out)
+}
+extern "system" fn picture_result(
+    _: This,
+    block: *mut AsyncBlock,
+    size: usize,
+    buffer: *mut c_void,
+    used: *mut usize,
+) -> HRESULT {
+    xasync::XAsyncGetResult(block, (&raw const PICTURE).cast(), size, buffer, used)
+}
+
+/// The documented "deferral not available": the user never signs out, so
+/// there is no sign-out to defer.
+pub const DEFERRAL_NOT_AVAILABLE: HRESULT = 0x8924_5103_u32 as i32;
+
+extern "system" fn sign_out_deferral(_: This, out: *mut *const c_void) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: checked non-null.
+        unsafe { out.write(std::ptr::null()) };
+    }
+    DEFERRAL_NOT_AVAILABLE
+}
+extern "system" fn close_deferral(_: This, _deferral: *const c_void) {}
+
+/// `XUserAddByIdWithUiAsync(id, block)`: the only user by its id, as
+/// adding a user gives it; any other id is no user.
+extern "system" fn add_by_id_async(this: This, id: u64, block: *mut AsyncBlock) -> HRESULT {
+    if id == XUID {
+        add_async(this, 0, block)
+    } else {
+        xasync::finished(block, (&raw const ADD).cast(), USER_NOT_FOUND)
+    }
+}
+
 /// The user never changes and no device is ever associated, so these
 /// callbacks are never called.
 extern "system" fn register(
@@ -262,21 +347,24 @@ extern "system" fn unregister(_: This, _token: u64, _wait: bool) -> bool {
     true
 }
 
-/// No input device belongs to a user.
-extern "system" fn find_for_device(_: This, _device: *const c_void, _: *mut Handle) -> HRESULT {
-    USER_NOT_FOUND
+/// The default user is signed in silently, and the system's devices are
+/// that user's (`XUserAddAsync`): every device `gameinput` hands out.
+extern "system" fn find_for_device(_: This, device: *const [u8; 32], out: *mut Handle) -> HRESULT {
+    // SAFETY: the title passes its APP_LOCAL_DEVICE_ID (null tolerated).
+    match unsafe { device.as_ref() } {
+        Some(id) => found(super::gameinput::is_device_id(id), out),
+        None => xasync::E_INVALIDARG,
+    }
 }
 
-// Unset slots (no title seen calls them): maximum users, gamer pictures,
-// the UTF-16 token calls, issue resolution.
-static VTABLE: Methods<35> = Methods([
+static VTABLE: Methods<47> = with_spare([
     missing::<0> as *const (),             // 0x00 QueryInterface
     add_ref as *const (),                  // 0x08 AddRef
     add_ref as *const (),                  // 0x10 Release: the object is static
     duplicate as *const (),                // 0x18
     close as *const (),                    // 0x20
     compare as *const (),                  // 0x28
-    missing::<6> as *const (),             // 0x30 maximum users
+    max_users as *const (),                // 0x30 maximum users
     add_async as *const (),                // 0x38
     add_result as *const (),               // 0x40
     get_local_id as *const (),             // 0x48
@@ -286,9 +374,9 @@ static VTABLE: Methods<35> = Methods([
     get_is_guest as *const (),             // 0x68
     get_state as *const (),                // 0x70
     get_gamertag as *const (),             // 0x78 older gamertag slot
-    missing::<16> as *const (),            // 0x80 gamer picture: begin
-    missing::<17> as *const (),            // 0x88 result size
-    missing::<18> as *const (),            // 0x90 result
+    picture_async as *const (),            // 0x80 gamer picture: begin
+    picture_size as *const (),             // 0x88 result size
+    picture_result as *const (),           // 0x90 result
     get_age_group as *const (),            // 0x98
     check_privilege as *const (),          // 0xa0
     resolve_privilege_async as *const (),  // 0xa8 with UI
@@ -296,31 +384,40 @@ static VTABLE: Methods<35> = Methods([
     token_async as *const (),              // 0xb8 token and signature
     token_size as *const (),               // 0xc0
     token_result as *const (),             // 0xc8
-    missing::<26> as *const (),            // 0xd0 the same, UTF-16: begin
-    missing::<27> as *const (),            // 0xd8 result size
-    missing::<28> as *const (),            // 0xe0 result
-    missing::<29> as *const (),            // 0xe8 resolve issue with UI: begin
-    missing::<30> as *const (),            // 0xf0 result
-    missing::<31> as *const (),            // 0xf8 the same, UTF-16: begin
-    missing::<32> as *const (),            // 0x100 result
+    token_utf16_async as *const (),        // 0xd0 the same, UTF-16: begin
+    token_size as *const (),               // 0xd8 result size
+    token_result as *const (),             // 0xe0 result
+    resolve_issue_async as *const (),      // 0xe8 resolve issue with UI: begin
+    resolve_privilege_result as *const (), // 0xf0 result
+    resolve_issue_async as *const (),      // 0xf8 the same, UTF-16: begin
+    resolve_privilege_result as *const (), // 0x100 result
     register as *const (),                 // 0x108 change event
     unregister as *const (),               // 0x110
+    sign_out_deferral as *const (),        // 0x118 XUserGetSignOutDeferral
+    close_deferral as *const (),           // 0x120 XUserCloseSignOutDeferralHandle
+    add_by_id_async as *const (),          // 0x128 XUserAddByIdWithUiAsync
+    add_result as *const (),               // 0x130 XUserAddByIdWithUiResult
 ]);
 
-static GAMERTAG_VTABLE: Methods<4> = Methods([
+static GAMERTAG_VTABLE: Methods<12> = with_spare([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
     get_gamertag as *const (), // 0x18
 ]);
 
-static DEVICE_VTABLE: Methods<6> = Methods([
+static DEVICE_VTABLE: Methods<19> = with_spare([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
     find_for_device as *const (), // 0x18
     register as *const (),        // 0x20 device association changed
     unregister as *const (),      // 0x28
+    missing::<6> as *const (),    // 0x30 XUserGetDefaultAudioEndpointUtf16
+    register as *const (),        // 0x38 XUserRegisterForDefaultAudioEndpointUtf16Changed (never)
+    unregister as *const (),      // 0x40 XUserUnregisterForDefaultAudioEndpointUtf16Changed
+    missing::<9> as *const (),    // 0x48 XUserFindControllerForUserWithUiAsync
+    missing::<10> as *const (),   // 0x50 XUserFindControllerForUserWithUiResult
 ]);
 
 #[cfg(test)]
@@ -328,6 +425,21 @@ mod tests {
     use super::*;
     use crate::modules::xasync::E_NOT_SUFFICIENT_BUFFER;
     use crate::modules::xgameruntime::method as slot;
+
+    #[test]
+    fn the_user_table_has_room_after_its_last_method() {
+        crate::modules::xgameruntime::assert_room(&super::VTABLE, 39);
+    }
+
+    #[test]
+    fn the_gamertag_table_has_room_after_its_last_method() {
+        crate::modules::xgameruntime::assert_room(&super::GAMERTAG_VTABLE, 4);
+    }
+
+    #[test]
+    fn the_devices_table_has_room_after_its_last_method() {
+        crate::modules::xgameruntime::assert_room(&super::DEVICE_VTABLE, 11);
+    }
 
     #[test]
     fn a_gamertag_without_a_suffix_has_an_empty_modern_suffix() {
@@ -346,6 +458,106 @@ mod tests {
                 assert_eq!(&name[..used], expected, "component {component}");
             }
         }
+    }
+
+    fn new_block() -> AsyncBlock {
+        AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        }
+    }
+
+    /// The calls past the common ones answer as an offline console with one
+    /// user: one user at most, service calls failing through their block,
+    /// nothing to resolve, no sign-out to defer, the user found by its id.
+    #[test]
+    fn the_rarer_user_calls_answer_offline() {
+        let this: This = &OBJECT;
+        type Max = extern "system" fn(This, *mut u32) -> HRESULT;
+        let mut max = 0;
+        assert_eq!(slot::<Max>(&OBJECT, 0x30)(this, &mut max), S_OK);
+        assert_eq!(max, 1);
+
+        type Picture = extern "system" fn(This, Handle, u32, *mut AsyncBlock) -> HRESULT;
+        let mut b = new_block();
+        assert_eq!(
+            slot::<Picture>(&OBJECT, 0x80)(this, user(), 0, &mut b),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), NO_PICTURE);
+
+        type Token = extern "system" fn(
+            This,
+            Handle,
+            u32,
+            *const u16,
+            *const u16,
+            usize,
+            *const c_void,
+            usize,
+            *const c_void,
+            *mut AsyncBlock,
+        ) -> HRESULT;
+        let url: Vec<u16> = "https://example.invalid/\0".encode_utf16().collect();
+        let mut b = new_block();
+        let token = slot::<Token>(&OBJECT, 0xd0);
+        let none = std::ptr::null();
+        assert_eq!(
+            token(
+                this,
+                user(),
+                0,
+                none,
+                url.as_ptr(),
+                0,
+                none.cast(),
+                0,
+                none.cast(),
+                &mut b
+            ),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), FAILED_TO_GET_TOKEN);
+
+        type Resolve = extern "system" fn(This, Handle, *const c_void, *mut AsyncBlock) -> HRESULT;
+        type Resolved = extern "system" fn(This, *mut AsyncBlock) -> HRESULT;
+        for (begin, result) in [(0xe8, 0xf0), (0xf8, 0x100)] {
+            let mut b = new_block();
+            assert_eq!(
+                slot::<Resolve>(&OBJECT, begin)(this, user(), none.cast(), &mut b),
+                S_OK
+            );
+            assert_eq!(xasync::XAsyncGetStatus(&mut b, true), S_OK);
+            assert_eq!(slot::<Resolved>(&OBJECT, result)(this, &mut b), S_OK);
+        }
+
+        type Deferral = extern "system" fn(This, *mut *const c_void) -> HRESULT;
+        let mut deferral = std::ptr::dangling::<c_void>();
+        assert_eq!(
+            slot::<Deferral>(&OBJECT, 0x118)(this, &mut deferral),
+            DEFERRAL_NOT_AVAILABLE
+        );
+        assert!(deferral.is_null());
+
+        type AddById = extern "system" fn(This, u64, *mut AsyncBlock) -> HRESULT;
+        type AddResult = extern "system" fn(This, *mut AsyncBlock, *mut Handle) -> HRESULT;
+        let mut b = new_block();
+        assert_eq!(slot::<AddById>(&OBJECT, 0x128)(this, XUID, &mut b), S_OK);
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), S_OK);
+        let mut handle = std::ptr::null();
+        assert_eq!(
+            slot::<AddResult>(&OBJECT, 0x130)(this, &mut b, &mut handle),
+            S_OK
+        );
+        assert_eq!(handle, user());
+        let mut b = new_block();
+        assert_eq!(
+            slot::<AddById>(&OBJECT, 0x128)(this, XUID + 1, &mut b),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), USER_NOT_FOUND);
     }
 
     #[test]
@@ -421,5 +633,20 @@ mod tests {
             xasync::XAsyncGetStatus(&mut block, true),
             FAILED_TO_GET_TOKEN
         );
+    }
+
+    /// The user owns every input device `gameinput` hands out, and no other.
+    #[test]
+    fn the_user_owns_the_input_devices() {
+        type Find = extern "system" fn(This, *const [u8; 32], *mut Handle) -> HRESULT;
+        let this: This = &DEVICE_OBJECT;
+        let find = slot::<Find>(&DEVICE_OBJECT, 0x18);
+        let mut owner = std::ptr::null();
+        let id = crate::modules::gameinput::a_device_id();
+        assert_eq!(find(this, &id, &mut owner), S_OK);
+        assert_eq!(owner, user());
+        let mut none = std::ptr::null();
+        assert_eq!(find(this, &[0xab; 32], &mut none), USER_NOT_FOUND);
+        assert!(none.is_null());
     }
 }

@@ -155,7 +155,7 @@ static STALE: Mutex<BTreeMap<(u64, u64), Stale>> = Mutex::new(BTreeMap::new());
 pub(super) fn record(
     host: &Host,
     list: &ID3D12GraphicsCommandList,
-    dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+    dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
 ) -> Option<Looks> {
     let mut noted = std::mem::take(&mut *NOTED.lock().unwrap_or_else(|e| e.into_inner()));
     let mut all: Vec<(std::sync::Arc<Shadow>, Taken)> = Vec::new();
@@ -201,7 +201,7 @@ pub(super) fn record(
             .filter(|(s, _)| seen.insert(std::sync::Arc::as_ptr(s) as usize))
             .map(|(s, _)| transition(&s.buffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST))
             .collect();
-        list.ResourceBarrier(&done);
+        crate::barstat::rb(list, &done);
     }
     Some(Looks {
         found: (found, answers as usize),
@@ -507,6 +507,7 @@ fn run(host: &Host, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<()> {
         list.Close().ok()?;
         let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
         let event = CreateEventW(None, false, false, None).ok()?;
+        crate::host::before_send(&host.queue);
         host.queue.ExecuteCommandLists(&[Some(list.cast().ok()?)]);
         let done = host.queue.Signal(&fence, 1).and_then(|()| fence.SetEventOnCompletion(1, event));
         if done.is_ok() {
@@ -556,7 +557,7 @@ fn look(host: &Host) -> Option<u64> {
             list.SetComputeRootUnorderedAccessView(3, found.GetGPUVirtualAddress());
             let mut bound = 0;
             for (i, (shadow, at, n)) in pieces.iter().enumerate() {
-                let Some((staging, ..)) = shadow.card_sides() else {
+                let Some((Some(staging), ..)) = shadow.card_sides() else {
                     continue;
                 };
                 if bound != shadow.id() {
@@ -673,6 +674,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn private_upload_fallback_snapshots_only_dirty_bytes() {
+        let Some(host) = host() else { return };
+        let (dest, mapped) = host.shared_buffer(16).expect("test destination");
+        let mut source = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let mut keep = None;
+        // SAFETY: the destination is mapped for 16 bytes and has no GPU users yet.
+        unsafe { std::ptr::write_bytes(mapped, 0xcc, 16) };
+        run(host, |list| {
+            // SAFETY: these ranges fit both buffers; keep holds the upload through the fence.
+            keep = Some(unsafe { host.snapshot_private_ranges(list, &dest, source.as_ptr(), &[(2, 5), (9, 13)]) });
+            source.fill(0xff);
+        }).expect("GPU copy completed");
+        // SAFETY: the fence in run completed and the mapping is still live.
+        let actual = unsafe { std::slice::from_raw_parts(mapped, 16) };
+        assert_eq!(actual, &[0xcc, 0xcc, 2, 3, 4, 0xcc, 0xcc, 0xcc, 0xcc, 9, 10, 11, 12, 0xcc, 0xcc, 0xcc]);
+    }
+
+    #[test]
     fn notes_are_cut_to_whole_words() {
         // Bytes 5..18 of a copy: the words at 8 and 12.
         let (was, new): (Vec<u8>, Vec<u8>) = ((5..18).collect(), (105..118).collect());
@@ -751,7 +770,7 @@ mod tests {
             unsafe {
                 for _ in 0..times {
                     list.list.CopyBufferRegion(&self.1, 0, &self.0, 0, 64 << 20);
-                    list.list.ResourceBarrier(&[
+                    crate::barstat::rb(&list.list, &[
                         transition(&self.1, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
                     ]);
                 }
@@ -766,8 +785,7 @@ mod tests {
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
             list.list.CopyBufferRegion(&shadow.buffer, at as u64, &upload, 0, bytes.len() as u64);
-            list.list
-                .ResourceBarrier(&[transition(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+            crate::barstat::rb(&list.list, &[transition(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
         }
         list.keep(&upload);
     }
@@ -994,8 +1012,7 @@ mod tests {
         // SAFETY: an open list; live buffers.
         unsafe {
             list.list.CopyBufferRegion(out.0, out.1, &shadow.buffer, at as u64, n as u64);
-            list.list
-                .ResourceBarrier(&[transition(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+            crate::barstat::rb(&list.list, &[transition(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
         }
     }
 

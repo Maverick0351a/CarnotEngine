@@ -1,11 +1,16 @@
 //! The F1 settings menu. F1 shows and hides it while our window has the
 //! focus; Up/Down pick a setting, Left/Right change it, Enter runs the line
-//! picked (save, save and restart, preload shaders, reset, close), Esc
-//! closes. Preloading saves, ends this run and has the launcher make every
-//! shader before the title starts again (`VICTORY_PRELOAD=1`, `victory
-//! preload`); it asks for a second Enter first. While it is
+//! picked (save, save and restart, preload shaders, clear the shader cache,
+//! reset, close), Esc closes. Preloading saves, ends this run and has the
+//! launcher make every shader before the title starts again
+//! (`VICTORY_PRELOAD=1`, `victory preload`); clearing does the same but has it
+//! delete the shaders and pipelines made so far instead
+//! (`VICTORY_CLEAR_SHADERS=1`, `victory clear-shaders`). Both ask for a second
+//! Enter first. While it is
 //! shown the title sees no keyboard (`crate::SETTINGS_MENU_OPEN`, read by the
-//! input module); a pad still works.
+//! input module). By default a pad still works. With `VICTORY_MENU_PAD=1`,
+//! press both stick buttons on the physical pad in slot 0 to toggle F1. Use the D-pad to
+//! navigate, A to select, and B to go back.
 //!
 //! The settings are read once at start, so a change is saved at once (as well as by the save
 //! lines) to the file
@@ -21,7 +26,7 @@
 //! that panel is: white text on a black box, copied onto the swap chain's
 //! buffer, in the middle of the picture.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -37,6 +42,9 @@ use super::{Host, HostList, transition};
 
 const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
+const SELECTION_MARKER: [u8; GLYPH.1 as usize] = [
+    0b10000, 0b11000, 0b11110, 0b11111, 0b11110, 0b11000, 0b10000,
+];
 const COLUMNS: u32 = 60;
 /// Lines of the box: a title, a help line, a blank, the settings shown, a
 /// blank, what the line picked does (`ABOUT`, else blank), a note and the
@@ -50,10 +58,25 @@ const ABOUT_PRELOAD: [&str; 3] = [
     "TAKES A WHILE: MAYBE A LONG TIME, DEPENDING ON HARDWARE.",
     "A LATER UPDATE OF THIS BUILD MAY NEED A NEW PRELOAD.",
 ];
+/// The action that deletes the shaders and pipelines made so far (`VICTORY_CLEAR_SHADERS=1` at
+/// the start it asks for, `victory clear-shaders`), and what is said of it while it is picked.
+const CLEAR: usize = 3;
+// The first start after a clear may draw without parts of the picture (a head, in a
+// test of the same clear on an RTX 4070: pipelines not made yet, as on a fresh
+// install); the next start, or a preload, has them (#629).
+const ABOUT_CLEAR: [&str; 3] = [
+    "DELETES THE SHADERS AND PIPELINES MADE SO FAR AND RESTARTS.",
+    "THE FIRST START AFTER IT MAY MISS PARTS OF THE PICTURE:",
+    "START ONCE MORE, OR PRELOAD SHADERS. SAVES ARE KEPT.",
+];
+/// The note after the first Enter on it: the second one does it.
+const CONFIRM_CLEAR: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND CLEAR SHADERS";
+/// The line that sets every setting back to the play defaults.
+const RESET: usize = 4;
 /// The actions that export and import the game's save (`crate::save_share`), and what is said
 /// of them while they are picked.
-const EXPORT: usize = 4;
-const IMPORT: usize = 5;
+const EXPORT: usize = 5;
+const IMPORT: usize = 6;
 const ABOUT_EXPORT: [&str; 3] = [
     "MAKES A ZIP OF YOUR SAVE IN SAVES, IN THE FOLDER OF",
     "GAME_SCARLETT_MASTER.EXE. SEND THAT ZIP TO SHARE IT.",
@@ -90,17 +113,25 @@ fn shown_name(name: &str) -> String {
 
 /// The setting that turns MFG Unlocker on, and what is said of it while it is picked.
 const MFG: &str = "VICTORY_MFG_UNLOCKER";
+/// The setting that forces 3x DLSS frame generation on an RTX 40 card through MFG Unlocker, and
+/// what is said of it while it is picked.
+const FORCE_MFG: &str = "VICTORY_FORCE_MFG_RTX40";
+const ABOUT_FORCE_MFG: [&str; 3] = [
+    "RTX 40: 3X DLSS FRAME GEN THROUGH MFG UNLOCKER (A MOD).",
+    "NO FLIP METERING ON RTX 40: PACING IS LESS EVEN THAN 2X.",
+    "IF THE CARD GIVES FEWER, 2X STAYS. APPLIES AT NEXT START.",
+];
 const ABOUT_MFG: [&str; 3] = [
     "A MOD, NOT OURS: DLSS FRAME GEN ON RTX 20 AND 30 CARDS.",
-    "ON: DOWNLOADED FROM ITS GITHUB AT THE NEXT START, THEN RUN.",
+    "ON: DOWNLOADED FROM ITS GITHUB, RUN WITH DLSS FRAME GEN.",
     "NVIDIA DOES NOT SUPPORT IT. IF THE GAME FAILS, TURN IT OFF.",
 ];
 /// The DLSS setting, and what is said while it is picked on in a start without NVIDIA's files.
 const DLSS: &str = "VICTORY_MENU_DLSS";
 const ABOUT_NO_DLSS: [&str; 3] = [
-    "THE NVIDIA DLSS FILES ARE NOT ON THIS PC YET: THEY ARE",
-    "DOWNLOADED FROM NVIDIA ON GITHUB AT THE NEXT START",
-    "(ABOUT 70 MB, ONCE). SAVE AND RESTART NOW DOES IT.",
+    "NVIDIA DLSS FILES MISSING (ABOUT 70 MB FROM NVIDIA).",
+    "IN VICTORY PLAY, SAVE AND RESTART NOW TO DOWNLOAD.",
+    "FOR THE SCRIPT LAUNCHER, RUN GET-NVIDIA-DLSS.CMD.",
 ];
 /// Frame generation that this run did not start with: it is made ready only at a start with it
 /// on (a start with it ready but off held some PCs at 14 fps, #515, #574), so turning it on takes
@@ -118,12 +149,13 @@ const S_RES: &str = "VICTORY_MENU_S_RES";
 /// The Series S scene sizes and the DLSS mode of each (the picture is 1920x1080). Only DLSS
 /// changes it: the title's own FidelityFX path from 540 stopped it at the start (0xc0000094,
 /// a division by zero in the title, 2026-11-28), so with DLSS off the scene stays at 720.
-const S_MODES: [(&str, &str); 5] =
-    [("1080", "dlaa"), ("720", "quality"), ("626", "balanced"), ("540", "performance"), ("360", "ultraperformance")];
+/// No 1080 and no DLAA: with its scene at 1920x1080 the Series S title stops during the boot
+/// screens (`streamline::Mode::on_console`, #707, #710).
+const S_MODES: [(&str, &str); 4] = [("720", "quality"), ("626", "balanced"), ("540", "performance"), ("360", "ultraperformance")];
 const ABOUT_S_RES: [&str; 3] = [
     "THE SIZE THE GAME RENDERS AT. THE PICTURE IS 1920X1080.",
-    "OTHER THAN 720 NEEDS DLSS, AND SETS ITS MODE: 1080 DLAA, 720",
-    "QUALITY, 626 BALANCED, 540 PERFORMANCE, 360 ULTRA PERF.",
+    "OTHER THAN 720 NEEDS DLSS: 720 QUALITY, 626 BALANCED, 540",
+    "PERFORMANCE, 360 ULTRA PERF. NO DLAA: IT STOPS THE GAME.",
 ];
 /// The note after the first Enter on it: the second one does it.
 const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
@@ -141,40 +173,102 @@ struct Item {
     live: bool,
 }
 
+impl Item {
+    /// Its values: [`ADAPTER`]'s are the PC's cards, found at the first look.
+    fn values(&self) -> &'static [(&'static str, &'static str)] {
+        if self.var == ADAPTER { adapters() } else { self.values }
+    }
+}
+
+/// The card the game runs on (`VICTORY_ADAPTER`, a part of its name; empty: the one the monitor
+/// is plugged into, else the one with the most memory). Read at the start: a change restarts.
+const ADAPTER: &str = "VICTORY_ADAPTER";
+
+/// AUTO, then each card of the PC's with 2 GB of its own memory or more (no virtual displays,
+/// no integrated GPUs), by its full name.
+fn adapters() -> &'static [(&'static str, &'static str)] {
+    static ALL: std::sync::OnceLock<&'static [(&'static str, &'static str)]> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let mut all: Vec<(&'static str, &'static str)> = vec![("", "AUTO")];
+        #[cfg(windows)]
+        // SAFETY: a factory of our own, adapters only described.
+        unsafe {
+            use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
+            if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+                for i in 0.. {
+                    let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+                    let Ok(desc) = adapter.GetDesc1() else { continue };
+                    if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || (desc.DedicatedVideoMemory as u64) < (2 << 30) {
+                        continue;
+                    }
+                    let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                    let name = String::from_utf16_lossy(&desc.Description[..len]).trim().to_owned();
+                    if all.iter().any(|(v, _)| *v == name) {
+                        continue;
+                    }
+                    let gb = (desc.DedicatedVideoMemory as u64 + (512 << 20)) >> 30;
+                    let shown = format!("{} {gb} GB", name.trim_start_matches("NVIDIA ").trim_start_matches("GeForce ").to_ascii_uppercase());
+                    all.push((Box::leak(name.into_boxed_str()), Box::leak(shown.into_boxed_str())));
+                }
+            }
+        }
+        Box::leak(all.into_boxed_slice())
+    })
+}
+
 const ON_UNSET: &[(&str, &str)] = &[("1", "ON"), ("", "OFF")];
 const UNSET_ON: &[(&str, &str)] = &[("", "OFF"), ("1", "ON")];
 const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
+const ABOUT_SHADOW_LIFT: [&str; 3] = [
+    "BRIGHTENS DARK SCENE PIXELS BEFORE THE INTERFACE.",
+    "0% IS OFF, 100% IS THE MAXIMUM GRAY LIFT.",
+    "APPLIES LIVE AND SAVES WITHOUT RESTARTING.",
+];
 
 /// The first value of each is what the launcher starts with.
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
+    // At the top: what holds the frame rate back, and what helps (panel.rs, `Advisor`; F2).
+    Item { var: "VICTORY_ADVISOR", label: "WHAT LIMITS FPS (F2)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     // The launcher's own choices.
     Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
     Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
     // DLSS Frame Generation where it runs (RTX 40 and later), else AMD's FSR 3 (2X only).
-    Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (OLDER CARDS)")], live: false },
+    Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (OLDER CARDS)"), ("fsr4", "FSR 4 (EXPERIMENTAL)")], live: false },
+    // Frame generation paused while the title works a Bink movie. In the world it does that
+    // about every frame, so ON leaves frame generation off for the whole game (streamline.rs).
+    Item { var: "VICTORY_MOVIE_GATE", label: "FRAME GEN PAUSED IN MOVIES", values: UNSET_ON, live: false },
     // Someone else's mod (apps\victory\src\play.rs): downloaded at the next start, then loaded.
     Item { var: MFG, label: "MFG UNLOCKER (MOD, RTX 20/30)", values: UNSET_ON, live: false },
+    Item { var: FORCE_MFG, label: "FORCE 3X ON RTX 40 (MOD)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_CONTROLS", label: "CONTROLS", values: &[("", "AUTO"), ("keyboard", "KEYBOARD"), ("gamepad", "GAMEPAD"), ("dualsense", "DUALSENSE (NATIVE)")], live: false },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
     Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: UNSET_ON, live: false },
     Item { var: BINDS, label: "KEY BINDINGS", values: &[("", "ENTER OPENS")], live: false },
+    Item { var: "VICTORY_VEHICLE_AUTO_CENTER", label: "VEHICLE AUTO-CENTER", values: UNSET_ON, live: true },
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
+    // The PC's cards (`adapters`): the list here is only a stand-in.
+    Item { var: ADAPTER, label: "GPU", values: &[("", "AUTO")], live: false },
     Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
     Item { var: X_RES, label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
     // In place of SERIES X PICTURE when CONSOLE is Series S.
-    Item { var: S_RES, label: "SERIES S PICTURE", values: &[("1080", "1920X1080 (DLAA)"), ("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
+    Item { var: S_RES, label: "SERIES S PICTURE", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
     // The layer's switches.
-    Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
+    // AUTO = what NVIDIA's own override recommends per the mode the picture
+    // is actually upscaled at (M for performance, L for ultra performance,
+    // K for the rest); DEFAULT is the model the game ships with.
+    Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("auto", "AUTO (BY MODE)"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
     Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
+    Item { var: "VICTORY_SHADOW_LIFT", label: "GRAY SHADOW LIFT", values: &[("0", "0% (OFF)"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "100% (MAX)")], live: true },
     Item { var: "VICTORY_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
-    Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "NONE")], live: false },
-    Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING (SLOW, BROKEN)", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1", "1"), ("1.5", "1.5"), ("2", "2"), ("", "NONE")], live: false },
+    Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING", values: UNSET_ON, live: false },
     // On unless "0": a file saved by an earlier version holds an empty value (its OFF) or "1",
     // and both start it on, so nobody keeps it off from before by accident (2026-11-27).
     Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: &[("", "ON"), ("0", "OFF")], live: false },
@@ -183,9 +277,11 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_WC_NO_BACK", label: "SKIP BIG COPY-BACKS", values: ON_UNSET, live: false },
     Item { var: "VICTORY_SOFT_VIEWS", label: "SOFT VIEWS (NO CUT FREEZES)", values: &[("copies", "ON"), ("", "OFF")], live: false },
     Item { var: "VICTORY_TEXTURE_NO_WAIT", label: "TEXTURE NO WAIT", values: ON_UNSET, live: false },
+    Item { var: "VICTORY_PAINTED_EVERY", label: "REPAINTED TEXTURES", values: &[("", "OFF"), ("1", "EVERY FRAME"), ("4", "EVERY 4 FRAMES")], live: false },
     Item { var: "VICTORY_RELAY", label: "RELAY (SPEED, TRIANGLES)", values: STAGES, live: false },
     Item { var: "VICTORY_CARD_STEPS", label: "CARD STEPS", values: STAGES, live: false },
     Item { var: "VICTORY_PLACED_FILLS", label: "CONSTANTS AFTER PLACED COPIES", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_NARROW_BARRIERS", label: "NARROW GPU BARRIERS", values: UNSET_ON, live: false },
     Item { var: "VICTORY_INDIRECT_BATCH", label: "INDIRECT BATCH", values: STAGES, live: false },
     Item { var: "VICTORY_CARD_BUFFERS_MIN_KB", label: "CARD COMPARES FROM (KB)", values: &[("64", "64"), ("1024", "1024")], live: false },
     Item { var: "VICTORY_PORT_CONSTANTS", label: "CONSTANTS HEAP IN PLACE", values: UNSET_ON, live: false },
@@ -198,11 +294,251 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_JOIN_PARTS", label: "JOIN PARTS", values: &[("8", "8"), ("", "1 (OFF)")], live: false },
     Item { var: "VICTORY_ASYNC_SUBMIT", label: "ASYNC SUBMIT (FRAME GEN WITHOUT THIN)", values: UNSET_ON, live: false },
 ];
+/// What the highlighted line does, in the three lines under the list (the more particular
+/// notes, such as [`ABOUT_NO_DLSS`], go first). Every setting has one
+/// (`every_line_says_what_it_does`).
+fn about_item(var: &str) -> [&'static str; 3] {
+    match var {
+        "VICTORY_ADVISOR" => [
+            "A LINE AT THE TOP SAYS WHAT HOLDS THE FRAME RATE BACK",
+            "(THE CARD, THE CPU, SHADERS STILL BEING MADE) AND WHAT",
+            "MAY HELP. F2 TURNS IT ON OR OFF WHILE YOU PLAY.",
+        ],
+        DLSS => [
+            "NVIDIA DLSS: THE GAME DRAWS A SMALLER PICTURE AND DLSS",
+            "UPSCALES IT. QUALITY LOOKS BEST, PERFORMANCE IS FASTER.",
+            "NEEDS AN RTX CARD. OFF: THE PICTURE AS THE GAME DRAWS IT.",
+        ],
+        FRAMEGEN => [
+            "ADDS FRAMES MADE BETWEEN THE GAME FRAMES: SMOOTHER",
+            "MOTION, A LITTLE MORE DELAY ON YOUR INPUT. 2X SHOWS TWICE",
+            "THE FRAMES. 3X AND MORE NEED AN RTX 50 CARD (OR A MOD).",
+        ],
+        "VICTORY_MENU_FG_TYPE" => [
+            "WHICH FRAME GENERATION: DLSS ON RTX 40 AND LATER, OR",
+            "AMD FSR 3 ON OLDER CARDS (2X ONLY). AUTO PICKS THE ONE",
+            "YOUR CARD RUNS.",
+        ],
+        "VICTORY_MOVIE_GATE" => [
+            "ON: FRAME GENERATION PAUSES WHILE THE GAME PLAYS A MOVIE.",
+            "IN THE WORLD THE GAME WORKS ON A MOVIE NEARLY EVERY FRAME,",
+            "SO ON MAY LEAVE FRAME GENERATION OFF THE WHOLE TIME.",
+        ],
+        "VICTORY_MENU_FPS" => [
+            "THE MOST FRAMES A SECOND SHOWN. 30 IS WHAT THE GAME RUNS",
+            "AT ON THE CONSOLE. A CAP KEEPS FRAMES EVEN AND THE CARD",
+            "COOLER. NONE: AS MANY AS THE PC MAKES.",
+        ],
+        "VICTORY_FPS_LINE" => [
+            "THE LINE AT THE TOP OF THE SCREEN WITH THE FRAME RATE",
+            "AND THE TIME EACH FRAME TAKES.",
+            "",
+        ],
+        "VICTORY_PANEL" => [
+            "A PANEL OF NUMBERS: FRAME TIMES, CARD AND MEMORY USE,",
+            "WHAT WAS SKIPPED OR IS WAITED FOR. F3 TURNS IT ON OR",
+            "OFF WHILE YOU PLAY.",
+        ],
+        "VICTORY_FULLSCREEN" => [
+            "ON: THE GAME FILLS THE SCREEN IN A WINDOW WITH NO BORDER.",
+            "OFF: A NORMAL WINDOW YOU CAN MOVE AND RESIZE.",
+            "",
+        ],
+        "VICTORY_CONTROLS" => [
+            "AUTO: CONTROLLER PROMPTS, KEYBOARD ONES WHEN MOUSE AND",
+            "KEYBOARD IS ON. GAMEPAD, DUALSENSE: CONTROLLERS ONLY.",
+            "KEYBOARD: THE GAME ALWAYS SEES THE KEYBOARD AND MOUSE.",
+        ],
+        "VICTORY_MOUSE_CAPTURE" => [
+            "ON: THE MOUSE STAYS IN THE GAME WINDOW AND ITS POINTER",
+            "IS HIDDEN WHILE YOU PLAY. OFF: THE POINTER STAYS FREE.",
+            "",
+        ],
+        "VICTORY_MNK" => [
+            "ON: PLAY WITH A KEYBOARD AND MOUSE (THE KEYS ARE IN KEY",
+            "BINDINGS), AND THE GAME SHOWS KEYBOARD PROMPTS.",
+            "OFF: CONTROLLERS ONLY, WITH CONTROLLER PROMPTS.",
+        ],
+        BINDS => [
+            "ENTER OPENS THE LIST OF ACTIONS AND THEIR KEYS, TO PUT",
+            "ANOTHER KEY OR MOUSE BUTTON ON ONE. NEEDS MOUSE AND",
+            "KEYBOARD ON.",
+        ],
+        "VICTORY_VEHICLE_AUTO_CENTER" => [
+            "ON: THE GAME SWINGS THE CAMERA BACK BEHIND A VEHICLE",
+            "YOU DRIVE. OFF: THE CAMERA STAYS WHERE YOU TURNED IT.",
+            "",
+        ],
+        "VICTORY_IME_ENGLISH" => [
+            "ON: AN ENGLISH KEYBOARD LAYOUT IS USED IN THE GAME",
+            "WINDOW, SO ANOTHER LANGUAGE INPUT DOES NOT TAKE THE KEYS.",
+            "",
+        ],
+        ADAPTER => [
+            "WHICH GRAPHICS CARD RUNS THE GAME, ON A PC WITH MORE",
+            "THAN ONE. AUTO LETS WINDOWS AND THE GAME PICK.",
+            "",
+        ],
+        "VICTORY_MENU_CONSOLE" => [
+            "WHICH CONSOLE THE GAME RUNS AS. SERIES X: MORE DETAIL AT",
+            "A BIGGER SIZE. SERIES S: LESS DETAIL, SMALLER, FASTER ON",
+            "SMALLER CARDS.",
+        ],
+        X_RES => [
+            "THE SIZE THE GAME DRAWS AT AS A SERIES X. SMALLER IS",
+            "FASTER. 1080P TO 1440P: DRAWN AT 1080P, SHOWN AT 1440P.",
+            "",
+        ],
+        S_RES => ABOUT_S_RES,
+        "VICTORY_DLSS_PRESET" => [
+            "THE DLSS MODEL THAT UPSCALES. DEFAULT: THE ONE THE GAME",
+            "SHIPS WITH. AUTO: WHAT NVIDIA ADVISES FOR THE DLSS MODE.",
+            "OR PICK ONE YOURSELF.",
+        ],
+        "VICTORY_AMBIENT" => [
+            "LIGHT FOR PLACES THE GAME LIGHTS WITH ITS RAY TRACING,",
+            "MADE WITHOUT IT. HIGHER IS BRIGHTER IN SHADE.",
+            "OFF: NONE, SO ROOMS AND SHADOWS ARE DARKER.",
+        ],
+        "VICTORY_PROBE_NEUTRAL" => [
+            "ON: PLAIN GRAY LIGHT WHERE THE LIGHT ESTIMATE HAS NONE,",
+            "IN PLACE OF A COLOURED CAST. NO EFFECT WITH RAY TRACING",
+            "ON OR LIGHT ESTIMATE OFF.",
+        ],
+        "VICTORY_AMBIENT_SPECULAR" => [
+            "ON: REFLECTIONS GET A STAND-IN FOR WHAT THEY WOULD SHOW,",
+            "IN PLACE OF THE SKY. IT CAN TAKE ODD COLOURS: OFF IF",
+            "REFLECTIONS LOOK WRONG.",
+        ],
+        "VICTORY_AMBIENT_AIR" => [
+            "THE MOST LIGHT THE FOG AND HAZE MAY HAVE. LOWER KEEPS",
+            "FOG FROM GLOWING TOO BRIGHT. NONE: AS THE GAME MAKES IT.",
+            "",
+        ],
+        "VICTORY_BVH_BUILDER" => [
+            "THE RAY TRACING OF THE GAME: LIGHT, SHADOWS, REFLECTIONS.",
+            "LOOKS BEST, BUT SLOWER, AND IT NEEDS MORE CARD MEMORY.",
+            "OFF: LIGHT ESTIMATE STANDS IN.",
+        ],
+        "VICTORY_WATER_LIGHT" => [
+            "ON: THE WATER GETS THE LIGHT OF ITS OWN DEPTH. OFF: THE",
+            "WATER IS DARKER AND BLUER, A LITTLE FASTER.",
+            "",
+        ],
+        "VICTORY_LEAVE_OUT" => [
+            "LEFT OUT: TWO STEPS OF THE GAME ARE SKIPPED, THE FACE",
+            "RELOCATION AND THE HEAT HAZE. FASTER, AND THEY BROKE THE",
+            "PICTURE ON SOME CARDS. RUN: THE GAME DOES BOTH.",
+        ],
+        "VICTORY_EARLY_DEPTH" => [
+            "ON: PIXELS HIDDEN BEHIND OTHERS ARE DROPPED BEFORE THEY",
+            "ARE COLOURED, AS ON THE CONSOLE. FASTER. OFF IS FOR",
+            "TESTS.",
+        ],
+        "VICTORY_WC_NO_BACK" => [
+            "ON: WHAT SHADERS WRITE INTO BIG BUFFERS STAYS ON THE",
+            "CARD, NOT COPIED BACK TO THE PC EACH FRAME. FASTER.",
+            "OFF ONLY TO TEST A MISSING PART OF THE PICTURE.",
+        ],
+        "VICTORY_SOFT_VIEWS" => [
+            "ON: MEMORY THE GAME MAPS TWICE IS KEPT AS COPIES, NOT",
+            "AS WINDOWS VIEWS, WHICH FROZE THE GAME AT CUTS.",
+            "",
+        ],
+        "VICTORY_TEXTURE_NO_WAIT" => [
+            "ON: A TEXTURE STILL LOADING IS SHOWN WITH WHAT IS THERE,",
+            "NOT WAITED FOR. FEWER STALLS, A BLURRY TEXTURE FOR A",
+            "MOMENT.",
+        ],
+        "VICTORY_PAINTED_EVERY" => [
+            "TEXTURES THE GAME PAINTS AGAIN WITHOUT SAYING SO ARE",
+            "LOOKED AT THIS OFTEN. OFTENER SHOWS CHANGES SOONER,",
+            "BUT COSTS TIME. OFF: THE USUAL CHECKS.",
+        ],
+        "VICTORY_RELAY" => [
+            "SENDS THE DRAWING OF THE GAME TO THE CARD FROM A THREAD",
+            "OF OURS. HIGHER STAGES ARE FASTER, AND MAY SHOW BROKEN",
+            "TRIANGLES ON SOME PCS: LOWER IT IF THEY DO.",
+        ],
+        "VICTORY_CARD_STEPS" => [
+            "STEPS THAT WAITED FOR THE CARD ON THE CPU ARE DONE ON THE",
+            "CARD IN ORDER. HIGHER STAGES ARE FASTER: LOWER IT IF",
+            "THE PICTURE BREAKS.",
+        ],
+        "VICTORY_PLACED_FILLS" => [
+            "ON: A FILL THAT READS WHAT A COPY JUST WROTE TAKES IT",
+            "FROM THE CARD, NOT AFTER A WAIT. FASTER ON SOME PCS.",
+            "",
+        ],
+        "VICTORY_NARROW_BARRIERS" => [
+            "ON: THE WAITS BETWEEN GPU WORK COVER ONLY WHAT IS USED,",
+            "NOT EVERYTHING. CAN BE FASTER. A TEST: OFF IF THE",
+            "PICTURE BREAKS.",
+        ],
+        "VICTORY_INDIRECT_BATCH" => [
+            "DRAWS THE GAME HAS THE CARD WORK OUT ARE SENT IN BATCHES.",
+            "HIGHER STAGES BATCH MORE: FASTER. LOWER IT IF PARTS OF",
+            "THE PICTURE GO MISSING.",
+        ],
+        "VICTORY_CARD_BUFFERS_MIN_KB" => [
+            "THE SMALLEST GAME BUFFER CHECKED FOR CHANGES ON THE CARD",
+            "IN PLACE OF THE CPU. 64 CHECKS MORE OF THEM THERE: LESS",
+            "CPU TIME, MORE CARD MEMORY.",
+        ],
+        "VICTORY_PORT_CONSTANTS" => [
+            "ON: THE SMALL GRAPHICS HEAP OF THE GAME LIVES IN CARD",
+            "MEMORY IN PLACE, NOT AS COPIES. A TEST: OFF IF THE",
+            "PICTURE BREAKS.",
+        ],
+        "VICTORY_THIN" => [
+            "ON: THE DRAWING CALLS OF THE GAME ARE RECORDED ON OUR",
+            "THREADS. USUALLY FASTER. FRAME GENERATION NEEDS IT, OR",
+            "ASYNC SUBMIT.",
+        ],
+        "VICTORY_JOIN_PARTS" => [
+            "HOW MANY PARTS OF THE GAME WORK ARE SENT TO THE CARD AS",
+            "ONE. 8 SENDS FEWER, BIGGER PIECES: LESS CPU TIME.",
+            "",
+        ],
+        "VICTORY_ASYNC_SUBMIT" => [
+            "ON: WORK FOR THE CARD IS SENT FROM A THREAD OF OURS, IN",
+            "ORDER. LETS FRAME GENERATION RUN WITH THIN LISTS OFF.",
+            "",
+        ],
+        MFG => ABOUT_MFG,
+        FORCE_MFG => ABOUT_FORCE_MFG,
+        "VICTORY_SHADOW_LIFT" => ABOUT_SHADOW_LIFT,
+        _ => [""; 3],
+    }
+}
+
+/// What the action lines without a note of their own do.
+const ABOUT_SAVE_RESTART: [&str; 3] = [
+    "SAVES THESE SETTINGS AND STARTS THE GAME AGAIN WITH THEM.",
+    "PROGRESS SINCE YOUR LAST GAME SAVE IS LOST.",
+    "",
+];
+const ABOUT_SAVE_NEXT: [&str; 3] = [
+    "SAVES THESE SETTINGS FOR THE NEXT START. EACH CHANGE IS",
+    "SAVED AS YOU MAKE IT TOO: THIS ONLY MAKES SURE.",
+    "",
+];
+const ABOUT_RESET: [&str; 3] = [
+    "DELETES YOUR SAVED SETTINGS: THE LAUNCHER DEFAULTS COME",
+    "BACK AT THE NEXT START. YOUR GAME SAVES ARE KEPT.",
+    "",
+];
+const ABOUT_CLOSE: [&str; 3] = [
+    "CLOSES THIS MENU. CHANGES ARE SAVED AS YOU MAKE THEM.",
+    "",
+    "",
+];
 /// The lines after the settings.
-const ACTIONS: [&str; 7] = [
+const ACTIONS: [&str; 8] = [
     "SAVE AND RESTART NOW",
     "SAVE FOR NEXT START",
     "PRELOAD SHADERS (RESTARTS THE GAME)",
+    "CLEAR SHADER CACHE (RESTARTS THE GAME)",
     "RESET ALL TO PLAY DEFAULTS",
     "EXPORT SAVE (TO SAVES IN THE GAME FOLDER)",
     "IMPORT SAVE (PICK FROM SAVES)",
@@ -220,6 +556,29 @@ const ABOUT_BINDS: [&str; 3] = [
     "ESC CANCELS. LEFT/RIGHT CHANGES THE SENSITIVITY.",
     "SAVED TO BINDINGS.INI AND USED AT ONCE.",
 ];
+
+/// What the start a restart asks for does before the game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Then {
+    /// Nothing: the game at once.
+    Play,
+    /// Makes every shader first (`VICTORY_PRELOAD=1`, for that start alone).
+    Preload,
+    /// Deletes the shaders and pipelines made so far first (`VICTORY_CLEAR_SHADERS=1`, for that
+    /// start alone).
+    ClearShaders,
+}
+
+impl Then {
+    /// The PowerShell that sets the start's variable, before the launcher's command.
+    fn switch(self) -> &'static str {
+        match self {
+            Then::Play => "",
+            Then::Preload => "$env:VICTORY_PRELOAD='1'; ",
+            Then::ClearShaders => "$env:VICTORY_CLEAR_SHADERS='1'; ",
+        }
+    }
+}
 
 fn get(var: &str) -> String {
     std::env::var(var).unwrap_or_default()
@@ -278,16 +637,18 @@ pub(crate) fn warmup_notice(seconds: u64) -> Vec<String> {
 /// (`std::process::Command` always hands its child this process's standard handles: the restarted
 /// launcher then wrote into the old launcher's pipe and log, not its own window, and kept the old
 /// launcher waiting on that pipe.)
-fn new_console(command_line: &str) -> std::io::Result<()> {
+fn new_console(command_line: &str, cwd: Option<&std::ffi::OsStr>) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
     let mut line: Vec<u16> = command_line.encode_utf16().chain(Some(0)).collect();
+    let cwd = cwd.map(|p| p.encode_wide().chain(Some(0)).collect::<Vec<_>>());
     // SAFETY: plain structs, zero is their empty value.
     let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
     startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
     let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: `line` is a writable, terminated UTF-16 string; no handles inherited; this
-    // process's environment and folder.
+    // process's environment. The optional directory stays alive through the call.
     let made = unsafe {
         CreateProcessW(
             std::ptr::null(),
@@ -297,7 +658,7 @@ fn new_console(command_line: &str) -> std::io::Result<()> {
             0,
             CREATE_NEW_CONSOLE,
             std::ptr::null(),
-            std::ptr::null(),
+            cwd.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
             &startup,
             &mut process,
         )
@@ -348,7 +709,10 @@ fn fps_line() -> Option<String> {
 /// The index of `value` among the item's values (an unknown value: shown as
 /// itself, at the end).
 fn index_of(item: &Item, value: &str) -> Option<usize> {
-    item.values.iter().position(|(v, _)| *v == value)
+    if item.var == "VICTORY_SHADOW_LIFT" && value.is_empty() {
+        return Some(0);
+    }
+    item.values().iter().position(|(v, _)| *v == value)
 }
 
 /// What the menu shows for `value`: its label, an unknown value as itself,
@@ -356,38 +720,85 @@ fn index_of(item: &Item, value: &str) -> Option<usize> {
 /// "NOT SET" rather than a blank.
 fn shown_value(item: &Item, value: &str) -> String {
     match index_of(item, value) {
-        Some(i) => item.values[i].1.to_owned(),
+        Some(i) => item.values()[i].1.to_owned(),
         None if value.is_empty() => "NOT SET".to_owned(),
         None => value.to_ascii_uppercase(),
     }
 }
 
+#[derive(Clone, Copy)]
+enum MenuKey {
+    Keyboard(u16),
+    Pad(u16),
+}
+
+static MENU_KEYS: Mutex<Vec<MenuKey>> = Mutex::new(Vec::new());
+
+// A toggle stays pending until the frame has applied it or focus loss cancels it.
+// The input sampler can run many times before a single presented frame.
+static PAD_TOGGLES: AtomicUsize = AtomicUsize::new(0);
+// Invalidate pad events even if a frame has already taken them out of the queue.
+static PAD_GENERATION: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether F1 is open, and whether a controller toggle is queued or being processed.
+pub fn settings_pad_capture() -> (bool, bool) {
+    let pending = PAD_TOGGLES.load(Ordering::Acquire) != 0;
+    (crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed), pending)
+}
+
+/// Queue a controller action from GameInput's pad sampler. When the pad loses
+/// focus or disconnects, cancel its unconsumed actions. Keyboard events retain
+/// their original order in both cases.
+pub fn settings_pad_key(key: Option<u16>) {
+    let mut keys = MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    match key {
+        Some(vk) => {
+            if vk == VK_F1 {
+                PAD_TOGGLES.fetch_add(1, Ordering::Relaxed);
+            }
+            keys.push(MenuKey::Pad(vk));
+        }
+        None => {
+            PAD_GENERATION.fetch_add(1, Ordering::Release);
+            keys.retain(|key| {
+                if matches!(key, MenuKey::Pad(VK_F1)) {
+                    PAD_TOGGLES.fetch_sub(1, Ordering::Release);
+                }
+                matches!(key, MenuKey::Keyboard(_))
+            });
+        }
+    }
+}
+
+fn focused() -> bool {
+    let mut process = 0;
+    // SAFETY: plain queries; room for the answer.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+    process == std::process::id()
+}
+
 /// Keys pressed, gathered on a thread of their own every 10 ms: a frame
 /// lasts 50 ms and more, and a short press would fall between two frames.
-fn keys() -> &'static Mutex<Vec<u16>> {
-    static KEYS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
-    KEYS.get_or_init(|| {
+fn watch_keys() {
+    static WATCH: std::sync::Once = std::sync::Once::new();
+    WATCH.call_once(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
             const WATCHED: [u16; 7] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE];
             let mut was = [false; WATCHED.len()];
             loop {
                 std::thread::sleep(Duration::from_millis(10));
-                let mut process = 0;
-                // SAFETY: plain queries; room for the answer.
-                unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
-                let ours = process == std::process::id();
+                let ours = focused();
                 for (i, &vk) in WATCHED.iter().enumerate() {
                     // SAFETY: a plain query.
                     let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
                     if down && !was[i] {
-                        keys().lock().unwrap_or_else(|e| e.into_inner()).push(vk);
+                        MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner()).push(MenuKey::Keyboard(vk));
                     }
                     was[i] = down;
                 }
             }
         });
-        Mutex::new(Vec::new())
-    })
+    });
 }
 
 /// The box's size in pixels.
@@ -405,7 +816,9 @@ fn lit(lines: &[String], x: u32, y: u32) -> bool {
     let Some(&c) = lines.get((y / CELL.1) as usize).and_then(|l| l.as_bytes().get((x / CELL.0) as usize)) else {
         return false;
     };
-    (glyph(c.to_ascii_uppercase())[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
+    // Only the leading `>` is a selection marker. The value brackets keep their normal glyphs.
+    let bitmap = if x < CELL.0 && c == b'>' { SELECTION_MARKER } else { glyph(c.to_ascii_uppercase()) };
+    (bitmap[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
 }
 
 fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
@@ -507,12 +920,22 @@ pub(super) struct Menu {
 impl Menu {
     pub(super) fn new() -> Menu {
         // Start the key thread now: F1 must be seen while the menu is closed.
-        let _ = keys();
+        watch_keys();
         // `VICTORY_MENU_OPEN=1`: shown from the start (to look at it in a run nobody presses keys in).
         if std::env::var_os("VICTORY_MENU_OPEN").is_some_and(|v| v == "1") {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
-        let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
+        let values: Vec<String> = ITEMS
+            .iter()
+            .map(|i| {
+                let v = get(i.var);
+                if i.var == "VICTORY_VEHICLE_AUTO_CENTER" && v != "1" {
+                    String::new()
+                } else {
+                    v
+                }
+            })
+            .collect();
         Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
     }
 
@@ -547,6 +970,10 @@ impl Menu {
     }
 
     fn lines(&self) -> Vec<String> {
+        self.lines_with_streamline(std::env::var_os("VICTORY_STREAMLINE_DIR").is_some())
+    }
+
+    fn lines_with_streamline(&self, streamline_configured: bool) -> Vec<String> {
         if self.picking {
             return self.pick_lines();
         }
@@ -557,11 +984,13 @@ impl Menu {
         let total = rows.len();
         let at = rows.iter().position(|r| *r == self.at).unwrap_or(0);
         let first = at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
-        let mut out = vec![
-            "SETTINGS                       F1 OR ESC CLOSES".to_owned(),
-            "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT".to_owned(),
-            String::new(),
-        ];
+        let pad_help = "D-PAD/ARROWS PICK OR CHANGE   A/CROSS OR ENTER SELECTS";
+        let (title, help) = match crate::settings_pad_mode() {
+            crate::SettingsPadMode::StickShortcut => ("SETTINGS       F1/ESC OR L3+R3 OR B/CIRCLE CLOSES", pad_help),
+            crate::SettingsPadMode::MenuOnly => ("SETTINGS       F1/ESC OR B/CIRCLE CLOSES", pad_help),
+            crate::SettingsPadMode::Off => ("SETTINGS                       F1 OR ESC CLOSES", "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT"),
+        };
+        let mut out = vec![title.to_owned(), help.to_owned(), String::new()];
         for &row in &rows[first..(first + ROWS).min(total)] {
             let cursor = if row == self.at { '>' } else { ' ' };
             let line = if let Some(item) = ITEMS.get(row) {
@@ -580,6 +1009,8 @@ impl Menu {
         out.push(String::new());
         let about = if self.at == ITEMS.len() + PRELOAD {
             ABOUT_PRELOAD
+        } else if self.at == ITEMS.len() + CLEAR {
+            ABOUT_CLEAR
         } else if self.at == ITEMS.len() + EXPORT {
             ABOUT_EXPORT
         } else if self.at == ITEMS.len() + IMPORT {
@@ -588,17 +1019,29 @@ impl Menu {
             ABOUT_MFG
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == S_RES) {
             ABOUT_S_RES
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == FORCE_MFG) {
+            ABOUT_FORCE_MFG
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == "VICTORY_SHADOW_LIFT") {
+            ABOUT_SHADOW_LIFT
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == DLSS)
             && !matches!(self.values[self.at].as_str(), "" | "off")
-            && std::env::var_os("VICTORY_STREAMLINE_DIR").is_none()
+            && !streamline_configured
         {
             ABOUT_NO_DLSS
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == FRAMEGEN && !live(i))
             && !matches!(self.values[self.at].as_str(), "" | "0")
         {
             ABOUT_FRAMEGEN_RESTART
+        } else if self.at == ITEMS.len() {
+            ABOUT_SAVE_RESTART
+        } else if self.at == ITEMS.len() + 1 {
+            ABOUT_SAVE_NEXT
+        } else if self.at == ITEMS.len() + RESET {
+            ABOUT_RESET
+        } else if self.at == ITEMS.len() + ACTIONS.len() - 1 {
+            ABOUT_CLOSE
         } else {
-            [""; 3]
+            ITEMS.get(self.at).map_or([""; 3], |i| about_item(i.var))
         };
         out.extend(about.iter().map(|l| (*l).to_owned()));
         out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
@@ -645,7 +1088,12 @@ impl Menu {
 
     /// The list IMPORT SAVE opens, in the box's lines.
     fn pick_lines(&self) -> Vec<String> {
-        let mut out = vec![PICK_TITLE.to_owned(), PICK_HELP.to_owned(), String::new()];
+        let (title, help) = if crate::settings_pad_mode() != crate::SettingsPadMode::Off {
+            ("IMPORT SAVE                 ESC OR B/CIRCLE GOES BACK", "UP/DOWN PICK   ENTER OR A/CROSS TWICE TO IMPORT")
+        } else {
+            (PICK_TITLE, PICK_HELP)
+        };
+        let mut out = vec![title.to_owned(), help.to_owned(), String::new()];
         if self.imports.is_empty() {
             out.push(PICK_NONE.to_owned());
         }
@@ -670,10 +1118,14 @@ impl Menu {
     /// Changes item `i` by `step` (+1 / -1) through its values.
     fn change(&mut self, i: usize, step: isize) {
         let item = &ITEMS[i];
-        let n = item.values.len() as isize;
+        let n = item.values().len() as isize;
         let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
-        let next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
-        self.values[i] = item.values[next as usize].0.to_owned();
+        let mut next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
+        // No DLAA on Series S (`S_MODES`): the DLSS line goes past it.
+        if item.var == DLSS && item.values()[next as usize].0 == "dlaa" && self.value(CONSOLE) == "series-s" {
+            next = (next + step.signum()).rem_euclid(n);
+        }
+        self.values[i] = item.values()[next as usize].0.to_owned();
         if live(item) {
             self.apply_live(i);
         }
@@ -691,6 +1143,12 @@ impl Menu {
             return;
         };
         if self.value(CONSOLE) != "series-s" {
+            return;
+        }
+        // DLAA, picked on Series X before the console changed: the game's 720 at quality.
+        if self.values[dlss] == "dlaa" {
+            "quality".clone_into(&mut self.values[dlss]);
+            "720".clone_into(&mut self.values[res]);
             return;
         }
         let off = matches!(self.values[dlss].as_str(), "" | "off");
@@ -723,6 +1181,7 @@ impl Menu {
             "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
+            "VICTORY_ADVISOR" => super::panel::advisor_shown().store(value == "1", Ordering::Relaxed),
             _ => {}
         }
     }
@@ -776,25 +1235,45 @@ impl Menu {
     }
 
     /// Starts the launcher again in a new console, a few seconds on, and ends this run.
-    /// `preload`: the launcher makes every shader first (`VICTORY_PRELOAD=1`, for that start alone).
-    fn restart(&mut self, preload: bool) {
-        let Some(play) = std::env::var_os("VICTORY_MENU_PLAY") else {
-            self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
-            return;
+    /// `then` says what that start does before the game ([`Then::switch`]).
+    fn restart(&mut self, then: Then) {
+        self.restart_as(then, false);
+    }
+
+    /// [`Menu::restart`]; `own_command`: without the launcher's line (a start of victory.exe by
+    /// hand), with the command this process was started with (a save import, which must not
+    /// leave the game running; the settings' restarts keep asking for the launcher).
+    fn restart_as(&mut self, then: Then, own_command: bool) {
+        let quoted = |s: &std::ffi::OsStr| format!("'{}'", s.to_string_lossy().replace('\'', "''"));
+        let (play, args) = match std::env::var_os("VICTORY_MENU_PLAY") {
+            // By its variable, not its text: PowerShell also reads typographic quotes as quotes,
+            // and a launcher's path with one broke the quoted command (#563).
+            Some(_) => ("$env:VICTORY_MENU_PLAY".to_owned(), get("VICTORY_MENU_ARGS")),
+            None => {
+                let Some(exe) = std::env::current_exe().ok().filter(|_| own_command) else {
+                    self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
+                    return;
+                };
+                let args: Vec<String> = std::env::args_os().skip(1).map(|a| quoted(&a)).collect();
+                (quoted(exe.as_os_str()), args.join(" "))
+            }
         };
-        let play = play.to_string_lossy().replace('\'', "''");
-        let args = get("VICTORY_MENU_ARGS");
-        // The preload is asked by VICTORY_PRELOAD=1, which both launchers read (victory.exe's is
-        // `--preload`, the script's `-Preload`: the script's flag given to victory.exe was refused,
-        // and the window closed before it could be read, 2026-11-27). A launcher that fails keeps
-        // its window until Enter.
+        let cwd = std::env::var_os("VICTORY_MENU_CWD").filter(|p| !p.is_empty());
+        // What that start does first is asked by a variable both launchers read (victory.exe's
+        // preload is `--preload`, the script's `-Preload`: the script's flag given to victory.exe
+        // was refused, and the window closed before it could be read, 2026-11-27). A launcher that
+        // fails keeps its window until Enter.
         let command = format!(
-            "Start-Sleep 3; {}& '{play}' {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}",
-            if preload { "$env:VICTORY_PRELOAD='1'; " } else { "" }
+            "Start-Sleep 3; {}& {play} {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}",
+            then.switch()
         );
-        match new_console(&format!("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"{}\"", command.replace('"', "\\\""))) {
+        let shell = format!(
+            "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"{}\"",
+            command.replace('"', "\\\"")
+        );
+        match new_console(&shell, cwd.as_deref()) {
             Ok(()) => {
-                tracing::info!(command, preload, "settings menu: restarting");
+                tracing::info!(command, ?then, "settings menu: restarting");
                 // Ended at once: std::process::exit runs the DLLs' unloading, which with
                 // Streamline loaded did not come back (a windowless leftover process).
                 // SAFETY: this process, with nothing of its own left to save.
@@ -839,7 +1318,7 @@ impl Menu {
         let marked = mark.as_os_str().is_empty() || mark_written(&mark);
         if marked {
             tracing::info!(seconds, mark = %mark.display(), "first start of this victory.exe: warmed up; the game starts again");
-            self.restart(false);
+            self.restart(Then::Play);
         } else {
             // The launcher arms a warm-up whenever no mark exists: one the
             // host could not write would have the game come back here for
@@ -902,10 +1381,12 @@ impl Menu {
             return;
         }
         tracing::info!(name, "settings menu: save import staged; put in place at the next start");
-        if std::env::var_os("VICTORY_MENU_PLAY").is_some() {
-            self.restart(false);
-        } else {
-            self.note = "IMPORTED: CLOSE THE GAME AND START IT AGAIN".to_owned();
+        // At once, before an autosave of this run (the staged save replaces the live one at
+        // the start, so the import itself is safe either way). Back here only if it failed.
+        self.note.clear();
+        self.restart_as(Then::Play, true);
+        if !self.note.is_empty() {
+            self.note = "IMPORTED, BUT THE RESTART FAILED: CLOSE THE GAME NOW".to_owned();
         }
     }
 
@@ -929,12 +1410,21 @@ impl Menu {
     /// A frame was presented: the keys pressed since the last one.
     pub(super) fn frame(&mut self) {
         self.warmup();
-        let pressed = std::mem::take(&mut *keys().lock().unwrap_or_else(|e| e.into_inner()));
+        let (pressed, generation) = {
+            let mut keys = MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+            (std::mem::take(&mut *keys), PAD_GENERATION.load(Ordering::Relaxed))
+        };
         if pressed.is_empty() {
             self.hear_binding();
             return;
         }
-        for vk in pressed {
+        let toggles = pressed.iter().filter(|key| matches!(key, MenuKey::Pad(VK_F1))).count();
+        for event in pressed {
+            let vk = match event {
+                MenuKey::Keyboard(vk) => vk,
+                MenuKey::Pad(vk) if focused() && generation == PAD_GENERATION.load(Ordering::Acquire) => vk,
+                MenuKey::Pad(_) => continue,
+            };
             let open = Self::open();
             // Esc in the key bindings: a wait for a key ends, else back to the settings.
             if open && vk == VK_ESCAPE && let Some(b) = self.binds.as_mut() {
@@ -959,6 +1449,9 @@ impl Menu {
                 self.binds = None;
                 if !open {
                     self.read_imports();
+                    if let Some(i) = ITEMS.iter().position(|item| item.var == "VICTORY_VEHICLE_AUTO_CENTER") {
+                        self.values[i] = if get(ITEMS[i].var) == "1" { "1" } else { "" }.to_owned();
+                    }
                 }
                 self.changed = true;
                 continue;
@@ -966,8 +1459,9 @@ impl Menu {
             if !open {
                 continue;
             }
-            // Only an Enter right after the first one starts a preload or an import.
-            let confirmed = self.note == CONFIRM_PRELOAD || self.note == CONFIRM_IMPORT;
+            // Only an Enter right after the first one starts a preload, a clearing or an import
+            // (any other key clears the note, so the line picked is the one the note is about).
+            let confirmed = [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT].contains(&self.note.as_str());
             if confirmed {
                 self.note.clear();
             }
@@ -1025,7 +1519,7 @@ impl Menu {
                 VK_RETURN => match self.at - ITEMS.len() {
                     0 => {
                         if self.save() {
-                            self.restart(false);
+                            self.restart(Then::Play);
                         }
                     }
                     1 => {
@@ -1034,10 +1528,16 @@ impl Menu {
                     PRELOAD if !confirmed => self.note = CONFIRM_PRELOAD.to_owned(),
                     PRELOAD => {
                         if self.save() {
-                            self.restart(true);
+                            self.restart(Then::Preload);
                         }
                     }
-                    3 => self.reset(),
+                    CLEAR if !confirmed => self.note = CONFIRM_CLEAR.to_owned(),
+                    CLEAR => {
+                        if self.save() {
+                            self.restart(Then::ClearShaders);
+                        }
+                    }
+                    RESET => self.reset(),
                     EXPORT => self.export_save(),
                     IMPORT => {
                         self.read_imports();
@@ -1049,6 +1549,9 @@ impl Menu {
                 _ => {}
             }
             self.changed = true;
+        }
+        if toggles != 0 {
+            PAD_TOGGLES.fetch_sub(toggles, Ordering::Release);
         }
         self.hear_binding();
     }
@@ -1096,10 +1599,10 @@ impl Menu {
         unsafe {
             if std::mem::take(&mut buffers.fresh) {
                 if std::mem::replace(&mut buffers.used, true) {
-                    list.ResourceBarrier(&[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    crate::barstat::rb(list, &[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
                 }
                 list.CopyResource(&buffers.card, &buffers.uploads[buffers.turn].0);
-                list.ResourceBarrier(&[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                crate::barstat::rb(list, &[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             }
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&buffers.card),
@@ -1284,6 +1787,74 @@ mod binds {
 mod tests {
     use super::*;
 
+    /// Every setting says what it does under the list, in lines that fit the box and that the
+    /// menu's letters can draw.
+    #[test]
+    fn every_line_says_what_it_does() {
+        use super::{
+            ABOUT_CLOSE, ABOUT_RESET, ABOUT_SAVE_NEXT, ABOUT_SAVE_RESTART, COLUMNS, ITEMS, about_item, glyph,
+        };
+        let fits = |line: &str| {
+            assert!(line.chars().count() <= COLUMNS as usize, "too long: {line}");
+            for c in line.chars() {
+                assert!(c == ' ' || (c.is_ascii() && glyph(c as u8) != glyph(b'#')), "{c:?} in {line}");
+            }
+        };
+        for item in ITEMS {
+            let about = about_item(item.var);
+            assert!(!about[0].is_empty(), "{} ({}) says nothing", item.label, item.var);
+            about.iter().for_each(|l| fits(l));
+        }
+        for about in [ABOUT_SAVE_RESTART, ABOUT_SAVE_NEXT, ABOUT_RESET, ABOUT_CLOSE] {
+            about.iter().for_each(|l| fits(l));
+        }
+    }
+
+    #[test]
+    fn gray_shadow_lift_is_live_and_saved_as_a_percentage() {
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (key, value) in &self.0 {
+                    // SAFETY: restore the two variables changed by this Windows-only test.
+                    unsafe {
+                        match value {
+                            Some(value) => std::env::set_var(key, value),
+                            None => std::env::remove_var(key),
+                        }
+                    }
+                }
+            }
+        }
+        let _restore = Restore(["VICTORY_MENU_FILE", "VICTORY_SHADOW_LIFT"].map(|key| (key, std::env::var_os(key))).into());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("victory-settings.txt");
+        // SAFETY: the focused test runs serially; Windows serializes environment access.
+        unsafe {
+            std::env::set_var("VICTORY_MENU_FILE", &file);
+            std::env::remove_var("VICTORY_SHADOW_LIFT");
+        }
+        let row = ITEMS.iter().position(|i| i.var == "VICTORY_SHADOW_LIFT").unwrap();
+        let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
+        let mut menu = Menu { started: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        assert_eq!(shown_value(&ITEMS[row], ""), "0% (OFF)");
+        assert!(live(&ITEMS[row]));
+        for percent in 1..=10 {
+            menu.change_and_save(row, 1);
+            // The same value reader feeds every newly recorded composition.
+            assert!((crate::compose::shadow_lift() - percent as f32 * 0.03).abs() < 0.000001);
+            assert_eq!(menu.note, "SAVED. ON NOW");
+            let saved = std::fs::read_to_string(&file).unwrap();
+            assert!(saved.lines().any(|line| line == format!("VICTORY_SHADOW_LIFT={}", menu.values[row])));
+        }
+        assert!(menu.lines().iter().any(|line| line.contains("100% (MAX)") && line.contains("LIVE")));
+        menu.change_and_save(row, 1);
+        assert_eq!(crate::compose::shadow_lift(), 0.0);
+        assert!(std::fs::read_to_string(&file).unwrap().contains("VICTORY_SHADOW_LIFT=0\r\n"));
+        menu.change_and_save(row, -1);
+        assert_eq!(crate::compose::shadow_lift(), 0.3);
+    }
+
     /// A mark that lands ends the warm-up; one that cannot (here, beside a
     /// file of the same name) does not: the launcher arms a new warm-up
     /// whenever no mark exists, and a restart without one would come back
@@ -1295,6 +1866,77 @@ mod tests {
         std::fs::write(&blocked, b"not a folder").unwrap();
         assert!(mark_written(&dir.path().join("warmed").join("mark")));
         assert!(!mark_written(&blocked.join("mark")));
+    }
+
+    #[test]
+    fn preload_restart_preserves_paths_and_working_directory() {
+        // A successful menu restart exits its process. Only the child takes that path.
+        const RESULT: &str = "VICTORY_TEST_PRELOAD_RESTART_RESULT";
+        if std::env::var_os(RESULT).is_some() {
+            let mut menu = Menu::new();
+            menu.restart(Then::Preload);
+            panic!("restart returned: {}", menu.note);
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let original = tmp.path().join("Launcher 雪");
+        let game_dir = tmp.path().join("Game directory");
+        std::fs::create_dir(&original).unwrap();
+        std::fs::create_dir(&game_dir).unwrap();
+        let play = original.join("Player’s launcher.ps1");
+        let title = game_dir.join("Player’s game.exe");
+        let result = tmp.path().join("result.txt");
+        std::fs::write(original.join("launcher.txt"), "").unwrap();
+        std::fs::write(
+            &play,
+            r#"param([string]$Exe)
+[IO.File]::WriteAllLines($env:VICTORY_TEST_PRELOAD_RESTART_RESULT, [string[]]@(
+    $Exe, $env:VICTORY_PRELOAD, (Test-Path -LiteralPath '.\launcher.txt')
+))
+"#,
+        )
+        .unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
+            .current_dir(game_dir)
+            .env(RESULT, &result)
+            .env("VICTORY_MENU_PLAY", play)
+            .env("VICTORY_MENU_EXE", &title)
+            .env("VICTORY_MENU_ARGS", "-Exe $env:VICTORY_MENU_EXE")
+            .env("VICTORY_MENU_CWD", original)
+            .env_remove("VICTORY_PRELOAD")
+            .status()
+            .unwrap();
+        assert!(status.success(), "menu process exited with {status}");
+        let began = std::time::Instant::now();
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&result)
+                && text.ends_with('\n')
+            {
+                assert_eq!(
+                    text.lines().collect::<Vec<_>>(),
+                    [title.to_str().unwrap(), "1", "True"]
+                );
+                break;
+            }
+            assert!(
+                began.elapsed() < std::time::Duration::from_secs(30),
+                "the restarted launcher did not report"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn selection_marker_is_filled_without_changing_value_brackets() {
+        let lines = ["> >".to_owned(), "  >".to_owned()];
+        let center_y = RIM + GLYPH.1 / 2;
+        for x in 0..GLYPH.0 {
+            assert!(lit(&lines, RIM + x, center_y));
+            assert_eq!(lit(&lines, RIM + 2 * CELL.0 + x, center_y), x == GLYPH.0 - 1);
+            assert!(!lit(&lines, RIM + x, center_y + CELL.1));
+        }
     }
 
     #[test]
@@ -1313,6 +1955,17 @@ mod tests {
         let text = std::fs::read_to_string(home.join("victory-settings.txt")).expect("saved without a save line");
         assert!(text.contains("VICTORY_MENU_DLSS=quality"), "{text}");
         assert_eq!(menu.note, "SAVED. APPLIES WHEN VICTORY.EXE STARTS THE GAME");
+        // A later start may have no NVIDIA files. An unrelated F1 edit must merge with
+        // the settings on disk, even if that launcher showed DLSS as off.
+        menu.values[dlss] = "off".to_owned();
+        let fps = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_FPS").expect("in the menu");
+        menu.values[fps] = "120".to_owned();
+        menu.started = menu.values.clone();
+        menu.change_and_save(fps, 1);
+        let text = std::fs::read_to_string(home.join("victory-settings.txt")).unwrap();
+        assert!(text.lines().any(|line| line == "VICTORY_MENU_DLSS=quality"));
+        assert!(text.lines().any(|line| line == "VICTORY_MENU_FPS=60"));
+
         // Every note fits the box and has its letters.
         for note in [menu.note.as_str(), "SAVED. ON NOW", "SAVED. APPLIES AT THE NEXT START", "NO FOLDER FOR THE SETTINGS FILE"] {
             assert!(note.len() <= COLUMNS as usize, "{note}");
@@ -1353,6 +2006,8 @@ mod tests {
                 let about = &lines[n - 5..n - 2];
                 if at == ITEMS.len() + PRELOAD {
                     assert_eq!(about, ABOUT_PRELOAD);
+                } else if at == ITEMS.len() + CLEAR {
+                    assert_eq!(about, ABOUT_CLEAR);
                 } else if at == ITEMS.len() + EXPORT {
                     assert_eq!(about, ABOUT_EXPORT);
                 } else if at == ITEMS.len() + IMPORT {
@@ -1361,33 +2016,59 @@ mod tests {
                     assert_eq!(about, ABOUT_MFG);
                 } else if at < ITEMS.len() && ITEMS[at].var == S_RES {
                     assert_eq!(about, ABOUT_S_RES);
+                } else if at < ITEMS.len() && ITEMS[at].var == FORCE_MFG {
+                    assert_eq!(about, ABOUT_FORCE_MFG);
+                } else if at < ITEMS.len() && ITEMS[at].var == "VICTORY_SHADOW_LIFT" {
+                    assert_eq!(about, ABOUT_SHADOW_LIFT);
+                } else if at < ITEMS.len() {
+                    // DLSS and FRAME GENERATION may show their own notes instead.
+                    if !matches!(ITEMS[at].var, DLSS | FRAMEGEN) {
+                        assert_eq!(about, about_item(ITEMS[at].var));
+                    }
+                } else if at == ITEMS.len() {
+                    assert_eq!(about, ABOUT_SAVE_RESTART);
+                } else if at == ITEMS.len() + 1 {
+                    assert_eq!(about, ABOUT_SAVE_NEXT);
+                } else if at == ITEMS.len() + RESET {
+                    assert_eq!(about, ABOUT_RESET);
                 } else {
-                    assert!(about.iter().all(String::is_empty), "{about:?}");
+                    assert_eq!(about, ABOUT_CLOSE);
                 }
             }
         }
         assert_eq!(ACTIONS[PRELOAD], "PRELOAD SHADERS (RESTARTS THE GAME)");
         assert!(CONFIRM_PRELOAD.len() <= COLUMNS as usize);
+        assert_eq!(ACTIONS[CLEAR], "CLEAR SHADER CACHE (RESTARTS THE GAME)");
+        assert_eq!(ACTIONS[RESET], "RESET ALL TO PLAY DEFAULTS");
         assert_eq!(ACTIONS[EXPORT], "EXPORT SAVE (TO SAVES IN THE GAME FOLDER)");
         assert_eq!(ACTIONS[IMPORT], "IMPORT SAVE (PICK FROM SAVES)");
         let pick = [PICK_TITLE, PICK_HELP, PICK_NONE, PICK_BACK, CONFIRM_IMPORT, "IMPORT FAILED: THAT ZIP IS DAMAGED OR NOT A SAVE"];
-        for line in ABOUT_EXPORT.iter().chain(&ABOUT_IMPORT).chain(&ABOUT_PICK).chain(&pick) {
+        for line in ABOUT_EXPORT.iter().chain(&ABOUT_IMPORT).chain(&ABOUT_PICK).chain(&ABOUT_CLEAR).chain(&pick).chain(&[CONFIRM_CLEAR]) {
             assert!(line.len() <= COLUMNS as usize, "{line}");
             assert!(line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
         }
         assert!(ABOUT_MFG.iter().all(|l| l.len() <= COLUMNS as usize));
+        assert!(ABOUT_FORCE_MFG.iter().all(|l| l.len() <= COLUMNS as usize && l.bytes().all(|c| glyph(c) != glyph(b'#'))));
         for line in ABOUT_NO_DLSS {
             assert!(line.len() <= COLUMNS as usize && line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
         }
-        // DLSS picked on where NVIDIA's files are missing (no VICTORY_STREAMLINE_DIR in tests): said so.
+        // DLSS download instructions must not depend on the test process environment.
         let dlss = ITEMS.iter().position(|i| i.var == DLSS).expect("in the menu");
         menu.at = dlss;
         menu.values[dlss] = "quality".to_owned();
-        let lines = menu.lines();
+
+        let lines = menu.lines_with_streamline(false);
         assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_NO_DLSS);
+
+        // With the files there, or with DLSS off: what DLSS is.
+        let lines = menu.lines_with_streamline(true);
+        assert_eq!(&lines[lines.len() - 5..lines.len() - 2], about_item(DLSS));
+
         menu.values[dlss] = "off".to_owned();
-        let lines = menu.lines();
-        assert!(lines[lines.len() - 5..lines.len() - 2].iter().all(String::is_empty));
+        for configured in [false, true] {
+            let lines = menu.lines_with_streamline(configured);
+            assert_eq!(&lines[lines.len() - 5..lines.len() - 2], about_item(DLSS));
+        }
         assert_eq!(ITEMS.iter().filter(|i| i.var == MFG).count(), 1);
         // Frame generation turned on in a run started without it (no Streamline in tests): a
         // restart is required, and the menu says so; OFF needs no word.
@@ -1405,7 +2086,7 @@ mod tests {
         menu.change(fg, -1);
         assert!(menu.note.is_empty());
         let lines = menu.lines();
-        assert!(lines[lines.len() - 5..lines.len() - 2].iter().all(String::is_empty));
+        assert_eq!(&lines[lines.len() - 5..lines.len() - 2], about_item(FRAMEGEN));
     }
 
     #[test]
@@ -1438,7 +2119,20 @@ mod tests {
         menu.change(dlss, -1);
         assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("720", "off"));
         menu.change(s, -1);
-        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("1080", "dlaa"));
+        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("360", "ultraperformance"));
+        // no DLAA on Series S: no 1080, and the DLSS line goes past DLAA both ways
+        assert!(ITEMS[s].values.iter().all(|(v, _)| *v != "1080"));
+        menu.change(dlss, 1);
+        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("720", "off"));
+        menu.change(dlss, -1);
+        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("360", "ultraperformance"));
+        // Series X keeps DLAA; picked there, it is 720 at quality once the console is Series S
+        "series-x".clone_into(&mut menu.values[console]);
+        menu.change(dlss, 1);
+        assert_eq!(menu.values[dlss], "dlaa");
+        menu.change(console, 1);
+        assert_eq!(menu.values[console], "series-s");
+        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("720", "quality"));
         "off".clone_into(&mut menu.values[dlss]);
         "626".clone_into(&mut menu.values[s]);
         menu.change(s, -1);
@@ -1495,6 +2189,27 @@ mod tests {
     }
 
     #[test]
+    fn vehicle_auto_center_zero_is_normalized_to_off() {
+        let item = ITEMS.iter().find(|i| i.var == "VICTORY_VEHICLE_AUTO_CENTER").expect("in the menu");
+        assert_eq!(shown_value(item, ""), "OFF");
+        assert_eq!(shown_value(item, "1"), "ON");
+        // SAFETY: isolated env var check inside menu unit tests.
+        let prev = std::env::var_os("VICTORY_VEHICLE_AUTO_CENTER");
+        unsafe { std::env::set_var("VICTORY_VEHICLE_AUTO_CENTER", "0") };
+        let menu = Menu::new();
+        let idx = ITEMS.iter().position(|i| i.var == "VICTORY_VEHICLE_AUTO_CENTER").unwrap();
+        assert_eq!(menu.values[idx], "");
+        assert_eq!(menu.started[idx], "");
+        assert_eq!(shown_value(item, &menu.values[idx]), "OFF");
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("VICTORY_VEHICLE_AUTO_CENTER", v),
+                None => std::env::remove_var("VICTORY_VEHICLE_AUTO_CENTER"),
+            }
+        }
+    }
+
+    #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
         let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "Jason's boat ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
         let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
@@ -1530,5 +2245,12 @@ mod tests {
         let lines = check(&menu);
         assert!(lines.iter().any(|l| l == PICK_NONE));
         assert!(lines.iter().any(|l| l == &format!("> {PICK_BACK}")));
+    }
+
+    #[test]
+    fn a_restart_asks_its_start_for_what_it_was_picked_for() {
+        assert_eq!(Then::Play.switch(), "");
+        assert_eq!(Then::Preload.switch(), "$env:VICTORY_PRELOAD='1'; ");
+        assert_eq!(Then::ClearShaders.switch(), "$env:VICTORY_CLEAR_SHADERS='1'; ");
     }
 }

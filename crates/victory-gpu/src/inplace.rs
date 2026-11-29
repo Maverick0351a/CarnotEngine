@@ -182,12 +182,17 @@ pub(crate) fn gone(window: bool, bytes: u64) {
     STATS[at + 1].fetch_sub(bytes, Ordering::Relaxed);
 }
 
+/// Whether anything is in place at all (a quick look, for callers that
+/// would have to ask the system for a range first).
+pub(crate) fn holds_any() -> bool {
+    STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) != 0 || crate::port::holds_any()
+}
+
 /// Title memory `[at, at + len)` is about to show something else, or the
 /// title is about to decommit, free or protect it: what is in place there
 /// is let go (the tables forget it; its heap goes when the last list and
-/// slot that hold it do). Called for memory the runtime maps anew; for
-/// the runtime to call before the title's own `VirtualFree` once it takes
-/// that call over.
+/// slot that hold it do). Called for memory the runtime maps anew, and
+/// before the title's own `VirtualFree` (`crate::watch::title_memory_freed`).
 pub fn title_memory_freeing(at: usize, len: usize) {
     // Renderer port 1's regions there: no longer what the title shows.
     crate::port::forget(at, len);
@@ -273,9 +278,19 @@ pub(crate) fn place(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size:
 // census needs them to say which view memory is one run of a section (one
 // placed buffer could show it) and which is scattered pages.
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SectionIdentity {
+    handle: usize,
+    generation: u64,
+    native_importable: bool,
+}
+
 struct Views {
     /// By address: bytes, the section's handle, the offset in it.
     views: BTreeMap<usize, (usize, usize, u64)>,
+    /// The exact section generation each view names. Kept separately so
+    /// the existing alias bookkeeping remains keyed by the host handle.
+    identities: BTreeMap<usize, SectionIdentity>,
     /// By section and byte offset of a 64 KiB page: the address of that
     /// page in every view that shows it. A write through one view of a
     /// page is a write of the bytes every other view shows
@@ -283,8 +298,10 @@ struct Views {
     pages: BTreeMap<(usize, u64), Vec<usize>>,
     /// Of those, how many are shown more than once.
     pages_twice: usize,
-    /// Sections by handle: bytes, and whether made committed.
-    sections: Vec<(usize, u64, bool)>,
+    /// Sections by handle: bytes, whether native GPU imports are safe, and
+    /// a generation that distinguishes a recycled numeric handle.
+    sections: Vec<(usize, u64, bool, u64)>,
+    next_generation: u64,
     /// Our own view of a whole section, by its handle (0: the host gave
     /// none), made when first asked for ([`beside`]) and kept.
     whole: Vec<(usize, usize)>,
@@ -294,9 +311,11 @@ struct Views {
 /// runtime maps or unmaps.
 static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     views: BTreeMap::new(),
+    identities: BTreeMap::new(),
     pages: BTreeMap::new(),
     pages_twice: 0,
     sections: Vec::new(),
+    next_generation: 0,
     whole: Vec::new(),
 });
 
@@ -308,22 +327,28 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
     VIEWS.write().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The runtime made a section of `bytes` for physical pages; `committed`
-/// if with `SEC_COMMIT` (only such a section can be opened as a heap).
-pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
+/// The runtime made a section of `bytes` for physical pages;
+/// `native_importable` says this exact backing may be opened as a host heap.
+/// In particular, disk-backed mappings under Wine are never eligible even
+/// when the host import API itself returns success.
+pub fn title_memory_section(section: usize, bytes: u64, native_importable: bool) {
     let mut v = views_mut();
     v.sections.retain(|s| s.0 != section);
-    // A handle's number given out again: the view was of the section that
-    // had it before (it stays mapped: someone may be writing through it).
+    // A handle's number given out again: keep old views tied to their old
+    // generation so they cannot inherit this section's eligibility.
     v.whole.retain(|w| w.0 != section);
-    v.sections.push((section, bytes, committed));
+    v.next_generation = v.next_generation.wrapping_add(1).max(1);
+    let generation = v.next_generation;
+    v.sections.push((section, bytes, native_importable, generation));
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
+    crate::alias_rt::section_gone(section);
     let whole = {
         let mut v = views_mut();
+        v.sections.retain(|s| s.0 != section);
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
@@ -341,6 +366,21 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
         let mut v = views_mut();
         v.views.insert(at, (len, section, offset));
+        let identity = v
+            .sections
+            .iter()
+            .find(|s| s.0 == section)
+            .map(|s| SectionIdentity {
+                handle: section,
+                generation: s.3,
+                native_importable: s.2,
+            })
+            .unwrap_or(SectionIdentity {
+                handle: section,
+                generation: 0,
+                native_importable: false,
+            });
+        v.identities.insert(at, identity);
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
             shown.push(at + k * K64);
@@ -358,6 +398,8 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
+    // The hooked view heap's way to our view there goes too.
+    crate::heap_hooks::views_gone(at, len);
     let mut v = views_mut();
     if v.views.is_empty() {
         return;
@@ -369,6 +411,7 @@ pub(crate) fn views_gone(at: usize, len: usize) {
         let Some((bytes, section, offset)) = v.views.remove(&base) else {
             continue;
         };
+        v.identities.remove(&base);
         for k in 0..bytes.div_ceil(K64) {
             let key = (section, offset + (k * K64) as u64);
             if let Some(pages) = v.pages.get_mut(&key) {
@@ -389,24 +432,77 @@ pub(crate) fn views_gone(at: usize, len: usize) {
 /// addresses too, in address order, each with those; not the ones it shows
 /// in very many views (`crate::watch::MANY_VIEWS`).
 pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize>)> {
+    shown_elsewhere_in([(start, end)])
+}
+
+/// Resolves all of a landing job's spans under one view-table read lock.
+pub(crate) fn shown_elsewhere_in(spans: impl IntoIterator<Item = (usize, usize)>) -> Vec<(usize, Vec<usize>)> {
     let v = views();
     let mut out = Vec::new();
-    if start >= end || v.pages_twice == 0 {
+    if v.pages_twice == 0 {
         return out;
     }
-    let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
-    for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
-        let from = start.max(base) & !(K64 - 1);
-        for page in (from..end.min(base + bytes)).step_by(K64) {
-            let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
-                continue;
-            };
-            if (2..=crate::watch::MANY_VIEWS).contains(&shown.len()) {
-                out.push((page, shown.iter().copied().filter(|&at| at != page).collect()));
+    for (start, end) in spans {
+        if start >= end {
+            continue;
+        }
+        let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
+        for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+            let from = start.max(base) & !(K64 - 1);
+            for page in (from..end.min(base + bytes)).step_by(K64) {
+                let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
+                    continue;
+                };
+                if (2..=crate::watch::MANY_VIEWS).contains(&shown.len()) {
+                    out.push((page, shown.iter().copied().filter(|&at| at != page).collect()));
+                }
             }
         }
     }
     out
+}
+
+/// If `[start, start + len)` (rounded up to 64 KiB pages) is completely mapped
+/// from one physical `Section` and at least one of its pages is currently
+/// aliased at another virtual address (`shown.len() >= 2`), returns
+/// `(section_handle, section_bytes, page_indices)`.
+pub(crate) fn aliased_section_pages(start: usize, len: usize) -> Option<(usize, u64, Vec<u32>)> {
+    if len == 0 {
+        return None;
+    }
+    let v = views();
+    if v.pages_twice == 0 {
+        return None;
+    }
+    let page_start = start & !(K64 - 1);
+    let page_end = start.checked_add(len)?.next_multiple_of(K64);
+    let count = (page_end - page_start) / K64;
+    let mut pages = Vec::with_capacity(count);
+    let mut section_id: Option<usize> = None;
+    let mut any_aliased = false;
+    for at in (page_start..page_end).step_by(K64) {
+        let (&base, &(_bytes, section, offset)) = v
+            .views
+            .range(..=at)
+            .next_back()
+            .filter(|(base, view)| at < *base + view.0)?;
+        match section_id {
+            None => section_id = Some(section),
+            Some(prev) if prev != section => return None,
+            Some(_) => {}
+        }
+        let page_off = offset + (at - base) as u64;
+        if !any_aliased && v.pages.get(&(section, page_off)).is_some_and(|shown| shown.len() >= 2) {
+            any_aliased = true;
+        }
+        pages.push((page_off / K64 as u64) as u32);
+    }
+    if !any_aliased {
+        return None;
+    }
+    let section = section_id?;
+    let section_bytes = v.sections.iter().find(|s| s.0 == section).map(|s| s.1)?;
+    Some((section, section_bytes, pages))
 }
 
 /// The address of the 64 KiB page shown at `page` in every title view that
@@ -539,11 +635,6 @@ pub(crate) fn cover(at: usize, len: usize) -> Cover {
 /// another in memory and in one section alike, if the range is one run of a
 /// section ([`Cover::Run`]): its first address, its bytes, the section and
 /// the offset of its first byte in it.
-pub(crate) fn stretch(at: usize, len: usize) -> Option<(usize, usize, usize, u64)> {
-    let v = views();
-    stretch_in(&v.views, at, len)
-}
-
 fn stretch_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize) -> Option<(usize, usize, usize, u64)> {
     let Cover::Run(section, offset) = cover_in(views, at, len) else {
         return None;
@@ -567,6 +658,78 @@ fn stretch_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usiz
         stop = a + n;
     }
     Some((start, stop - start, section, (start as i128 - delta) as u64))
+}
+
+/// A duplicated handle to one exact, native-import-eligible section
+/// generation. Keeping the duplicate through the mapping call prevents
+/// handle reuse between checking eligibility and importing the backing.
+pub(crate) struct NativeStretch {
+    pub(crate) first: usize,
+    pub(crate) bytes: usize,
+    pub(crate) section: windows_sys::Win32::Foundation::HANDLE,
+    pub(crate) offset: u64,
+}
+
+impl Drop for NativeStretch {
+    fn drop(&mut self) {
+        // SAFETY: the duplicate made by [`native_stretch`].
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.section) };
+    }
+}
+
+fn importable_stretch_in(v: &Views, at: usize, len: usize) -> Option<(usize, usize, usize, u64)> {
+    let found @ (first, bytes, section, _) = stretch_in(&v.views, at, len)?;
+    let identity = *v.identities.get(&first)?;
+    let current = v
+        .sections
+        .iter()
+        .find(|s| s.0 == section && s.3 == identity.generation)?;
+    if identity.handle != section || !identity.native_importable || !current.2 {
+        return None;
+    }
+    let stop = first.checked_add(bytes)?;
+    if v
+        .views
+        .range(first..stop)
+        .any(|(&base, _)| v.identities.get(&base) != Some(&identity))
+    {
+        return None;
+    }
+    Some(found)
+}
+
+/// A whole stretch of views, only when every contributing view belongs to
+/// the same currently registered, native-import-eligible section. The
+/// returned section handle is a duplicate tied to that object, not merely
+/// its recyclable numeric handle.
+pub(crate) fn native_stretch(at: usize, len: usize) -> Option<NativeStretch> {
+    let v = views();
+    let (first, bytes, section, offset) = importable_stretch_in(&v, at, len)?;
+    // SAFETY: a process pseudo-handle needs no closing.
+    let process = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
+    let mut duplicate: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+    // SAFETY: the registered handle remains open while its title view
+    // exists; source and target are this process.
+    let copied = unsafe {
+        windows_sys::Win32::Foundation::DuplicateHandle(
+            process,
+            section as _,
+            process,
+            &mut duplicate,
+            0,
+            0,
+            windows_sys::Win32::Foundation::DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if copied == 0 {
+        return None;
+    }
+    Some(NativeStretch {
+        first,
+        bytes,
+        section: duplicate,
+        offset,
+    })
 }
 
 /// Another address of the title memory `[at, at + len)`, if it is a view of
@@ -595,7 +758,7 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
     let base = match v.whole.iter().find(|w| w.0 == section) {
         Some(w) => w.1,
         None => {
-            let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
+            let &(_, bytes, _, _) = v.sections.iter().find(|s| s.0 == section)?;
             // SAFETY: the whole of a section the runtime made; a view the
             // title sees is of it, so its handle is open.
             let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
@@ -705,6 +868,7 @@ impl Rig {
             self.list.Reset(&self.allocator, None)?;
             record(&self.list);
             self.list.Close()?;
+            crate::host::before_send(&self.queue);
             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
             self.done += 1;
             self.queue.Signal(&self.fence, self.done)?;
@@ -1189,11 +1353,15 @@ fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
         bytes >> 20,
         big >> 20
     ));
-    for &(_, bytes, committed) in &v.sections {
+    for &(_, bytes, native_importable, _) in &v.sections {
         lines.push(format!(
             "census, a section of {} MB, {}",
             bytes >> 20,
-            if committed { "committed: it can be opened as one heap" } else { "reserved: refused as a heap until it is made with SEC_COMMIT" }
+            if native_importable {
+                "eligible to be opened as one native heap"
+            } else {
+                "excluded from native heap imports by its backing"
+            }
         ));
     }
     lines
@@ -1399,6 +1567,51 @@ pub(crate) mod tests {
         assert_eq!(cover(at + 4 * K64, K64), Cover::Run(77, 4 * K64 as u64));
         views_gone(at + 4 * K64, K64);
         assert_eq!(cover(at + 4 * K64, K64), Cover::None);
+    }
+
+    #[test]
+    fn native_import_requires_the_current_eligible_section_generation() {
+        const AT: usize = 0x6d00_0000_0000;
+        // SAFETY: a pagefile section owned and closed by this test.
+        unsafe {
+            let section = mem::CreateFileMappingW(
+                windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                mem::PAGE_READWRITE | mem::SEC_COMMIT,
+                0,
+                (2 * K64) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let handle = section as usize;
+
+            title_memory_section(handle, (2 * K64) as u64, false);
+            title_memory_view(AT, K64, handle, 0);
+            title_memory_view(AT + K64, K64, handle, K64 as u64);
+            assert!(
+                native_stretch(AT, 2 * K64).is_none(),
+                "an ineligible backing must not reach a native import API"
+            );
+
+            // Reusing a numeric handle with different eligibility cannot
+            // bless views that still identify the previous generation.
+            title_memory_section(handle, (2 * K64) as u64, true);
+            assert!(native_stretch(AT, 2 * K64).is_none());
+            views_gone(AT, 2 * K64);
+
+            // Independent eligible sections retain their existing import.
+            title_memory_view(AT, 2 * K64, handle, 0);
+            let duplicate = native_stretch(AT, 2 * K64).expect("eligible current section");
+            assert!(!duplicate.section.is_null());
+            drop(duplicate);
+
+            // Once the section owner is gone, even an address record that
+            // has not yet been retired cannot make a recycled handle valid.
+            title_memory_section_gone(handle);
+            assert!(native_stretch(AT, 2 * K64).is_none());
+            views_gone(AT, 2 * K64);
+            windows_sys::Win32::Foundation::CloseHandle(section);
+        }
     }
 
     /// Only private memory committed whole, read-write, is taken for a part.
