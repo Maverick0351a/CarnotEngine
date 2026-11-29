@@ -8,8 +8,46 @@ use super::*;
 /// As the host layer cuts buffers.
 const PIECE: u64 = 64 << 10;
 
-/// A copy up: submission, source, destination, offset, length.
-type Up = (usize, u32, u32, u64, u64);
+/// A copy up and the independent offsets of its source and destination.
+#[derive(Clone, Copy)]
+struct Up {
+    submit: usize,
+    src: u32,
+    src_at: u64,
+    dst: u32,
+    dst_at: u64,
+    len: u64,
+}
+
+impl Up {
+    fn new(submit: usize, c: &Cmd) -> Option<Self> {
+        let Cmd::CopyBuffer {
+            dst,
+            dst_at,
+            src,
+            src_at,
+            len,
+        } = c else {
+            return None;
+        };
+        Some(Self {
+            submit,
+            src: *src,
+            src_at: *src_at,
+            dst: *dst,
+            dst_at: *dst_at,
+            len: *len,
+        })
+    }
+
+    fn readback<R: Clone>(&self, dst: &R, base: &R, src: &R) -> [(R, u64, u64); 3] {
+        [
+            (dst.clone(), self.dst_at, self.len),
+            (base.clone(), self.dst_at, self.len),
+            (src.clone(), self.src_at, self.len),
+        ]
+    }
+}
 
 /// A word a copy brings that the card holds another value of: its offset,
 /// what the card holds, what was last put there before the card wrote, what
@@ -22,22 +60,18 @@ impl Player {
         let mut out = Vec::new();
         for c in lists.iter().flatten() {
             if self.merged_copy(c).is_some()
-                && let Cmd::CopyBuffer {
-                    dst,
-                    dst_at,
-                    src,
-                    len,
-                    ..
-                } = c
+                && let Some(up) = Up::new(submit, c)
             {
-                out.push((submit, *src, *dst, *dst_at, *len));
+                out.push(up);
             }
         }
         out
     }
 
     /// Where pieces begin in a card buffer, and those the host layer's
-    /// compares look at in a submission.
+    /// compares look at in a submission. (`COMPARE_BATCH` reads spans from its
+    /// jobs buffer rather than inline constants; capture with
+    /// `VICTORY_CARD_BATCH=0` when running upcopies analysis.)
     fn declared(&self, lists: &[Vec<Cmd>]) -> HashMap<u32, (u64, HashSet<u64>)> {
         let compares = self.pipelines_named(COMPARE);
         let mut out: HashMap<u32, (u64, HashSet<u64>)> = HashMap::new();
@@ -205,14 +239,16 @@ impl Player {
                 let ups = self.ups(i, &submits[i]);
                 if !ups.is_empty() {
                     let mut asked = Vec::new();
-                    for &(_, src, dst, at, len) in &ups {
-                        let Some(base) = self.merger.as_ref().and_then(|m| m.bases.get(&dst))
+                    for up in &ups {
+                        let Some(base) = self.merger.as_ref().and_then(|m| m.bases.get(&up.dst))
                         else {
                             bail!("a copy up without a base");
                         };
-                        asked.push((self.objects[&dst].res.clone(), at, len));
-                        asked.push((base.clone(), at, len));
-                        asked.push((self.objects[&src].res.clone(), at, len));
+                        asked.extend(up.readback(
+                            &self.objects[&up.dst].res,
+                            base,
+                            &self.objects[&up.src].res,
+                        ));
                     }
                     let bytes = self.slices(&asked)?;
                     for (k, up) in ups.iter().enumerate() {
@@ -225,7 +261,7 @@ impl Player {
                         for at in (0..now.len() / 4 * 4).step_by(4) {
                             let w = [word(now, at), word(base, at), word(new, at)];
                             if w[0] != w[2] {
-                                words.push((up.3 + at as u64, w));
+                                words.push((up.dst_at + at as u64, w));
                             }
                         }
                         found.push((*up, words));
@@ -245,10 +281,12 @@ impl Player {
                 }
                 let now = self.hashes_now(&reader, &states)?;
                 let mut declared = self.declared(&submits[i]);
-                for (_, _, dst, at, len) in &ups {
-                    let e = declared.entry(*dst).or_default();
+                for up in &ups {
+                    let e = declared.entry(up.dst).or_default();
                     let skew = e.0;
-                    e.1.extend((*at + skew) / PIECE..(*at + len + skew).div_ceil(PIECE));
+                    e.1.extend(
+                        (up.dst_at + skew) / PIECE..(up.dst_at + up.len + skew).div_ceil(PIECE),
+                    );
                 }
                 for (p, (a, b)) in was.iter().zip(&now).enumerate() {
                     let id = reader.parts[p].id;
@@ -295,7 +333,7 @@ impl Player {
         let (mut same, mut old, mut differ, mut all, mut titles) = (0u64, 0u64, 0u64, 0u64, 0u64);
         let mut by: BTreeMap<(u32, u64), (u64, u64, Vec<String>)> = BTreeMap::new();
         for ((up, a), (_, b)) in first.iter().zip(second) {
-            all += up.4 / 4;
+            all += up.len / 4;
             let b: HashMap<u64, [u32; 3]> = b.iter().copied().collect();
             for (at, [now, base, new]) in a {
                 if now == base {
@@ -309,13 +347,13 @@ impl Player {
                 same += 1;
                 let back = new == base;
                 old += u64::from(back);
-                let e = by.entry((up.2, at / PIECE)).or_default();
+                let e = by.entry((up.dst, at / PIECE)).or_default();
                 e.0 += 1;
                 e.1 += u64::from(back);
                 if e.2.len() < 6 {
                     e.2.push(format!(
                         "submission {} +{at:#x}: card {now:#x}, before {base:#x}, comes {new:#x}",
-                        up.0
+                        up.submit
                     ));
                 }
             }
@@ -338,5 +376,39 @@ impl Player {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn up_keeps_copy_offsets_independent() {
+        let up = Up::new(
+            2,
+            &Cmd::CopyBuffer {
+                dst: 10,
+                dst_at: 0x200,
+                src: 20,
+                src_at: 0x80,
+                len: 0x40,
+            },
+        )
+        .unwrap();
+        assert_eq!(up.submit, 2);
+        assert_eq!((up.src, up.src_at), (20, 0x80));
+        assert_eq!((up.dst, up.dst_at), (10, 0x200));
+        assert_eq!(up.len, 0x40);
+
+        let asked = up.readback(&"destination", &"base", &"source");
+        assert_eq!(
+            asked,
+            [
+                ("destination", 0x200, 0x40),
+                ("base", 0x200, 0x40),
+                ("source", 0x80, 0x40),
+            ]
+        );
     }
 }

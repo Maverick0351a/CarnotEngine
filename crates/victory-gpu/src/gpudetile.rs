@@ -355,7 +355,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, d: &Detiler, raw: &ID3D12
     // SAFETY: an open list; live buffers the caller keeps until the list
     // has run; the detiler's own root signature.
     unsafe {
-        list.ResourceBarrier(&[transition(linear, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        crate::barstat::rb(list, &[transition(linear, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
         list.SetComputeRootSignature(&d.root);
         list.SetPipelineState(&d.pso);
         list.SetComputeRootShaderResourceView(1, raw.GetGPUVirtualAddress());
@@ -364,7 +364,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, d: &Detiler, raw: &ID3D12
             list.SetComputeRoot32BitConstants(0, CONSTANTS as u32, job.constants.as_ptr().cast(), 0);
             list.Dispatch(job.groups[0], job.groups[1], job.groups[2]);
         }
-        list.ResourceBarrier(&[transition(linear, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)]);
+        crate::barstat::rb(list, &[transition(linear, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)]);
     }
 }
 

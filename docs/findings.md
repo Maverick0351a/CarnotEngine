@@ -345,3 +345,84 @@ cache, 227 do not translate (198 non-graphics/compute containers, 24 wave64 prog
 wave32 lowering, 5 with a descriptor read only as data), finished in 155 s on the 9800X3D.
 `victory warm --used --jobs 8` compiled 4,010 used pipelines in 567 s (0 crashes, 6 without
 a host pipeline; median 202 ms, p90 2,977 ms, p99 10,764 ms, max 19,421 ms).
+
+# Clipping GPU-read-only sub-ranges from shader UAV writes (2026-11-28)
+
+## Cause of the 174 MB heap read-after-write waits
+
+On the console, a title can reserve one virtual placeholder (`MEM_RESERVE_PLACEHOLDER`),
+split it with `VirtualFree(..., MEM_PRESERVE_PLACEHOLDER)`, replace each sub-range with
+`XMemVirtualAlloc(..., MEM_REPLACE_PLACEHOLDER, protect)` carrying distinct Xbox GDK
+`PAGE_GRAPHICS_*` protection bits, and then place a single large buffer and raw UAV across
+adjacent regions of mixed GPU protection.
+
+In particular, the 174 MiB (`0xae00000`) heap noted above spans a 27 MiB (`0x1b00000`)
+prefix allocated with `PAGE_GRAPHICS_EXECUTE_READ` (a CPU-written constant/upload ring)
+followed by 147 MiB (`0x9300000`) allocated with `PAGE_GRAPHICS_READWRITE`. Previously,
+`XMemVirtualAlloc` returned early on `MEM_REPLACE_PLACEHOLDER` without recording GPU
+protection bits, so binding a raw UAV over all 174 MiB declared the read-only 27 MiB prefix
+as shader-writable. Every CPU upload-buffer fill reading from that prefix then either
+stalled waiting for in-flight submissions or was diverted into `card_steps` (~4,000-7,500
+fills/frame).
+
+Tracking `PAGE_GRAPHICS_READONLY`, `PAGE_GRAPHICS_EXECUTE`, and
+`PAGE_GRAPHICS_EXECUTE_READ` (without `PAGE_GRAPHICS_READWRITE` /
+`PAGE_GRAPHICS_EXECUTE_READWRITE`, and excluding `PAGE_GRAPHICS_NOACCESS`, which is passed
+on empty placeholder reservations) in `xmem.rs` and subtracting those intervals in
+`Shadow::shader_writes` (`VICTORY_GPU_RO_SKIP`, on by default; `VICTORY_GPU_RO_SKIP=0`
+disables) clips only the 27 MiB read-only prefix while leaving the 147 MiB writable suffix
+and explicit `CopyBufferRegion` destinations (`Shadow::gpu_writes`) untouched.
+
+## Verification and RTX 3080 A/B measurements
+
+One PC: Windows 11, NVIDIA GeForce RTX 3080 10 GB (driver 621.14), Series X profile,
+2560x1440 output, release build, warm shader/pipeline cache (`0` pipelines compiling),
+frame generation off, identical scripted startup/cutscene/world sequence (115-120 s per
+run).
+
+- **Verification (`VICTORY_GPU_RO_CHECK=1`, diagnostics build):** leaves full UAV ranges
+  declared and checks every flagged 64 KiB piece in `CardPlan::check_gpu_ro` against
+  recorded GPU-read-only ranges. **0 warnings** across boot, menu, cutscene, and gameplay
+  (~320 compare passes/frame).
+
+### DLSS Performance (2560x1440 output, 1280x720 internal — CPU/submission-bound)
+
+| Metric (3D world & cutscene) | `VICTORY_GPU_RO_SKIP=0` | `VICTORY_GPU_RO_SKIP=1` | Change |
+|---|---:|---:|---:|
+| Median FPS | 20.80 | 24.15 | +16.1 % |
+| Median frame time | 48.00 ms | 41.45 ms | -6.55 ms |
+| Steady gameplay (~5,050 draws/frame) | 21.7 fps (46.0 ms) | 24.6-25.2 fps (39.8-40.6 ms) | +15-16 % |
+| Total DLSS frames rendered (115 s) | 1,547 | 1,828 | +18.2 % |
+| Submit-thread `preparing` (median / late) | 44.30 / 49.0 ms | 40.00 / 35.5 ms | -4.3 to -13.5 ms |
+| `waiting for flights` (median / gameplay) | 2.90 / 8.6 ms | 0.90 / 0.4-0.6 ms | -69 % to -94 % |
+| `planning card_steps` (median) | 3.10 ms | 1.60 ms | -48.4 % |
+| `card_steps` fills/frame (median) | 3,986 | 1,023 | -74.3 % |
+| `merge_under_writes` (median) | 2.30 ms | 1.50 ms | -34.8 % |
+| Card upload ranges/frame (median) | 16,383 | 4,855 | -70.4 % |
+| Card pieces compared/frame (median) | 6,421 | 5,555 | -13.5 % |
+| GPU-read-only UAV bytes clipped (median) | 0.0 MB/frame | 206.4 MB/frame | — |
+
+### Native 2560x1440 (`--dlss off` — heavily GPU-bound in 5,000-draw scenes)
+
+| Metric (3D world & cutscene) | `VICTORY_GPU_RO_SKIP=0` | `VICTORY_GPU_RO_SKIP=1` | Change |
+|---|---:|---:|---:|
+| Median FPS | 13.70 | 14.50 | +5.8 % |
+| Submit-thread `preparing` (median) | 75.60 ms | 65.00 ms | -10.60 ms (-14.0 %) |
+| `waiting for flights` (median) | 35.70 ms | 20.50 ms | -15.20 ms (-42.6 %) |
+| `planning card_steps` (median) | 4.50 ms | 2.40 ms | -46.7 % |
+| `card_steps` fills/frame (median) | 6,499 | 1,510 | -76.8 % |
+| Card upload ranges/frame (median) | 3,462 | 656 | -81.0 % |
+
+- **Window and taskbar icon** (`VICTORY_ICON`; on by default, `0`: off). At the first top-level
+  window a worker thread reads the logo files the user's own `MicrosoftGame.config` names in
+  `ShellVisuals`, scales them with WIC to the DPI-correct big and small icon sizes and posts
+  `WM_SETICON`. `VICTORY_ICON=<file.ico|file.png>` uses that file instead. Nothing of the
+  title is stored in the repository. Not yet checked in a run (title bar, Alt+Tab, taskbar).
+
+- **Title bar follows the system theme** (`VICTORY_DARK_TITLE`: unset/`auto` follows the apps
+  setting, `1` always dark, `0` off). Sets `DWMWA_USE_IMMERSIVE_DARK_MODE` at the first top-level
+  window and again on a live theme switch. Not yet checked in a run.
+
+## Warm once per translator (VICTORY_WARM_SHARED=1, off by default)
+
+Every new worktree re-warmed ~4,250 used pipelines (about 6.5 min) because the warm mark hashed the running victory.exe path. With VICTORY_WARM_SHARED=1, `warm --used` also stores what it makes in host-pipelines.bin, marks each pipeline done only after a save that holds it, and the mark leaves the program path out (translator, driver, samplers, card only). A second worktree on the same cache folder with the same translator then finds every mark and the library and makes nothing. Not measured yet.

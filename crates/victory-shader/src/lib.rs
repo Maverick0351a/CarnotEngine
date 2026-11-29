@@ -10,6 +10,7 @@ pub mod bvh;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
+pub mod fold;
 pub mod gfx10;
 pub mod io;
 pub mod ir;
@@ -21,7 +22,8 @@ pub mod structure;
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
 pub use native::{
-    HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
+    HwStage, LooseMetadata, NativeProgram, ResourceType, RootParam, RootType, UsedResource,
+    loose_compute, loose_metadata, native_programs,
 };
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

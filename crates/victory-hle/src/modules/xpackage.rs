@@ -9,7 +9,8 @@ use std::sync::OnceLock;
 
 use super::xasync::{self, AsyncBlock};
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, put_string, text, token,
+    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, put_string, text,
+    token, with_spare,
 };
 use crate::runtime;
 
@@ -46,7 +47,10 @@ fn is_ours(id: *const c_char) -> bool {
     text(id).is_some_and(|id| id == identifier())
 }
 
-/// Bytes in the package folder, counted once.
+/// Bytes in the package folder, counted once on a thread of its own: a
+/// large install on slow storage took seconds to walk, on whichever title
+/// thread asked first. 0 until counted (the installation is complete
+/// either way, which is what titles look at).
 fn package_bytes() -> u64 {
     fn size(dir: &Path) -> u64 {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -62,15 +66,26 @@ fn package_bytes() -> u64 {
             .sum()
     }
     static BYTES: OnceLock<u64> = OnceLock::new();
-    *BYTES.get_or_init(|| {
-        let exe = runtime::main_image().and_then(runtime::image_path);
-        exe.as_deref().and_then(Path::parent).map_or(0, size)
-    })
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let folder = runtime::main_image()
+            .and_then(runtime::image_path)
+            .and_then(|exe| exe.parent().map(Path::to_path_buf));
+        let counted = std::thread::Builder::new().name("package size".into()).spawn(move || {
+            let _ = BYTES.set(folder.as_deref().map_or(0, size));
+        });
+        if counted.is_err() {
+            let _ = BYTES.set(0);
+        }
+    });
+    BYTES.get().copied().unwrap_or(0)
 }
 
 type This = *const Object;
 
 extern "system" fn current_identifier(_: This, size: usize, buffer: *mut u8) -> HRESULT {
+    // Titles ask this early: the package's size is counted from now on.
+    package_bytes();
     put_string(&identifier(), size, buffer, std::ptr::null_mut())
 }
 
@@ -143,6 +158,29 @@ extern "system" fn unregister_progress(
     _token: u64,
     _wait: bool,
 ) -> bool {
+    true
+}
+
+/// `XPackageUpdateInstallationMonitor`: whether progress changed since the
+/// last update. The installation is complete, so it never does.
+extern "system" fn update_monitor(_: This, _monitor: *const c_void) -> bool {
+    false
+}
+
+/// `XPackageRegisterPackageInstalled`: no package is ever installed while
+/// the title runs, so the callback never fires.
+extern "system" fn register_installed(
+    _: This,
+    _queue: *const c_void,
+    _context: *mut c_void,
+    _callback: *const c_void,
+    out: *mut u64,
+) -> HRESULT {
+    put(out, token())
+}
+
+/// `XPackageUnregisterPackageInstalled`: nothing pending to wait for.
+extern "system" fn unregister_installed(_: This, _token: u64, _wait: bool) -> bool {
     true
 }
 
@@ -264,21 +302,167 @@ extern "system" fn mount_result(
     xasync::result(block, (&raw const MOUNT).cast(), out)
 }
 
-/// Titles enumerate content packages (kind 1); there are none.
-// shortcut: the game kind (0) also lists nothing, not this installation;
-// The title enumerates only content (kind 1, title+0x2937bf0).
+/// `XPackageDetails`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Details {
+    pub identifier: *const c_char,
+    /// `XVersion`: major, minor, build, revision.
+    pub version: [u16; 4],
+    pub kind: u32,
+    pub display_name: *const c_char,
+    pub description: *const c_char,
+    pub publisher: *const c_char,
+    pub store_id: *const c_char,
+    pub installing: bool,
+    pub index: u32,
+    pub count: u32,
+    pub age_restricted: bool,
+    pub title_id: *const c_char,
+}
+
+type EnumerationCallback = extern "system" fn(*mut c_void, *const Details) -> bool;
+
+/// The game kind (0) lists this installation, at any scope; content
+/// (kind 1, what the title enumerates at title+0x2937bf0) lists nothing,
+/// as none is installed.
+// shortcut: the version, display name, description and publisher are not
+// read from the manifest (its parser skips attributes): 0 and empty.
 extern "system" fn enumerate(
     _: This,
     kind: u32,
     _scope: u32,
-    _context: *mut c_void,
-    _callback: *const c_void,
+    context: *mut c_void,
+    callback: *const c_void,
 ) -> HRESULT {
-    tracing::debug!(kind, "packages enumerated: none");
+    if kind != 0 || callback.is_null() {
+        tracing::debug!(kind, "packages enumerated: none");
+        return S_OK;
+    }
+    let title = runtime::title();
+    let text = |s: String| std::ffi::CString::new(s).unwrap_or_default();
+    let (identifier, store_id, title_id, empty) =
+        (text(identifier()), text(title.store_id.clone()), text(format!("{:08X}", title.id)), text(String::new()));
+    let details = Details {
+        identifier: identifier.as_ptr(),
+        version: [0; 4],
+        kind: 0,
+        display_name: empty.as_ptr(),
+        description: empty.as_ptr(),
+        publisher: empty.as_ptr(),
+        store_id: store_id.as_ptr(),
+        installing: false,
+        index: 0,
+        count: 1,
+        age_restricted: false,
+        title_id: title_id.as_ptr(),
+    };
+    // SAFETY: the title's `XPackageEnumerationCallback`.
+    let callback: EnumerationCallback = unsafe { std::mem::transmute(callback) };
+    // The strings live until it returns, as the API has it.
+    callback(context, &details);
     S_OK
 }
 
-static VTABLE: Methods<40> = Methods([
+/// The user's locale (BCP-47, as "en-US"): the host user's.
+// shortcut: the console picks the one of the package's languages that best
+// matches the user's; the package's languages are not known here.
+pub fn user_locale() -> String {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
+        let mut name = [0u16; 85];
+        // SAFETY: a buffer of `LOCALE_NAME_MAX_LENGTH` characters.
+        let len = unsafe { GetUserDefaultLocaleName(name.as_mut_ptr(), name.len() as i32) };
+        if len > 1 {
+            return String::from_utf16_lossy(&name[..len as usize - 1]);
+        }
+    }
+    "en-US".into()
+}
+
+extern "system" fn get_user_locale(_: This, size: usize, buffer: *mut u8) -> HRESULT {
+    put_string(&user_locale(), size, buffer, std::ptr::null_mut())
+}
+
+// shortcut: the package's chunk layout is not known here, so none of its
+// chunks is listed (each one a title asks about by selector is ready, see
+// `find_availability`).
+extern "system" fn enumerate_chunk_availability(
+    _: This,
+    id: *const c_char,
+    _kind: u32,
+    _context: *mut c_void,
+    _callback: *const c_void,
+) -> HRESULT {
+    if is_ours(id) { S_OK } else { NO_PACKAGE }
+}
+
+/// `XPackageInstallChunks`: everything is installed, so a monitor of the
+/// finished installation (as `install_chunks_async` gives).
+extern "system" fn install_chunks(
+    _: This,
+    id: *const c_char,
+    _count: u32,
+    _selectors: *const c_void,
+    _interval_ms: u32,
+    _suppress_confirmation: bool,
+    _queue: *const c_void,
+    out: *mut *const c_void,
+) -> HRESULT {
+    if !is_ours(id) {
+        return NO_PACKAGE;
+    }
+    put(out, monitor())
+}
+
+/// No mount handle is ever given (see `mount_path`).
+extern "system" fn mount_path_size(_: This, _: *const c_void, _: *mut usize) -> HRESULT {
+    xasync::E_INVALIDARG
+}
+
+/// `XPackageWriteStats`: what the title wrote to its storage this interval
+/// and what it may write.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteStats {
+    pub interval: u64,
+    pub budget: u64,
+    pub elapsed: u64,
+    pub bytes_written: u64,
+}
+
+/// Writes are not metered here: nothing written, a budget nothing reaches,
+/// over an interval that is not zero (titles divide by it).
+extern "system" fn write_stats(_: This, out: *mut WriteStats) -> HRESULT {
+    put(out, WriteStats { interval: 300, budget: 1 << 40, elapsed: 0, bytes_written: 0 })
+}
+
+/// No UWP app is installed beside the game.
+extern "system" fn uninstall_uwp_instance(_: This, name: *const c_char) -> HRESULT {
+    tracing::info!(name = text(name).unwrap_or_default(), "UWP instance uninstall: none installed");
+    NO_PACKAGE
+}
+
+// shortcut: the package's features are not known here; none is listed.
+extern "system" fn enumerate_features(
+    _: This,
+    id: *const c_char,
+    _context: *mut c_void,
+    _callback: *const c_void,
+) -> HRESULT {
+    if is_ours(id) { S_OK } else { NO_PACKAGE }
+}
+
+/// `XPackageKind::Game` for the title's own package; no other is installed.
+extern "system" fn package_kind(_: This, id: *const c_char, out: *mut u32) -> HRESULT {
+    if !is_ours(id) {
+        return NO_PACKAGE;
+    }
+    put(out, 0u32)
+}
+
+static VTABLE: Methods<50> = with_spare([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -287,44 +471,123 @@ static VTABLE: Methods<40> = Methods([
     create_monitor as *const (),        // 0x28
     close_monitor as *const (),         // 0x30
     progress as *const (),              // 0x38
-    missing::<8> as *const (),          // 0x40 update a monitor
+    update_monitor as *const (),        // 0x40 XPackageUpdateInstallationMonitor
     register_progress as *const (),     // 0x48
     unregister_progress as *const (),   // 0x50
-    missing::<11> as *const (),         // 0x58 user locale
+    get_user_locale as *const (),        // 0x58 user locale
     find_availability as *const (),     // 0x60
-    missing::<13> as *const (),         // 0x68 enumerate chunk availability
+    enumerate_chunk_availability as *const (), // 0x68
     change_order as *const (),          // 0x70
-    missing::<15> as *const (),         // 0x78 install chunks
+    install_chunks as *const (),         // 0x78
     install_chunks_async as *const (),  // 0x80
     install_chunks_result as *const (), // 0x88
     estimate_download as *const (),     // 0x90
     uninstall_chunks as *const (),      // 0x98
     missing::<20> as *const (),         // 0xa0
     missing::<21> as *const (),         // 0xa8
-    missing::<22> as *const (),         // 0xb0
+    unregister_installed as *const (),  // 0xb0 XPackageUnregisterPackageInstalled
     missing::<23> as *const (),         // 0xb8 mount (deprecated)
-    missing::<24> as *const (),         // 0xc0 mount path size
+    mount_path_size as *const (),        // 0xc0
     mount_path as *const (),            // 0xc8
     close_mount as *const (),           // 0xd0
     missing::<27> as *const (),         // 0xd8
     missing::<28> as *const (),         // 0xe0 enumerate packages (older)
     missing::<29> as *const (),         // 0xe8
-    missing::<30> as *const (),         // 0xf0
+    write_stats as *const (),            // 0xf0 XPackageGetWriteStats
     missing::<31> as *const (),         // 0xf8
-    missing::<32> as *const (),         // 0x100
-    missing::<33> as *const (),         // 0x108
+    uninstall_uwp_instance as *const (), // 0x100 XPackageUninstallUWPInstance
+    enumerate_features as *const (),     // 0x108 XPackageEnumerateFeatures
     uninstall_package as *const (),     // 0x110
     missing::<35> as *const (),         // 0x118
     missing::<36> as *const (),         // 0x120
     mount_async as *const (),           // 0x128
     mount_result as *const (),          // 0x130
     enumerate as *const (),             // 0x138
+    register_installed as *const (), // 0x140 XPackageRegisterPackageInstalled (never)
+    package_kind as *const (),           // 0x148 XPackageGetPackageKind
 ]);
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    #[test]
+    fn the_package_table_has_room_after_its_last_method() {
+        crate::modules::xgameruntime::assert_room(&super::VTABLE, 42);
+    }
+
+    #[test]
+    fn the_game_kind_lists_this_installation_once() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        static KIND: AtomicU32 = AtomicU32::new(9);
+        extern "system" fn seen(context: *mut c_void, details: *const Details) -> bool {
+            assert_eq!(context as usize, 0x77);
+            // SAFETY: what the enumeration passes.
+            let d = unsafe { &*details };
+            let id = unsafe { std::ffi::CStr::from_ptr(d.identifier) }.to_str().unwrap().to_owned();
+            assert_eq!(id, identifier());
+            KIND.store(d.kind, Ordering::Relaxed);
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        type Enumerate = extern "system" fn(This, u32, u32, *mut c_void, *const c_void) -> HRESULT;
+        let enumerate = method::<Enumerate>(&OBJECT, 0x138);
+        let this: This = &OBJECT;
+        assert_eq!(enumerate(this, 0, 0, 0x77 as *mut c_void, seen as *const c_void), S_OK);
+        assert_eq!((CALLS.load(Ordering::Relaxed), KIND.load(Ordering::Relaxed)), (1, 0));
+        assert_eq!(enumerate(this, 1, 1, 0x77 as *mut c_void, seen as *const c_void), S_OK);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1, "no content is installed");
+    }
+
+    #[test]
+    fn locale_kind_chunks_and_write_stats_are_answered() {
+        let this: This = &OBJECT;
+        type Locale = extern "system" fn(This, usize, *mut u8) -> HRESULT;
+        let locale = method::<Locale>(&OBJECT, 0x58);
+        let mut name = [0u8; 85];
+        assert_eq!(locale(this, name.len(), name.as_mut_ptr()), S_OK);
+        let len = name.iter().position(|&b| b == 0).unwrap();
+        let name = std::str::from_utf8(&name[..len]).unwrap();
+        assert!(!name.is_empty() && name.is_ascii(), "{name:?}");
+        assert_eq!(name, user_locale());
+        let mut small = [0u8; 1];
+        assert_eq!(locale(this, 1, small.as_mut_ptr()), xasync::E_NOT_SUFFICIENT_BUFFER);
+
+        let ours = format!("{}\0", identifier());
+        type Kind = extern "system" fn(This, *const c_char, *mut u32) -> HRESULT;
+        let mut kind = 7;
+        assert_eq!(method::<Kind>(&OBJECT, 0x148)(this, ours.as_ptr().cast(), &mut kind), S_OK);
+        assert_eq!(kind, 0, "Game");
+        assert_eq!(method::<Kind>(&OBJECT, 0x148)(this, c"dlc".as_ptr(), &mut kind), NO_PACKAGE);
+
+        type Install = extern "system" fn(
+            This,
+            *const c_char,
+            u32,
+            *const c_void,
+            u32,
+            bool,
+            *const c_void,
+            *mut *const c_void,
+        ) -> HRESULT;
+        let mut handle = std::ptr::null();
+        let none = std::ptr::null();
+        let install = method::<Install>(&OBJECT, 0x78);
+        assert_eq!(install(this, ours.as_ptr().cast(), 0, none, 0, false, none, &mut handle), S_OK);
+        assert_eq!(handle, monitor());
+        assert_eq!(install(this, c"dlc".as_ptr(), 0, none, 0, false, none, &mut handle), NO_PACKAGE);
+
+        type Enumerate = extern "system" fn(This, *const c_char, u32, *mut c_void, *const c_void) -> HRESULT;
+        let enumerate = method::<Enumerate>(&OBJECT, 0x68);
+        assert_eq!(enumerate(this, ours.as_ptr().cast(), 0, std::ptr::null_mut(), none), S_OK);
+        assert_eq!(enumerate(this, c"dlc".as_ptr(), 0, std::ptr::null_mut(), none), NO_PACKAGE);
+
+        let mut stats = WriteStats { interval: 0, budget: 0, elapsed: 9, bytes_written: 9 };
+        assert_eq!(method::<extern "system" fn(This, *mut WriteStats) -> HRESULT>(&OBJECT, 0xf0)(this, &mut stats), S_OK);
+        assert!(stats.interval > 0 && stats.budget > 0 && stats.bytes_written == 0);
+    }
 
     #[test]
     fn completed_installation_unregisters_progress_immediately() {
@@ -405,5 +668,26 @@ mod tests {
             S_OK
         );
         assert_eq!(xasync::XAsyncGetStatus(&mut block, true), NO_PACKAGE);
+    }
+}
+
+/// Sizes and offsets as the GDK 2610 headers lay them out (a C++ probe
+/// compiled against them).
+#[cfg(test)]
+mod abi {
+    use super::*;
+
+    #[test]
+    fn layouts_match_the_gdk() {
+        assert_layout!(Progress, 32, {
+            total_bytes: 0, installed_bytes: 8, launch_bytes: 16, launchable: 24, completed: 25,
+        });
+        // XPackage.h: four uint64_t.
+        assert_layout!(WriteStats, 32, { interval: 0, budget: 8, elapsed: 16, bytes_written: 24 });
+        // XPackage.h's XPackageDetails, by its fields' sizes and alignment.
+        assert_layout!(Details, 80, {
+            identifier: 0, version: 8, kind: 16, display_name: 24, description: 32, publisher: 40,
+            store_id: 48, installing: 56, index: 60, count: 64, age_restricted: 68, title_id: 72,
+        });
     }
 }

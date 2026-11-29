@@ -81,7 +81,10 @@
 //!   It binds nothing.
 
 mod bitcode;
+#[cfg(test)]
+mod census_tests;
 mod container;
+mod cost;
 #[cfg(all(test, windows))]
 mod crosslane_tests;
 #[cfg(all(test, windows))]
@@ -119,6 +122,8 @@ mod water_tiles_tests;
 mod waterfall_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
+#[cfg(all(test, windows))]
+mod folded_tests;
 mod wave;
 
 use crate::dxbc::{Container, FourCC};
@@ -127,12 +132,12 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
+pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_SAMPLED, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
-    raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
+    constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -313,6 +318,23 @@ pub fn bvh_no_hit() -> bool {
             std::env::var_os("VICTORY_BVH_BUILDER").as_deref(),
         )
     })
+}
+
+/// Whether a ray's node test misses every node: `VICTORY_BVH_MISS=1`, and the
+/// title's structure builder off (`VICTORY_BVH_BUILDER=1`, the F1 menu's ray
+/// tracing: then the structures are real and the walk is the title's).
+/// Part of the translation: the shader cache keys on it (`victory-gpu`'s
+/// does), and on this, not on the switch's value alone, which stays what it
+/// was when the builder is turned on.
+pub fn bvh_miss() -> bool {
+    lower::intersect::bvh_miss()
+}
+
+/// The name of every `VICTORY_*` switch the translator's source reads (found
+/// by `build.rs`; its tests' own among them). For whoever keys a cache on a
+/// translation, to notice a switch that is not in the key yet.
+pub fn switches() -> impl Iterator<Item = &'static str> {
+    env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty())
 }
 
 /// Pure decision for [`bvh_no_hit`], for testing.
@@ -546,6 +568,10 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    // (the key its pair meetings note a run-out by, SLOT_PAIR_MISSES; and whether
+    // VICTORY_WAVE_PAIR_NOT keeps the program out of the pair form)
+    lower::pair::PROGRAM_KEY.set(program_key(container));
+    lower::pair::keep_out(container);
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
@@ -612,6 +638,48 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    let first = emit_with_loop_retry(c, native, p, st, io, res);
+    if matches!(&first, Err(ShaderError::Unsupported { what, .. }) if *what == NO_WAVE32_LOWERING)
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+        && known_write_only_kernel(c.digest)
+        && std::env::var_os("VICTORY_LDS_WRITE_ONLY_OK").is_none()
+        && let Ok(shader) = lds::with_known_write_only_retry(|| emit_with_loop_retry(c, native, p, st, io, res))
+    {
+        if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            eprintln!("WAVE64-RETRY known write-only LDS kernel: wave Some(32)");
+        }
+        return Ok(shader);
+    }
+    first
+}
+
+const NO_WAVE32_LOWERING: &str = "no wave32 lowering for this wave64 program";
+
+/// These captured compute kernels already emitted Wave32 before the strict
+/// LDS analysis. Try that write-only policy only after normal lowering fails.
+fn known_write_only_kernel(digest: [u8; 16]) -> bool {
+    matches!(
+        digest,
+              [0x2c, 0xf2, 0x1c, 0x78, 0xc9, 0x05, 0xae, 0xb6, 0xee, 0x3a, 0xe5, 0x6d, 0xed, 0x94, 0xa6, 0xf5] // CS_Classification_Water
+            | [0x49, 0x98, 0xaa, 0xd0, 0x74, 0x54, 0x01, 0x59, 0x85, 0x96, 0x0a, 0x4e, 0x1f, 0x56, 0x67, 0x85] // CS_ProjDecalReduceClassification_Scalarized
+            | [0xc0, 0xf4, 0xa2, 0x3c, 0xaa, 0xa3, 0xe2, 0x34, 0xdc, 0xac, 0x7c, 0x40, 0x4c, 0x57, 0x48, 0x57] // CS_Tree_BatchCull
+            | [0xfa, 0xf2, 0xf5, 0x39, 0xe1, 0x4d, 0x98, 0x63, 0x1b, 0x0b, 0xd8, 0x4a, 0x99, 0xbd, 0x3b, 0x83] // CS_VarianceFilterAlpha
+            | [0x6a, 0xc0, 0x3a, 0x0d, 0xa9, 0xb6, 0x80, 0x0d, 0xac, 0x87, 0x42, 0x32, 0x9d, 0x4f, 0x84, 0x82] // CS_Tree_BatchCull_ImposterOnly
+            | [0xd3, 0x2c, 0xbc, 0xbf, 0xff, 0x6a, 0x0c, 0x04, 0x80, 0xb5, 0x06, 0xd8, 0xf7, 0xd6, 0x58, 0xf9] // CS_CollisionRaytraced
+    )
+}
+
+fn emit_with_loop_retry(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
     let first = emit_once(c, native, p, st, io, res);
     if !matches!(first, Err(ShaderError::Unsupported { .. })) || !loops_wave(native) {
         return first;
@@ -659,7 +727,7 @@ fn emit_once(
     } else {
         strict
     };
-    if refused(&strict) && lds::last_resort_on() {
+    if refused(&strict) && lower::last_resort_wanted() {
         return match lds::with_last_resort(|| emit_strict(c, native, p, st, io, res)) {
             Ok(shader) => Ok(shader),
             Err(_) => strict,
@@ -732,6 +800,24 @@ fn emit_strict(
             }
         };
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
+        // Two console lanes per host lane (`crate::fold`), exact wherever the rewrite
+        // covers the program (`VICTORY_WAVE_FOLDED=0`: not).
+        if crate::fold::enabled() && fold_named(c) {
+            let r = folded(c, native, why);
+            match r {
+                Ok(shader) => {
+                    if why {
+                        eprintln!("WAVE64-RETRY folded: wave Some(32)");
+                    }
+                    return Ok(shader);
+                }
+                Err(e) => {
+                    if why {
+                        eprintln!("WAVE64-RETRY folded: {e}");
+                    }
+                }
+            }
+        }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs.
         let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
@@ -820,46 +906,17 @@ fn emit_strict(
         // each its own way: their host waves meet per console wave ([`widen`]). (Its
         // `CS_CollectTriangles_Meshlets`, groups of 1024, does not fit that way: its own LDS
         // is the host group's whole 32 KiB.)
-        let scene_kernel = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
-            && matches!(
-                c.digest,
-                [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1]
-                    | [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c]
-                    | [0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90]
-                    | [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6]
-                    | [0xf1, 0xf1, 0x61, 0xe4, 0x7e, 0xef, 0xa3, 0x64, 0x69, 0x18, 0x39, 0xfd, 0x72, 0x06, 0xcc, 0xf6]
-                    // Four more programs of that shape, refused on RTX runs of 1.0.2.1
-                    // ("no wave32 lowering", pipeline hashes 5e3dd99e0f067aee,
-                    // ae0deeafe219c15c, a10179ab7eda0dc3, 57f1b81de55c2842): groups of 64,
-                    // an LDS read and write in one lane-branch region; widened they
-                    // translate (4, 5, 15 and 15 branches taken wave-wide).
-                    | [0xb3, 0x0a, 0x8c, 0x4e, 0xe5, 0x8b, 0x40, 0x88, 0x85, 0x61, 0xd5, 0x2b, 0x15, 0xa8, 0x0a, 0xe2]
-                    | [0x27, 0x7f, 0x65, 0x9e, 0x06, 0xf0, 0x2b, 0xa2, 0x68, 0x5a, 0xff, 0x1d, 0x0d, 0xf0, 0x3f, 0x5e]
-                    | [0x4f, 0xa5, 0x83, 0x20, 0xd7, 0x61, 0xbf, 0x55, 0x81, 0x20, 0xf9, 0x2c, 0x19, 0xd3, 0x84, 0xaa]
-                    | [0xe4, 0x91, 0x94, 0x2b, 0xdc, 0xb5, 0x01, 0x47, 0x3a, 0x9a, 0x4a, 0x00, 0xa0, 0xbd, 0x59, 0x33]
-                    // CS_CollisionRaytraced
-                    | [0xd3, 0x2c, 0xbc, 0xbf, 0xff, 0x6a, 0x0c, 0x04, 0x80, 0xb5, 0x06, 0xd8, 0xf7, 0xd6, 0x58, 0xf9]
-                    // The trees' instance culling (`InstanceCulling:CS_Tree_BatchCull`, its
-                    // `_ImposterOnly`, `_ValidateInst` and `_ValidateInstInv`; pipeline hashes
-                    // 55679a0547649d0b, 89d08e561897d4e5, 7c9a6a83826cdfac, 21f7ad7863620328),
-                    // of the same shape. Refused, their dispatches were dropped in nearly every
-                    // ten seconds of world (9, 1, and ~0 a frame; an RTX 5070 Ti, 2026-11-28)
-                    // and trees and bushes showed only up close, and went again farther
-                    // off. Widened they translate, validate and make RTX pipelines (7 and 8
-                    // loop branches taken by each host wave together).
-                    | [0xc0, 0xf4, 0xa2, 0x3c, 0xaa, 0xa3, 0xe2, 0x34, 0xdc, 0xac, 0x7c, 0x40, 0x4c, 0x57, 0x48, 0x57]
-                    | [0x6a, 0xc0, 0x3a, 0x0d, 0xa9, 0xb6, 0x80, 0x0d, 0xac, 0x87, 0x42, 0x32, 0x9d, 0x4f, 0x84, 0x82]
-                    | [0xcc, 0x6a, 0x32, 0x5b, 0xc3, 0x17, 0xec, 0x87, 0x16, 0xde, 0xe7, 0x3f, 0x03, 0xd0, 0x2d, 0xf8]
-                    | [0xa2, 0xa8, 0x3b, 0x0c, 0x51, 0x01, 0xd1, 0xfe, 0x9e, 0xd2, 0x14, 0xd3, 0x3f, 0xb6, 0x76, 0xff]
-            )
-            || matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 128)
-                && c.digest == [0x50, 0xcf, 0x28, 0x32, 0x8b, 0x58, 0x05, 0x3d, 0xa8, 0x9a, 0x8d, 0xa0, 0x1a, 0xa1, 0x23, 0xc6];
+        let threads = match &native.io {
+            crate::native::StageIo::Cs(cs) => cs.threads.iter().product::<u32>(),
+            _ => 0,
+        };
+        let scene_kernel = wide_by_default(&c.digest, threads);
         // The preferred build validates this one additional 64-thread water
         // lighting program with its wave-wide route. Keep it isolated for a
         // matched trial on this renderer, where the lowering has diverged.
         let water_portals = std::env::var_os("VICTORY_WATER_VOLUME_PORTALS").is_some_and(|v| v == "1")
             && c.digest == [0x4f, 0xa5, 0x83, 0x20, 0xd7, 0x61, 0xbf, 0x55, 0x81, 0x20, 0xf9, 0x2c, 0x19, 0xd3, 0x84, 0xaa]
-            && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64);
+            && threads == 64;
         let wide_on = WIDE_FALLBACK.get() || wide_option.as_ref().map_or(scene_kernel || water_portals, |v| v == "1");
         // CS_DefragHeap_ComputeRelocations: a group of two console waves. Its
         // divergent LDS is read and written in one region, so it only lowers
@@ -882,6 +939,20 @@ fn emit_strict(
             && c.part(FourCC::ACCC).is_some()
             && matches!(&original, Err(ShaderError::Unsupported { what, .. })
                 if *what == lower::DIVERGENT_MASK_EXCHANGE);
+        // Single-wave64 compute groups (`threads == 64`): widening forward
+        // branches that are outside any divergent (per-lane) loop never puts a
+        // barrier inside a divergent loop and keeps both 32-lane halves in
+        // lockstep. This prevents critical 64-lane shaders such as
+        // `CS_GenerateShaderBinOffsets` and `CS_IrradianceCache_IntegrateIrradianceSH`
+        // from falling back to `local waves (APPROXIMATE, any mask)`, which
+        // breaks cross-half prefix sums, LDS reductions, and lane-63 broadcasts.
+        // `VICTORY_SAFE_SINGLE_WAVE=0` leaves these to the forms before #1006 (a test while
+        // foliage flickered in the combined build only, 2026-11-28).
+        let safe_single_wave = wide_option.is_none()
+            && std::env::var_os("VICTORY_SAFE_SINGLE_WAVE").is_none_or(|v| v != "0")
+            && !wide_on
+            && !driver_loop
+            && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64);
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -903,7 +974,7 @@ fn emit_strict(
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.
-                if wide_on || driver_loop || defrag {
+                if wide_on || driver_loop || defrag || safe_single_wave {
                     let bases = [
                         deep.as_ref().map(|f| &f.0),
                         forms[1].1.as_ref().map(|f| &f.0),
@@ -911,12 +982,17 @@ fn emit_strict(
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = if defrag {
-                            lower::with_half_meets(|| {
-                                widen(c, native, base, why, driver_loop, wide_on)
-                            })
+                        let mode = if wide_on || defrag {
+                            WidenMode::All
+                        } else if driver_loop {
+                            WidenMode::DriverLoop
                         } else {
-                            widen(c, native, base, why, driver_loop, wide_on)
+                            WidenMode::SafeSingleWave
+                        };
+                        let again = if defrag {
+                            lower::with_half_meets(|| widen(c, native, base, why, mode, wide_on))
+                        } else {
+                            widen(c, native, base, why, mode, wide_on)
                         };
                         report("wave-wide branches", &again);
                         if done(&again) {
@@ -969,6 +1045,33 @@ fn emit_strict(
                 }
             }
         }
+        // Last of all, for a program of several console waves to a group that no other form
+        // takes: the wave-wide branches with the two host waves of each console wave meeting on
+        // their own ([`lower::pair`]), which is what lets the group's other console waves take
+        // those branches another way. Only here (the digests above and `VICTORY_WAVE_WIDE=1`
+        // keep their place): every form that translated before comes out as it did, and a
+        // program reaches this one only when none does. `VICTORY_WAVE_PAIR=0` leaves it out,
+        // and so does `VICTORY_WAVE_WIDE=0`, which turns the wave-wide forms off.
+        let several = matches!(native.io, crate::native::StageIo::Cs(cs)
+            if cs.threads.iter().product::<u32>() > 64 && cs.threads.iter().product::<u32>() % 64 == 0);
+        let wide_off = wide_option.as_ref().is_some_and(|v| v == "0");
+        if several && !wide_on && !wide_off && lower::pair::pair_allowed() {
+            let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+            let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
+            let bases = [
+                deep.as_ref().map(|f| &f.0),
+                forms[1].1.as_ref().map(|f| &f.0),
+                forms[0].1.as_ref().map(|f| &f.0),
+                Some(p),
+            ];
+            if let Some(base) = bases.into_iter().flatten().next() {
+                let again = widen(c, native, base, why, WidenMode::All, true);
+                report("wave-wide branches, halves meeting on their own", &again);
+                if done(&again) {
+                    return again.map(|(shader, _)| shader);
+                }
+            }
+        }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the
@@ -979,7 +1082,7 @@ fn emit_strict(
                 && what == lower::LANE_MASK
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, false);
+            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), WidenMode::All, false);
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -991,7 +1094,7 @@ fn emit_strict(
         if too_wide(wave) {
             Err(ShaderError::Unsupported {
                 offset: 0,
-                what: "no wave32 lowering for this wave64 program",
+                what: NO_WAVE32_LOWERING,
             })
         } else {
             Ok(shader)
@@ -1014,6 +1117,382 @@ fn emit_strict(
     emit_program(c, native, &p, &st, &io, &res).and_then(supported)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WidenMode {
+    /// Any branch (explicit `VICTORY_WAVE_WIDE=1`, `scene_kernel`, or 32-lane `LANE_MASK`).
+    All,
+    /// Single-wave64 group: only widen forward branches, and only when every
+    /// natural loop enclosing a block in `needs` or `more` has strictly
+    /// uniform back-edges and exits (so both 32-lane halves execute the exact
+    /// same iterations and can never deadlock at a group barrier).
+    SafeSingleWave,
+    /// Driver compute route: only a single active-lane loop latch.
+    DriverLoop,
+}
+
+/// Checks whether widening `more` for exchanges in `needs` is deadlock-free for
+/// a single-wave64 group (`threads == 64`):
+/// 1. Every branch in `more` is strictly forward in RPO (never widens a loop latch).
+/// 2. Every natural loop (defined by a back-edge `latch -> header` with
+///    `rpo[header] <= rpo[latch]`) that contains any block in `needs` or `more`
+///    is reducible and has ONLY strictly uniform exits and back-edges
+///    (`Atom::Uniform` only, no `wave_any`, no `End`/`Indirect`).
+fn safe_single_wave_widen(
+    p: &ir::Program,
+    st: &structure::Structured,
+    rpo: &[usize],
+    needs: &[usize],
+    more: &[usize],
+    why: bool,
+) -> bool {
+    let n = p.blocks.len();
+    // 1. Reject any widened branch that is a back-edge.
+    for &b in more {
+        if matches!(
+            p.blocks[b].exit,
+            ir::Exit::Branch { taken, not_taken } if rpo[taken] <= rpo[b] || rpo[not_taken] <= rpo[b]
+        ) {
+            if why {
+                eprintln!("WAVE64-WIDE stopped: back-edge branch B{b} in safe single-wave mode");
+            }
+            return false;
+        }
+    }
+
+    // Build adjacency + reverse adjacency + collect back-edges.
+    let mut succ = vec![Vec::new(); n];
+    let mut pred = vec![Vec::new(); n];
+    let mut back_edges = Vec::new();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        if rpo[b] == usize::MAX {
+            continue;
+        }
+        match blk.exit {
+            ir::Exit::Jump(t) => {
+                succ[b].push(t);
+                pred[t].push(b);
+                if rpo[t] <= rpo[b] {
+                    back_edges.push((b, t));
+                }
+            }
+            ir::Exit::Branch { taken, not_taken } => {
+                succ[b].push(taken);
+                succ[b].push(not_taken);
+                pred[taken].push(b);
+                pred[not_taken].push(b);
+                if rpo[taken] <= rpo[b] {
+                    back_edges.push((b, taken));
+                }
+                if rpo[not_taken] <= rpo[b] {
+                    back_edges.push((b, not_taken));
+                }
+            }
+            ir::Exit::End | ir::Exit::Indirect => {}
+        }
+    }
+
+    if back_edges.is_empty() {
+        return true;
+    }
+
+    let is_strictly_uniform = |u: usize| -> bool {
+        match st.exits[u] {
+            structure::LaneExit::Jump(_) => true,
+            structure::LaneExit::Branch { when, .. } => {
+                st.wave_any[u].is_none()
+                    && st
+                        .bools
+                        .support(when)
+                        .iter()
+                        .all(|a| matches!(a, structure::Atom::Uniform(_)))
+            }
+            structure::LaneExit::End | structure::LaneExit::Indirect => false,
+        }
+    };
+
+    // 2. For every back-edge `latch -> header`, compute its natural loop body.
+    //    If it contains any block of `needs` or `more`, require reducibility
+    //    and strictly uniform back-edges / exits.
+    let mut in_loop = vec![false; n];
+    let mut stack = Vec::new();
+    for &(latch, header) in &back_edges {
+        in_loop.fill(false);
+        in_loop[header] = true;
+        stack.clear();
+        if !in_loop[latch] {
+            in_loop[latch] = true;
+            stack.push(latch);
+        }
+        while let Some(v) = stack.pop() {
+            for &pr in &pred[v] {
+                if !in_loop[pr] {
+                    in_loop[pr] = true;
+                    stack.push(pr);
+                }
+            }
+        }
+        let touches = needs.iter().chain(more.iter()).any(|&b| in_loop[b]);
+        if !touches {
+            continue;
+        }
+        // Check every block in this natural loop.
+        for u in 0..n {
+            if !in_loop[u] {
+                continue;
+            }
+            // No irreducible entry from outside the loop into a non-header block.
+            if u != header && pred[u].iter().any(|&pr| !in_loop[pr]) {
+                if why {
+                    eprintln!("WAVE64-WIDE stopped: irreducible loop H=B{header} entry at B{u}");
+                }
+                return false;
+            }
+            // No early program end / indirect exit inside the loop.
+            if matches!(st.exits[u], structure::LaneExit::End | structure::LaneExit::Indirect) {
+                if why {
+                    eprintln!("WAVE64-WIDE stopped: end/indirect inside loop H=B{header} at B{u}");
+                }
+                return false;
+            }
+            // Any block exiting the loop or taking a back-edge must be strictly uniform.
+            let exits_or_back = succ[u].iter().any(|&t| !in_loop[t] || rpo[t] <= rpo[u]);
+            if exits_or_back && !is_strictly_uniform(u) {
+                if why {
+                    let nm = p.blocks[u].insts.last().map_or("?", |i| i.name());
+                    eprintln!(
+                        "WAVE64-WIDE stopped: non-uniform loop control at B{u}({nm}) in loop H=B{header}..B{latch}"
+                    );
+                }
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether a console wave64 compute program with container digest `digest` and `threads`
+/// threads to a group has its per-lane branches taken wave-wide ([`widen`]) when no other form
+/// translates it, with `VICTORY_WAVE_WIDE` unset. Off for every other program: that form puts
+/// group barriers inside branches and loops (see [`emit_once`]).
+fn wide_by_default(digest: &[u8; 16], threads: u32) -> bool {
+    const GROUPS_OF_64: [[u8; 16]; 17] = [
+        [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1],
+        [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c],
+        [0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90],
+        [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6],
+        [0xf1, 0xf1, 0x61, 0xe4, 0x7e, 0xef, 0xa3, 0x64, 0x69, 0x18, 0x39, 0xfd, 0x72, 0x06, 0xcc, 0xf6],
+        // Four more programs of that shape, refused on RTX runs of 1.0.2.1
+        // ("no wave32 lowering", pipeline hashes 5e3dd99e0f067aee,
+        // ae0deeafe219c15c, a10179ab7eda0dc3, 57f1b81de55c2842): groups of 64,
+        // an LDS read and write in one lane-branch region; widened they
+        // translate (4, 5, 15 and 15 branches taken wave-wide).
+        [0xb3, 0x0a, 0x8c, 0x4e, 0xe5, 0x8b, 0x40, 0x88, 0x85, 0x61, 0xd5, 0x2b, 0x15, 0xa8, 0x0a, 0xe2],
+        [0x27, 0x7f, 0x65, 0x9e, 0x06, 0xf0, 0x2b, 0xa2, 0x68, 0x5a, 0xff, 0x1d, 0x0d, 0xf0, 0x3f, 0x5e],
+        [0x4f, 0xa5, 0x83, 0x20, 0xd7, 0x61, 0xbf, 0x55, 0x81, 0x20, 0xf9, 0x2c, 0x19, 0xd3, 0x84, 0xaa],
+        [0xe4, 0x91, 0x94, 0x2b, 0xdc, 0xb5, 0x01, 0x47, 0x3a, 0x9a, 0x4a, 0x00, 0xa0, 0xbd, 0x59, 0x33],
+        // CS_CollisionRaytraced
+        [0xd3, 0x2c, 0xbc, 0xbf, 0xff, 0x6a, 0x0c, 0x04, 0x80, 0xb5, 0x06, 0xd8, 0xf7, 0xd6, 0x58, 0xf9],
+        // The trees' instance culling (`InstanceCulling:CS_Tree_BatchCull`, its
+        // `_ImposterOnly`, `_ValidateInst` and `_ValidateInstInv`; pipeline hashes
+        // 55679a0547649d0b, 89d08e561897d4e5, 7c9a6a83826cdfac, 21f7ad7863620328),
+        // of the same shape. Refused, their dispatches were dropped in nearly every
+        // ten seconds of world (9, 1, and ~0 a frame; an RTX 5070 Ti, 2026-11-28)
+        // and trees and bushes showed only up close, and went again farther
+        // off. Widened they translate, validate and make RTX pipelines (7 and 8
+        // loop branches taken by each host wave together).
+        [0xc0, 0xf4, 0xa2, 0x3c, 0xaa, 0xa3, 0xe2, 0x34, 0xdc, 0xac, 0x7c, 0x40, 0x4c, 0x57, 0x48, 0x57],
+        [0x6a, 0xc0, 0x3a, 0x0d, 0xa9, 0xb6, 0x80, 0x0d, 0xac, 0x87, 0x42, 0x32, 0x9d, 0x4f, 0x84, 0x82],
+        [0xcc, 0x6a, 0x32, 0x5b, 0xc3, 0x17, 0xec, 0x87, 0x16, 0xde, 0xe7, 0x3f, 0x03, 0xd0, 0x2d, 0xf8],
+        [0xa2, 0xa8, 0x3b, 0x0c, 0x51, 0x01, 0xd1, 0xfe, 0x9e, 0xd2, 0x14, 0xd3, 0x3f, 0xb6, 0x76, 0xff],
+        // `CS_IrradianceCache_IntegrateIrradianceSH_cb05754f` (`#0a5d4f9047b3dce4`,
+        // groups of 64) performs a 5-stage LDS tree reduction across all 64 lanes
+        // followed by a bounded (<= 6 iterations) SH ringing-suppression loop
+        // (`002b68..002c98`) where `exec == -1` and every lane evaluates the exact
+        // same wave64-reduced scalar minimum and loop counter `v45`. Without
+        // wave-wide lowering it falls back to `local waves (APPROXIMATE, any mask)`,
+        // dropping the cross-half LDS barrier and masking `v_readlane(..., 32)` to
+        // lane 0, corrupting the 3D IrradianceCache SH buffer.
+        [0xeb, 0x1c, 0x06, 0x2c, 0xf6, 0xb4, 0x91, 0xb7, 0xf4, 0xaf, 0xa6, 0x5b, 0xd8, 0x1f, 0x0e, 0x48],
+        // Two of the ray-tracing structure builder's 53 programs (pipeline hashes
+        // 28918b7150a7aad5 and caa78b8ca62bc3d6; local run 2026-11-28, 32ecacfa): groups of
+        // 64, per-lane loops writing LDS that other lanes read, inside per-lane skips
+        // (`s_cbranch_execz`). Refused on 32-lane hosts, so the builder stayed off; widened
+        // they translate for waves of 32 (3 branches taken wave-wide each). One console wave
+        // is the whole group, so the group barriers meet exactly its two host waves.
+        [0xba, 0x30, 0x55, 0x38, 0xe2, 0x8d, 0x41, 0x4c, 0xaf, 0x39, 0xa5, 0x1a, 0x4b, 0xc2, 0xf3, 0x08],
+        [0xd6, 0x35, 0x3b, 0xf6, 0xdf, 0x15, 0xff, 0x8e, 0xc4, 0xaa, 0xae, 0xc1, 0x0d, 0xbf, 0x39, 0x74],
+    ];
+    const GROUPS_OF_128: [[u8; 16]; 1] =
+        [[0x50, 0xcf, 0x28, 0x32, 0x8b, 0x58, 0x05, 0x3d, 0xa8, 0x9a, 0x8d, 0xa0, 0x1a, 0xa1, 0x23, 0xc6]];
+    // The builder's third (pipeline hash e63d22c4def9ba6a): eight console waves to a group,
+    // eight rounds of a 4-bit ballot that the first lane of each console wave counts
+    // (`s_bcnt1`) inside a skip; 8 branches taken wave-wide, its host waves meeting per console
+    // wave, the ballots exchanged with the whole group where every thread of it is
+    // (`lower::once_per_thread`).
+    const GROUPS_OF_512: [[u8; 16]; 1] =
+        [[0xcf, 0xde, 0x86, 0x1e, 0x43, 0xde, 0x13, 0x88, 0xac, 0x25, 0xea, 0x24, 0xdf, 0xce, 0xdc, 0xd8]];
+    match threads {
+        64 => GROUPS_OF_64.contains(digest),
+        128 => GROUPS_OF_128.contains(digest),
+        512 => GROUPS_OF_512.contains(digest),
+        _ => false,
+    }
+}
+
+/// Whether a folded program's instruction relies on the console wave's lanes running
+/// together: an LDS access (not a lane swizzle or permute, which no memory carries) or a
+/// group barrier.
+fn shares_lanes(i: &ir::Inst) -> bool {
+    let n = i.name();
+    n == "s_barrier"
+        || matches!(i.fields, crate::gfx10::Fields::Ds { .. }) && !(n.starts_with("ds_swizzle") || n.contains("permute"))
+}
+
+/// The branches a folded program takes wave-wide (see `folded`): every branch on a lane mask
+/// when the program uses LDS or group barriers, else none.
+pub(crate) fn wave_wide_branches(p: &ir::Program, st: &structure::Structured) -> std::collections::HashSet<usize> {
+    if !p.blocks.iter().flat_map(|b| &b.insts).any(shares_lanes) {
+        return std::collections::HashSet::new();
+    }
+    (0..p.blocks.len()).filter(|&b| st.wave_any.get(b).copied().flatten().is_some()).collect()
+}
+
+/// Whether the console code sets EXEC to every lane (`s_or_saveexec_b64 s[0:1], -1`,
+/// `s_mov_b64 exec, -1`): lanes that left come back.
+fn widens_exec(native: &NativeProgram) -> bool {
+    use crate::gfx10::{Fields, Operand};
+    let code = native.patched_code();
+    let Ok(list) = crate::gfx10::decode(&code) else { return false };
+    list.iter().any(|i| {
+        let Some(name) = i.name() else { return false };
+        let Fields::Sop { dst, src, .. } = i.fields(true) else { return false };
+        // (-1 is the inline constant 193)
+        src.iter().any(|s| matches!(s, Operand::Const(193)))
+            && (name.contains("saveexec") || matches!(dst, Some(Operand::Scalar { code: 126, .. })))
+    })
+}
+
+/// For finding which folded program does what: `VICTORY_WAVE_FOLDED_ONLY=<text>,<text>...`
+/// folds only containers holding one of the texts (a program name, `CS_ShadowRender`...),
+/// `VICTORY_WAVE_FOLDED_SKIP=<text>,...` none that hold one.
+fn fold_named(c: &Container) -> bool {
+    type Texts = std::sync::OnceLock<Option<Vec<String>>>;
+    static ONLY: Texts = std::sync::OnceLock::new();
+    static SKIP: Texts = std::sync::OnceLock::new();
+    let texts = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|v| v.split(',').map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect::<Vec<_>>())
+    };
+    let holds = |list: &Vec<String>| {
+        list.iter().any(|t| {
+            let t = t.as_bytes();
+            c.parts.iter().any(|p| p.data.windows(t.len()).any(|w| w == t))
+        })
+    };
+    let only = ONLY.get_or_init(|| texts("VICTORY_WAVE_FOLDED_ONLY"));
+    let skip = SKIP.get_or_init(|| texts("VICTORY_WAVE_FOLDED_SKIP"));
+    only.as_ref().is_none_or(holds) && !skip.as_ref().is_some_and(holds)
+}
+
+/// `native` (a console wave64 compute program) folded for a host of 32-lane waves
+/// ([`crate::fold`]): the wave32 program the rewrite makes, through every stage as any
+/// wave32 program goes (its own retries included).
+fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader, ShaderError> {
+    let (f, info) = crate::fold::fold(native).map_err(|(offset, what)| ShaderError::Unsupported { offset, what })?;
+    if why {
+        eprintln!(
+            "WAVE64-FOLD {} console VGPRs, {} host threads per group, {} bytes of code",
+            info.console_vgprs,
+            info.host_threads,
+            f.code.len()
+        );
+    }
+    // `VICTORY_FOLD_DUMP=<folder>` (with `VICTORY_WAVE_WHY`): the folded code as text
+    if why && let Some(dir) = std::env::var_os("VICTORY_FOLD_DUMP") {
+        let mut text = String::new();
+        for i in crate::gfx10::decode(&f.code).unwrap_or_default() {
+            let words: Vec<String> = i.words.iter().map(|w| format!("{w:08X}")).collect();
+            text.push_str(&format!("{:06x}: {:<28} {}
+", i.offset, words.join(" "), i.text(false)));
+        }
+        let name = c.digest.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>();
+        let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.fold.txt")), text);
+    }
+    let p = crate::spill::build(&f)?;
+    // The folded code's EXEC branches (`s_cbranch_execz` / `_execnz` on the console wave's
+    // EXEC), which the wave takes together where it must (`structure_wide`), as the console
+    // does: one host wave is one console wave.
+    let exec_branches: std::collections::HashSet<usize> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| {
+            matches!(b.exit, ir::Exit::Branch { .. })
+                && b.insts.last().is_some_and(|i| matches!(i.name(), "s_cbranch_execz" | "s_cbranch_execnz"))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    // ... and, in a program with LDS or barriers, every other branch on a lane mask too (SCC
+    // of a mask operation, VCC), which that structure names
+    let wide_exec = |what: &str| {
+        if why {
+            eprintln!("WAVE64-FOLD {what}: {} EXEC branches taken wave-wide", exec_branches.len());
+        }
+        match structure::structure_wide(&p, &exec_branches) {
+            Ok(st) => {
+                let more = wave_wide_branches(&p, &st);
+                if more.is_subset(&exec_branches) {
+                    Ok(st)
+                } else {
+                    let all: std::collections::HashSet<usize> = exec_branches.union(&more).copied().collect();
+                    if why {
+                        eprintln!("WAVE64-FOLD LDS or barriers: {} lane-mask branches taken wave-wide", all.len());
+                    }
+                    structure::structure_wide(&p, &all)
+                }
+            }
+            e => e,
+        }
+    };
+    // A lane that an EXEC branch takes elsewhere per lane (`v_cmpx`, then `s_cbranch_execz` to
+    // the end) is gone for the rest of the host's program; a console wave that sets EXEC to
+    // every lane again (`s_or_saveexec_b64 s[0:1], -1` before a wave OR, `CS_HairTileClassify`)
+    // runs it on and reads it (`v_readlane_b32 s4, v2, 0`): such a program takes its EXEC
+    // branches wave-wide. So does one whose lanes would decide them on conditions over both
+    // halves' compares too large to follow.
+    let st = if widens_exec(native) {
+        wide_exec("EXEC set to every lane again")
+    } else {
+        match structure::structure(&p) {
+            Err(ShaderError::Isa { reason: "lane conditions too large", .. }) => wide_exec("lane conditions too large"),
+            // Branches on lane masks are the wave's on the console: all 64 lanes write LDS before
+            // any reads it, and every thread of the group reaches a group barrier. Taken per lane
+            // the host may run divergent paths of one wave at different times (LDS exchanged
+            // between them races) and keeps a barrier in a per-lane region as a fence only.
+            // A program that uses LDS or barriers takes every branch on a lane mask wave-wide,
+            // which one host wave per console wave makes exact. (Only the branches around
+            // barriers: in game the opening cutscene's lights went dark.)
+            Ok(st) => {
+                let wide = wave_wide_branches(&p, &st);
+                if wide.is_empty() {
+                    Ok(st)
+                } else {
+                    if why {
+                        eprintln!("WAVE64-FOLD LDS or barriers: {} lane-mask branches taken wave-wide", wide.len());
+                    }
+                    structure::structure_wide(&p, &wide)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    };
+    let res = resource::track(&p, &f.layout, f.stage, st.as_ref().ok())?;
+    let io = io::raise(&p, &f)?;
+    let st = st?;
+    lower::with_folded(|| emit(c, &f, &p, &st, &io, &res))
+}
+
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
 /// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the
 /// lowering names the blocks where the two host waves must meet and could not
@@ -1027,7 +1506,7 @@ fn widen(
     native: &NativeProgram,
     p: &ir::Program,
     why: bool,
-    active_loop_only: bool,
+    mode: WidenMode,
     groups: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
@@ -1039,7 +1518,7 @@ fn widen(
         crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
         crate::native::StageIo::Cs(cs)
-            if groups && cs.threads.iter().product::<u32>() % 64 == 0
+            if groups && lower::pair::pair_allowed() && cs.threads.iter().product::<u32>() % 64 == 0
                 || lower::half_meets() && cs.threads.iter().product::<u32>() == 128 => {}
         crate::native::StageIo::Cs(cs) => {
             if why {
@@ -1054,7 +1533,15 @@ fn widen(
         && lower::host_max_wave() == 32
         && !lower::half_meets()
         && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 64);
-    let mut wide = std::collections::HashSet::new();
+    let rpo = (mode == WidenMode::SafeSingleWave).then(|| {
+        let order = ir::reverse_postorder(&p.blocks);
+        let mut idx = vec![usize::MAX; p.blocks.len()];
+        for (i, &b) in order.iter().enumerate() {
+            idx[b] = i;
+        }
+        idx
+    });
+    let mut wide: std::collections::HashSet<usize> = std::collections::HashSet::new();
     loop {
         let st = structure::structure_wide(p, &wide)?;
         let io = io::raise(p, native)?;
@@ -1104,7 +1591,12 @@ fn widen(
             }
             return r;
         }
-        if active_loop_only {
+        if let Some(rpo) = &rpo
+            && !safe_single_wave_widen(p, &st, rpo, &needs, &more, why)
+        {
+            return r;
+        }
+        if mode == WidenMode::DriverLoop {
             // Only a single backward branch on the SCC just set by
             // s_andn2_wrexec_b64. This instruction restricts EXEC to the
             // unfinished lanes. The guest repeats the loop if *either*
@@ -1287,7 +1779,8 @@ fn emit_program_plain(
             let threads = psv
                 .filter(|d| crate::dxbc::u32_at(d, 0).is_ok_and(|n| n >= 48))
                 .and_then(|d| crate::dxbc::u32_at(d, 4 + 36).ok());
-            threads.map_or(ms.threads, |t| {
+            let lanes = ms.threads.next_multiple_of(if native.wave64 { 64 } else { 32 });
+            threads.map_or(lanes, |t| {
                 t.max(ms.max_vertices).max(ms.max_primitives)
             })
         }
@@ -1508,7 +2001,7 @@ mod tests {
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
     /// is installed.
     #[cfg(windows)]
-    fn dump_dxil(container: &[u8]) -> Option<String> {
+    pub(super) fn dump_dxil(container: &[u8]) -> Option<String> {
         let dxc = match std::env::var_os("VICTORY_PC_DXC") {
             Some(p) => std::path::PathBuf::from(p),
             None => super::validator::Validator::default_path()?.with_file_name("dxc.exe"),
@@ -1516,7 +2009,9 @@ mod tests {
         if !dxc.exists() {
             return None;
         }
-        let file = std::env::temp_dir().join(format!("victory-interp-{}.dxil", std::process::id()));
+        let file = std::env::temp_dir().join(format!(
+            "victory-dump-{}-{:?}.dxil", std::process::id(), std::thread::current().id()
+        ));
         std::fs::write(&file, container).ok()?;
         let out = std::process::Command::new(dxc)
             .arg("-dumpbin")
@@ -3171,6 +3666,307 @@ mod tests {
         }
     }
 
+    /// Renderer port 5 (`VICTORY_PORT_CBV=1`): a table's constant buffer is
+    /// read as raw bytes through the raw twin of its slot, at a constant and
+    /// at a computed offset, and gives the dwords the constant buffer read
+    /// gives without the switch; the slot itself (a constant buffer view, of
+    /// other bytes here) is not read.
+    #[test]
+    #[cfg(windows)]
+    fn table_constant_buffers_read_as_raw_bytes_through_their_twins() {
+        let mut words: Vec<u32> = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (the constant buffer)
+            0xF408_0302,
+            0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20 (the UAV)
+            0xF428_0404,
+            0xFA00_0010, // s_buffer_load_dwordx4 s[16:19], s[8:11], 0x10
+            0xF420_0504,
+            0x0000_0000, // s_buffer_load_dword s20, s[8:11], s0
+        ];
+        for (out, s) in (16..21u32).enumerate() {
+            // v_mov_b32 v1, s<s>; buffer_store_dword v1, s[12:15], offset 4 * out
+            words.push(0x7E00_0000 | 1 << 17 | 0x001 << 9 | s);
+            words.push(0x38 << 26 | 0x1C << 18 | (4 * out as u32));
+            words.push(0x80 << 24 | (12 >> 2) << 16 | 1 << 8);
+        }
+        words.push(0xBF81_0000); // s_endpgm
+        let table = |kind, at| crate::UsedResource {
+            kind,
+            root: crate::RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let native = super::NativeProgram {
+            stage: super::HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                crate::RootParam {
+                    root: crate::RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                crate::RootParam {
+                    root: crate::RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![table(crate::ResourceType::Cbv, 0), table(crate::ResourceType::Uav, 8)],
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        // The twins start at slot 2: the constant buffer's (slot 0) is 2, the UAV's (1) 3.
+        const TWINS: u32 = 2;
+        let lowered = |raw: bool| {
+            super::shader::CONSTANTS_RAW_HERE.set(Some(raw));
+            super::shader::RAW_VIEWS_HERE.set(Some(if raw { TWINS } else { 0 }));
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            let l = super::lower::lower(&super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .unwrap();
+            super::shader::CONSTANTS_RAW_HERE.set(None);
+            super::shader::RAW_VIEWS_HERE.set(None);
+            l
+        };
+        let (before, after) = (lowered(false), lowered(true));
+        assert_ne!(before.dxil, after.dxil, "the switch changes the translation");
+        let data: Vec<u32> = (0..16u32).map(|i| 0x0101_0101u32.wrapping_mul(i + 3) ^ 0x4000_0000).collect();
+        let other: Vec<u32> = vec![0xdead_beef; 64];
+        let s0 = 8u32;
+        let want: Vec<u32> = vec![data[4], data[5], data[6], data[7], data[(s0 / 4) as usize]];
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        for (raw, l) in [(false, before), (true, after)] {
+            let mut dxil = l.dxil;
+            if let Ok(mut v) = super::validator::Validator::load(
+                super::validator::Validator::default_path().as_deref(),
+            ) {
+                v.validate(&mut dxil).unwrap();
+            }
+            let Ok(host) = super::host::Host::new(true) else {
+                eprintln!("no software adapter; the dispatch is skipped");
+                return;
+            };
+            let cs = super::HostShader {
+                stage: super::HwStage::Cs,
+                dxil,
+                user_data: l.user_data,
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: l.root_cbvs,
+                root_srvs: l.root_srvs,
+                root_uavs: l.root_uavs,
+                root_indexed_views: Vec::new(),
+            };
+            let (root, pso) = host.compute_pipeline(&cs).unwrap();
+            let views: Vec<super::host::View> = if raw {
+                vec![
+                    super::host::View::Cbv(&other),
+                    super::host::View::RawUav(8),
+                    super::host::View::Buffer {
+                        data: &data,
+                        stride: super::host::Stride::Raw,
+                    },
+                    super::host::View::RawUav(8),
+                ]
+            } else {
+                vec![super::host::View::Cbv(&data), super::host::View::RawUav(8)]
+            };
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &super::host::Dispatch {
+                        roots: vec![(0, super::host::Root::Constants(vec![s0, 0, 0, 0, 0]))],
+                        views: &views,
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap();
+            // The UAV is written where the program reads it: its twin with the switch.
+            let got = out.iter().find(|o| o[..5].iter().any(|&w| w != 0)).map(|o| o[..5].to_vec());
+            assert_eq!(got.as_deref(), Some(&want[..]), "switch {raw}: {out:x?}");
+        }
+    }
+
+    /// Renderer port 5 (`VICTORY_PORT_CBV=1`): a root constant buffer becomes a
+    /// root SRV read as raw bytes (`root_srvs` instead of `root_cbvs`), and
+    /// gives the same dwords when dispatched as a root SRV on WARP.
+    #[test]
+    #[cfg(windows)]
+    fn root_constant_buffers_become_root_srvs_when_constants_raw_is_on() {
+        let mut words: Vec<u32> = vec![
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0301, // s_mov_b32 s5, s1
+            0xBE86_03C1, // s_mov_b32 s6, -1
+            0xBE87_03FF,
+            0x1101_4FAC, // s_mov_b32 s7, 0x11014fac
+            0xF428_0402,
+            0xFA00_0010, // s_buffer_load_dwordx4 s[16:19], s[4:7], 0x10
+            0xBE88_0302, // s_mov_b32 s8, s2
+            0xBE89_0380, // s_mov_b32 s9, 0
+            0xF408_0304,
+            0xFA00_0000, // s_load_dwordx4 s[12:15], s[8:9], 0x0 (the UAV)
+        ];
+        for (out, s) in (16..20u32).enumerate() {
+            words.push(0x7E00_0000 | 1 << 17 | 0x001 << 9 | s);
+            words.push(0x38 << 26 | 0x1C << 18 | (4 * out as u32));
+            words.push(0x80 << 24 | (12 >> 2) << 16 | 1 << 8);
+        }
+        words.push(0xBF81_0000); // s_endpgm
+        let native = super::NativeProgram {
+            stage: super::HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                crate::RootParam {
+                    root: crate::RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    sgprs: 2,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                crate::RootParam {
+                    root: crate::RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 2,
+                    slot: 1,
+                },
+            ],
+            used: vec![
+                crate::UsedResource {
+                    kind: crate::ResourceType::Cbv,
+                    root: crate::RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 2,
+                    user_data: 0,
+                    slot: 0,
+                },
+                crate::UsedResource {
+                    kind: crate::ResourceType::Uav,
+                    root: crate::RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 4,
+                    dwords: 4,
+                    user_data: 2,
+                    slot: 1,
+                },
+            ],
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: 3 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let lowered = |raw: bool| {
+            super::shader::CONSTANTS_RAW_HERE.set(Some(raw));
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            let l = super::lower::lower(&super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .unwrap();
+            super::shader::CONSTANTS_RAW_HERE.set(None);
+            l
+        };
+        let (before, after) = (lowered(false), lowered(true));
+        assert_eq!(before.root_cbvs, vec![0]);
+        assert!(before.root_srvs.is_empty());
+        assert!(after.root_cbvs.is_empty());
+        assert_eq!(after.root_srvs, vec![0]);
+
+        let data: Vec<u32> = (0..16u32).map(|i| 0x0202_0202u32.wrapping_mul(i + 5) ^ 0x3000_0000).collect();
+        let want: Vec<u32> = data[4..8].to_vec();
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        for (raw, l) in [(false, before), (true, after)] {
+            let mut dxil = l.dxil;
+            if let Ok(mut v) = super::validator::Validator::load(
+                super::validator::Validator::default_path().as_deref(),
+            ) {
+                v.validate(&mut dxil).unwrap();
+            }
+            let Ok(host) = super::host::Host::new(true) else {
+                eprintln!("no software adapter; the dispatch is skipped");
+                return;
+            };
+            let cs = super::HostShader {
+                stage: super::HwStage::Cs,
+                dxil,
+                user_data: l.user_data,
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: l.root_cbvs,
+                root_srvs: l.root_srvs,
+                root_uavs: l.root_uavs,
+                root_indexed_views: Vec::new(),
+            };
+            let (root, pso) = host.compute_pipeline(&cs).unwrap();
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &super::host::Dispatch {
+                        roots: vec![(
+                            1,
+                            super::host::Root::View {
+                                srv: raw,
+                                data: data.clone(),
+                            },
+                        )],
+                        views: &[super::host::View::RawUav(4)],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap();
+            assert_eq!(out[0][..4], want[..], "switch {raw}: {out:x?}");
+        }
+    }
+
     #[test]
     fn valu_div_f32_sequence_executes_on_gpu() {
         let words: &[u32] = &[
@@ -3338,6 +4134,34 @@ mod tests {
                 out[0][6]
             );
         }
+    }
+
+    /// A program's constant table starts after its instructions, unless a
+    /// load at a fixed offset reads below that.
+    #[test]
+    fn the_code_table_starts_after_the_instructions() {
+        use super::lower::code_table_start;
+        use crate::{ir, resource};
+        // s_nop 0, s_endpgm, then 1,000 dwords of constants.
+        let mut words = vec![0xBF80_0000, 0xBF81_0000];
+        words.extend(0..1000u32);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 256).unwrap();
+        let at = |offset: u32, dynamic: bool| resource::Address {
+            param: resource::CODE,
+            offset,
+            dynamic: dynamic.then_some(ir::Value(0)),
+            dynamic2: None,
+        };
+        let (computed, fixed_after, fixed_inside) = (at(0, true), at(12, false), at(4, false));
+        // A load at a computed offset from the code's start: the table is
+        // the constants only, not the whole program.
+        assert_eq!(code_table_start(&p, &[&computed], 0), 8);
+        assert_eq!(code_table_start(&p, &[&computed, &fixed_after], 0), 8);
+        // A load at a fixed offset inside the instructions keeps the start.
+        assert_eq!(code_table_start(&p, &[&computed, &fixed_inside], 0), 0);
+        // Loads past the instructions only: from the lowest of them.
+        assert_eq!(code_table_start(&p, &[&fixed_after], 12), 12);
     }
 }
 

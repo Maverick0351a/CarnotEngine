@@ -56,7 +56,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows_sys::Win32::System::Memory as mem;
 
-use crate::inplace::{Placed, cover, stretch};
+use crate::inplace::{Placed, cover, native_stretch};
 
 const K64: u64 = 64 << 10;
 
@@ -72,10 +72,44 @@ const MOST: u64 = 512 << 20;
 /// and windows of title memory in the title's 32-bit graphics memory, view
 /// memory that is one stretch of a section, used in place); unset or
 /// anything else: off, everything as before.
+fn parse_mode(raw: Option<&str>) -> Option<bool> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "true" | "on") => Some(true),
+        Some("0" | "false" | "off") => Some(false),
+        _ => None,
+    }
+}
+
+fn is_ampere_adapter_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("rtx 30") || lower.contains("cmp ") || lower.contains("a100") || lower.contains("a40") || lower.contains("a6000") || lower.contains("a10") {
+        return true;
+    }
+    if lower.contains("nvidia") {
+        for token in ["ga102", "ga103", "ga104", "ga106", "ga107"] {
+            if lower.contains(token) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_port_mode(raw: Option<&str>, adapter_name: Option<&str>) -> bool {
+    match parse_mode(raw) {
+        Some(explicit) => explicit,
+        None => !adapter_name.is_some_and(is_ampere_adapter_name),
+    }
+}
+
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Read once, here: the switch of renderer port #1.
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| {
+        let raw = std::env::var("VICTORY_PORT_CONSTANTS").ok();
+        let adapter_name = victory_shader::emit::host::hardware_adapter().map(|(_, name, _)| name);
+        resolve_port_mode(raw.as_deref(), adapter_name.as_deref())
+    })
 }
 
 /// A stretch of title memory opened as a heap through a view of ours.
@@ -170,12 +204,12 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
 /// a view of ours of the same pages.
 fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usize, String)> {
-    let Some((first, bytes, section, offset)) = stretch(at as usize, (end - at) as usize) else {
-        return Err((3, format!("not one stretch of a section: {:?}", cover(at as usize, (end - at) as usize))));
+    let Some(stretch) = native_stretch(at as usize, (end - at) as usize) else {
+        return Err((3, format!("not one native-import-eligible stretch of a section: {:?}", cover(at as usize, (end - at) as usize))));
     };
     // The whole stretch, kept to what may be ported: the next buffer in it
     // finds the region made.
-    let (mut first, mut bytes, mut offset) = (first as u64, bytes as u64, offset);
+    let (mut first, mut bytes, mut offset) = (stretch.first as u64, stretch.bytes as u64, stretch.offset);
     if first < LOW && first + bytes > LOW {
         bytes = LOW.saturating_sub(first);
     }
@@ -192,7 +226,7 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
     }
     // SAFETY: the section of a view the title has; the runtime keeps its
     // handle open while a view of it is there, and the range is inside it.
-    let view = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, bytes as usize) }.Value as usize;
+    let view = unsafe { mem::MapViewOfFile(stretch.section, mem::FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, bytes as usize) }.Value as usize;
     if view == 0 {
         return Err((5, format!("no view of the stretch: {}", std::io::Error::last_os_error())));
     }
@@ -209,7 +243,7 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
             tracing::info!(
                 start = format_args!("{first:#x}"),
                 bytes,
-                section = format_args!("{section:#x}"),
+                section = format_args!("{:p}", stretch.section),
                 offset = format_args!("{offset:#x}"),
                 view = format_args!("{view:#x}"),
                 "renderer port 1: a stretch of the title's graphics memory opened as a host heap through a view of ours"
@@ -259,6 +293,11 @@ pub(crate) fn forget(at: usize, len: usize) {
     regions.retain(|r| r.end <= at || r.start >= end);
     STATS[7].fetch_add((before - regions.len()) as u64, Ordering::Relaxed);
     bounds(&regions);
+}
+
+/// Whether any region is ported at all (a quick look).
+pub(crate) fn holds_any() -> bool {
+    BOUNDS[1].load(Ordering::Relaxed) != 0
 }
 
 /// Whether `[at, at + len)` touches ported memory (a quick look).
@@ -356,6 +395,7 @@ mod tests {
                 std::ptr::null(),
             );
             assert!(!section.is_null());
+            crate::inplace::title_memory_section(section as usize, (8 * K) as u64, true);
             let hole = mem::VirtualAlloc2(process, std::ptr::null(), 8 * K, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, std::ptr::null_mut(), 0)
                 .cast::<u8>();
             assert!(!hole.is_null());
@@ -395,7 +435,28 @@ mod tests {
             crate::inplace::views_gone(base as usize, 8 * K);
             mem::VirtualFree(hole.cast(), 0, mem::MEM_RELEASE);
             mem::VirtualFree(hole.add(3 * K).cast(), 0, mem::MEM_RELEASE);
+            crate::inplace::title_memory_section_gone(section as usize);
             windows_sys::Win32::Foundation::CloseHandle(section);
         }
+    }
+
+    #[test]
+    fn parse_mode_handles_explicit_values_and_defaults_to_none() {
+        assert_eq!(parse_mode(Some("1")), Some(true));
+        assert_eq!(parse_mode(Some(" true ")), Some(true));
+        assert_eq!(parse_mode(Some("ON")), Some(true));
+        assert_eq!(parse_mode(Some("0")), Some(false));
+        assert_eq!(parse_mode(Some("off")), Some(false));
+        assert_eq!(parse_mode(Some("auto")), None);
+        assert_eq!(parse_mode(None), None);
+    }
+
+    #[test]
+    fn resolve_port_mode_disables_default_on_ampere_but_honors_explicit_override() {
+        assert!(!resolve_port_mode(None, Some("NVIDIA GeForce RTX 3090")));
+        assert!(!resolve_port_mode(Some("auto"), Some("NVIDIA GeForce RTX 3060 Ti")));
+        assert!(resolve_port_mode(Some("1"), Some("NVIDIA GeForce RTX 3090")));
+        assert!(!resolve_port_mode(Some("0"), Some("NVIDIA GeForce RTX 4090")));
+        assert!(resolve_port_mode(None, Some("NVIDIA GeForce RTX 4090")));
     }
 }

@@ -7,6 +7,18 @@ use crate::{Console, Unimplemented};
 #[path = "native_1440p.rs"]
 mod native_1440p;
 
+#[path = "heap_budget.rs"]
+mod heap_budget;
+
+/// The image folder `images` with `suffix` added to its name, made if it is
+/// missing: an image patched further goes beside the others.
+fn image_folder_with(images: &Path, suffix: &str) -> Result<std::path::PathBuf> {
+    let name = images.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let dir = images.with_file_name(format!("{name}-{suffix}"));
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(dir)
+}
+
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
 
@@ -26,6 +38,129 @@ fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()>
     );
 }
 
+/// Pre-flight check of a known build's startup archive (`KnownBuild::startup_archive`):
+/// there, readable, and an RPF9 archive ("9FPR"), else an error that names the file.
+/// Ported from Marvisak/VIctory a3acc87 (Peter Bonanni).
+#[cfg(windows)]
+fn check_startup_archive(path: &Path) -> Result<()> {
+    use std::io::Read;
+    let mut magic = [0; 4];
+    std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut magic)).with_context(|| {
+        format!(
+            "cannot read the startup archive {}: the title stops at its start without it. \
+             Check that this file from your package is there and readable",
+            path.display()
+        )
+    })?;
+    anyhow::ensure!(
+        magic == *b"9FPR",
+        "{} is not an RPF9 archive (it starts with {magic:02X?}): the title stops at its start with it. \
+         Restore it from your package",
+        path.display()
+    );
+    Ok(())
+}
+
+/// `VICTORY_ARCHIVE_CHECK=0`: [`check_archives`] is not done.
+#[cfg(windows)]
+const ARCHIVE_CHECK_ENV: &str = "VICTORY_ARCHIVE_CHECK";
+
+/// The package's archives that do not start as RPF9 ones ("9FPR"): every `.rpf` beside the
+/// executable and under its `pack` folder. All 22 of Series 1.0.2.1's are RPF9 (counted by
+/// superboynick in Marvisak/VIctory#12), so one that is not is damaged. In
+/// Marvisak/VIctory#3492 a resumed download had left a file of the right size with its first
+/// 16 MiB zeroed (`pack\story000_restofworld\story000_restofworld.rpf`), and the title
+/// trapped at +0x29defb1 one to four minutes into the start, which names nothing. Blocks
+/// zeroed further in are not seen here.
+#[cfg(windows)]
+fn damaged_archives(title_dir: &Path) -> Vec<std::path::PathBuf> {
+    use std::io::Read;
+    let is_rpf = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rpf"));
+    let beside = std::fs::read_dir(title_dir).into_iter().flatten().flatten().map(|e| e.path());
+    let pack = walkdir::WalkDir::new(title_dir.join("pack")).into_iter().flatten().map(|e| e.into_path());
+    let mut damaged: Vec<std::path::PathBuf> = beside
+        .chain(pack)
+        .filter(|p| is_rpf(p) && p.is_file())
+        .filter(|p| {
+            let mut magic = [0; 4];
+            !std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut magic)).is_ok_and(|()| magic == *b"9FPR")
+        })
+        .collect();
+    damaged.sort();
+    damaged
+}
+
+/// The archives of `names` not beside the executable, each with the files there whose name
+/// begins as its own and ends in `.rpf`: a second copy of a download is saved as
+/// `appdata0 (1).rpf`, which the title never opens (#1190: its stop was the one a missing
+/// `appdata0.rpf` gives, until the files were renamed).
+#[cfg(windows)]
+fn missing_archives(title_dir: &Path, names: &[&str]) -> Vec<(String, Vec<String>)> {
+    let present: Vec<String> = std::fs::read_dir(title_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names
+        .iter()
+        .filter(|name| !title_dir.join(name).is_file())
+        .map(|name| {
+            let stem = name.strip_suffix(".rpf").unwrap_or(name).to_ascii_lowercase();
+            let mut alike: Vec<String> = present
+                .iter()
+                .filter(|p| {
+                    let p = p.to_ascii_lowercase();
+                    p.starts_with(&stem) && p.ends_with(".rpf")
+                })
+                .cloned()
+                .collect();
+            alike.sort();
+            ((*name).to_owned(), alike)
+        })
+        .collect()
+}
+
+/// Before a known build runs: its archives are beside the executable by their names
+/// ([`missing_archives`]) and start as RPF9 ones ([`damaged_archives`]), else an error that
+/// names them, unless `VICTORY_ARCHIVE_CHECK=0`.
+#[cfg(windows)]
+fn check_archives(title_dir: &Path, names: &[&str]) -> Result<()> {
+    if std::env::var(ARCHIVE_CHECK_ENV).is_ok_and(|v| v.trim() == "0") {
+        return Ok(());
+    }
+    let missing: Vec<String> = missing_archives(title_dir, names)
+        .into_iter()
+        .map(|(name, alike)| match alike.as_slice() {
+            [] => name,
+            _ => format!("{name} (there is {}: rename it if it is that archive)", alike.join(", ")),
+        })
+        .collect();
+    anyhow::ensure!(
+        missing.is_empty(),
+        "{} of the game's archives are not beside {}: {}. The title stops without them. Put the \
+         package's archives in the folder of game_scarlett_master.exe (`--set {ARCHIVE_CHECK_ENV}=0` \
+         starts anyway)",
+        missing.len(),
+        title_dir.display(),
+        missing.join("; ")
+    );
+    let damaged = damaged_archives(title_dir);
+    let names: Vec<String> =
+        damaged.iter().map(|p| p.strip_prefix(title_dir).unwrap_or(p).display().to_string()).collect();
+    anyhow::ensure!(
+        names.is_empty(),
+        "{} of the game's archives do not start as RPF9 archives, so they are damaged (often blocks \
+         zeroed by an interrupted or resumed download): {}. The title stops on them later, at an \
+         address that names nothing. Restore them from your package (`--set {ARCHIVE_CHECK_ENV}=0` \
+         starts anyway)",
+        names.len(),
+        names.join(", ")
+    );
+    Ok(())
+}
+
 /// Pre-flight check before executing title code: Xbox Series binaries are
 /// compiled for Zen 2 and require AVX2.
 #[cfg(windows)]
@@ -36,6 +171,55 @@ fn check_cpu_features() -> Result<()> {
     let has_avx2 = true;
     let skip = std::env::var(SKIP_CPU_CHECK_ENV).ok();
     check_cpu_features_with(has_avx2, skip.as_deref())
+}
+
+#[cfg(any(windows, test))]
+const SKIP_FILE_CHECK_ENV: &str = "VICTORY_SKIP_FILE_CHECK";
+
+/// A known build's required files (`victory_game::RequiredFile`) in the
+/// package folder `dir`. One that is not there stops the run before the
+/// title does, naming it, unless `skip` is `1` or nothing is executed. The
+/// title would stop later, with nothing saying why. One of another size is
+/// only told: there may be packagings that run with it.
+#[cfg(any(windows, test))]
+fn check_package_files(
+    build: &'static victory_game::KnownBuild,
+    dir: &Path,
+    execute: bool,
+    skip: Option<&str>,
+) -> Result<()> {
+    let check = victory_game::check_package(build, dir);
+    let shown = |path: &str| {
+        path.split('/')
+            .fold(dir.to_path_buf(), |p, part| p.join(part))
+            .display()
+            .to_string()
+    };
+    for (file, size) in &check.other_size {
+        println!(
+            "package files  {} is {size} bytes, not {} as in a copy that runs: if the title stops while loading, check this file",
+            shown(file.path),
+            file.size
+        );
+    }
+    if check.missing.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<String> = check
+        .missing
+        .iter()
+        .map(|f| format!("{} is not there: without it {}", shown(f.path), f.without))
+        .collect();
+    let message = format!(
+        "the game's files are incomplete, or from another packaging than this executable: {}. \
+         Verify the game's files, or copy them again",
+        list.join("; ")
+    );
+    println!("missing files  {message}");
+    if execute && skip != Some("1") {
+        anyhow::bail!("{message} ({SKIP_FILE_CHECK_ENV}=1 runs it anyway)");
+    }
+    Ok(())
 }
 
 /// The executable a run was pointed at: the file itself, or, given a folder, the one
@@ -64,16 +248,23 @@ fn changed_copy(exe: &Path) -> String {
         .find(|p| std::fs::read(p).is_ok_and(|bytes| blake3::hash(&bytes).to_hex().as_str() == native_1440p::RETAIL_BUILD));
     match stock {
         Some(stock) => format!(
-            "{} is not the unchanged retail executable: it was changed in place (for example by an FPS patch). The unchanged one is {}: copy it back over the changed one, or choose the 1080p class or DLSS off. (For more than 30 fps use the launcher's frame-rate setting.)",
+            "{} is not the unchanged retail executable: it was changed in place (for example by an FPS patch). The unchanged one is {}: copy it back over the changed one. {WITHOUT_THE_1440P_PATCH} (For more than 30 fps, F1's FRAME RATE CAP needs no patch.)",
             exe.display(),
             stock.display()
         ),
         None => format!(
-            "{} is not the unchanged retail executable of version 1.0.2.1 (another build, or changed in place, for example by an FPS patch). 1440p output and DLSS need the unchanged file: restore it, or choose the 1080p class or DLSS off.",
+            "{} is not the unchanged retail executable of version 1.0.2.1 (another build, or changed in place, for example by an FPS patch): restore it. {WITHOUT_THE_1440P_PATCH}",
             exe.display()
         ),
     }
 }
+
+/// What starts with an executable the 1440p patch does not know ([`changed_copy`]): that patch
+/// is what the Series X 2560x1440 picture (`1440`, `1080to1440`) needs, with DLSS on or off,
+/// so "DLSS off", as this said before, did not help (#1300).
+const WITHOUT_THE_1440P_PATCH: &str = "The 2560x1440 picture needs that file, with DLSS on or off. Without it, \
+     set SERIES X PICTURE to 3840X2160 (`VICTORY_MENU_RES=4k` in victory-settings.txt) or CONSOLE to SERIES S: \
+     those start with this file, though DLSS may then leave the game's own upscaling in place.";
 
 fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
     if !given.is_dir() {
@@ -102,6 +293,46 @@ fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
     }
 }
 
+/// The scene scale to patch the title's FidelityFX path in at
+/// (`native_1440p::prepare_upscaler`), if at all, and what to say of a
+/// change to what was asked.
+///
+/// `wanted`: something needs that path (DLSS, either frame generation, or
+/// `VICTORY_FSR_PATH=1`). With DLSS taking the upscalings
+/// (`dlss_available`) any scale goes. Without it the title's own FidelityFX
+/// upscales, and its shipping FSR4 carries the Series S tables only (1280x720
+/// or 1920x1080 in, 1920x1080 out): at another size its context is not made
+/// and the title, which does not look, divides by zero at its first upscaling
+/// (0xc0000094). So without DLSS the path is left out on Series X (a 1440p or
+/// 4K output), and on Series S (a 1920x1080 output) the scene is at 1280x720
+/// unless it is the output's own size.
+#[cfg(windows)]
+fn upscaler_mode(
+    wanted: bool,
+    dlss_available: bool,
+    series_s: bool,
+    asked: victory_hle::streamline::Mode,
+) -> (Option<victory_hle::streamline::Mode>, Option<&'static str>) {
+    use victory_hle::streamline::Mode;
+    match (wanted, dlss_available, series_s) {
+        (false, _, _) => (None, None),
+        (true, true, _) => (Some(asked), None),
+        (true, false, false) => (
+            None,
+            Some(
+                "the title's FidelityFX path is left out: without DLSS the title's own FidelityFX upscales, which takes the Series S sizes only (1920x1080 out), and at this output the title stops at its first upscaling; frame generation and VICTORY_FSR_PATH need DLSS on Series X",
+            ),
+        ),
+        (true, false, true) if matches!(asked, Mode::Dlaa | Mode::Quality) => (Some(asked), None),
+        (true, false, true) => (
+            Some(Mode::Quality),
+            Some(
+                "scene at 1280x720 (quality): without DLSS the title's own FidelityFX upscales, which takes 1280x720 or 1920x1080 in only",
+            ),
+        ),
+    }
+}
+
 #[cfg(windows)]
 pub fn run(
     exe: &Path,
@@ -120,26 +351,75 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
+    if let Some(dir) = cfg.prepare_page_files()? {
+        victory_hle::modules::xmem::use_page_files(dir);
+    }
     // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`): Streamline
     // is loaded before anything of the title or the host GPU, and fails soft;
     // only if it offers one of them does the title render through its
     // FidelityFX path, which DLSS takes over (`native_1440p::prepare_upscaler`).
     let mut asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
     asked.series_s = matches!(console, Console::SeriesS);
+    // No DLAA on Series S (`Mode::on_console`): the scene stays the title's own 1280x720,
+    // also when frame generation alone would keep it at the picture's size.
+    if asked.fit_console() {
+        println!("upscaling      no DLAA on Series S: its 1920x1080 scene stops the game at the start; the game's 1280x720 (quality) instead");
+    }
+    // A full-size scene fits only where it is no larger than the title's own:
+    // Series X with the 1440p output (below), not its 2160p one nor Series S.
+    let output_1440p = ["VICTORY_RENDER_1080P", "VICTORY_NATIVE_1440P"].iter().any(|v| std::env::var(v).as_deref() == Ok("1"));
+    let full_size_fits = matches!(console, Console::SeriesX) && output_1440p;
+    let mode = asked.mode.for_scene(full_size_fits);
+    if mode != asked.mode {
+        println!(
+            "upscaling      {} needs a scene the size of the output, which the title has no room for here (only Series X with the 1440p output): {} instead",
+            asked.mode.name(),
+            mode.name()
+        );
+        asked.mode = mode;
+    }
     let available = victory_hle::streamline::init(&asked);
+    let pc_fsr = execute
+        && !available.dlss
+        && std::env::var("VICTORY_PC_FSR").as_deref() == Ok("1")
+        && victory_hle::modules::fidelityfx::init_pc(&asked.fidelityfx_dir);
+    let pc_fg4 = pc_fsr && asked.fsr_framegen
+        && victory_hle::streamline::enable_host_fsr4(&asked.fidelityfx_dir);
     // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
-    // comparison, and on Series X what that path alone looks like.
+    // comparison (Series S only: see `upscaler_mode`).
     let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
     // (FSR 3 frame generation reads the upscaling's inputs as DLSS Frame
     // Generation does: the title renders through its FidelityFX path too.)
-    let upscaler = (available.dlss || available.framegen || available.fsr_framegen || fsr_path).then_some(asked.mode);
+    // Series S keeps its established title dimensions. Series X uses the
+    // existing startup scale patch only when the host upscaler passed preflight.
+    let pc_mode = pc_fsr && matches!(console, Console::SeriesX);
+    let (upscaler, changed) = upscaler_mode(
+        available.dlss || available.framegen || available.fsr_framegen || pc_mode || fsr_path,
+        available.dlss,
+        asked.series_s,
+        asked.mode,
+    );
+    if pc_fsr {
+        println!("upscaling      PC FidelityFX; experimental FSR 4 frame generation {}", if pc_fg4 { "requested" } else { "off" });
+    }
+    if let Some(why) = changed {
+        println!("upscaling      {why}");
+    }
     // What this card does for frame generation (also on the picture for the first seconds).
     for (i, line) in victory_hle::streamline::notice_at_start().iter().enumerate() {
         println!("{}{line}", if i == 0 { "frame gen      " } else { "               " });
     }
-    if fsr_path && !asked.any() {
-        println!("upscaling      the title's own FidelityFX at the {} scale (VICTORY_FSR_PATH=1)", asked.mode.name());
+    // Without a playback device the title freezes at the story's loading screen (issue #305).
+    if victory_hle::modules::audio::output::has_playback_device() == Some(false) {
+        use victory_hle::modules::audio::output::NO_OUTPUT_NOTICE;
+        for (i, line) in NO_OUTPUT_NOTICE.iter().enumerate() {
+            println!("{}{line}", if i == 0 { "audio          " } else { "               " });
+        }
+        victory_hle::start_notice::add(&NO_OUTPUT_NOTICE);
+    }
+    if let Some(mode) = upscaler.filter(|_| fsr_path && !asked.any()) {
+        println!("upscaling      the title's own FidelityFX at the {} scale (VICTORY_FSR_PATH=1)", mode.name());
     }
     if asked.any() {
         println!(
@@ -158,8 +438,24 @@ pub fn run(
     let hash = prepared.original_hash.to_hex();
     let build = victory_game::identify(&hash);
     match build {
-        Some(build) => println!("build          {} ({hash})", build.label),
+        Some(build) => {
+            println!("build          {} ({hash})", build.label);
+            // The archive the title opens first: without it, or with another file in its
+            // place, the title stops in its package mounts at a breakpoint (+0x2237178)
+            // before any window, which names nothing (Marvisak/VIctory#8 and #12).
+            if execute {
+                let title_dir = exe.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                // Every archive of the package first, by name (a look-alike named) and by its
+                // start (`missing_archives`, `damaged_archives`), then upstream's check.
+                check_archives(title_dir, build.archives)?;
+                check_startup_archive(&title_dir.join(build.startup_archive))?;
+            }
+        }
         None => println!("build          unknown ({hash})"),
+    }
+    if let Some(build) = build {
+        let skip = std::env::var(SKIP_FILE_CHECK_ENV).ok();
+        check_package_files(build, exe.parent().unwrap_or(Path::new(".")), execute, skip.as_deref())?;
     }
     // (Not with the title's FidelityFX path asked for: DLSS, frame
     // generation and `VICTORY_FSR_PATH` take the title's FidelityFX
@@ -176,7 +472,7 @@ pub fn run(
             println!("display        VICTORY_RENDER_1080P is left out: VICTORY_DLSS_MODE sets the scene's size");
         }
         let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())
-            .map_err(|e| if victory_game::identify(&hash).is_some() { e } else { e.context(changed_copy(exe)) })?;
+            .map_err(|e| if build.is_some() { e } else { e.context(changed_copy(exe)) })?;
         // The display mode reported to the title stays the 3840x2160 default
         // (`dxgi::display_size`), as on Series S: the output is 1440p from the
         // title's own settings (`native_1440p::prepare`).
@@ -186,21 +482,21 @@ pub fn run(
         }
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
-                let [rw, rh] = mode.render_size([native_1440p::WIDTH, native_1440p::HEIGHT]);
+                let [rw, rh] = mode.render_size([native_1440p::width(), native_1440p::height()]);
                 println!(
                     "display        {}x{} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
-                    native_1440p::WIDTH,
-                    native_1440p::HEIGHT,
+                    native_1440p::width(),
+                    native_1440p::height(),
                     mode.name()
                 );
-                cfg.cache_subdir(&format!("images/native-1440p-upscaler-{}-sdr", mode.name()))?
+                cfg.cache_subdir(&format!("images/native-{}x{}-upscaler-{}-sdr", native_1440p::width(), native_1440p::height(), mode.name()))?
             }
             other => {
                 if let Some((_, Err(e))) = other {
                     println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
                 }
-                println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::WIDTH, native_1440p::HEIGHT);
-                cfg.cache_subdir(if render_1080p { "images/1080p-to-1440p-sdr" } else { "images/native-1440p-sdr" })?
+                println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::width(), native_1440p::height());
+                cfg.cache_subdir(&format!("images/{}-{}x{}-sdr", if render_1080p { "1080p-to" } else { "native" }, native_1440p::width(), native_1440p::height()))?
             }
         }
     } else if let Some(mode) = upscaler {
@@ -225,8 +521,52 @@ pub fn run(
                 cfg.cache_subdir("images")?
             }
         }
+    } else if std::env::var("VICTORY_NATIVE_4K").as_deref() == Ok("1") && matches!(console, Console::SeriesX) {
+        // The scene at the output's size with no upscaler at all: the stock
+        // path, its temporal pass at scale 1 (`prepare_native_scene`). With
+        // DLSS on, `VICTORY_DLSS_MODE=dlaa` above is the full-size scene.
+        match native_1440p::prepare_native_scene(&mut prepared) {
+            Ok(()) => {
+                println!("display        the title's output, scene at its full size through the title's own temporal pass (no upscaler)");
+                cfg.cache_subdir("images/native-scene")?
+            }
+            Err(e) => {
+                println!("display        the full-size scene was not patched in: {e:#}");
+                cfg.cache_subdir("images")?
+            }
+        }
     } else {
         cfg.cache_subdir("images")?
+    };
+    // Room for a full-size scene on Series X (`heap_budget`): the title's
+    // render-target heap and its scene pool made bigger, each in a folder of
+    // its own beside the others.
+    let series_x = matches!(console, Console::SeriesX);
+    let images = match heap_budget::rt_heap_asked().filter(|_| series_x) {
+        Some(bytes) => match heap_budget::prepare_rt_heap(&mut prepared, bytes) {
+            Ok(()) => {
+                println!("memory         render-target heap {} MB (stock 2199 MB)", bytes >> 20);
+                image_folder_with(&images, &format!("rtheap{}", bytes >> 20))?
+            }
+            Err(e) => {
+                println!("memory         the render-target heap was not made bigger: {e:#}");
+                images
+            }
+        },
+        None => images,
+    };
+    let images = match heap_budget::scene_pool_asked().filter(|_| series_x) {
+        Some(units) => match heap_budget::prepare_scene_pool(&mut prepared, units) {
+            Ok(array) => {
+                println!("memory         scene pool {} MB (stock 710 MB), its array of units in a new section at +{array:#x}", units / 16);
+                image_folder_with(&images, &format!("scenepool{}", units / 16))?
+            }
+            Err(e) => {
+                println!("memory         the scene pool was not made bigger: {e:#}");
+                images
+            }
+        },
+        None => images,
     };
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
@@ -346,10 +686,38 @@ pub fn run(
     // generation is on (bound as before otherwise).
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
+    if execute && std::env::var_os("VICTORY_PROMPTS").is_none_or(|mode| mode == "keys") {
+        show_keys_in_prompts(&image, build);
+    }
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+    }
+    // Descriptor heap hooks (VICTORY_HEAP_HOOKS=1): every store of the title's
+    // into its view heap goes through our view of its pages and notes its
+    // slots, so a round of the heaps' records reads those slots and no others
+    // (`victory-gpu`'s `heap_hooks`). All of them or none: a site whose bytes
+    // differ leaves the title as it is, and says which.
+    #[cfg(windows)]
+    if execute && victory_hle::heap_hooks::on() {
+        use victory_loader::heap_sites::{apply, sites};
+        let size = image.info().size_of_image as usize;
+        let sites = sites();
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // cells and the call are statics of `victory-gpu`.
+        match unsafe { apply(image.base(), size, victory_hle::heap_hooks::cells_address(), victory_hle::heap_hooks::resolve_address(), &sites) } {
+            Ok((hooked, mirror)) => {
+                println!("heap hooks: {} places of the title's stores into its view heap hooked", hooked.len());
+                victory_hle::heap_hooks::hooked(image.base(), size, hooked.iter().map(|h| (h.span, h.stub, h.len)).collect(), mirror);
+                // The trace of the writers no hook took, beside the crash log.
+                victory_hle::heap_hooks::trace_to(temp.with_file_name("heap-writers.tsv"));
+            }
+            Err(why) => {
+                println!("heap hooks: off for this executable: {why}");
+                victory_hle::heap_hooks::refused(&why);
+            }
+        }
     }
     // The frame rate. VICTORY_FRAME_INTERVAL_MS, or else
     // VICTORY_FRAME_INTERVAL_US (the launcher's no-cap default of 1000):
@@ -365,24 +733,31 @@ pub fn run(
         use victory_loader::frame_rate::{
             Patched, SITES, apply, asked_interval_ms, asked_interval_us, title_interval_us, title_rate,
         };
-        let clock = asked_interval_ms()
+        let coupled = asked_interval_ms();
+        let clock = coupled
             .map(|ms| (ms, "VICTORY_FRAME_INTERVAL_MS"))
             .or_else(|| asked_interval_us().map(|us| (us as f64 / 1000.0, "VICTORY_FRAME_INTERVAL_US")));
         if let Some((ms, from)) = clock {
             let asked = std::env::var("VICTORY_TITLE_FPS").ok();
-            match title_rate(ms, asked.as_deref()) {
-                Some(rate) => {
-                    let size = image.info().size_of_image as usize;
-                    // SAFETY: the image stays mapped and nothing of it has run yet.
-                    let done = unsafe { apply(image.base(), size, rate, &SITES) };
-                    let patched = done.iter().filter(|d| **d == Patched::Done).count();
-                    println!(
-                        "frame rate: our clock {ms} ms ({from}); the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
-                        SITES.len(),
-                        title_interval_us(rate, false)
-                    );
+            if let Some(rate) = title_rate(ms, asked.as_deref()) {
+                let size = image.info().size_of_image as usize;
+                // SAFETY: the image stays mapped and nothing of it has run yet.
+                let done = unsafe { apply(image.base(), size, rate, &SITES) };
+                if done.iter().all(|&status| status == Patched::Done) {
+                    println!("frame rate: our clock {ms} ms ({from}); the title's rate {rate} ({} reads patched; it asks for {} us at 60 Hz)", done.len(), title_interval_us(rate, false));
+                } else {
+                    if coupled.is_some() {
+                        victory_hle::decline_coupled_interval();
+                    }
+                    eprintln!("frame rate: could not patch all title-rate sites for {from}={ms} ms");
                 }
-                None => println!("frame rate: our clock {ms} ms ({from}); the title's own rate (30) left as it is"),
+            } else if asked.as_deref().is_some_and(|spec| spec.trim() == "off") {
+                println!("frame rate: our clock {ms} ms ({from}); the title's own rate left as it is");
+            } else {
+                if coupled.is_some() {
+                    victory_hle::decline_coupled_interval();
+                }
+                eprintln!("frame rate: invalid VICTORY_TITLE_FPS with {from}={ms} ms");
             }
         }
     }
@@ -393,8 +768,19 @@ pub fn run(
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
+    // SAFETY: the title image is mapped and bound, and no title thread runs yet.
+    unsafe { victory_hle::mousehook::install(image.base()) };
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
+    // In every build, so a release run can be timed on the game clock.
+    timers(image.base(), image.info().size_of_image as usize);
+    // The capture is diagnostics only: a run set up for it on a plain build
+    // would otherwise save no picture and say nothing.
+    #[cfg(not(feature = "diagnostics"))]
+    if std::env::var_os("VICTORY_CAPTURE").is_some() {
+        eprintln!("VIctory: VICTORY_CAPTURE is set, but this build has no diagnostics feature: nothing is captured");
+    }
+    quiet_title_watchdog(image.base(), image.info().size_of_image as usize);
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -406,13 +792,56 @@ pub fn run(
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // The screen stays on while the title runs: the pad's input reaches the
+    // title through GameInput's synthetic pad, which the system's own activity
+    // timer never counts, so the power plan's display timeout would turn the
+    // picture off with the pad still in hand (`VICTORY_KEEP_AWAKE=0`: leave it
+    // to the power plan). Held until the title's main thread ends.
+    let _awake = if victory_hle::awake::asked() {
+        match victory_hle::awake::hold() {
+            Some(held) => {
+                println!("display        the screen stays on while the title runs");
+                Some(held)
+            }
+            None => {
+                println!("display        the screen could not be held on: the power plan's timeouts apply");
+                None
+            }
+        }
+    } else {
+        println!("display        the power plan's own screen timeout (VICTORY_KEEP_AWAKE=0)");
+        None
+    };
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
+    #[cfg(windows)]
+    victory_hle::heap_hooks::write_trace();
     Ok(())
+}
+
+#[cfg(windows)]
+fn show_keys_in_prompts(
+    image: &victory_loader::LoadedImage,
+    build: Option<&victory_game::KnownBuild>,
+) {
+    let Some(build) = build else {
+        println!("prompts        gamepad pictures: keyboard prompts require a known build");
+        return;
+    };
+    if std::env::var_os("VICTORY_MNK_BINDINGS").is_some() {
+        println!("prompts        gamepad pictures: keyboard prompts use the stock Victory bindings");
+        return;
+    }
+    // SAFETY: the original executable's hash matched this build. The mapped
+    // image is bound and no title thread is running yet.
+    match unsafe { victory_game::prompts::hook::install(image, build.key_prompts) } {
+        Ok(()) => println!("prompts        keyboard keys: hook placed"),
+        Err(refused) => println!("prompts        gamepad pictures: {refused}"),
+    }
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and
@@ -423,7 +852,6 @@ fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) 
     victory_loader::profile_on_schedule(victory_hle::frame_phase);
     victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
-    timers(image.base(), image.info().size_of_image as usize);
     poke(image.base(), image.info().size_of_image as usize);
     // Debugging aid: `VICTORY_CRASH_SAVE=<rva>:<len>,...` (hex) writes those
     // title ranges to `crash-<rva>.bin` in the cache dir on a crash.
@@ -476,7 +904,7 @@ fn watch(base: usize, size: usize) {
 /// second (`victory_loader::frame_rate`): its frame time and limiter flag,
 /// and each timer's two times, step in seconds and in milliseconds. Whether
 /// game time keeps to the wall clock at any frame rate is read from these.
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 fn timers(base: usize, size: usize) {
     use victory_loader::frame_rate::{FRAME_US, LIMITER_ON, TIMERS};
     if std::env::var("VICTORY_TIMER_LOG").ok().as_deref() != Some("1") {
@@ -511,6 +939,53 @@ fn timers(base: usize, size: usize) {
         }
     });
 }
+
+/// The title's watchdog thread ends the process when the title's heartbeat has not changed for 30
+/// one-second ticks: it writes `0x4D8BD421` to address 0 (`+0x23cf683`, an access violation
+/// that reads as a crash). Here a stall that recovers (a long shader build or stream-in on a slow
+/// PC) is not a hang, and every run on an RTX 5060 Laptop that ended at `+0x23cf683` had stood 30 s
+/// with its frames stopped first. Bit 0 of the byte at `+0x71b6340` is the watchdog's quit flag:
+/// set, its thread leaves before it counts (found in trustno1-coder/VIctory-NVIDIA#1428). Set here
+/// only for the image this was read from: the trap must be where it was found. Set again every
+/// half second, as the title may clear it while it starts. `VICTORY_TITLE_WATCHDOG=1`: the
+/// title's watchdog is left alone.
+#[cfg(windows)]
+fn quiet_title_watchdog(base: usize, size: usize) {
+    const TRAP: usize = 0x23cf683;
+    const TRAP_BYTES: [u8; 11] = [0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x21, 0xd4, 0x8b, 0x4d];
+    const QUIT: usize = 0x71b6340;
+    if std::env::var_os("VICTORY_TITLE_WATCHDOG").is_some_and(|v| v == "1") {
+        return;
+    }
+    if TRAP + TRAP_BYTES.len() > size || QUIT >= size {
+        return;
+    }
+    // SAFETY: inside the mapped image (checked above); code is readable.
+    let found = unsafe { std::slice::from_raw_parts((base + TRAP) as *const u8, TRAP_BYTES.len()) };
+    if found != TRAP_BYTES {
+        eprintln!("VIctory: the title's watchdog was not found where it is in the image this was made for: left alone");
+        return;
+    }
+    eprintln!(
+        "VIctory: the title's 30 s watchdog is told to quit, so a long stall is not ended as a crash at +0x23cf683 \
+         (VICTORY_TITLE_WATCHDOG=1: left alone)"
+    );
+    let flag = base + QUIT;
+    let started = std::thread::Builder::new().name("victory-watchdog-off".to_owned()).spawn(move || {
+        loop {
+            // SAFETY: a byte of the image's writable data (the flag the watchdog reads), checked above.
+            let byte = unsafe { &*(flag as *const std::sync::atomic::AtomicU8) };
+            byte.fetch_or(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    });
+    if let Err(error) = started {
+        eprintln!("VIctory: the title's watchdog could not be told to quit: {error}");
+    }
+}
+
+#[cfg(not(windows))]
+fn quiet_title_watchdog(_: usize, _: usize) {}
 
 /// Debugging aid: `VICTORY_POKE=<rva>:<byte>,...` (hex) writes the byte at
 /// each title+rva twice a second. A title that ends itself when its main
@@ -720,6 +1195,24 @@ impl LoaderLock {
 }
 
 #[cfg(test)]
+mod package_tests {
+    use super::check_package_files;
+
+    #[test]
+    fn a_missing_required_file_stops_the_run_unless_skipped() {
+        let build = &victory_game::KNOWN_BUILDS[0];
+        assert!(!build.required_files.is_empty());
+        let dir = std::env::temp_dir().join(format!("victory-package-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = check_package_files(build, &dir, true, None).unwrap_err().to_string();
+        assert!(err.contains("ttdb_graphics.ttpf") && err.contains("VICTORY_SKIP_FILE_CHECK=1"), "{err}");
+        assert!(check_package_files(build, &dir, true, Some("1")).is_ok());
+        assert!(check_package_files(build, &dir, false, None).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod absent_tests {
     use super::absent_title_dlls;
 
@@ -759,6 +1252,21 @@ mod absent_tests {
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    /// An executable the 1440p patch does not know is told what starts without it, the 4K
+    /// picture or the Series S profile, and not "DLSS off", which does not help (#1300).
+    #[test]
+    fn a_changed_executable_is_told_what_starts_without_the_patch() {
+        let dir = std::env::temp_dir().join(format!("victory-changed-exe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("game_scarlett_master.exe");
+        std::fs::write(&exe, b"not the retail build").unwrap();
+        let told = super::changed_copy(&exe);
+        assert!(told.contains(&exe.display().to_string()) && told.contains("restore it"), "{told}");
+        assert!(told.contains("VICTORY_MENU_RES=4k") && told.contains("SERIES S"), "{told}");
+        assert!(!told.contains("DLSS off") && !told.contains("1080p class"), "{told}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn loader_lock_is_reentrant_and_exclusive() {
         let lock = Arc::new(super::LoaderLock::default());
@@ -777,6 +1285,34 @@ mod tests {
         assert_eq!(*order.lock().unwrap(), [1, 2]);
     }
 
+    /// Without DLSS the title's own FidelityFX upscales: never at a Series X
+    /// output, and on Series S only from 1280x720 or 1920x1080.
+    #[test]
+    fn the_titles_own_upscaler_gets_only_sizes_it_takes() {
+        use super::upscaler_mode;
+        use victory_hle::streamline::Mode;
+        let all = [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance];
+        for mode in all {
+            // Nothing needs the path: it is not patched in.
+            for (dlss, series_s) in [(false, false), (true, false), (false, true), (true, true)] {
+                assert_eq!(upscaler_mode(false, dlss, series_s, mode), (None, None));
+            }
+            // DLSS takes the upscalings: the scale asked, on both consoles.
+            assert_eq!(upscaler_mode(true, true, false, mode), (Some(mode), None));
+            assert_eq!(upscaler_mode(true, true, true, mode), (Some(mode), None));
+            // Series X without DLSS: left out, and said why.
+            let (x, why) = upscaler_mode(true, false, false, mode);
+            assert_eq!(x, None);
+            assert!(why.is_some_and(|w| w.contains("Series X")), "{why:?}");
+            // Series S without DLSS: a scene its tables take.
+            let (s, why) = upscaler_mode(true, false, true, mode);
+            let s = s.expect("patched in on Series S");
+            assert!(matches!(s, Mode::Dlaa | Mode::Quality), "{mode:?} -> {s:?}");
+            assert!([[1920, 1080], [1280, 720]].contains(&s.render_size([1920, 1080])), "{s:?}");
+            assert_eq!(why.is_some(), s != mode, "{mode:?}");
+        }
+    }
+
     #[test]
     fn cpu_feature_check_matches_host() {
         let skip = std::env::var(super::SKIP_CPU_CHECK_ENV).ok();
@@ -786,6 +1322,107 @@ mod tests {
         #[cfg(not(target_arch = "x86_64"))]
         let expected_ok = true;
         assert_eq!(super::check_cpu_features().is_ok(), expected_ok);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod startup_archive_tests {
+    /// Series 1.0.2.1 is known with its startup archive, which is checked before the title
+    /// runs: an RPF9 one passes; another file, one too short and none at all are named.
+    #[test]
+    fn the_startup_archive_is_checked_before_the_title_runs() {
+        let build = victory_game::identify("B99F876B74D4A77F03AF5F878223B27BD647B5C35A79D5DECD9F716504239E93").unwrap();
+        assert_eq!((build.label, build.startup_archive), ("Xbox Series master", "appdata0.rpf"));
+        let dir = std::env::temp_dir().join(format!("victory-startup-archive-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        assert!(super::check_startup_archive(&file("rpf9.rpf", b"9FPR\0\0\0\0")).is_ok());
+        let cases = [
+            (file("rpf7.rpf", b"RPF7\0\0\0\0"), "is not an RPF9 archive"),
+            (file("short.rpf", b"9F"), "cannot read the startup archive"),
+            (dir.join("missing.rpf"), "cannot read the startup archive"),
+        ];
+        for (path, says) in cases {
+            let error = format!("{:#}", super::check_startup_archive(&path).unwrap_err());
+            assert!(error.contains(says) && error.contains(&path.display().to_string()), "{error}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every `.rpf` beside the executable and under `pack` must start as RPF9: a zeroed one
+    /// (as Marvisak/VIctory#3492's), a short one and a foreign one are named, in order and
+    /// relative to the folder; other files and folders are not looked at.
+    #[test]
+    fn damaged_archives_of_the_package_are_named() {
+        let dir = std::env::temp_dir().join(format!("victory-archives-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for sub in ["pack/story000_restofworld", "pack/story000/data", "backup"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let file = |name: &str, bytes: &[u8]| std::fs::write(dir.join(name), bytes).unwrap();
+        file("appdata0.rpf", b"9FPR\0\0\0\0");
+        file("levels.RPF", b"9FPR\0\0\0\0");
+        file("audio.rpf", &[0; 64]);
+        file("pack/story000/data/maps.rpf", b"9FPR\0\0\0\0");
+        file("pack/story000_restofworld/story000_restofworld.rpf", &[0; 64]);
+        file("pack/story000/data/short.rpf", b"9F");
+        file("pack/story000/data/maps.ttpf", &[0; 64]);
+        file("backup/appdata0.rpf", &[0; 64]);
+        file("notes.txt", b"not an archive");
+        let damaged: Vec<String> = super::damaged_archives(&dir)
+            .iter()
+            .map(|p| p.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert_eq!(
+            damaged,
+            ["audio.rpf", "pack/story000/data/short.rpf", "pack/story000_restofworld/story000_restofworld.rpf"]
+        );
+        let error = format!("{:#}", super::check_archives(&dir, &[]).unwrap_err());
+        assert!(error.starts_with("3 of the game's archives") && error.contains("audio.rpf"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+        // a whole package passes
+        let whole = std::env::temp_dir().join(format!("victory-archives-whole-{}", std::process::id()));
+        std::fs::create_dir_all(whole.join("pack/a")).unwrap();
+        std::fs::write(whole.join("common.rpf"), b"9FPR\0\0\0\0").unwrap();
+        std::fs::write(whole.join("pack/a/b.rpf"), b"9FPR\0\0\0\0").unwrap();
+        assert!(super::check_archives(&whole, &["common.rpf"]).is_ok());
+        let _ = std::fs::remove_dir_all(&whole);
+    }
+
+    /// An archive of the known build missing beside the executable is named, with a download's
+    /// second copy beside it (`appdata0 (1).rpf`, as in #1190) offered as what it may be; the
+    /// build's own list names the twelve.
+    #[test]
+    fn missing_archives_are_named_with_their_look_alikes() {
+        let build = victory_game::identify("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").unwrap();
+        assert_eq!(build.archives.len(), 12);
+        assert!(build.archives.contains(&build.startup_archive));
+        let dir = std::env::temp_dir().join(format!("victory-archives-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in build.archives.iter().filter(|n| !["appdata0.rpf", "levels.rpf", "data.rpf"].contains(n)) {
+            std::fs::write(dir.join(name), b"9FPR\0\0\0\0").unwrap();
+        }
+        std::fs::write(dir.join("appdata0 (1).rpf"), b"9FPR\0\0\0\0").unwrap();
+        std::fs::write(dir.join("levels(2).rpf"), b"9FPR\0\0\0\0").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+        let missing = super::missing_archives(&dir, build.archives);
+        assert_eq!(
+            missing,
+            [
+                ("appdata0.rpf".to_owned(), vec!["appdata0 (1).rpf".to_owned()]),
+                ("data.rpf".to_owned(), vec![]),
+                ("levels.rpf".to_owned(), vec!["levels(2).rpf".to_owned()]),
+            ]
+        );
+        let error = format!("{:#}", super::check_archives(&dir, build.archives).unwrap_err());
+        assert!(error.starts_with("3 of the game's archives are not beside"), "{error}");
+        assert!(error.contains("appdata0.rpf (there is appdata0 (1).rpf: rename it"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -832,7 +1469,8 @@ fn hex_str(bytes: &[u8]) -> String {
 /// either unless `own_upscaler`: they make the title keep its own upscaler,
 /// and the FidelityFX path of DLSS and frame generation needs the title's
 /// choice left alone), then
-/// any from `VICTORY_TITLE_PATCH=<rva>:<old hex>:<new hex>,...`. The old
+/// any from `VICTORY_TITLE_PATCH=<rva>:<old hex>:<new hex>,...` and
+/// `VICTORY_SKIP_TO_IIS`. The old
 /// bytes must be there (another build of the title is refused), and the
 /// patched copy has a file name of its own.
 #[cfg(windows)]
@@ -861,6 +1499,12 @@ fn apply_title_patches(
         let rva = u32::from_str_radix(parts[0].trim().trim_start_matches("0x"), 16)?;
         patches.push((rva, from_hex(parts[1])?, from_hex(parts[2])?));
         names.push("VICTORY_TITLE_PATCH".to_owned());
+    }
+    // `VICTORY_SKIP_TO_IIS=1` or `all`: the title's -skipToIIS switch (`victory_loader::scenes`).
+    let skip = std::env::var("VICTORY_SKIP_TO_IIS").unwrap_or_default();
+    for p in victory_loader::scenes::patches(skip.trim()) {
+        patches.push(p);
+        names.push("VICTORY_SKIP_TO_IIS".to_owned());
     }
     if patches.is_empty() {
         return Ok(());

@@ -262,6 +262,12 @@ pub(super) struct Trace {
     pub(super) frames: Vec<(u64, u32)>,
 }
 
+enum CardStart {
+    Unavailable,
+    AtBoundary,
+    Sent { thread: u32, at: u64 },
+}
+
 impl Trace {
     /// `stamps`: the card's times of a submission by its place, as ticks.
     pub(super) fn new(mut events: Vec<Event>, stamps: &[(u64, u64)]) -> Trace {
@@ -276,6 +282,7 @@ impl Trace {
         };
         for (i, e) in events.iter().enumerate() {
             match e.kind {
+                Kind::Point => (),
                 Kind::Span | Kind::Calls | Kind::Kernel => trace.spans.entry(e.thread).or_default().push(i),
                 Kind::Wait => trace.waits.entry(e.thread).or_default().push(Wait {
                     t0: e.t0,
@@ -388,12 +395,12 @@ impl Trace {
             let name = self.events[w.event].name;
             if w.fence != 0 && w.fence != COPY_QUEUE {
                 match self.card(w.fence, w.t1, until, &mut out) {
-                    Some((sender, at)) if at < t => {
+                    CardStart::Sent { thread: sender, at } if at < t => {
                         (thread, t) = (sender, at);
                         continue;
                     }
-                    Some(_) => {}
-                    None => break,
+                    CardStart::AtBoundary => break,
+                    CardStart::Sent { .. } | CardStart::Unavailable => {}
                 }
             }
             match self.waker(thread, &w) {
@@ -428,13 +435,14 @@ impl Trace {
 
     /// The card's part of a chain: it reached `fence` by `t`. Back through
     /// the submissions that stood in its queue, to the sending of one that
-    /// found it idle: by whom, and when; `None` if that goes back before
-    /// `until`, or (nothing put in) if the card's times are not known.
-    fn card(&self, fence: u64, t: u64, until: u64, out: &mut Vec<Part>) -> Option<(u32, u64)> {
+    /// found it idle, or to `until`. Adds nothing if its times are unknown.
+    fn card(&self, fence: u64, t: u64, until: u64, out: &mut Vec<Part>) -> CardStart {
         let mut i = self.runs.partition_point(|r| r.fence < fence);
-        let first = self.runs.get(i)?;
-        if first.on == (0, 0) || first.t0 >= t {
-            return Some((0, u64::MAX));
+        let Some(first) = self.runs.get(i) else {
+            return CardStart::Unavailable;
+        };
+        if first.fence != fence || first.on == (0, 0) || first.t0 >= t {
+            return CardStart::Unavailable;
         }
         let part = |from: u64, to: u64, cause: &str| Part {
             from: from.max(until),
@@ -449,7 +457,7 @@ impl Trace {
             let begun = run.on.0.clamp(run.t0.min(end), end);
             out.push(part(begun, end, "the card running submissions"));
             if begun <= until {
-                return None;
+                return CardStart::AtBoundary;
             }
             match i.checked_sub(1).map(|before| self.runs[before]) {
                 Some(before) if before.on != (0, 0) && before.on.1 >= run.t0 => {
@@ -458,13 +466,13 @@ impl Trace {
                     end = to;
                     i -= 1;
                     if end <= until {
-                        return None;
+                        return CardStart::AtBoundary;
                     }
                 }
                 _ => {
                     let sent = run.t1.min(begun);
                     out.push(part(sent, begun, "sent, the card not started yet"));
-                    return Some((run.thread, sent));
+                    return CardStart::Sent { thread: run.thread, at: sent };
                 }
             }
         }
@@ -745,6 +753,11 @@ pub(super) fn chrome(
                     escaped(&site)
                 )?;
             }
+            Kind::Point => write!(
+                out,
+                ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"name\":\"{}\",\"args\":{{\"id\":{}}}}}",
+                escaped(e.name), e.a
+            )?,
             _ => write!(
                 out,
                 ",\n{{\"ph\":\"X\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"dur\":{dur:.1},\"cat\":\"{:?}\",\"name\":\"{}\",\
@@ -794,7 +807,11 @@ pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after:
     if lost > 0 {
         let _ = writeln!(text, "\n{lost} events were lost: the buffer was full");
     }
-    let beside = file.with_extension("txt");
+    let beside = if file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("txt")) {
+        file.with_extension("summary.txt")
+    } else {
+        file.with_extension("txt")
+    };
     let written = std::fs::write(&beside, text).and_then(|()| {
         let mut out = std::io::BufWriter::new(std::fs::File::create(file)?);
         chrome(&trace, &mut names, &data.stacks, after, &mut out)?;
@@ -826,6 +843,76 @@ mod tests {
 
     fn causes(parts: &[Part]) -> Vec<(u32, u64, u64, &str)> {
         parts.iter().map(|p| (p.thread, p.from, p.to, p.cause.as_str())).collect()
+    }
+
+    #[test]
+    fn a_fence_without_a_submission_keeps_the_wait_and_earlier_work() {
+        let events = vec![
+            event(Kind::Span, "recording", 1, (100, 120), 0, 0),
+            event(Kind::Wait, "fence wait", 1, (120, 180), 99, 12),
+            event(Kind::Span, "present", 1, (180, 200), 0, 0),
+        ];
+        let trace = Trace::new(events, &[]);
+        assert_eq!(
+            causes(&trace.chain(1, 200, 100)),
+            [
+                (1, 180, 200, "present"),
+                (1, 120, 180, "the card (no times of it)"),
+                (1, 100, 120, "recording"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_missing_fence_does_not_use_the_next_timed_submission() {
+        let events = vec![
+            event(Kind::Span, "recording", 1, (100, 120), 0, 0),
+            event(Kind::Wait, "fence wait", 1, (120, 180), 99, 12),
+            event(Kind::Sent, "submit", 2, (135, 140), 13, 1),
+            event(Kind::Span, "present", 1, (180, 200), 0, 0),
+        ];
+        let trace = Trace::new(events, &[(150, 170)]);
+        assert_eq!(
+            causes(&trace.chain(1, 200, 100)),
+            [
+                (1, 180, 200, "present"),
+                (1, 120, 180, "the card (no times of it)"),
+                (1, 100, 120, "recording"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_exact_timed_fence_traces_the_card_to_the_frame_cutoff() {
+        let events = vec![
+            event(Kind::Wait, "fence wait", 1, (120, 180), 99, 12),
+            event(Kind::Sent, "submit", 2, (135, 140), 12, 1),
+        ];
+        let trace = Trace::new(events, &[(150, 170)]);
+        assert_eq!(
+            causes(&trace.chain(1, 180, 155)),
+            [
+                (0, 170, 180, "the card was done, the wait not over yet"),
+                (0, 155, 170, "the card running submissions"),
+            ]
+        );
+    }
+
+    #[test]
+    fn trace_and_summary_use_distinct_paths() {
+        for (trace_name, summary_name) in [
+            ("timeline.json", "timeline.txt"),
+            ("timeline.txt", "timeline.summary.txt"),
+            ("timeline.TXT", "timeline.summary.txt"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let trace = dir.path().join(trace_name);
+            let data = Data { events: vec![], stacks: vec![], lost: 0 };
+            let threads = Threads::default();
+            write(&trace, data, &threads, &threads, vec![]);
+            assert!(std::fs::read_to_string(trace).unwrap().starts_with("{\"traceEvents\":"));
+            assert_eq!(std::fs::read_to_string(dir.path().join(summary_name)).unwrap(), "no frames\n");
+        }
     }
 
     /// The present's thread waited for the title's, which waited for the
@@ -937,15 +1024,22 @@ mod tests {
         let last = super::super::record::ticks();
         let me = record::thread();
         let other = worker.join().unwrap();
-        // A contended lock.
+        // A contended lock: the 20 ms it is held start once the second thread
+        // runs and is about to wait for it. (Counted from the spawn, a thread
+        // that began late on a busy processor found the lock nearly free and
+        // waited under 10 ms, or not at all: `None` below, in about one run
+        // in ten with eight test processes at once.)
         let held = lock.lock().unwrap();
+        let (started, running) = std::sync::mpsc::channel();
         let second = {
             let lock = lock.clone();
             std::thread::spawn(move || {
+                started.send(()).unwrap();
                 drop(lock.lock().unwrap());
                 record::thread()
             })
         };
+        running.recv().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
         drop(held);
         let second = second.join().unwrap();
@@ -955,11 +1049,18 @@ mod tests {
         let chain = trace.chain(me, last, first);
         let work: u64 = chain.iter().filter(|p| p.thread == other && p.cause == "the work of a test").map(|p| p.to - p.from).sum();
         assert!(ms(work) >= 20.0, "{chain:?}");
-        let contended = trace.waits[&second]
-            .iter()
-            .filter(|w| ms(w.t1 - w.t0) >= 10.0)
-            .find_map(|w| trace.waker(second, w));
-        assert_eq!(contended.map(|c| c.0), Some(me));
+        // The second thread's waits for the lock (on the object of its longest
+        // wait): 10 ms or more in all, the last ended by this thread's unlock.
+        // They can be several: WaitOnAddress returns now and then with no wake,
+        // and the lock waits again (16 waits of 1 to 4 ms for its 20 ms, beside
+        // the write watch's tests in one process), none of which was 10 ms.
+        let waits = &trace.waits[&second];
+        let lock_object = waits.iter().max_by_key(|w| w.t1 - w.t0).expect("the second thread waited").object;
+        let on_lock: Vec<&Wait> = waits.iter().filter(|w| w.object == lock_object).collect();
+        let waited: u64 = on_lock.iter().map(|w| w.t1 - w.t0).sum();
+        assert!(ms(waited) >= 10.0, "{on_lock:?}");
+        let ended = on_lock.iter().max_by_key(|w| w.t1).and_then(|w| trace.waker(second, w));
+        assert_eq!(ended.map(|c| c.0), Some(me), "{on_lock:?}");
         let mut names = Names::new();
         let sites: Vec<String> = data.stacks.iter().map(|s| names.site(s)).collect();
         assert!(sites.iter().any(|s| s.contains("real_waits_are_recorded")), "{sites:?}");
