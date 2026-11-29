@@ -6216,7 +6216,7 @@ impl State {
         };
         for stage in &p.stages {
             let t = stage.translated();
-            if stage.root_srvs.iter().any(|&(s, _)| s == victory_shader::emit::SLOT_MEMORY || s == victory_shader::emit::SLOT_STRIDES) {
+            if stage.root_srvs.iter().any(|b| b.slot == victory_shader::emit::SLOT_MEMORY || b.slot == victory_shader::emit::SLOT_STRIDES) {
                 return None;
             }
             for group in &t.tables.groups {
@@ -6234,7 +6234,7 @@ impl State {
                 }
             }
             for (views, write) in [(&stage.root_cbvs, false), (&stage.root_srvs, false), (&stage.root_uavs, true)] {
-                for &(slot, _) in views {
+                for &RootViewBinding { slot, .. } in views {
                     if slot == victory_shader::emit::SLOT_FAULTS || slot == victory_shader::emit::SLOT_TABLE_STRIDES {
                         continue;
                     }
