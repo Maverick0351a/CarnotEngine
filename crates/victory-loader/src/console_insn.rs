@@ -439,7 +439,8 @@ unsafe fn patch(at: usize, was: &[u8], new: &[u8], resume: usize) -> bool {
             return false;
         }
     }
-    flush_code(at, len);
+    // Even if the flush fails, the bytes were written and late faults must recognise them.
+    let _ = flush_code(at, len);
     installed.insert(at, Replacement { bytes: new.into(), resume });
     true
 }
