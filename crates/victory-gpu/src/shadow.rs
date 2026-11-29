@@ -4648,6 +4648,7 @@ pub(crate) fn live_copies() -> [u64; 2] {
 /// buffers kept for reuse and the bytes they reserve.
 #[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn memory() -> [u64; 6] {
+    #[cfg(feature = "diagnostics")]
     if census_due() {
         same_bytes();
     }
