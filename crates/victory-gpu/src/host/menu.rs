@@ -52,7 +52,7 @@ const COLUMNS: u32 = 60;
 const ROWS: usize = 20;
 const LINES: u32 = ROWS as u32 + 9;
 /// The action that preloads shaders, and what is said of it while it is picked.
-const PRELOAD: usize = 2;
+const PRELOAD: usize = 0;
 const ABOUT_PRELOAD: [&str; 3] = [
     "MAKES EVERY SHADER AHEAD, THEN STARTS THE GAME AGAIN.",
     "TAKES A WHILE: MAYBE A LONG TIME, DEPENDING ON HARDWARE.",
@@ -60,7 +60,7 @@ const ABOUT_PRELOAD: [&str; 3] = [
 ];
 /// The action that deletes the shaders and pipelines made so far (`VICTORY_CLEAR_SHADERS=1` at
 /// the start it asks for, `victory clear-shaders`), and what is said of it while it is picked.
-const CLEAR: usize = 3;
+const CLEAR: usize = 1;
 // The first start after a clear may draw without parts of the picture (a head, in a
 // test of the same clear on an RTX 4070: pipelines not made yet, as on a fresh
 // install); the next start, or a preload, has them (#629).
@@ -72,11 +72,11 @@ const ABOUT_CLEAR: [&str; 3] = [
 /// The note after the first Enter on it: the second one does it.
 const CONFIRM_CLEAR: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND CLEAR SHADERS";
 /// The line that sets every setting back to the play defaults.
-const RESET: usize = 4;
+const RESET: usize = 2;
 /// The actions that export and import the game's save (`crate::save_share`), and what is said
 /// of them while they are picked.
-const EXPORT: usize = 5;
-const IMPORT: usize = 6;
+const EXPORT: usize = 3;
+const IMPORT: usize = 4;
 const ABOUT_EXPORT: [&str; 3] = [
     "MAKES A ZIP OF YOUR SAVE IN SAVES, IN THE FOLDER OF",
     "GAME_SCARLETT_MASTER.EXE. SEND THAT ZIP TO SHARE IT.",
@@ -533,17 +533,29 @@ const ABOUT_CLOSE: [&str; 3] = [
     "",
     "",
 ];
-/// The lines after the settings.
-const ACTIONS: [&str; 8] = [
-    "SAVE AND RESTART NOW",
-    "SAVE FOR NEXT START",
+const ABOUT_SAVE_QUIT: [&str; 3] = [
+    "SAVES THESE SETTINGS AND CLOSES THE GAME.",
+    "PROGRESS SINCE YOUR LAST GAME SAVE IS LOST.",
+    "",
+];
+/// The lines after the settings; the three that save are the last.
+const ACTIONS: [&str; 9] = [
     "PRELOAD SHADERS (RESTARTS THE GAME)",
     "CLEAR SHADER CACHE (RESTARTS THE GAME)",
     "RESET ALL TO PLAY DEFAULTS",
     "EXPORT SAVE (TO SAVES IN THE GAME FOLDER)",
     "IMPORT SAVE (PICK FROM SAVES)",
     "CLOSE",
+    "SAVE AND CLOSE GAME",
+    "SAVE AND RESTART NOW",
+    "SAVE FOR NEXT START",
 ];
+/// The line that closes the menu, and the lines that save: and close the game, and start it
+/// again, and no more.
+const CLOSE: usize = 5;
+const SAVE_QUIT: usize = 6;
+const SAVE_RESTART: usize = 7;
+const SAVE_NEXT: usize = 8;
 /// The line under MOUSE AND KEYBOARD that opens the list of key bindings ([`binds`]):
 /// a setting of one value, never saved.
 const BINDS: &str = "VICTORY_MENU_KEY_BINDINGS";
@@ -1032,13 +1044,15 @@ impl Menu {
             && !matches!(self.values[self.at].as_str(), "" | "0")
         {
             ABOUT_FRAMEGEN_RESTART
-        } else if self.at == ITEMS.len() {
+        } else if self.at == ITEMS.len() + SAVE_RESTART {
             ABOUT_SAVE_RESTART
-        } else if self.at == ITEMS.len() + 1 {
+        } else if self.at == ITEMS.len() + SAVE_NEXT {
             ABOUT_SAVE_NEXT
+        } else if self.at == ITEMS.len() + SAVE_QUIT {
+            ABOUT_SAVE_QUIT
         } else if self.at == ITEMS.len() + RESET {
             ABOUT_RESET
-        } else if self.at == ITEMS.len() + ACTIONS.len() - 1 {
+        } else if self.at == ITEMS.len() + CLOSE {
             ABOUT_CLOSE
         } else {
             ITEMS.get(self.at).map_or([""; 3], |i| about_item(i.var))
@@ -1517,13 +1531,26 @@ impl Menu {
                 },
                 VK_RETURN if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
                 VK_RETURN => match self.at - ITEMS.len() {
-                    0 => {
+                    SAVE_RESTART => {
                         if self.save() {
                             self.restart(Then::Play);
                         }
                     }
-                    1 => {
+                    SAVE_NEXT => {
                         self.save();
+                    }
+                    SAVE_QUIT => {
+                        if self.save() {
+                            tracing::info!("settings menu: saved, closing the game");
+                            // Ended at once, as a restart ends it (`restart_as` says why).
+                            // SAFETY: this process, with nothing of its own left to save.
+                            #[cfg(windows)]
+                            unsafe {
+                                use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+                                TerminateProcess(GetCurrentProcess(), 0);
+                            }
+                            std::process::exit(0);
+                        }
                     }
                     PRELOAD if !confirmed => self.note = CONFIRM_PRELOAD.to_owned(),
                     PRELOAD => {
@@ -2025,10 +2052,12 @@ mod tests {
                     if !matches!(ITEMS[at].var, DLSS | FRAMEGEN) {
                         assert_eq!(about, about_item(ITEMS[at].var));
                     }
-                } else if at == ITEMS.len() {
+                } else if at == ITEMS.len() + SAVE_RESTART {
                     assert_eq!(about, ABOUT_SAVE_RESTART);
-                } else if at == ITEMS.len() + 1 {
+                } else if at == ITEMS.len() + SAVE_NEXT {
                     assert_eq!(about, ABOUT_SAVE_NEXT);
+                } else if at == ITEMS.len() + SAVE_QUIT {
+                    assert_eq!(about, ABOUT_SAVE_QUIT);
                 } else if at == ITEMS.len() + RESET {
                     assert_eq!(about, ABOUT_RESET);
                 } else {
