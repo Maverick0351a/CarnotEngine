@@ -3687,6 +3687,7 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            list.note_batch_write(address, len);
             return;
         }
         // Write-combined title memory, which the title's CPU does not read
