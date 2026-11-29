@@ -10,7 +10,7 @@
 //! The marks alone only count how many such textures it could let go; with
 //! `VICTORY_SAMPLED_EVICT=1` it lets them go ([`evict_on`]).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use victory_shader::emit::SAMPLED_MARKS;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RANGE, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
@@ -31,8 +31,7 @@ struct Marks {
     /// Zero-filled `UPLOAD` buffer used to clear `buffer` on the GPU.
     zero: ID3D12Resource,
     gpu: u64,
-    /// By slot: the frame (low 32 bits, at least 1) it was last marked in.
-    seen: Box<[AtomicU32]>,
+    history: ReadbackHistory,
     /// Fence value of the in-flight GPU->readback copy (`0` when idle).
     pending_fence: AtomicU64,
     /// Frame number when the in-flight readback was recorded.
@@ -96,7 +95,7 @@ fn marks() -> Option<&'static Marks> {
                 readback_ptr: readback_raw.cast(),
                 zero,
                 gpu,
-                seen: (0..SAMPLED_MARKS as usize * 32).map(|_| AtomicU32::new(0)).collect(),
+                history: ReadbackHistory::new(SAMPLED_MARKS as usize * 32),
                 pending_fence: AtomicU64::new(0),
                 pending_frame: AtomicU64::new(0),
                 last_copy_frame: AtomicU64::new(0),
@@ -205,14 +204,14 @@ pub(crate) fn on_present(host: &crate::host::Host, list: &ID3D12GraphicsCommandL
     let Some(m) = MARKS.get().and_then(|o| o.as_ref()) else {
         return false;
     };
-    let pending = m.pending_fence.load(Relaxed);
+    let pending = m.pending_fence.load(Acquire);
     if pending != 0 {
         if !host.fence_reached(pending) {
             return false;
         }
-        m.pending_fence.store(0, Relaxed);
         let copy_frame = m.pending_frame.load(Relaxed);
         consume_readback(m, copy_frame);
+        m.pending_fence.store(0, Release);
     }
     let last = m.last_copy_frame.load(Relaxed);
     if frame < last.saturating_add(SWEEP_EVERY) {
@@ -244,35 +243,23 @@ pub(crate) fn sent(fence: u64, frame: u64) {
         consume_readback(m, frame);
     } else {
         m.pending_frame.store(frame, Relaxed);
-        m.pending_fence.store(fence, Relaxed);
+        m.pending_fence.store(fence, Release);
     }
 }
 
 /// Scans the cached system-RAM readback buffer, records `frame` for every
 /// marked slot, and queues any evicted slots into [`PENDING_AGAIN`].
 fn consume_readback(m: &Marks, frame: u64) {
-    let stamp = (frame as u32).max(1);
-    let mut marked = 0u64;
     let watched = EVICTED_ANY.load(Relaxed);
     let mut again = Vec::new();
     // SAFETY: `readback_ptr` points to `SAMPLED_MARKS` dwords in cached RAM,
     // and the GPU copy fence has already completed.
     let words = unsafe { std::slice::from_raw_parts(m.readback_ptr, used_words()) };
-    for (w, &word) in words.iter().enumerate() {
-        if word == 0 {
-            continue;
+    let marked = m.history.consume(frame, words, |slot| {
+        if watched {
+            again.push(slot);
         }
-        let mut bits = word;
-        marked += u64::from(bits.count_ones());
-        while bits != 0 {
-            let slot = w * 32 + bits.trailing_zeros() as usize;
-            m.seen[slot].store(stamp, Relaxed);
-            if watched {
-                again.push(slot as u32);
-            }
-            bits &= bits - 1;
-        }
-    }
+    });
     if !again.is_empty() {
         let back: Vec<(u32, Vec<usize>)> = {
             let mut e = EVICTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -315,24 +302,63 @@ fn consume_readback(m: &Marks, frame: u64) {
     }
 }
 
-/// Whether a shader marked slot `index` in frame `cutoff` or later; `None`
-/// without marks.
-pub(crate) fn sampled_since(index: u32, cutoff: u64) -> Option<bool> {
-    let m = MARKS.get()?.as_ref()?;
-    Some(seen_since(m.seen.get(index as usize)?.load(Relaxed), cutoff))
+/// Only a completed GPU copy whose words the CPU has consumed can prove that
+/// a slot was not marked. Recording a new copy leaves the previous window valid.
+struct ReadbackHistory {
+    completed: AtomicU64,
+    seen: Box<[AtomicU32]>,
 }
 
-/// Whether `VICTORY_SAMPLED_MARKS=1` has read its marks back at least once and a shader marked slot `index` within the last `frames`
-/// frames; `None` when sampled marks are off or still warming up.
-pub(crate) fn sampled_lately(index: u32, frames: u64) -> Option<bool> {
-    let m = MARKS.get()?.as_ref()?;
-    // (The last readback's frame; 0: none yet, still warming up.)
-    let last = m.last_copy_frame.load(Relaxed);
-    if last == 0 {
-        return None;
+impl ReadbackHistory {
+    fn new(slots: usize) -> Self {
+        Self { completed: AtomicU64::new(0), seen: (0..slots).map(|_| AtomicU32::new(0)).collect() }
     }
-    let cutoff = last.saturating_sub(frames);
-    Some(seen_since(m.seen.get(index as usize)?.load(Relaxed), cutoff))
+
+    fn consume(&self, frame: u64, words: &[u32], mut on_mark: impl FnMut(u32)) -> u64 {
+        let stamp = (frame as u32).max(1);
+        let mut marked = 0;
+        for (w, &word) in words.iter().enumerate() {
+            if word == 0 {
+                continue;
+            }
+            let mut bits = word;
+            marked += u64::from(bits.count_ones());
+            while bits != 0 {
+                let slot = w * 32 + bits.trailing_zeros() as usize;
+                self.seen[slot].store(stamp, Relaxed);
+                on_mark(slot as u32);
+                bits &= bits - 1;
+            }
+        }
+        self.completed.store(frame, Release);
+        marked
+    }
+
+    fn marked_since(&self, index: u32, cutoff: impl FnOnce(u64) -> u64) -> Option<bool> {
+        let completed = self.completed.load(Acquire);
+        let cutoff = cutoff(completed);
+        if completed == 0 || cutoff > completed {
+            return None;
+        }
+        let stamp = self.seen.get(index as usize)?.load(Relaxed);
+        // A concurrent CPU scan may already have written this slot but not yet
+        // published the new frame. Readers treat that slot as unknown in the gap.
+        if stamp != 0 && (stamp.wrapping_sub((completed as u32).max(1)) as i32) > 0 {
+            return None;
+        }
+        Some(seen_since(stamp, cutoff))
+    }
+}
+
+/// Whether a shader marked slot `index` in frame `cutoff` or later.
+pub(crate) fn sampled_since(index: u32, cutoff: u64) -> Option<bool> {
+    MARKS.get()?.as_ref()?.history.marked_since(index, |_| cutoff)
+}
+
+/// Whether the slot was marked in the latest completed sample's lookback
+/// window. Unknown slots stay eligible during warm-up.
+pub(crate) fn sampled_lately(index: u32, frames: u64) -> Option<bool> {
+    MARKS.get()?.as_ref()?.history.marked_since(index, |last| last.saturating_sub(frames))
 }
 
 /// Whether a `seen` stamp is of frame `cutoff` or later (both by their low
@@ -352,6 +378,64 @@ mod tests {
             assert!(null == 0 || w * 32 > null as usize, "{null}");
         }
         assert_eq!(used_words_for(0), SAMPLED_MARKS as usize);
+    }
+
+    #[test]
+    fn only_consumed_samples_can_classify_slots() {
+        let history = super::ReadbackHistory::new(64);
+        let latest = |slot| history.marked_since(slot, |frame| frame.saturating_sub(10));
+        assert_eq!(latest(0), None);
+        assert_eq!(history.marked_since(0, |_| 0), None);
+        // The writer has seen the first word of the first completed GPU copy.
+        // Until the whole CPU scan is published, every slot remains unknown.
+        assert_eq!(history.consume(30, &[1, 2], |_| {
+            assert_eq!(latest(0), None);
+            assert_eq!(latest(33), None);
+        }), 2);
+        assert_eq!(latest(0), Some(true));
+        assert_eq!(latest(33), Some(true));
+        assert_eq!(latest(4), Some(false));
+        assert_eq!(latest(64), None);
+        // An asynchronous copy for frame 60 is still outstanding. The last
+        // completed window is still frame 30. Absolute queries beyond it wait.
+        assert_eq!(history.marked_since(4, |_| 40), None);
+        assert_eq!(latest(0), Some(true));
+        history.consume(60, &[1 << 4, 0], |_| {
+            assert_eq!(latest(0), Some(true));
+            assert_eq!(latest(4), None);
+        });
+        assert_eq!(latest(0), Some(false));
+        assert_eq!(latest(4), Some(true));
+        assert_eq!(history.marked_since(33, |_| 20), Some(true));
+    }
+
+    #[test]
+    fn an_empty_completed_sample_is_distinct_from_no_sample() {
+        let history = super::ReadbackHistory::new(32);
+        assert_eq!(history.consume(30, &[0], |_| unreachable!()), 0);
+        assert_eq!(history.marked_since(0, |_| 0), Some(false));
+    }
+
+    /// A scheduled readback can spend several presents behind the GPU fence.
+    /// Query the real admission/eviction entry points during that interval.
+    #[test]
+    fn a_scheduled_first_copy_cannot_classify_a_texture_slot() {
+        const CHILD: &str = "VICTORY_TEST_PENDING_SAMPLED_COPY";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "sampled::tests::a_scheduled_first_copy_cannot_classify_a_texture_slot"])
+                .env(CHILD, "1")
+                .env("VICTORY_SAMPLED_MARKS", "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            return;
+        }
+        let Some(marks) = super::marks() else { return };
+        marks.last_copy_frame.store(30, super::Relaxed);
+        super::sent(1, 30);
+        assert_eq!(super::sampled_lately(0, 120), None, "upload eligibility before the fence");
+        assert_eq!(super::sampled_since(0, 0), None, "eviction eligibility before the fence");
     }
 
     #[test]
