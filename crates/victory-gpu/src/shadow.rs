@@ -1987,7 +1987,62 @@ mod relay_tests {
 }
 
 /// Snapshot memory kept for reuse (already touched, so no page faults).
-static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+static POOL: Mutex<SnapshotPool> = Mutex::new(SnapshotPool {
+    idle: Vec::new(),
+    critical: false,
+});
+
+struct IdleSnapshot {
+    bytes: Vec<u8>,
+    returned_ms: u64,
+}
+
+struct SnapshotPool {
+    idle: Vec<IdleSnapshot>,
+    critical: bool,
+}
+
+/// Keep a small warm set even after it ages out. Recently returned buffers
+/// get three seconds to be reused between the roughly once-a-second sweeps.
+const SNAPSHOT_WARM_BYTES: usize = 64 << 20;
+const SNAPSHOT_IDLE_MS: u64 = 3_000;
+
+impl SnapshotPool {
+    fn take_fit(&mut self, n: usize) -> Option<Vec<u8>> {
+        let most = n.saturating_mul(4).max(1 << 20);
+        let (index, _) = self.idle
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.bytes.capacity() >= n && v.bytes.capacity() <= most)
+            .min_by_key(|(_, v)| v.bytes.capacity())?;
+        Some(self.idle.swap_remove(index).bytes)
+    }
+
+    /// Returns buffers to release once the caller has unlocked the pool.
+    fn sweep(&mut self, now: u64, pressured: bool, critical: bool) -> Vec<IdleSnapshot> {
+        self.critical = critical;
+        if critical {
+            return std::mem::take(&mut self.idle);
+        }
+        if !pressured || self.idle.iter().map(|v| v.bytes.capacity()).sum::<usize>() <= SNAPSHOT_WARM_BYTES {
+            return Vec::new();
+        }
+
+        // Checkout uses swap_remove, so recompute smallest-first order here.
+        // Prefer the recent buffer when two capacities match.
+        self.idle.sort_unstable_by_key(|v| (v.bytes.capacity(), std::cmp::Reverse(v.returned_ms)));
+        let mut warm_bytes = 0usize;
+        self.idle.extract_if(.., |v| {
+            let next = warm_bytes.saturating_add(v.bytes.capacity());
+            if next <= SNAPSHOT_WARM_BYTES {
+                warm_bytes = next;
+                false
+            } else {
+                now.saturating_sub(v.returned_ms) >= SNAPSHOT_IDLE_MS
+            }
+        }).collect()
+    }
+}
 
 /// An empty buffer with room for `n` bytes, from the pool if it has one
 /// of about that size: a small copy's snapshot took the 174 MB buffer kept
@@ -1995,17 +2050,7 @@ static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 /// reserved (1.4 GB in run 24).
 fn pooled(n: usize) -> Vec<u8> {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let most = n.saturating_mul(4).max(1 << 20);
-    let fit = pool
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
-        .min_by_key(|(_, v)| v.capacity())
-        .map(|(i, _)| i);
-    let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
-    };
+    let mut v = pool.take_fit(n).unwrap_or_else(|| Vec::with_capacity(n));
     v.clear();
     v
 }
@@ -2039,74 +2084,33 @@ fn give_back(v: Vec<u8>) {
             .map(|mb| mb.min(512) << 20)
     });
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+    if pool.critical {
+        drop(pool);
+        return;
+    }
+    pool.idle.push(IdleSnapshot { bytes: v, returned_ms: crate::host::coarse_ms() });
+    pool.idle.sort_by_key(|v| std::cmp::Reverse(v.bytes.capacity()));
     let (mut kept, mut total) = (0, 0usize);
-    for v in pool.iter().take(snapshots_kept()) {
-        total = total.saturating_add(v.capacity());
+    for v in pool.idle.iter().take(snapshots_kept()) {
+        total = total.saturating_add(v.bytes.capacity());
         if cap.map_or(kept > 0 && total > KEPT, |cap| total > cap) {
             break;
         }
         kept += 1;
     }
     // (Given back to the kernel without the lock: milliseconds.)
-    let gone = pool.split_off(kept);
+    let gone = pool.idle.split_off(kept);
     drop(pool);
     drop(gone);
 }
 
-/// Bytes kept in the snapshot pool under memory pressure: enough for the
-/// smaller steady-state copies (a few title buffers of 1-8 MiB each with
-/// two or three in the air), without retaining the spike-sized buffers
-/// that `pooled`'s 4× filter cannot match to later requests.
-const SNAPSHOT_PRESSURE_FLOOR: usize = 64 << 20;
-
-/// Trims a pool sorted largest-first down to `floor` bytes, dropping the
-/// largest (head) buffers and keeping the smallest (tail). Returns the
-/// buffers to drop.
-fn trim_pool_to(pool: &mut Vec<Vec<u8>>, floor: usize) -> Vec<Vec<u8>> {
-    let total: usize = pool.iter().map(|v| v.capacity()).sum();
-    if total <= floor {
-        return Vec::new();
-    }
-    let mut tail_bytes = 0usize;
-    let mut keep = 0usize;
-    for v in pool.iter().rev() {
-        let next = tail_bytes.saturating_add(v.capacity());
-        if next > floor {
-            break;
-        }
-        tail_bytes = next;
-        keep += 1;
-    }
-    let drop_count = pool.len() - keep;
-    if drop_count == 0 {
-        return Vec::new();
-    }
-    pool.drain(..drop_count).collect()
-}
-
-/// Trims the snapshot pool under memory pressure.
-///
-/// Other pools are trimmed by the sweep when `residency::pressured()`:
-/// spare uploads, spare chunks, UAV spare, read-backs, and send buffers.
-/// The snapshot pool had no pressure response, retaining up to 512 MiB of
-/// buffers that may be oversized for steady-state requests (the 4× filter
-/// in `pooled` rejects buffers larger than 4× the request).
-///
-/// Under pressure the pool is shrunk to a warm floor so that steady-state
-/// snapshots still avoid page faults. Buffers are dropped largest-first
-/// (the pool is sorted by capacity descending in `give_back`), which
-/// preferentially releases the oversized buffers that `pooled` cannot
-/// match to smaller requests.
-pub(crate) fn trim_snapshot_pool() {
-    let floor = if crate::residency::critical_commit() {
-        0
-    } else {
-        SNAPSHOT_PRESSURE_FLOOR
-    };
+/// Reclaim idle snapshots under ordinary pressure while keeping recently used
+/// buffers warm. Critical commit drains the pool and stops caching returns
+/// until a later sweep clears the critical state.
+pub(crate) fn trim_snapshot_pool(pressured: bool) {
+    let critical = pressured && crate::residency::critical_commit();
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let gone = trim_pool_to(&mut pool, floor);
+    let gone = pool.sweep(crate::host::coarse_ms(), pressured, critical);
     drop(pool);
     drop(gone);
 }
@@ -2115,121 +2119,54 @@ pub(crate) fn trim_snapshot_pool() {
 mod snapshot_pool_tests {
     use super::*;
 
-    fn total_bytes(pool: &[Vec<u8>]) -> usize {
-        pool.iter().map(|v| v.capacity()).sum()
-    }
+    const MIB: usize = 1 << 20;
 
-    fn make_sorted_pool(sizes: &[usize]) -> Vec<Vec<u8>> {
-        let mut pool: Vec<Vec<u8>> = sizes.iter().map(|&s| Vec::with_capacity(s)).collect();
-        pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-        pool
-    }
-
-    #[test]
-    fn pooled_rejects_oversized_buffers() {
-        // The 4× filter: a request for N rejects buffers with capacity > 4N.
-        let n: usize = 1 << 20; // 1 MiB request
-        let most = n.saturating_mul(4).max(1 << 20); // 4 MiB
-        let big = 40 << 20; // 40 MiB buffer
-        assert!(big > most, "test premise: 40 MiB exceeds 4× filter of 1 MiB request");
-    }
-
-    #[test]
-    fn trim_drops_largest_keeps_smallest() {
-        // Simulate a pool after a spike: 4×64 MiB + 8×2 MiB = 272 MiB.
-        let mut pool = make_sorted_pool(&[
-            64 << 20, 64 << 20, 64 << 20, 64 << 20,
-            2 << 20, 2 << 20, 2 << 20, 2 << 20,
-            2 << 20, 2 << 20, 2 << 20, 2 << 20,
-        ]);
-        let before = total_bytes(&pool);
-        assert!(before > 200 << 20, "before: {before}");
-
-        let gone = trim_pool_to(&mut pool, SNAPSHOT_PRESSURE_FLOOR);
-        assert!(!gone.is_empty());
-
-        let after = total_bytes(&pool);
-        assert!(
-            after <= SNAPSHOT_PRESSURE_FLOOR,
-            "after trim: {after} bytes, floor: {SNAPSHOT_PRESSURE_FLOOR}"
-        );
-        // The remaining buffers should be the small ones.
-        for v in &pool {
-            assert!(
-                v.capacity() <= 8 << 20,
-                "oversized buffer survived: {} bytes",
-                v.capacity()
-            );
-        }
-        // The dropped buffers should be the large ones.
-        for v in &gone {
-            assert!(v.capacity() >= 64 << 20, "small buffer dropped: {} bytes", v.capacity());
+    fn pool_with_sizes(sizes: &[usize]) -> SnapshotPool {
+        SnapshotPool {
+            idle: sizes.iter().map(|&size| IdleSnapshot {
+                bytes: Vec::with_capacity(size * MIB),
+                returned_ms: 0,
+            }).collect(),
+            critical: false,
         }
     }
 
     #[test]
-    fn trim_is_a_noop_when_below_floor() {
-        // 4×2 MiB = 8 MiB, well under the 64 MiB floor.
-        let mut pool = make_sorted_pool(&[2 << 20, 2 << 20, 2 << 20, 2 << 20]);
-        let before = pool.len();
-        let gone = trim_pool_to(&mut pool, SNAPSHOT_PRESSURE_FLOOR);
-        assert!(gone.is_empty());
-        assert_eq!(pool.len(), before);
+    fn sweep_keeps_small_buffers_after_swap_remove() {
+        let mut pool = pool_with_sizes(&[174, 96, 80, 4]);
+        let active = pool.take_fit(174 * MIB).unwrap();
+        assert_eq!(pool.sweep(SNAPSHOT_IDLE_MS, true, false).len(), 2);
+        assert!(pool.take_fit(174 * MIB).is_none());
+        assert_eq!(pool.take_fit(MIB).unwrap().capacity(), 4 * MIB);
+        assert_eq!(active.capacity(), 174 * MIB);
     }
 
     #[test]
-    fn trim_to_zero_clears_everything() {
-        let mut pool = make_sorted_pool(&[32 << 20, 16 << 20, 8 << 20]);
-        let gone = trim_pool_to(&mut pool, 0);
-        assert!(pool.is_empty());
-        assert_eq!(gone.len(), 3);
-    }
-
-    #[test]
-    fn spike_then_trim_reclaims_oversized_buffers() {
-        // After a spike: 3×100 MiB oversized buffers + 10×1 MiB steady-state.
-        // The 100 MiB buffers can't be reused by 1 MiB requests (4× filter)
-        // but give_back keeps them because they're the largest.
-        let mut pool = make_sorted_pool(&[
-            100 << 20, 100 << 20, 100 << 20,
-            1 << 20, 1 << 20, 1 << 20, 1 << 20, 1 << 20,
-            1 << 20, 1 << 20, 1 << 20, 1 << 20, 1 << 20,
-        ]);
-        let before = total_bytes(&pool);
-        assert!(before >= 300 << 20, "spike bytes: {before}");
-
-        let gone = trim_pool_to(&mut pool, SNAPSHOT_PRESSURE_FLOOR);
-        let after = total_bytes(&pool);
-        assert!(
-            after <= SNAPSHOT_PRESSURE_FLOOR,
-            "spike buffers not reclaimed: {after} bytes remain"
-        );
-        // All 100 MiB buffers should be gone.
-        for v in &gone {
-            if v.capacity() >= 50 << 20 {
-                // Large spike buffer was correctly dropped.
-            }
+    fn sweep_keeps_repeated_large_requests_until_they_go_idle() {
+        let mut pool = pool_with_sizes(&[174, 4]);
+        for now in (1..=7).map(|second| second * 1_000) {
+            assert!(pool.sweep(now, true, false).is_empty());
+            assert!(pool.take_fit(8 * MIB).is_none());
+            let bytes = pool.take_fit(174 * MIB).unwrap();
+            pool.idle.push(IdleSnapshot { bytes, returned_ms: now });
         }
-        // Remaining pool should have only small buffers.
-        for v in &pool {
-            assert!(v.capacity() < 50 << 20);
-        }
+
+        assert_eq!(pool.sweep(7_000 + SNAPSHOT_IDLE_MS, true, false).len(), 1);
+        assert!(pool.take_fit(174 * MIB).is_none());
+        assert_eq!(pool.take_fit(MIB).unwrap().capacity(), 4 * MIB);
     }
 
     #[test]
-    fn trim_keeps_buffers_closest_to_floor() {
-        // Pool: [128 MiB, 32 MiB, 16 MiB, 8 MiB, 4 MiB, 2 MiB]
-        // Floor: 64 MiB. Should keep [32, 16, 8, 4, 2] = 62 MiB (under).
-        let mut pool = make_sorted_pool(&[
-            128 << 20, 32 << 20, 16 << 20, 8 << 20, 4 << 20, 2 << 20,
-        ]);
-        let gone = trim_pool_to(&mut pool, 64 << 20);
-        assert_eq!(gone.len(), 1); // Only the 128 MiB buffer dropped.
-        assert!(gone[0].capacity() >= 128 << 20);
-        let after = total_bytes(&pool);
-        assert!(after <= 64 << 20, "after: {after}");
+    fn critical_sweep_drains_even_recent_buffers_and_clears_on_recovery() {
+        let mut pool = pool_with_sizes(&[174, 4]);
+        assert_eq!(pool.sweep(1_000, true, true).len(), 2);
+        assert!(pool.idle.is_empty());
+        assert!(pool.critical);
+        assert!(pool.sweep(2_000, false, false).is_empty());
+        assert!(!pool.critical);
     }
 }
+
 
 const NOT_WATCHED: u8 = 2;
 /// Watched, not by the kernel but by the guards, when last asked about.
