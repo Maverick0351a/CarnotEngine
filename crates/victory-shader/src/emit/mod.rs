@@ -800,24 +800,16 @@ fn emit_strict(
             }
         };
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
-        // Two console lanes per host lane (`crate::fold`), exact wherever the rewrite
-        // covers the program (`VICTORY_WAVE_FOLDED=0`: not).
-        if crate::fold::enabled() && fold_named(c) {
+        let try_fold = || {
             let r = folded(c, native, why);
-            match r {
-                Ok(shader) => {
-                    if why {
-                        eprintln!("WAVE64-RETRY folded: wave Some(32)");
-                    }
-                    return Ok(shader);
-                }
-                Err(e) => {
-                    if why {
-                        eprintln!("WAVE64-RETRY folded: {e}");
-                    }
+            if why {
+                match &r {
+                    Ok(_) => eprintln!("WAVE64-RETRY folded: wave Some(32)"),
+                    Err(e) => eprintln!("WAVE64-RETRY folded: {e}"),
                 }
             }
-        }
+            r
+        };
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs.
         let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
@@ -952,6 +944,7 @@ fn emit_strict(
             && std::env::var_os("VICTORY_SAFE_SINGLE_WAVE").is_none_or(|v| v != "0")
             && !wide_on
             && !driver_loop
+            && !lower::wide_fallback_skipped()
             && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64);
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
@@ -970,6 +963,15 @@ fn emit_strict(
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
                     }
+                }
+                // Two console lanes per host lane (`crate::fold`) before `widen`:
+                // exact 64-lane semantics without wave-wide barrier transformations
+                // that break reflections/screen-probe passes (`WIDE_SKIP_DEFAULT`),
+                // capped to 255 host VGPRs so >126-VGPR shaders do not spill to VRAM.
+                if crate::fold::enabled() && fold_named(c) && crate::fold::fits_host_regs(native.vgprs)
+                    && let Ok(shader) = try_fold()
+                {
+                    return Ok(shader);
                 }
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
@@ -1071,6 +1073,11 @@ fn emit_strict(
                     return again.map(|(shader, _)| shader);
                 }
             }
+        }
+        if crate::fold::enabled() && fold_named(c) && !crate::fold::fits_host_regs(native.vgprs)
+            && let Ok(shader) = try_fold()
+        {
+            return Ok(shader);
         }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
