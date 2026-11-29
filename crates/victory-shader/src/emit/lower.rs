@@ -6959,6 +6959,13 @@ impl<'a> Lower<'a> {
                     .op(c, "unary.i32", Attr::ReadNone, self.s.t.i32, 30, &[a]);
                 (r, None)
             }
+            "s_sext_i32_i8" | "s_sext_i32_i16" => {
+                // Shift the byte or half to the top, then back arithmetically.
+                let a = src32(self, 0)?;
+                let k = self.s.m.i32(if name == "s_sext_i32_i8" { 24 } else { 16 });
+                let a = self.s.m.bin(c, Bin::Shl, a, k);
+                (self.s.m.bin(c, Bin::AShr, a, k), None)
+            }
             "s_not_b32" => {
                 let a = src32(self, 0)?;
                 let ones = self.s.m.i32(u32::MAX);
@@ -7113,6 +7120,13 @@ impl<'a> Lower<'a> {
                     let nb = self.s.m.bin(c, Bin::Xor, bit, ones);
                     (self.s.m.bin(c, Bin::And, old, nb), None)
                 }
+            }
+            "s_absdiff_i32" => {
+                // |a - b| of signed operands, wrapping; SCC: the result is not 0.
+                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                let (ab, ba) = (self.s.m.bin(c, Bin::Sub, a, b), self.s.m.bin(c, Bin::Sub, b, a));
+                let below = self.s.m.cmp(c, pred::SLT, a, b);
+                (self.s.m.select(c, below, ba, ab), None)
             }
             "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
                 // Two 16-bit halves in one dword, the first operand's in the
@@ -9498,6 +9512,25 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.cast(c, op, a, self.s.t.f32);
                 float(self, r)
             }
+            "v_ldexp_f32" => {
+                // a times 2^n, in two steps so that a small a with a large n
+                // (or the other way round) does not overflow the factor.
+                let (a, n) = (f(self, 0)?, s(self, 1)?);
+                let (lo, hi) = (self.s.m.i32(-300i32 as u32), self.s.m.i32(300));
+                let i32t = self.s.t.i32;
+                let n = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 37, &[n, lo]);
+                let n = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 38, &[n, hi]);
+                let one = self.s.m.i32(1);
+                let half = self.s.m.bin(c, Bin::AShr, n, one);
+                let rest = self.s.m.bin(c, Bin::Sub, n, half);
+                let mut r = a;
+                for e in [half, rest] {
+                    let e = self.s.m.cast(c, Cast::SiToFp, e, self.s.t.f32);
+                    let factor = self.unary(21, e);
+                    r = self.s.m.bin(c, Bin::Mul, r, factor);
+                }
+                float(self, r)
+            }
             "v_cvt_off_f32_i4" => {
                 // The low nibble as a signed 4-bit integer, over 16.
                 let a = s(self, 0)?;
@@ -11031,6 +11064,23 @@ impl<'a> Lower<'a> {
                 let a = self.s.m.bin(c, op, a, sh);
                 let b = self.s.m.bin(c, Bin::Shl, b, sh);
                 let b = self.s.m.bin(c, op, b, sh);
+                let m = self.s.m.bin(c, Bin::Mul, a, b);
+                self.s.m.bin(c, Bin::Add, m, d)
+            }
+            "v_mad_u32_u16" | "v_mad_i32_i16" => {
+                // 16-bit multiplicands (op_sel picks their halves), a 32-bit
+                // addend.
+                let (a, b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
+                let d = s(self, 2)?;
+                let (a, b) = if name == "v_mad_i32_i16" {
+                    let k16 = k(self, 16);
+                    let a = self.s.m.bin(c, Bin::Shl, a, k16);
+                    let a = self.s.m.bin(c, Bin::AShr, a, k16);
+                    let b = self.s.m.bin(c, Bin::Shl, b, k16);
+                    (a, self.s.m.bin(c, Bin::AShr, b, k16))
+                } else {
+                    (a, b)
+                };
                 let m = self.s.m.bin(c, Bin::Mul, a, b);
                 self.s.m.bin(c, Bin::Add, m, d)
             }
