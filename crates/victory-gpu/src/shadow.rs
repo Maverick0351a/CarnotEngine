@@ -943,7 +943,7 @@ fn card_late_windows() {
         let mut shadow = Shadow::new(on_card, old.data, gpu, start, len);
         shadow.window = true;
         shadow.card = Some(Card {
-            staging: old.buffer.clone(),
+            staging: CardCpu::Shared(old.buffer.clone()),
             before: std::sync::OnceLock::new(),
             before_lock: Mutex::new(()),
             dirty: Mutex::default(),
