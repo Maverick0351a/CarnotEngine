@@ -45,6 +45,24 @@ env GAMEID=umu-default \
 Logs are in the prefix, under
 `drive_c/users/steamuser/AppData/Local/victory/logs`.
 
+### Recording memory during a systemd user service
+
+While the service is active, run the sampler from a separate terminal outside
+its cgroup. Substitute the unit name used for the trial.
+
+```sh
+unit=example-trial.service
+group=$(systemctl --user show --property=ControlGroup --value "$unit")
+test -n "$group" && python3 scripts/linux_cgroup_sample.py "/sys/fs/cgroup$group" --seconds 90 > host.csv
+```
+
+The sampler flushes a CSV row each second with host available memory, host and
+service memory pressure, service memory, swap, task counts and controller
+events. It reads procfs and cgroup v2 independently of Wine and GPU tools.
+Missing controller values have an empty field and a reason in `errors`. A
+directory descriptor pins the original service instance through removal. UTC
+and monotonic timestamps support comparison with the journal on the same boot.
+
 ## Shader compiler crash with proton-cachyos
 
 | Proton | vkd3d-proton | What happened |
