@@ -299,7 +299,7 @@ fn clear_shaders_in(cache: &Path) -> std::io::Result<u64> {
 
 /// Runs `victory preload` over the title's folder with this start's settings
 /// (the translations depend on them), then lets the start go on, whatever came of it.
-pub(crate) fn preload(exe: &Path) {
+pub(crate) fn preload(exe: &Path, warmup_mark: Option<&Path>) {
     let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let began = std::time::Instant::now();
     let done = std::env::current_exe().and_then(|program| {
@@ -310,9 +310,23 @@ pub(crate) fn preload(exe: &Path) {
             .env_remove("VICTORY_LOG_FILE")
             .status()
     });
-    let minutes = began.elapsed().as_secs_f64() / 60.0;
+    finish_preload(done, warmup_mark, began.elapsed().as_secs_f64() / 60.0);
+}
+
+fn finish_preload(done: std::io::Result<std::process::ExitStatus>, warmup_mark: Option<&Path>, minutes: f64) {
     match done {
-        Ok(s) if s.success() => println!("Shaders preloaded in {minutes:.1} min. Starting the game."),
+        Ok(s) if s.success() => {
+            if let Some(mark) = warmup_mark {
+                // The marker records a completed preload. Its presence alone matters.
+                let written = mark.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
+                    std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(mark)
+                });
+                if let Err(e) = written {
+                    println!("Could not record the completed preload ({}): {e}", mark.display());
+                }
+            }
+            println!("Shaders preloaded in {minutes:.1} min. Starting the game.");
+        }
         Ok(s) => println!("The preload stopped ({s}) after {minutes:.1} min; what it did is kept. Starting the game."),
         Err(e) => println!("The preload did not start ({e}). Starting the game."),
     }
@@ -1135,7 +1149,8 @@ fn memory_warning(ram: u64, files: &[String]) -> Option<String> {
 fn warmup_mark(home: &Path, program: &Path) -> Option<PathBuf> {
     let bytes = std::fs::read(program).ok()?;
     let hash = blake3::hash(&bytes).to_hex();
-    Some(home.join("warmed").join(&hash.as_str()[..16]))
+    let mark = home.join("warmed").join(&hash.as_str()[..16]);
+    (!mark.is_file()).then_some(mark)
 }
 
 /// Keep paths as environment values when PowerShell starts the launcher again.
@@ -1170,7 +1185,7 @@ pub(crate) struct Ready {
     pub(crate) series_s: bool,
     /// The first start of this victory.exe: every shader is made before the
     /// game runs (`preload`), since the driver has none of them yet.
-    pub(crate) preload: bool,
+    pub(crate) warmup_mark: Option<PathBuf>,
 }
 
 /// Finds the title, puts the settings into the environment and names the
@@ -1278,22 +1293,16 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // `--set VICTORY_WARMUP_RESTART=<seconds>`: the warm-up restart instead.
     // Only with DLSS Frame Generation ready or on: its swap chain (Streamline's) is what held
     // a first run at 14 fps (#515, #574); without it a first run plays at full speed.
-    // The mark is written here, not by the layer: its `warmup` only runs when
-    // VICTORY_WARMUP_RESTART is above zero, so with that off nothing would ever write it and
-    // every start would preload again.
-    let mut preload = false;
-    if !s.contains_key("VICTORY_WARMUP_RESTART")
+    let warmup_mark = if !s.contains_key("VICTORY_WARMUP_RESTART")
         && s.get("VICTORY_FRAMEGEN").is_some_and(|v| v == "1")
-        && let Some(mark) = warmup_mark(&home, &program)
-        && !mark.exists()
     {
-        if let Some(dir) = mark.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(&mark, "this victory.exe made every shader on its first start\r\n");
-        println!("First start of this version of victory.exe: every shader is made before the game starts,");
-        println!("once (this takes a while, and a new version's first run otherwise stays at about 14 fps).");
-        preload = true;
+        warmup_mark(&home, &program)
+    } else {
+        None
+    };
+    if warmup_mark.is_some() {
+        println!("First start of this version of victory.exe: preloading shaders before the game starts.");
+        println!("This can take a while and is recorded once it succeeds.");
     }
     // Where the menu saves, and how it starts the title again: with this start's options.
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
@@ -1327,7 +1336,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         }
     }
     keep_ram();
-    Ok(Ready { exe, series_s, preload })
+    Ok(Ready { exe, series_s, warmup_mark })
 }
 
 /// `VICTORY_KEEP_RAM_GB=<n>` (unset: nothing): a hard minimum of `n` GB for
@@ -1433,6 +1442,28 @@ mod tests {
         // Again, with nothing left to clear.
         assert_eq!(clear_shaders_in(&cache).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn an_unsuccessful_preload_is_retried_on_the_next_start() {
+        use std::os::windows::process::ExitStatusExt;
+        use std::process::ExitStatus;
+
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("launcher");
+        std::fs::write(&program, b"test launcher").unwrap();
+        let mark = warmup_mark(dir.path(), &program).unwrap();
+        assert!(!mark.exists());
+
+        finish_preload(Err(std::io::ErrorKind::NotFound.into()), Some(&mark), 0.0);
+        assert_eq!(warmup_mark(dir.path(), &program).as_deref(), Some(mark.as_path()));
+
+        finish_preload(Ok(ExitStatus::from_raw(1)), Some(&mark), 0.0);
+        assert_eq!(warmup_mark(dir.path(), &program).as_deref(), Some(mark.as_path()));
+
+        finish_preload(Ok(ExitStatus::from_raw(0)), Some(&mark), 0.0);
+        assert!(mark.is_file());
+        assert!(warmup_mark(dir.path(), &program).is_none());
     }
 
     fn options() -> Play {

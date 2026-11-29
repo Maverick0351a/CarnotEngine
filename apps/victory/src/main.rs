@@ -622,12 +622,9 @@ fn main() -> Result<()> {
             if clear && let Err(e) = play::clear_shaders() {
                 println!("The shader cache was not cleared: {e:#}. Starting the game.");
             }
-            // `preload` is the one asked for by a start that already named it (`--preload`, the F1
-            // menu's restart, `scripts\play-foxhound.ps1`); `ready.preload` is the first start of
-            // this victory.exe, which `prepare` decides and marks. Setting `VICTORY_PRELOAD` for
-            // it there would not work: it is read above, before `prepare` runs.
-            if preload || ready.preload {
-                play::preload(&ready.exe);
+            // An explicit request also runs when the automatic preload already completed.
+            if preload || ready.warmup_mark.is_some() {
+                play::preload(&ready.exe, ready.warmup_mark.as_deref());
             }
             victory_core::logging::init("info");
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
