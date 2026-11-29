@@ -625,6 +625,8 @@ mod tests {
             "VICTORY_BVH_NO_HIT",
             "VICTORY_BVH_BUILDER",
             "VICTORY_RDNA_FLOAT",
+            // #404: keyed only when on, beside VICTORY_BVH_NO_HIT.
+            "VICTORY_PORT_CBV",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,
