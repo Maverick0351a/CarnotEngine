@@ -3135,11 +3135,11 @@ mod tests {
         for (offset, method, name) in slots {
             assert_eq!(at(offset), method, "{name} at {offset:#x}");
         }
-        // Thin lists start from the same table: their 0x470 is the same.
+        // Thin lists record it into their stream, which runs it later.
         #[cfg(windows)]
         assert_eq!(
             NEWER_THIN_FUNCTIONS.0[0x470 / 8],
-            sample_mask_x as *const ()
+            thin::sample_mask as *const ()
         );
     }
 

@@ -926,7 +926,8 @@ mod tests {
         type Deserialize = extern "system" fn(This, *const u8, *const Iid, *mut This) -> HRESULT;
         for (offset, name, refused) in [
             (0x1c8, "DeserializeGraphicsPipelineStateX", E_NOTIMPL),
-            (0x218, "DeserializeComputePipelineStateX", E_INVALIDARG),
+            // Refused as unloaded while `VICTORY_DESERIALIZE_COMPUTE` is off (the default).
+            (0x218, "DeserializeComputePipelineStateX", E_NOTIMPL),
         ] {
             // SAFETY: both slots take (device, description, iid, out).
             let f: Deserialize = unsafe { std::mem::transmute(at(offset)) };
