@@ -68,6 +68,8 @@
 //! 0x12 16-byte blobs (0x10 is the shader hash).
 //! Unknown versions are rejected so a format change shows up as an error.
 
+use std::borrow::Cow;
+
 use crate::ShaderError::{self, Malformed};
 use crate::dxbc::{u32_at, u64_at};
 
@@ -181,16 +183,29 @@ impl NativeProgram {
     /// 32-bit format, so exports carry the shader's values unconverted (as
     /// the console does at pipeline creation for that format).
     pub fn patched_code(&self) -> Vec<u8> {
+        self.code_for_ir().into_owned()
+    }
+
+    /// Borrows the stored code when there are no export words to replace.
+    pub(crate) fn code_for_ir(&self) -> Cow<'_, [u8]> {
+        let StageIo::Ps { patches, .. } = &self.io else {
+            return Cow::Borrowed(&self.code);
+        };
+        if patches.iter().all(|patch| {
+            // Keep the original checked offset arithmetic even for empty patches.
+            let _ = patch.offset as usize * 4;
+            patch.code.is_empty()
+        }) {
+            return Cow::Borrowed(&self.code);
+        }
         let mut code = self.code.clone();
-        if let StageIo::Ps { patches, .. } = &self.io {
-            for p in patches {
-                let at = p.offset as usize * 4;
-                for (i, word) in p.code.iter().enumerate() {
-                    code[at + 4 * i..at + 4 * i + 4].copy_from_slice(&word.to_le_bytes());
-                }
+        for p in patches {
+            let at = p.offset as usize * 4;
+            for (i, word) in p.code.iter().enumerate() {
+                code[at + 4 * i..at + 4 * i + 4].copy_from_slice(&word.to_le_bytes());
             }
         }
-        code
+        Cow::Owned(code)
     }
 }
 
@@ -1039,6 +1054,31 @@ mod tests {
     }
 
     #[test]
+    fn code_for_ir_borrows_without_export_words() {
+        for stage in [HwStage::Cs, HwStage::Vs, HwStage::Ps] {
+            let data = part(&[(KIND_NATIVE, &xbch(&fssm(&[(stage, &VS_CODE)])))]);
+            let mut programs = native_programs(&data).unwrap();
+            let p = &mut programs[0];
+            let Cow::Borrowed(code) = p.code_for_ir() else {
+                panic!("unpatched {stage:?} code was copied");
+            };
+            assert!(std::ptr::eq(code, p.code.as_slice()));
+            let mut owned = p.patched_code();
+            owned[0] ^= 1;
+            assert_eq!(p.code, VS_CODE);
+
+            if let StageIo::Ps { patches, .. } = &mut p.io {
+                patches.push(ExportPatch {
+                    mrt: 0,
+                    offset: 0,
+                    code: Vec::new(),
+                });
+                assert!(matches!(p.code_for_ir(), Cow::Borrowed(_)));
+            }
+        }
+    }
+
+    #[test]
     fn reads_pixel_io_and_applies_the_full_export_patch() {
         let code = [0xBF80_0000u32; 4]; // s_nop
         let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -1078,7 +1118,11 @@ mod tests {
         assert_eq!((&inputs[..], *input_addr), (&[input][..], 2));
         assert_eq!(patches.len(), 1);
         assert_eq!((patches[0].mrt, patches[0].offset), (1, 1));
-        let patched = p.patched_code();
+        let Cow::Owned(patched) = p.code_for_ir() else {
+            panic!("export patches need an owned copy");
+        };
+        assert_eq!(p.patched_code(), patched);
+        assert_eq!(p.code, bytes);
         assert_eq!(patched[..4], p.code[..4]);
         assert_eq!(patched[4..12], [0x1f, 0x18, 0, 0xf8, 0, 1, 2, 3]);
         assert_eq!(patched[12..], p.code[12..]);
