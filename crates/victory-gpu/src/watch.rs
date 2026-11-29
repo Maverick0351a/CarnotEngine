@@ -1181,6 +1181,13 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         let j = journal();
         return Some((next_asking(), of(&j)));
     }
+    // Asked unguarded, view memory read-only by our hand keeps no written
+    // pages: the kernel refuses the asking, and the answer is `None` without
+    // it. Textures in view memory ask so before asking guarded: 361 refused
+    // askings a frame in a Linux run's gameplay (2026-11-29).
+    if !guarded && light() && PROTECTED.any(first, last) {
+        return None;
+    }
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.
     let _range = Asking::hold(first, last);
@@ -4839,6 +4846,44 @@ mod tests {
             unsafe { (at as *mut u8).write_volatile(1) };
         }
         assert_eq!(refresh(), [early / PAGE, late / PAGE]);
+    }
+
+    /// Guarded view memory asked about unguarded is not write-watched, and
+    /// the kernel is not asked (it would refuse); asked guarded, it is.
+    #[test]
+    fn guarded_view_memory_asked_unguarded_asks_no_kernel() {
+        let _one = crate::watch::one_view_test();
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile};
+
+        const SIZE: usize = 2 * BLOCK;
+        struct View(MEMORY_MAPPED_VIEW_ADDRESS);
+        impl Drop for View {
+            fn drop(&mut self) {
+                title_memory_unmapping(self.0.Value as usize, SIZE);
+                // SAFETY: our view is still mapped.
+                unsafe { UnmapViewOfFile(self.0) };
+            }
+        }
+        // SAFETY: a new committed pagefile section; the view keeps it after the handle closes.
+        let view = unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, SIZE as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE);
+            CloseHandle(section);
+            assert!(!view.Value.is_null());
+            View(view)
+        };
+        let start = view.0.Value as usize;
+        // Taken once: its blocks are read-only by our hand from here on.
+        assert!(writes(start, start + SIZE, true).is_some());
+        assert!(guarded(start, start + SIZE));
+        #[cfg(feature = "diagnostics")]
+        let refused = ASKS[10].load(std::sync::atomic::Ordering::Relaxed);
+        assert!(writes(start, start + SIZE, false).is_none(), "not write-watched");
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(ASKS[10].load(std::sync::atomic::Ordering::Relaxed), refused, "no refused kernel asking");
+        assert!(writes(start, start + SIZE, true).is_some(), "guarded, as before");
     }
 
     /// A range of view memory whose first block is not mapped is a view
