@@ -14,9 +14,10 @@ if not exist "%PS1%" (
 )
 if /i not "%~1"=="check" goto :menu
 %PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Check
+set "RC=%errorlevel%"
 pause
 rem The check's answer is what callers read: a failed check says so.
-exit /b %errorlevel%
+exit /b %RC%
 :menu
 set "PICK=%~1"
 if not "%PICK%"=="" goto :run

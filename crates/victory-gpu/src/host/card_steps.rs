@@ -1187,6 +1187,16 @@ mod late {
         pages.as_ref().is_some_and(|p| (from / PAGE..to.div_ceil(PAGE)).any(|page| p.contains(&page)))
     }
 
+    #[cfg(test)]
+    pub(super) fn forget(from: usize, to: usize) {
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = pages.as_mut() {
+            for page in from / PAGE..to.div_ceil(PAGE) {
+                p.remove(&page);
+            }
+        }
+    }
+
     /// The submission has landed: what the fills of `sent` (place, length,
     /// place in the buffer between) read, in `back`, compared with title
     /// memory now.
@@ -2108,6 +2118,7 @@ mod tests {
         // Two pages of memory of our own, page-aligned, as title memory.
         let memory = vec![0u8; 4 * 4096];
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
+        late::forget(page, page + 2 * 4096);
         let (kept, changed) = (page, page + 4096 + 64);
         // What the card read: the bytes as they were, at 0 and 256 of the
         // buffer between.
@@ -2130,6 +2141,7 @@ mod tests {
     fn fills_done_on_the_cpu_are_learned_too() {
         let memory = vec![0u8; 4 * 4096];
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
+        late::forget(page, page + 2 * 4096);
         let (kept, changed) = (page + 16, page + 4096 + 0xbd0);
         // The upload memory each was filled into: the bytes as they were.
         let upload = vec![0u8; 1024];

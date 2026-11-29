@@ -1007,12 +1007,10 @@ pub fn highest_shader_model() -> Option<(u32, u32)> {
         let mut device: Option<ID3D12Device> = None;
         // As the title's device (`host::create`): on the first adapter where
         // the card takes none.
-        if let Some((adapter, ..)) = victory_shader::emit::host::hardware_adapter() {
-            let _ = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device);
-        }
+        let _ = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device);
         if device.is_none() {
-            let adapter = CreateDXGIFactory1::<IDXGIFactory1>().ok()?.EnumAdapters1(0).ok()?;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+            let fallback = CreateDXGIFactory1::<IDXGIFactory1>().ok()?.EnumAdapters1(0).ok()?;
+            D3D12CreateDevice(&fallback, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
         }
         device?
     };

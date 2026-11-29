@@ -3559,6 +3559,10 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         // holds the table: the texture is in use then, and stays.)
         let (reset, busy) = crate::descriptor::evict_slots(at, &slots[&at]);
         SLOT_EVICT[2].fetch_add(reset, Relaxed);
+        if busy {
+            SLOT_EVICT[6].fetch_add(1, Relaxed);
+            continue;
+        }
         let outcome = {
             let all = textures();
             if !all.contains(&at) {
