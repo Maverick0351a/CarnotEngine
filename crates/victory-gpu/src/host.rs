@@ -2854,6 +2854,8 @@ struct CardPlan {
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
+    /// Per-shadow backups held until the GPU finishes a submission whose packed upload failed.
+    _fallback_uploads: Vec<ID3D12Resource>,
     /// Held through completion of the DIRECT commands consuming the copy.
     upload_slot: Option<upq::Slot>,
 }
@@ -4416,6 +4418,10 @@ fn late_line(frames: f64) {
             r[4] / 1000.0,
         );
         if send::own() {
+            let private_mib = crate::shadow::PRIVATE_CPU_BYTES.load(Ordering::Relaxed) >> 20;
+            if private_mib != 0 {
+                tracing::info!(private_mib, "CPU mirrors in pageable process memory");
+            }
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
                 "bytes of submissions' own sent up per frame (VICTORY_SEND_OWN): {:.1} MB in {:.0} runs, {:.0} words in scatters; {:.2} ms \
@@ -4475,7 +4481,7 @@ mod menu;
 mod panel;
 pub(crate) mod place;
 mod send;
-pub(crate) use send::{goes_as_words, words_under};
+pub(crate) use send::{goes_as_words, own as own_sends, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
@@ -5080,6 +5086,7 @@ impl Host {
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
+        let mut fallback_uploads = Vec::new();
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -5120,9 +5127,14 @@ impl Host {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
-                        if own.is_none() {
-                            for &(a, b) in ranges {
-                                list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                        if own.is_none() && !ranges.is_empty() {
+                            if let Some(staging) = staging {
+                                for &(a, b) in ranges {
+                                    list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                                }
+                            } else {
+                                let upload = self.snapshot_private_ranges(list, &shadow.buffer, shadow.card_data(), ranges);
+                                fallback_uploads.push(upload);
                             }
                         }
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
@@ -5202,6 +5214,7 @@ impl Host {
             sent_as,
             looks,
             sends: own.map(send::Own::memory),
+            _fallback_uploads: fallback_uploads,
             upload_slot,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
@@ -5307,6 +5320,30 @@ impl Host {
         }
         work.out += 1;
         Some(plan)
+    }
+
+    /// Fallback when the packed upload cannot be allocated. Snapshot only the dirty
+    /// bytes, so later CPU writes cannot change the source of an in-flight copy.
+    ///
+    /// # Safety
+    /// The list is open, ranges are nonempty and within both buffers, and the
+    /// caller keeps the destination and the returned upload alive through retirement.
+    unsafe fn snapshot_private_ranges(&self, list: &ID3D12GraphicsCommandList, destination: &ID3D12Resource,
+        source: *const u8, ranges: &[(usize, usize)]) -> ID3D12Resource {
+        let bytes = ranges.iter().map(|&(a, b)| b - a).sum::<usize>();
+        let (upload, mapped) = self.upload_buffer(bytes as u64).unwrap_or_else(|| {
+            fail(format_args!("could not snapshot {bytes} dirty bytes from a private CPU mirror"))
+        });
+        let mut offset = 0;
+        for &(a, b) in ranges {
+            // SAFETY: the ranges are inside the mirror and the new mapping fits their sum.
+            unsafe {
+                std::ptr::copy_nonoverlapping(source.add(a), mapped.add(offset), b - a);
+                list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64);
+            }
+            offset += b - a;
+        }
+        upload
     }
 
     /// With [`relay`]: whether the compare's result area is half taken by
