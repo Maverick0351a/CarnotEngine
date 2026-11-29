@@ -2293,7 +2293,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
         {
             static ASKED: AtomicU32 = AtomicU32::new(0);
             let n = ASKED.fetch_add(1, Relaxed);
-            if n < 4 || n % 120 == 0 {
+            if n < 4 || n.is_multiple_of(120) {
                 tracing::info!(
                     n,
                     code,
