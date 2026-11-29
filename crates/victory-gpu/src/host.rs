@@ -757,6 +757,7 @@ static WORKING: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::
 /// The thread that holds the submission lock starts (`on`) or stops
 /// working; whether it worked until now.
 fn working(on: bool) -> bool {
+    gaps::change(gaps::Change::Work(on));
     let now = now_us() + 1;
     let since = WORKING[1].swap(if on { now } else { 0 }, Ordering::Relaxed);
     if since != 0 {
@@ -809,15 +810,19 @@ fn card_clock_watch(clock: &'static CardClock) {
             state.0
         };
         // SAFETY: the clock's fence and this thread's event.
-        unsafe {
-            if clock.fence.SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
-            }
-        }
         seen = target;
+        if unsafe {
+            clock.fence.SetEventOnCompletion(target, event).is_err()
+                || WaitForSingleObject(event, INFINITE) != WAIT_OBJECT_0
+                || !(target..u64::MAX).contains(&clock.fence.GetCompletedValue())
+        } {
+            continue;
+        }
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.0 == target && state.1.is_none() {
             state.1 = Some((std::time::Instant::now(), worked()));
+            gaps::change(gaps::Change::Empty(true));
+            crate::timeline::point("queue observed empty", target);
         }
     }
 }
@@ -825,11 +830,11 @@ fn card_clock_watch(clock: &'static CardClock) {
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time.
 fn card_clock_line(frames: f64, ms: f64) {
+    gaps::report();
     let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
-         {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
-         had not submitted; the submitting thread stood waiting for the card {stood:.1} ms",
+         {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest outside marked submit work; the submitting thread stood waiting for the card {stood:.1} ms",
         if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
     );
 }
@@ -4474,6 +4479,7 @@ mod card_steps;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
 mod font;
+pub(crate) mod gaps;
 mod menu;
 pub use menu::{settings_pad_capture, settings_pad_key};
 mod panel;
@@ -4955,10 +4961,15 @@ impl Host {
             return;
         };
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Invalidate an older observation even if the new signal fails. The watcher can
+        // only open the next gap after observing this value with no later send.
         state.0 += 1;
+        let target = state.0;
         // SAFETY: our queue and the clock's fence.
-        let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
+        let _ = unsafe { self.queue.Signal(&clock.fence, target) };
         if let Some((since, worked_then)) = state.1.take() {
+            gaps::change(gaps::Change::Empty(false));
+            crate::timeline::point("queue empty interval ends", target);
             CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
             CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
         }
