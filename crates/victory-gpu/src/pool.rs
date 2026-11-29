@@ -50,8 +50,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
-    if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, limit, true);
+    for textures in [&TEXTURES, &SMALL] {
+        if let Ok(mut pool) = textures.try_lock() {
+            pool.reclaim(tick, limit, true);
+        }
     }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
@@ -482,6 +484,32 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+/// Blocks of their own for the textures placed at multiples of 4 KiB
+/// ([`small_placement`], [`small_apart`]).
+static SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+
+/// Whether the textures placed at multiples of 4 KiB are cut from blocks of
+/// their own, never beside a texture of 64 KiB multiples
+/// (`VICTORY_POOL_SMALL_APART=0`: from the same blocks, as before).
+///
+/// Run f-ps1 (`VICTORY_POOL_SMALL=1`, the same blocks): the house's walls
+/// black from their first frame, every time, and no line in the log. A probe
+/// on the card (RTX 4070 Ti SUPER) placed ten kinds of the title's small
+/// textures side by side at 4 KiB, eight of a kind and one of each, and all
+/// kept their own bytes: the card lays them out where they were placed. What is left is a small texture in the same 64 KiB of a
+/// block as a texture of 64 KiB multiples (the card maps a block's memory
+/// in pages of one size or the other); apart, none is.
+fn small_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_SMALL_APART").is_none_or(|v| v != "0"))
+}
+
+/// The pool a texture of `alignment` is cut from, and whether it is the
+/// one of small textures.
+fn pool_for(alignment: u64, apart: bool) -> (&'static Mutex<Pool<ID3D12Heap>>, bool) {
+    let small = apart && alignment < 64 << 10;
+    (if small { &SMALL } else { &TEXTURES }, small)
+}
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
 static UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(BUFFERS_KEPT));
 static SHARED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(BUFFERS_KEPT));
@@ -590,20 +618,24 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// Free bytes available for placement in existing texture blocks.
 /// Returned pieces begin contributing when reclaim makes their ranges reusable.
 pub(crate) fn texture_room() -> u64 {
-    lock(&TEXTURES).free_bytes
+    lock(&TEXTURES).free_bytes + lock(&SMALL).free_bytes
 }
 
-/// The widest free range of the texture blocks now: a texture no wider is
-/// placed without a new block. Unlike [`texture_room`], pieces that rest are
-/// not in it, nor is free space split into ranges too small to use.
+/// The widest free range of the texture blocks now (both pools): a texture no
+/// wider is placed without a new block. Unlike [`texture_room`], pieces that
+/// rest are not in it, nor is free space split into ranges too small to use.
 pub(crate) fn texture_widest_free() -> u64 {
-    lock(&TEXTURES).blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0)
+    let widest = |p: &Pool<_>| p.blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0);
+    widest(&lock(&TEXTURES)).max(widest(&lock(&SMALL)))
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+    [
+        (lock(&TEXTURES).blocks() + lock(&SMALL).blocks()) as u64 * (BLOCK >> 20),
+        lock(&STAGING).blocks() as u64 * (BLOCK >> 20),
+    ]
 }
 
 /// Whether the texture blocks are counted in the log every five seconds
@@ -793,7 +825,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            if std::ptr::eq(gone.to, &TEXTURES) {
+            if std::ptr::eq(gone.to, &TEXTURES) || std::ptr::eq(gone.to, &SMALL) {
                 HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
                 counted(gone.piece, gone.small, false);
             }
@@ -995,12 +1027,6 @@ pub(crate) fn is_pooled(texture: &ID3D12Resource) -> bool {
     unsafe { texture.GetPrivateData(&KEY, &mut size, None).is_ok() }
 }
 
-/// Makes `texture` give `piece` back to [`TEXTURES`] when the last
-/// reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: u64) {
-    give_back_to(texture, piece, small, &TEXTURES);
-}
-
 /// Makes `texture` (a texture or a buffer) give `piece` back to `to` when
 /// the last reference to it goes.
 fn give_back_to(texture: &ID3D12Resource, piece: Piece, small: u64, to: &'static Mutex<Pool<ID3D12Heap>>) {
@@ -1057,8 +1083,9 @@ pub(crate) unsafe fn texture(
     } else {
         0
     };
+    let (pool, _) = pool_for(info.Alignment.max(1), small_apart());
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = take_from(&TEXTURES, info.SizeInBytes, info.Alignment.max(1), Ripe::now, || {
+    let (piece, heap, again) = take_from(pool, info.SizeInBytes, info.Alignment.max(1), Ripe::now, || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -1087,7 +1114,7 @@ pub(crate) unsafe fn texture(
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
             counted(piece, small, true);
-            give_back_with(&made, piece, small);
+            give_back_to(&made, piece, small, pool);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {
@@ -1095,7 +1122,7 @@ pub(crate) unsafe fn texture(
                 where_the_card_reads(&heap, &made, piece);
                 crate::book::block(&heap, &made, piece.start, BLOCK);
                 crate::book::note(made.as_raw() as usize, || {
-                    let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
+                    let block = lock(pool).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
                     let (submission, since) = block.unwrap_or_default();
                     format!(
                         "; piece {:#x}+{:#x} of block {} {:#x} made {:.1} s before it at submission {submission}, used before: {again}, made at submissions {:?}",
@@ -1111,7 +1138,7 @@ pub(crate) unsafe fn texture(
             Some(made)
         }
         _ => {
-            lock(&TEXTURES).give(piece, now());
+            lock(pool).give(piece, now());
             None
         }
     }
@@ -1414,6 +1441,19 @@ mod tests {
             let checked = std::env::var_os("VICTORY_ACCEPTANCE").is_some_and(|v| v == "1");
             assert!(!checked || cfg!(debug_assertions) || ratio >= 5.0, "{kind:?}: {ratio:.2} times as fast, asked for 5");
         }
+    }
+
+    /// Textures of 4 KiB multiples go to blocks of their own when kept
+    /// apart; everything else, and everything when not, to the others.
+    #[test]
+    fn small_textures_are_cut_from_blocks_of_their_own() {
+        let small = |alignment: u64, apart: bool| pool_for(alignment, apart).1;
+        assert!(small(4096, true));
+        assert!(!small(64 << 10, true));
+        assert!(!small(4 << 20, true));
+        assert!(!small(4096, false));
+        assert!(std::ptr::eq(pool_for(4096, true).0, &SMALL));
+        assert!(std::ptr::eq(pool_for(64 << 10, true).0, &TEXTURES));
     }
 
     #[test]
