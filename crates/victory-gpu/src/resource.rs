@@ -2662,20 +2662,20 @@ pub(crate) fn let_go_idle() {
     // The card's rule keeps idle copies for ten minutes while the card has
     // room. When the PC's own commit is the limit, only copies for title
     // memory that is no longer mapped are taken, after 5 s (1 s under
-    // 8 GiB): a mapped, hot texture keeps the full cache.
+    // 8 GiB): a mapped, hot texture keeps the full cache. If the card itself
+    // is already pressured, keep VRAM eviction active instead of letting host
+    // pressure short-circuit it.
     let host_idle = crate::residency::host_texture_idle_ms();
-    let (idle_ms, most) = match host_idle {
-        Some(ms) => (ms, u64::MAX),
-        None => match memory {
-            Some([budget, used, ..]) if keep => {
-                let used = used.saturating_sub(crate::pool::texture_room())
-                    + crate::shadow::card_room_kept()
-                    + targets_room_kept();
-                crate::host::vram_keep_below(budget, used, room_line(budget))
-            }
-            _ => (crate::host::vram_idle_ms(memory), u64::MAX),
-        },
+    let card_rule = match memory {
+        Some([budget, used, ..]) if keep => {
+            let used = used.saturating_sub(crate::pool::texture_room())
+                + crate::shadow::card_room_kept()
+                + targets_room_kept();
+            crate::host::vram_keep_below(budget, used, room_line(budget))
+        }
+        _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    let (idle_ms, most, unmapped_only) = idle_sweep_policy(host_idle, card_rule);
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -2702,7 +2702,7 @@ pub(crate) fn let_go_idle() {
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
     let part = if most != u64::MAX {
         0
-    } else if whole || (idle_ms < 60_000 && host_idle.is_none()) {
+    } else if whole || (idle_ms < 60_000 && !unmapped_only) {
         usize::MAX
     } else {
         PART
@@ -2726,7 +2726,7 @@ pub(crate) fn let_go_idle() {
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
-        if host_idle.is_some() {
+        if unmapped_only {
             // All of the placed texture's range, not just its first page:
             // a smaller-but-mapped part would be lost with the copy. With
             // neither end committed this is two queries and no walk
@@ -2773,7 +2773,7 @@ pub(crate) fn let_go_idle() {
             if first.is_none() {
                 first = Some(at);
             }
-            if host_idle.is_some() {
+            if unmapped_only {
                 HOST_PRESSURE[0].fetch_add(1, Relaxed);
                 HOST_PRESSURE[1].fetch_add(host.bytes, Relaxed);
             }
@@ -2790,7 +2790,7 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
     // Memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0): `VICTORY_SLOT_EVICT=1`; without it, nothing.
-    slot_evict(memory, idle_ms, IDLE_FRAMES);
+    slot_evict(memory, card_rule.0, IDLE_FRAMES);
     if went > 0 {
         crate::host::trail(|| {
             format!(
@@ -2799,6 +2799,25 @@ pub(crate) fn let_go_idle() {
                 first.unwrap_or(0)
             )
         });
+    }
+}
+
+/// Decides `(idle_ms, most, unmapped_only)` for [`let_go_idle`].
+///
+/// When the card itself is pressured (`card_most != u64::MAX` or `card_idle < 60_000`),
+/// VRAM eviction stays active even if host memory pressure (`host_idle`) is also
+/// present, so mapped idle textures are still reclaimed to keep the card under
+/// budget. Otherwise, when only host memory is pressured, only unmapped placed
+/// textures are reclaimed using `host_idle`.
+fn idle_sweep_policy(host_idle: Option<u64>, card_rule: (u64, u64)) -> (u64, u64, bool) {
+    let (card_idle, card_most) = card_rule;
+    let card_pressured = card_most != u64::MAX || card_idle < 60_000;
+    if card_pressured {
+        (card_idle, card_most, false)
+    } else if let Some(ms) = host_idle {
+        (ms, u64::MAX, true)
+    } else {
+        (card_idle, card_most, false)
     }
 }
 
@@ -6030,5 +6049,23 @@ float4 lit() : SV_Target { return 1.0; }
         resource_release(newer);
         resource_release(older);
         assert!(TARGET_TEXTURES[1].load(Relaxed) >= released + 2);
+    }
+
+    #[test]
+    fn idle_sweep_policy_keeps_vram_eviction_active_under_host_pressure() {
+        // Neither card nor host pressured: card's relaxed 10-minute rule.
+        assert_eq!(idle_sweep_policy(None, (600_000, u64::MAX)), (600_000, u64::MAX, false));
+
+        // Only host pressured: unmapped-only sweep at host_idle.
+        assert_eq!(idle_sweep_policy(Some(1_000), (600_000, u64::MAX)), (1_000, u64::MAX, true));
+        assert_eq!(idle_sweep_policy(Some(5_000), (600_000, u64::MAX)), (5_000, u64::MAX, true));
+
+        // Both card (vram_keep_below) and host pressured: card eviction wins.
+        assert_eq!(idle_sweep_policy(Some(1_000), (0, 256 << 20)), (0, 256 << 20, false));
+        assert_eq!(idle_sweep_policy(Some(5_000), (5_000, 128 << 20)), (5_000, 128 << 20, false));
+
+        // Both card (VICTORY_TEXTURE_KEEP=0/1 short idle_ms) and host pressured: card eviction wins.
+        assert_eq!(idle_sweep_policy(Some(1_000), (5_000, u64::MAX)), (5_000, u64::MAX, false));
+        assert_eq!(idle_sweep_policy(Some(5_000), (1_000, u64::MAX)), (1_000, u64::MAX, false));
     }
 }
