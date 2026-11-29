@@ -6200,30 +6200,38 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .filter(|&(a, e)| a < to && e > from)
-            .collect();
-        if !busy.is_empty() {
-            // Around ranges shaders are writing: the gaps, each as below
-            // (in the world most submissions have such ranges; copying the
-            // gaps whole cost ~1 s per frame).
-            busy.sort_unstable();
-            let (mut at, mut bytes) = (from, 0);
-            for (a, e) in busy {
-                if a > at {
-                    bytes += self.update_free(at, a);
+        if self.has_pending.load(Ordering::Acquire) {
+            let mut busy: Vec<(usize, usize)> = self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .filter(|&(a, e)| a < to && e > from)
+                .collect();
+            if !busy.is_empty() {
+                // Around ranges shaders are writing: collect the free gaps and
+                // ask `watch::writes` ONCE for their whole span instead of once
+                // per gap (a large heap like 174 MB `0x28aa0000` can have 20+
+                // pending ranges), then copy only the free gaps.
+                busy.sort_unstable();
+                let mut gaps: Vec<(usize, usize)> = Vec::with_capacity(busy.len() + 1);
+                let mut at = from;
+                for (a, e) in busy {
+                    if a > at {
+                        gaps.push((at, a));
+                    }
+                    at = at.max(e);
                 }
-                at = at.max(e);
+                if at < to {
+                    gaps.push((at, to));
+                }
+                return match gaps.as_slice() {
+                    [] => 0,
+                    &[(a, b)] => self.update_free(a, b),
+                    _ => self.update_free_gaps(&gaps),
+                };
             }
-            if at < to {
-                bytes += self.update_free(at, to);
-            }
-            return bytes;
         }
         self.update_free(from, to)
     }
@@ -6357,6 +6365,40 @@ impl Shadow {
         }
         best
     }
+    /// Coalesced [`Shadow::update_free`] over multiple non-overlapping gaps
+    /// around pending shader-write ranges: asks [`crate::watch::writes`] ONCE
+    /// for `[gaps[0].0, gaps.last().1)` and slices the returned page list per
+    /// gap, avoiding dozens of redundant `GUARDS`/`ASKING`/`JOURNAL` lock
+    /// round-trips on large heaps with many pending shader writes.
+    fn update_free_gaps(&self, gaps: &[(usize, usize)]) -> usize {
+        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+            return gaps.iter().map(|&(a, b)| self.update_free(a, b)).sum();
+        }
+        let span_from = gaps[0].0;
+        let span_to = gaps[gaps.len() - 1].1;
+        let Some((now, written)) = crate::watch::writes(span_from, span_to, true) else {
+            return gaps.iter().map(|&(a, b)| self.update_free(a, b)).sum();
+        };
+        let guarded = crate::watch::guarded(span_from, span_to) || self.watched.load(Ordering::Relaxed) == GUARDED;
+        self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+        let mut total_copied = 0;
+        for &(g_from, g_to) in gaps {
+            let (first, last) = (g_from / PAGE, g_to.div_ceil(PAGE));
+            let lo = written.partition_point(|&(p, _)| p < first);
+            let hi = written.partition_point(|&(p, _)| p < last);
+            let copied = self.copy_stale(g_from, g_to, now, &written[lo..hi]);
+            total_copied += copied;
+            self.refresh_check(g_from, g_to);
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::Checked, (g_to - g_from) as u64);
+                add(C::Unchanged, (g_to - g_from).saturating_sub(copied) as u64);
+            }
+        }
+        total_copied
+    }
+
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
