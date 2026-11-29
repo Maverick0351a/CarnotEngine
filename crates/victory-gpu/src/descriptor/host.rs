@@ -1001,15 +1001,25 @@ fn stale_rule() -> Rule {
 /// ([`HostHeap::texture_slots_remapped`]). Called with the runtime's own
 /// locks held: this locks one mutex of its own and calls nothing.
 pub(crate) fn remapped(at: usize, len: usize) {
+    remapped_ranges([(at, len)]);
+}
+
+/// Notes ranges in order while holding the texture invalidation queue once.
+pub(crate) fn remapped_ranges(spans: impl IntoIterator<Item = (usize, usize)>) {
     use std::sync::atomic::Ordering::Relaxed;
-    let (start, end) = (at as u64, at.saturating_add(len) as u64);
-    if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
-        return;
-    }
-    let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
-    STALE[1].fetch_add(1, Relaxed);
-    if ranges.record(start, end, REMAP_LIMIT) {
-        STALE[2].fetch_add(1, Relaxed);
+    // The queue's lock is taken once, for the first range that touches made
+    // memory; each range is recorded as `remapped` did.
+    let mut ranges = None;
+    for (at, len) in spans {
+        let (start, end) = (at as u64, at.saturating_add(len) as u64);
+        if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
+            continue;
+        }
+        let ranges = ranges.get_or_insert_with(|| REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
+        STALE[1].fetch_add(1, Relaxed);
+        if ranges.record(start, end, REMAP_LIMIT) {
+            STALE[2].fetch_add(1, Relaxed);
+        }
     }
 }
 
@@ -7471,8 +7481,7 @@ mod tests {
         assert_eq!(queued, 3);
         other.texture_slot_done(3, write, None);
         // Memory elsewhere: nothing. Under the texture: due from the next frame.
-        remapped((at + 2 * len) as usize, 0x1000);
-        remapped(at as usize, 0x1000);
+        remapped_ranges([((at + 2 * len) as usize, 0x1000), (at as usize, 0x1000)]);
         assert_eq!(heap.texture_slots_remapped(50), 1);
         assert_eq!(other.texture_slots_remapped(50), 1);
         assert!(other.texture_slots_due(50, 8).0.is_empty());
