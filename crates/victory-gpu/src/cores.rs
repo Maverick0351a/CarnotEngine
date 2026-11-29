@@ -145,7 +145,15 @@ static SUBMIT_SET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 static PROCESS_SETS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
 
 /// The whole process, the title's threads too, on the part with the larger cache ([`halves`]),
-/// unless `VICTORY_CACHE_CORES=0` or the process was started with an affinity mask.
+/// with `VICTORY_CACHE_CORES=1` (off by default), unless the process was started with an
+/// affinity mask.
+///
+/// Off by default: on a 9950X3D with an RTX 5080 (Series X, 1440p, DLSS Performance, RT off,
+/// `main` at `923e38c`, the prologue's cutscenes then a minute on Jason's boat, runs
+/// alternating in one afternoon), placed: median 27.9 / 28.8 / 24.9 fps, cutscenes 36.2 / 40.2 /
+/// 34.9, the boat 43.2 / 43.2 / 41.1; not placed: median 38.8 / 37.9, cutscenes 53.1 / 54.0, the
+/// boat 39.3 / 39.0. The boat gains about 9 %, the rest loses more: the title's threads, which
+/// stream and animate in cutscenes, are short of processors on one half.
 pub(crate) fn place_process() {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask, SetProcessDefaultCpuSets};
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -167,8 +175,8 @@ pub(crate) fn place_process() {
         let lps = sets.iter().filter(|s| proc_sets.contains(&s.0)).fold(0usize, |m, s| m | 1 << s.2);
         let every = sets.iter().fold(0usize, |m, s| m | 1 << s.2);
         let on = format!("{lps:#x}");
-        if std::env::var_os("VICTORY_CACHE_CORES").is_some_and(|v| v == "0") {
-            tracing::info!(on, "VICTORY_CACHE_CORES=0: the process is not put on the logical processors under the larger cache");
+        if std::env::var_os("VICTORY_CACHE_CORES").is_none_or(|v| v != "1") {
+            tracing::info!(on, "the process is not put on the logical processors under the larger cache (VICTORY_CACHE_CORES=1: it is)");
             return;
         }
         let (mut ours, mut all) = (0usize, 0usize);
@@ -192,7 +200,7 @@ pub(crate) fn place_process() {
             others = rest.len(),
             submit_core = ?mode,
             submit_set = carved.unwrap_or(0),
-            "the process runs on the logical processors under the larger cache, pipeline makers, DirectStorage and the runtime's background compiles on the others (VICTORY_CACHE_CORES=0: not)"
+            "the process runs on the logical processors under the larger cache, pipeline makers, DirectStorage and the runtime's background compiles on the others (VICTORY_CACHE_CORES=1)"
         );
         let watch = std::thread::Builder::new().name("victory-cores".to_owned()).spawn(|| {
             keep_off_the_frames_cores("victory-cores");
