@@ -30,6 +30,8 @@ pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
+mod memprobe;
+#[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
 mod cores;

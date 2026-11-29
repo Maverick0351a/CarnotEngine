@@ -851,6 +851,7 @@ fn log_console_private(regions: &[(usize, usize, usize, bool, u32, u32)], whole:
 /// holds by kind (alive now), then the host buffers made since the start.
 fn log_memory() {
     use std::sync::atomic::Ordering::Relaxed;
+    crate::memprobe::start();
     let mb = |v: u64| v as f64 / (1 << 20) as f64;
     let (working, private) = process_memory();
     let (free, left) = system_memory();
