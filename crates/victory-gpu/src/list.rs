@@ -2173,41 +2173,6 @@ extern "system" fn shading_rate(_: This, rate: u32, combiners: *const [u32; 2]) 
     }
 }
 
-/// The distinct masks [`sample_mask_x`] has seen, the first eight.
-static SAMPLE_MASKS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
-
-/// `OMSetSampleMaskX(QuadSampleMask)` (newer lists, 0x470): the
-/// samples a 2x2 quad's pixels may write. The host's mask is its
-/// pipeline's, so this one is not applied. Which value means "every
-/// sample" is not documented, so none is assumed: each distinct value the
-/// title sets is logged once (the first eight), to show whether it masks
-/// samples at all.
-// shortcut: not applied; apply it through the pipeline's sample mask if a
-// title is seen to rely on it.
-extern "system" fn sample_mask_x(_: This, mask: u64) {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-    // The title sets it in every state flush: the same value again costs
-    // two loads.
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    static ANY: AtomicBool = AtomicBool::new(false);
-    static FULL: AtomicBool = AtomicBool::new(false);
-    if FULL.load(Relaxed) || (ANY.load(Relaxed) && LAST.load(Relaxed) == mask) {
-        return;
-    }
-    LAST.store(mask, Relaxed);
-    ANY.store(true, Relaxed);
-    let mut seen = SAMPLE_MASKS.lock().unwrap_or_else(|e| e.into_inner());
-    if seen.contains(&mask) {
-        return;
-    }
-    seen.push(mask);
-    FULL.store(seen.len() >= 8, Relaxed);
-    tracing::warn!(
-        mask = format_args!("{mask:#018x}"),
-        "OMSetSampleMaskX: a quad sample mask the host does not apply"
-    );
-}
-
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
@@ -3188,21 +3153,6 @@ mod tests {
         shading_rate(list, 0, std::ptr::null());
         shading_rate(list, 0x5, &[1, 0]);
         shading_rate(list, 0x5, std::ptr::null());
-    }
-
-    /// Each distinct quad sample mask is noted once; the same one again
-    /// adds nothing.
-    #[test]
-    fn sample_masks_are_noted_once_each() {
-        let list = std::ptr::null();
-        for mask in [0xffff, 0xffff, 1, 0xffff, 1] {
-            sample_mask_x(list, mask);
-        }
-        let seen = SAMPLE_MASKS.lock().unwrap().clone();
-        for mask in [0xffff, 1] {
-            assert_eq!(seen.iter().filter(|&&m| m == mask).count(), 1, "{mask:#x}");
-        }
-        assert!(seen.len() <= 8);
     }
 
     /// Only the oldest idle lists, those past the age, are stale (memory

@@ -876,7 +876,7 @@ fn lane_uniform(
                             // swap or a relative store keeps or moves old values: for those
                             // every register read from this one on counts, as before.
                             let whole = name.starts_with("v_movrel") || name.starts_with("v_swap");
-                            let end = reg.saturating_add(dwords);
+                            let end = reg.saturating_add(u16::from(dwords));
                             let read: Vec<Value> = inst
                                 .reads
                                 .iter()
@@ -4577,7 +4577,7 @@ impl<'a> Lower<'a> {
             if self.memory_shares() {
                 let words = self.memory_near_words(lo, hi, base, guard, n);
                 for (k, x) in words.into_iter().enumerate() {
-                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                    self.write(inst, Reg::V(reg + k as u16), x, guard);
                 }
                 return Ok(());
             }
