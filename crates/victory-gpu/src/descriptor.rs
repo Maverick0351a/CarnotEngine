@@ -3371,7 +3371,7 @@ mod dynamic_slots_tests {
         assert_eq!(host2.free_dynamic(), free2_init, "all valid h2 ranges freed");
 
         // Release remaining slot via single-range helper and verify cleanup.
-        release_dynamic(addr1, id1, keep1, 3);
+        release_dynamic(addr1, id1, keep1, 3, true);
         assert_eq!(host1.free_dynamic(), free1_init);
 
         release(h2);
