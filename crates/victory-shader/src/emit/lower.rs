@@ -37,6 +37,8 @@ mod memory;
 pub(super) mod pair;
 
 mod minmax;
+mod cube_array;
+use cube_array::cube_arrays;
 
 type Why = &'static str;
 
@@ -516,6 +518,8 @@ struct Lower<'a> {
     /// threads past the count stay for barriers or two-wave exchanges instead
     /// of returning at entry.
     partial_active: Option<V>,
+    /// Cube image sites (`dim` 3) whose descriptor is a `TextureCubeArray`.
+    cube_arrays: HashSet<Site>,
     #[cfg(test)]
     group_barriers: u32,
     #[cfg(test)]
@@ -1658,6 +1662,7 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             group_sync_blocks: Vec::new(),
             partial_active: None,
+            cube_arrays: cube_arrays(p, x.res),
         }
     }
 
@@ -11829,12 +11834,20 @@ impl<'a> Lower<'a> {
             1 => (2, 2),
             2 => (4, 3),
             // Sampled (face coordinates and face, see `cube_direction`) or
-            // sized only.
+            // sized only; `TextureCubeArray` (kind 9) when the program uses
+            // the cube slice.
             3 if name.starts_with("image_sample")
                 || name.starts_with("image_gather")
                 || name == "image_get_resinfo" =>
             {
-                (5, 3)
+                (
+                    if self.cube_arrays.contains(&site) {
+                        9
+                    } else {
+                        5
+                    },
+                    3,
+                )
             }
             4 => (6, 2),
             5 => (7, 3),
@@ -12114,11 +12127,16 @@ impl<'a> Lower<'a> {
                 return Err("an image result");
             };
             for (k, ch) in (0..4u32).filter(|ch| dmask >> ch & 1 != 0).enumerate() {
-                let x = if ch == 3 && uav || !present[ch as usize] {
+                let mut x = if ch == 3 && uav || !present[ch as usize] {
                     one
                 } else {
                     self.s.m.extract(c, d, ch)
                 };
+                if kind == 9 && ch == 2 {
+                    // D3D reports cubes; the console's `resinfo` counts faces.
+                    let six = self.s.m.i32(6);
+                    x = self.s.m.bin(c, Bin::Mul, x, six);
+                }
                 self.write(inst, Reg::V(reg + k as u16), x, guard);
             }
             return Ok(());
@@ -12173,7 +12191,7 @@ impl<'a> Lower<'a> {
             // gradients (x then y) come before the coordinates.
             let spatial = coords - usize::from(kind == 6 || kind == 7);
             // A cube's gradients are the two of its face coordinates.
-            let grads = if kind == 5 { 2 } else { spatial };
+            let grads = if matches!(kind, 5 | 9) { 2 } else { spatial };
             let deriv_regs = if op == 63 {
                 if *a16 {
                     grads.div_ceil(2)
@@ -12194,16 +12212,19 @@ impl<'a> Lower<'a> {
                     l.as_float(x)
                 }
             };
-            if kind == 5 && (*unorm || op == 81) {
+            if matches!(kind, 5 | 9) && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
             }
             for (k, slot) in cs.iter_mut().enumerate().take(coords) {
                 let x = addr_packed(self, coord_base, k)?;
                 *slot = to_float(self, x);
             }
-            if kind == 5 {
-                let dir = self.cube_direction(cs[0], cs[1], cs[2]);
+            if matches!(kind, 5 | 9) {
+                let (dir, slice) = self.cube_direction(cs[0], cs[1], cs[2], kind == 9);
                 cs[..3].copy_from_slice(&dir);
+                if let Some(slice) = slice {
+                    cs[3] = slice;
+                }
             }
             if *unorm {
                 // Texel coordinates: divided by the size of level 0.
@@ -12248,7 +12269,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            let offsets = if kind == 5 {
+            let offsets = if matches!(kind, 5 | 9) {
                 0
             } else {
                 (coords - usize::from(kind == 6 || kind == 7)).min(3)
@@ -12392,7 +12413,7 @@ impl<'a> Lower<'a> {
                         call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
                     }
                 }
-                63 if kind == 5 => {
+                63 if matches!(kind, 5 | 9) => {
                     // A cube with explicit gradients: the host wants them
                     // as changes of the direction, the console gives the
                     // changes of the face coordinates (the face is one
@@ -12549,6 +12570,9 @@ impl<'a> Lower<'a> {
                     if dmask.count_ones() != 1 {
                         return Err("a gather of several channels");
                     }
+                    if offset_word && matches!(kind, 5 | 9) {
+                        return Err("a cube gather with an offset");
+                    }
                     if matches!(name, "image_gather4_l" | "image_gather4_l_o")
                         && coords == 2
                         && spatial == 2
@@ -12696,13 +12720,12 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// The direction a cube sample's face coordinates stand for: the
-    /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
-    /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
-    /// host's cube sampling turns back into the same texel.
-    // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
-    fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
+    /// The direction (and, for `array`, the cube slice) a cube sample's face
+    /// coordinates stand for: the console takes s and t in [1, 2]
+    /// (`v_cubesc`/`v_cubetc` over `|v_cubema|`, plus 1.5) and `8 * slice +
+    /// face` (`v_cubeid`), clamping face ids 6 and 7 to face 5 (-z), which
+    /// the host's cube sampling turns back into the same texel.
+    fn cube_direction(&mut self, s: V, t: V, face: V, array: bool) -> ([V; 3], Option<V>) {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
         let (two, three) = (k(self, 2.0), k(self, 3.0));
@@ -12716,22 +12739,31 @@ impl<'a> Lower<'a> {
             self.s.m.bin(c, Bin::Sub, z, v),
         );
         let (one, mone) = (k(self, 1.0), k(self, -1.0));
-        let f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
-        // Per face +x, -x, +y, -y, +z, -z.
+        let idx = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let seven = self.s.m.i32(7);
+        let f = self.s.m.bin(c, Bin::And, idx, seven);
+        let slice = array.then(|| {
+            let k3 = self.s.m.i32(3);
+            let s = self.s.m.bin(c, Bin::LShr, idx, k3);
+            self.s.m.cast(c, Cast::UiToFp, s, self.s.t.f32)
+        });
+        // Per face +x, -x, +y, -y, +z, -z (6 and 7 clamp to -z on RDNA2).
         let table = [
             [one, mone, u, u, u, nu],
             [nv, nv, one, mone, nv, nv],
             [nu, u, v, nv, one, mone],
         ];
-        table.map(|row| {
+        let dir = table.map(|row| {
             let mut r = row[0];
             for (n, &x) in row.iter().enumerate().skip(1) {
                 let kn = self.s.m.i32(n as u32);
-                let is = self.s.m.cmp(c, pred::EQ, f, kn);
+                let p = if n == 5 { pred::IUGE } else { pred::EQ };
+                let is = self.s.m.cmp(c, p, f, kn);
                 r = self.s.m.select(c, is, x, r);
             }
             r
-        })
+        });
+        (dir, slice)
     }
 
     fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
