@@ -645,6 +645,7 @@ pub(crate) fn sync_heaps() {
                         // A draw's own table: the draw makes what it
                         // reads of it (`draw.rs` `tables`).
                         if host.copied_tabled(index, frame) {
+                            host.copied_view_address(index, start + u64::from(index) * step);
                             out.tabled += 1;
                             continue;
                         }
@@ -653,6 +654,7 @@ pub(crate) fn sync_heaps() {
                         // or a pass: noted some frames on, unless a
                         // draw's table turns out to hold them.
                         if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
+                            host.copied_view_address(index, start + u64::from(index) * step);
                             out.wait.push(index);
                             continue;
                         }
@@ -1838,14 +1840,20 @@ pub(crate) fn forget(resource: usize) {
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
+    with_view_at(i, generation, View::clone)
+}
+
+/// For object-backed views, keep the record live while reading the resource's
+/// guest address. Resource destruction invalidates its generation under the write lock.
+fn with_view_at<R>(i: u32, generation: u32, read: impl FnOnce(&View) -> R) -> Option<R> {
     match generation >> KIND_SHIFT {
         0 => {
             let views = views_read();
             let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+            (*current == generation).then(|| read(view))
         }
-        CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        CONSTANT => Some(read(&constant_of(i, generation))),
+        PLACED => views_read().placed_of(i, generation).as_ref().map(read),
         _ => None,
     }
 }
