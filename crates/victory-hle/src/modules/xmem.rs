@@ -459,6 +459,13 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
+/// Trace backing-section lifetimes without logging individual page mappings.
+fn trace_sections() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VICTORY_XMEM_SECTIONS").is_some_and(|v| v == "1"));
+    *ON
+}
+
 struct Section {
     handle: HANDLE,
     pages: usize,
@@ -564,6 +571,9 @@ impl Drop for Section {
             };
         }
         victory_gpu::title_memory_section_gone(self.handle as usize);
+        if trace_sections() {
+            tracing::info!(section = self.handle as usize, pages = self.pages, "xmem backing section closing");
+        }
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.handle) };
     }
@@ -908,6 +918,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // Title memory is touched without our locks: a fault there may wait for
     // a mapping call, which takes them.
     drop(table);
+    if trace_sections() {
+        tracing::info!(section = handle as usize, first_page = first, pages = n, "xmem physical pages allocated");
+    }
     for index in 0..n {
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(first + index * FRAMES) };
@@ -931,6 +944,15 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
     drop(table);
+    if trace_sections() {
+        let mut by_section = BTreeMap::new();
+        for slice in &gone {
+            *by_section.entry(slice.section.handle as usize).or_insert(0usize) += 1;
+        }
+        for (section, pages) in by_section {
+            tracing::info!(section, pages, "xmem physical pages freed");
+        }
+    }
     drop(gone);
     1
 }
