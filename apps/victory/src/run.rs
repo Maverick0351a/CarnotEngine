@@ -365,24 +365,31 @@ pub fn run(
         use victory_loader::frame_rate::{
             Patched, SITES, apply, asked_interval_ms, asked_interval_us, title_interval_us, title_rate,
         };
-        let clock = asked_interval_ms()
+        let coupled = asked_interval_ms();
+        let clock = coupled
             .map(|ms| (ms, "VICTORY_FRAME_INTERVAL_MS"))
             .or_else(|| asked_interval_us().map(|us| (us as f64 / 1000.0, "VICTORY_FRAME_INTERVAL_US")));
         if let Some((ms, from)) = clock {
             let asked = std::env::var("VICTORY_TITLE_FPS").ok();
-            match title_rate(ms, asked.as_deref()) {
-                Some(rate) => {
-                    let size = image.info().size_of_image as usize;
-                    // SAFETY: the image stays mapped and nothing of it has run yet.
-                    let done = unsafe { apply(image.base(), size, rate, &SITES) };
-                    let patched = done.iter().filter(|d| **d == Patched::Done).count();
-                    println!(
-                        "frame rate: our clock {ms} ms ({from}); the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
-                        SITES.len(),
-                        title_interval_us(rate, false)
-                    );
+            if let Some(rate) = title_rate(ms, asked.as_deref()) {
+                let size = image.info().size_of_image as usize;
+                // SAFETY: the image stays mapped and nothing of it has run yet.
+                let done = unsafe { apply(image.base(), size, rate, &SITES) };
+                if done.iter().all(|&status| status == Patched::Done) {
+                    println!("frame rate: our clock {ms} ms ({from}); the title's rate {rate} ({} reads patched; it asks for {} us at 60 Hz)", done.len(), title_interval_us(rate, false));
+                } else {
+                    if coupled.is_some() {
+                        victory_hle::decline_coupled_interval();
+                    }
+                    eprintln!("frame rate: could not patch all title-rate sites for {from}={ms} ms");
                 }
-                None => println!("frame rate: our clock {ms} ms ({from}); the title's own rate (30) left as it is"),
+            } else if asked.as_deref().is_some_and(|spec| spec.trim() == "off") {
+                println!("frame rate: our clock {ms} ms ({from}); the title's own rate left as it is");
+            } else {
+                if coupled.is_some() {
+                    victory_hle::decline_coupled_interval();
+                }
+                eprintln!("frame rate: invalid VICTORY_TITLE_FPS with {from}={ms} ms");
             }
         }
     }
