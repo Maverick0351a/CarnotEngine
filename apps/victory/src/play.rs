@@ -145,6 +145,7 @@ const KEPT: &[&str] = &[
     "VICTORY_STREAMLINE_DIR",
     "VICTORY_FIDELITYFX_DIR",
     "VICTORY_LOG",
+    "VICTORY_ALLOW_MODDED",
 ];
 
 /// A `VICTORY_...` variable (in any case, as Windows reads the names) that is not a kept path.
@@ -164,8 +165,10 @@ const DLSS_MODES: [&str; 6] = ["off", "dlaa", "quality", "balanced", "performanc
 /// start, 0xc0000094, a division by zero in the title, 2026-11-28).
 /// 360 (ultra performance) is also the one size DLSS takes where a driver-side DLSS override
 /// at ultra performance answers 640x360 for every mode (an RTX 3060, 2026-11-28).
-const S_SIZES: [(&str, &str); 5] =
-    [("1080", "dlaa"), ("720", "quality"), ("626", "balanced"), ("540", "performance"), ("360", "ultraperformance")];
+/// No 1080: with its scene at DLAA's 1920x1080 the Series S title stops during the boot
+/// screens (`Mode::on_console`, #707, #710), so DLAA asked on Series S (the DLSS line,
+/// `--dlss dlaa`, a 1080 saved before) is 720's quality.
+const S_SIZES: [(&str, &str); 4] = [("720", "quality"), ("626", "balanced"), ("540", "performance"), ("360", "ultraperformance")];
 
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct Play {
@@ -179,7 +182,8 @@ pub(crate) struct Play {
     /// upscaled by the title; 4k: the stock 3840x2160 output.
     #[arg(long, default_value = "1440", value_parser = RESOLUTIONS)]
     res: String,
-    /// DLSS in place of the title's upscaling (needs NVIDIA's files).
+    /// DLSS in place of the title's upscaling (needs NVIDIA's files); dlaa is
+    /// quality on Series S, whose game stops at DLAA's scene size.
     #[arg(long, default_value = "quality", value_parser = DLSS_MODES)]
     dlss: String,
     /// DLSS frame generation on from the start: frames shown for each one
@@ -391,7 +395,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     let saved_dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d));
     let mut dlss = saved_dlss.unwrap_or(&o.dlss);
     // Series S picture: the scene's size, which with DLSS on is its mode (the menu keeps the
-    // two matched); not saved yet, it is the DLSS mode's.
+    // two matched); not saved yet, it is the DLSS mode's. DLAA has none (`S_SIZES`): 720.
     let s_res = saved("VICTORY_MENU_S_RES")
         .and_then(|r| S_SIZES.iter().find(|(h, _)| *h == r))
         .or_else(|| S_SIZES.iter().find(|(_, m)| *m == dlss))
@@ -673,8 +677,9 @@ fn mfg_home() -> Result<PathBuf> {
 }
 
 /// A GeForce RTX of the 20 or 30 series ("NVIDIA GeForce RTX 3080", "... RTX 2060 SUPER"): DLSS
-/// runs, DLSS Frame Generation only with MFG Unlocker. Not the workstation cards: an "RTX 2000
-/// Ada Generation" runs DLSS Frame Generation itself (#312).
+/// runs, DLSS Frame Generation only with MFG Unlocker. (Its model number is read as the layer
+/// reads it, past a mark in the name.) Not the workstation cards: an "RTX 2000 Ada Generation"
+/// runs DLSS Frame Generation itself (#312).
 fn older_rtx(name: &str) -> bool {
     victory_hle::streamline::rtx_generation(name).is_some_and(|(series, workstation)| !workstation && matches!(series, 20 | 30))
 }
@@ -741,6 +746,16 @@ fn offer_mfg(card: &str, menu_file: &Path) -> bool {
         println!("Could not save the choice ({e}); on for this start only.");
     }
     true
+}
+
+/// What FORCE 3X ON RTX 40 turns on in the start's settings: MFG Unlocker, and 3x frame
+/// generation where it is on at 2x (off stays off; 4x to 6x stay).
+fn force_mfg(s: &mut std::collections::BTreeMap<String, String>) {
+    s.insert("VICTORY_MFG_UNLOCKER".to_owned(), "1".to_owned());
+    if s.get("VICTORY_FRAMEGEN_X").is_some_and(|x| x == "2") {
+        s.insert("VICTORY_FRAMEGEN_X".to_owned(), "3".to_owned());
+        s.insert("VICTORY_MENU_FRAMEGEN".to_owned(), "3".to_owned());
+    }
 }
 
 /// With MFG Unlocker on: the DLL, fetched first where it is missing (no question: turning it on
@@ -916,13 +931,32 @@ fn check_shader_model() -> Result<()> {
         now.0,
         now.1,
         if to.join("D3D12Core.dll").is_file() {
-            "Microsoft's newer runtime is in place (D3D12 beside victory.exe), so it is the graphics \
-             driver: update it, or use Windows 11"
+            runtime_in_place_advice(crate::windows_build())
         } else {
             "`victory get-d3d12` fetches Microsoft's newer runtime into D3D12 beside victory.exe; \
              or use Windows 11"
+                .to_owned()
         }
     )
+}
+
+/// What to do when Microsoft's runtime is beside victory.exe and the card still runs below 6.6,
+/// on Windows `build`. Windows 10 loads that runtime only from version 1909 with its updates
+/// (build 18363.1350, or 19041.789 for 2004 and 20H2; Microsoft's "Getting started with the
+/// Agility SDK"), so there an older Windows is as likely as the driver: #1035 had the runtime
+/// fetched and still 6.5, on a card whose driver runs 6.8.
+fn runtime_in_place_advice(build: Option<u32>) -> String {
+    match build {
+        Some(build) if build < 22000 => format!(
+            "Microsoft's newer runtime is in place (D3D12 beside victory.exe), and this Windows 10 \
+             (build {build}) did not take it. Windows 10 loads it from version 1909 with its updates \
+             (build 18363.1350, or 19041.789 for 2004 and 20H2; 1809 and LTSC 2019 not at all): \
+             update Windows (Windows Update), or the graphics driver"
+        ),
+        _ => "Microsoft's newer runtime is in place (D3D12 beside victory.exe), so it is the graphics \
+              driver: update it, or use Windows 11"
+            .to_owned(),
+    }
 }
 
 /// DLLs beside this program under the names of Windows' own that it loads (a
@@ -1103,6 +1137,15 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         && offer_mfg(&card, &menu_file)
     {
         s.insert("VICTORY_MFG_UNLOCKER".to_owned(), "1".to_owned());
+    }
+    // F1's FORCE 3X ON RTX 40 (`VICTORY_FORCE_MFG_RTX40=1`): MFG Unlocker on, and frame generation
+    // at 3x where it was on at 2x. The layer still asks Streamline how many frames the card gives
+    // and keeps 2x if the mod did not raise that (`streamline.rs`, "more frames asked").
+    let forced = s.get("VICTORY_FORCE_MFG_RTX40").map(String::as_str)
+        .or_else(|| menu.iter().find(|(k, _)| k == "VICTORY_FORCE_MFG_RTX40").map(|(_, v)| v.as_str()))
+        == Some("1");
+    if forced {
+        force_mfg(&mut s);
     }
     if s.get("VICTORY_MFG_UNLOCKER").is_some_and(|v| v == "1")
         && let Some(dll) = mfg_dll()
@@ -1527,9 +1570,21 @@ VICTORY_MENU_S_RES=360
 "), Some(Path::new("x")));
         assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("ultraperformance"));
         assert_eq!(get(&s, "VICTORY_MENU_S_RES").as_deref(), Some("360"));
-        // DLAA is 1080
-        let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=dlaa\r\n"), Some(Path::new("x")));
-        assert_eq!((get(&s, "VICTORY_DLSS_MODE").as_deref(), get(&s, "VICTORY_MENU_S_RES").as_deref()), (Some("dlaa"), Some("1080")));
+        // no DLAA on Series S (its game stops at that scene size): 720 at quality, from the
+        // DLSS line, a 1080 saved before, or --dlss dlaa
+        for more in ["VICTORY_MENU_DLSS=dlaa\r\n", "VICTORY_MENU_DLSS=dlaa\r\nVICTORY_MENU_S_RES=1080\r\n"] {
+            let (s, _) = settings(&options(), &s_menu(more), Some(Path::new("x")));
+            assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("quality"), "{more}");
+            assert_eq!((get(&s, "VICTORY_MENU_S_RES").as_deref(), get(&s, "VICTORY_MENU_DLSS").as_deref()), (Some("720"), Some("quality")));
+        }
+        let mut o = options();
+        (o.series_s, o.dlss) = (true, "dlaa".to_owned());
+        let (s, series_s) = settings(&o, &[], Some(Path::new("x")));
+        assert!(series_s);
+        assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("quality"));
+        // Series X keeps it
+        let (s, _) = settings(&options(), &parse_menu("VICTORY_MENU_DLSS=dlaa\r\n"), Some(Path::new("x")));
+        assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("dlaa"));
         // without DLSS (off, or no NVIDIA files): the game's 720, never the title's FidelityFX path
         for (more, dir) in [("VICTORY_MENU_DLSS=off\r\nVICTORY_MENU_S_RES=540\r\n", Some(Path::new("x"))), ("VICTORY_MENU_S_RES=540\r\n", None)] {
             let (s, _) = settings(&options(), &s_menu(more), dir);
@@ -1593,6 +1648,21 @@ VICTORY_MENU_S_RES=360
         assert_eq!((rg("NVIDIA GeForce GTX 1080"), rg("AMD Radeon RX 7900 XTX"), rg("")), (None, None, None));
     }
 
+    /// With Microsoft's runtime in place and still below 6.6, Windows 10 is told its floor for
+    /// that runtime, not only the driver.
+    #[test]
+    fn the_runtime_in_place_advice_names_windows_10s_floor() {
+        // Windows 10: its version is as likely as the driver (#1035).
+        let ten = runtime_in_place_advice(Some(17763));
+        assert!(ten.contains("build 17763") && ten.contains("1909") && ten.contains("18363.1350"), "{ten}");
+        assert!(ten.contains("update Windows") && ten.contains("graphics driver"), "{ten}");
+        // Windows 11, or the build unknown: the driver, as before.
+        for build in [Some(22631), None] {
+            let other = runtime_in_place_advice(build);
+            assert!(other.contains("so it is the graphics driver") && !other.contains("1909"), "{other}");
+        }
+    }
+
     /// MFG Unlocker is offered only to RTX 20 and 30 cards.
     #[test]
     fn cards_offered_mfg_unlocker() {
@@ -1601,6 +1671,10 @@ VICTORY_MENU_S_RES=360
         assert!(!older_rtx("NVIDIA RTX A2000") && !older_rtx("AMD Radeon RX 7900 XTX") && !older_rtx(""));
         assert!(!older_rtx("NVIDIA RTX 2000 Ada Generation") && !older_rtx("NVIDIA RTX 3500 Ada Generation Laptop GPU"));
         assert!(!older_rtx("NVIDIA RTX PRO 2000 Blackwell") && !older_rtx("Quadro RTX 5000"));
+        // A mark in the name (#1028).
+        assert!(older_rtx("NVIDIA GeForce RTX\u{2122} 3080") && !older_rtx("NVIDIA GeForce RTX\u{2122} 5080"));
+        // Ada workstation cards numbered 2000 and 3000 have DLSS Frame Generation of their own.
+        assert!(!older_rtx("NVIDIA RTX 2000 Ada Generation") && !older_rtx("NVIDIA RTX 3000 Ada Generation Laptop GPU"));
     }
 
     /// Settings read again after `prepare` clears the others survive it.

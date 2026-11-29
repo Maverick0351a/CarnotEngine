@@ -3,7 +3,12 @@
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
 //! size. Only in builds with diagnostics.
 
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -16,9 +21,71 @@ pub(crate) fn folder() -> Option<&'static PathBuf> {
         .as_ref()
 }
 
+/// A queued present may ask about an earlier frame after the next request arrives.
+#[derive(Default)]
+struct RequestedFrames {
+    frames: Mutex<BTreeSet<u64>>,
+    latest: AtomicU64,
+}
+
+impl RequestedFrames {
+    fn consume(&self, marker: &Path, presented: u64) -> io::Result<Option<u64>> {
+        match std::fs::remove_file(marker) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        // Commands for presented + 1 may already be recording.
+        let frame = presented + 2;
+        self.frames.lock().unwrap_or_else(|e| e.into_inner()).insert(frame);
+        self.latest.fetch_max(frame, Ordering::Release);
+        Ok(Some(frame))
+    }
+
+    fn contains(&self, frame: u64) -> bool {
+        let latest = self.latest.load(Ordering::Acquire);
+        if latest == 0 || frame > latest {
+            return false;
+        }
+        frame == latest || self.frames.lock().unwrap_or_else(|e| e.into_inner()).contains(&frame)
+    }
+}
+
+static REQUESTS: RequestedFrames = RequestedFrames {
+    frames: Mutex::new(BTreeSet::new()),
+    latest: AtomicU64::new(0),
+};
+
+pub(crate) fn poll_request(presented: u64) {
+    static MARKER: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let marker = MARKER.get_or_init(|| {
+        if crate::switch::on("VICTORY_CAPTURE_ON_REQUEST") {
+            folder().map(|dir| dir.join("next-frame.request"))
+        } else {
+            None
+        }
+    });
+    let Some(marker) = marker else { return };
+    static NEXT_POLL: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut next = NEXT_POLL.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if next.is_some_and(|due| now < due) {
+        return;
+    }
+    *next = Some(now + Duration::from_millis(250));
+    match REQUESTS.consume(marker, presented) {
+        Ok(Some(frame)) => tracing::info!(frame, "capturing the requested frame"),
+        Ok(None) => {}
+        Err(error) => tracing::warn!(path = ?marker, %error, "capture request could not be consumed"),
+    }
+}
+
 /// Frames listed in `VICTORY_CAPTURE_FRAMES` (comma-separated): saved
 /// too, and their draws traced at debug level.
 pub(crate) fn listed(n: u64) -> bool {
+    if REQUESTS.contains(n) {
+        return true;
+    }
     static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
     let named = LIST
         .get_or_init(|| {
@@ -881,6 +948,27 @@ pub(crate) fn recent_levels() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn each_capture_marker_selects_one_frame_and_queued_frames_stay_selected() {
+        let requests = super::RequestedFrames::default();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let marker = std::env::temp_dir().join(format!("victory-capture-{}-{stamp}.request", std::process::id()));
+        assert_eq!(requests.consume(&marker, 39).unwrap(), None);
+        assert!(!requests.contains(0));
+        std::fs::File::create_new(&marker).unwrap();
+        assert_eq!(requests.consume(&marker, 40).unwrap(), Some(42));
+        assert_eq!(requests.consume(&marker, 41).unwrap(), None);
+        std::fs::File::create_new(&marker).unwrap();
+        assert_eq!(requests.consume(&marker, 43).unwrap(), Some(45));
+        assert!(requests.contains(42));
+        assert!(requests.contains(45));
+        assert!(!requests.contains(43));
+        assert!(!requests.contains(46));
+    }
+
     #[test]
     fn crc_matches_the_png_check_value() {
         assert_eq!(super::crc32(b"IEND"), 0xae42_6082);

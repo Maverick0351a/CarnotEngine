@@ -2,7 +2,8 @@
 //! (host slots 0-3) and, while XInput lists none (or, with
 //! `VICTORY_DUALSENSE=1`, in the slots it leaves empty), from HID
 //! ([`playstation`]: DualShock 4, DualSense, DualSense Edge; [`generic`]:
-//! any other HID joystick or gamepad); while none is
+//! any other HID joystick or gamepad; `stadia`: Google's Stadia controller);
+//! while none is
 //! connected, the keyboard drives one
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
@@ -57,6 +58,9 @@ pub fn monitor_pads(seconds: u64) {
     }
     generic::monitor(seconds);
 }
+// Stadia controllers read straight from HID (Bluetooth or USB).
+#[cfg(windows)]
+mod stadia;
 
 /// Stops the motors of the PlayStation pads read over HID, before the
 /// process ends (XInput pads stop by themselves when it does).
@@ -364,13 +368,13 @@ unsafe impl<const N: usize> Sync for Table<N> {}
 /// The input object; one per hub.
 #[repr(C)]
 pub struct Object {
-    vtable: &'static Table<22>,
+    vtable: &'static Table<30>,
     hub: *const Hub,
 }
 
 #[repr(C)]
 pub struct Device {
-    vtable: &'static Table<21>,
+    vtable: &'static Table<29>,
     hub: *const Hub,
     index: usize,
     info: DeviceInfo,
@@ -460,7 +464,7 @@ enum Value {
 
 #[repr(C)]
 pub struct Reading {
-    vtable: &'static Table<25>,
+    vtable: &'static Table<33>,
     refs: AtomicU32,
     device: *const Device,
     sequence: u64,
@@ -560,6 +564,11 @@ struct State {
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
     look: MouseLook,
+    /// Host pads that have shown input. Some wireless receivers answer for a
+    /// pad that is switched off with a success and an all-zero state: that is
+    /// not a device the title can use, and counting it as one would take the
+    /// keyboard's stand-in pad away.
+    shown_input: [bool; PADS],
 }
 
 pub struct Hub {
@@ -608,6 +617,7 @@ impl Hub {
                 pending: Vec::new(),
                 running: Vec::new(),
                 look: MouseLook::default(),
+                shown_input: [false; PADS],
             }),
             returned: Condvar::new(),
         }));
@@ -697,14 +707,33 @@ impl State {
         let mut events = std::mem::take(&mut self.pending);
         let look = self.look.pad(mouse, &LOOK);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
+        // One source only: the keys' stand-in pad and that source merged.
         if one_pad {
             let pad = pads.into_iter().flatten().fold(merged(fallback(&keys), look), merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
         }
-        let any_pad = pads.iter().any(Option::is_some);
+        // Counted over the pads actually shown below: an all-zero pad is no
+        // device, and must not keep the keyboard's stand-in pad away.
+        let mut any_pad = false;
         for (slot, pad) in pads.into_iter().enumerate() {
+            // A pad that has never shown input is not a device: it neither
+            // takes the keyboard's stand-in pad away nor shows up as a
+            // connected device the title could wait on.
+            let pad = match pad {
+                Some(pad) => {
+                    if pad != PadState::default() {
+                        self.shown_input[slot] = true;
+                    }
+                    self.shown_input[slot].then_some(pad)
+                }
+                None => {
+                    self.shown_input[slot] = false;
+                    None
+                }
+            };
+            any_pad |= pad.is_some();
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         let fallback = (!any_pad).then(|| Value::Pad(merged(fallback(&keys), look)));
@@ -981,8 +1010,11 @@ fn token(out: *mut u64) -> HRESULT {
     S_OK
 }
 
-// shortcut: reading callbacks never run; the title registers none
-// (it polls).
+/// Reading callbacks are not implemented here, and the title polls instead of
+/// registering one. The platform refuses the registration too (measured on
+/// the host's GameInput.dll: E_NOTIMPL with the token cleared), so a title
+/// that checks the HRESULT falls back to polling instead of waiting for
+/// callbacks this runtime would never call.
 extern "system" fn register_reading(
     _: This,
     _device: *const c_void,
@@ -992,8 +1024,11 @@ extern "system" fn register_reading(
     _callback: *const c_void,
     out: *mut u64,
 ) -> HRESULT {
-    tracing::warn!("input reading callbacks are never called");
-    token(out)
+    if !out.is_null() {
+        // SAFETY: checked non-null.
+        unsafe { out.write(0) };
+    }
+    E_NOTIMPL
 }
 
 /// Device callbacks run on our poll thread when a device comes or goes.
@@ -1050,8 +1085,24 @@ extern "system" fn register_device(
     hub.deliver(found);
     S_OK
 }
-/// Guide button and keyboard layout callbacks: neither ever changes here.
-extern "system" fn register_other(
+/// The system button callback (guide, share and the like): a registration and
+/// its token; no callback ever runs. Its button filter comes between the
+/// device and the context (six arguments), so it cannot share the
+/// keyboard-layout handler below.
+extern "system" fn register_button(
+    _: This,
+    _device: *const c_void,
+    _button: u32,
+    _context: *mut c_void,
+    _callback: *const c_void,
+    out: *mut u64,
+) -> HRESULT {
+    token(out)
+}
+
+/// Keyboard layout callbacks: a registration and its token; the layout never
+/// changes here.
+extern "system" fn register_layout(
     _: This,
     _device: *const c_void,
     _context: *mut c_void,
@@ -1140,7 +1191,7 @@ extern "system" fn enable_oem_device(
 }
 extern "system" fn set_focus_policy(_: This, _policy: u32) {}
 
-static INPUT: Table<22> = Table([
+static INPUT: Table<30> = Table([
     no_interface as *const (),        // 0x00
     add_ref as *const (),             // 0x08 AddRef
     add_ref as *const (),             // 0x10 Release
@@ -1151,8 +1202,8 @@ static INPUT: Table<22> = Table([
     temporal_reading as *const (),    // 0x38
     register_reading as *const (),    // 0x40
     register_device as *const (),     // 0x48
-    register_other as *const (),      // 0x50 guide button
-    register_other as *const (),      // 0x58 keyboard layout
+    register_button as *const (),     // 0x50 guide button
+    register_layout as *const (),     // 0x58 keyboard layout
     stop_callback as *const (),       // 0x60
     unregister_callback as *const (), // 0x68
     create_dispatcher as *const (),   // 0x70
@@ -1163,6 +1214,14 @@ static INPUT: Table<22> = Table([
     find_device as *const (),         // 0x98 by platform string
     enable_oem_device as *const (),   // 0xa0
     set_focus_policy as *const (),    // 0xa8
+    beyond_input::<0xb0> as *const (),
+    beyond_input::<0xb8> as *const (),
+    beyond_input::<0xc0> as *const (),
+    beyond_input::<0xc8> as *const (),
+    beyond_input::<0xd0> as *const (),
+    beyond_input::<0xd8> as *const (),
+    beyond_input::<0xe0> as *const (),
+    beyond_input::<0xe8> as *const (),
 ]);
 
 extern "system" fn device_info(this: *const Device) -> *const DeviceInfo {
@@ -1216,7 +1275,36 @@ extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
     E_NOTIMPL
 }
 
-static DEVICE: Table<21> = Table([
+/// Past the methods we know, so that a method a newer title adds logs
+/// instead of jumping into whatever follows the table. The input object's.
+extern "system" fn beyond_input<const SLOT: usize>(_: *const c_void) -> HRESULT {
+    tracing::warn!(
+        slot = format_args!("{SLOT:#x}"),
+        "input object method not implemented"
+    );
+    E_NOTIMPL
+}
+
+/// The same for a device's.
+extern "system" fn beyond_device<const SLOT: usize>(_: *const c_void) -> HRESULT {
+    tracing::warn!(
+        slot = format_args!("{SLOT:#x}"),
+        "input device method not implemented"
+    );
+    E_NOTIMPL
+}
+
+/// The same for a reading's. Its methods return a bool, a count, a value or
+/// nothing, never a result code, so this answers 0 like the unwritten ones.
+extern "system" fn beyond_reading<const SLOT: usize>(_: *const c_void) -> usize {
+    tracing::warn!(
+        slot = format_args!("{SLOT:#x}"),
+        "input reading method not implemented"
+    );
+    0
+}
+
+static DEVICE: Table<29> = Table([
     no_interface as *const (),        // 0x00
     add_ref as *const (),             // 0x08 AddRef
     add_ref as *const (),             // 0x10 Release
@@ -1238,6 +1326,14 @@ static DEVICE: Table<21> = Table([
     unsupported::<0x90> as *const (), //
     unsupported::<0x98> as *const (), //
     unsupported::<0xa0> as *const (), //
+    beyond_device::<0xa8> as *const (),
+    beyond_device::<0xb0> as *const (),
+    beyond_device::<0xb8> as *const (),
+    beyond_device::<0xc0> as *const (),
+    beyond_device::<0xc8> as *const (),
+    beyond_device::<0xd0> as *const (),
+    beyond_device::<0xd8> as *const (),
+    beyond_device::<0xe0> as *const (),
 ]);
 
 fn reading<'a>(this: *const Reading) -> &'a Reading {
@@ -1316,7 +1412,7 @@ extern "system" fn nothing(_: *const c_void) -> usize {
     0
 }
 
-static READING: Table<25> = Table([
+static READING: Table<33> = Table([
     no_interface as *const (),      // 0x00
     reading_add_ref as *const (),   // 0x08
     reading_release as *const (),   // 0x10
@@ -1342,6 +1438,14 @@ static READING: Table<25> = Table([
     gamepad_state as *const (),     // 0xb0
     nothing as *const (),           // 0xb8 racing wheel
     nothing as *const (),           // 0xc0 UI navigation
+    beyond_reading::<0xc8> as *const (),
+    beyond_reading::<0xd0> as *const (),
+    beyond_reading::<0xd8> as *const (),
+    beyond_reading::<0xe0> as *const (),
+    beyond_reading::<0xe8> as *const (),
+    beyond_reading::<0xf0> as *const (),
+    beyond_reading::<0xf8> as *const (),
+    beyond_reading::<0x100> as *const (),
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -1361,6 +1465,9 @@ pub(crate) fn module() -> HleModule {
 mod host {
     use std::time::{Duration, Instant};
 
+    use windows_sys::Win32::System::Power::{
+        ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+    };
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
@@ -1369,9 +1476,10 @@ mod host {
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
         XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT,
         XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_LEFT_THUMB,
-        XINPUT_GAMEPAD_RIGHT_SHOULDER, XINPUT_GAMEPAD_RIGHT_THUMB, XINPUT_GAMEPAD_START,
-        XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_STATE, XINPUT_VIBRATION, XInputGetState,
-        XInputSetState,
+        XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE, XINPUT_GAMEPAD_RIGHT_SHOULDER,
+        XINPUT_GAMEPAD_RIGHT_THUMB, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE, XINPUT_GAMEPAD_START,
+        XINPUT_GAMEPAD_TRIGGER_THRESHOLD, XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_STATE,
+        XINPUT_VIBRATION, XInputGetState, XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindowThreadProcessId,
@@ -1449,6 +1557,70 @@ mod host {
         }
     }
 
+    /// Button presses and analog input outside the XInput dead zones, in
+    /// `PadState` units. This never changes the input the title receives.
+    fn pad_active(pad: PadState) -> bool {
+        let outside = |x: f32, y: f32, dead_zone: u16| {
+            let radius = f32::from(dead_zone) / f32::from(i16::MAX);
+            x * x + y * y > radius * radius
+        };
+        let trigger = f32::from(XINPUT_GAMEPAD_TRIGGER_THRESHOLD) / f32::from(u8::MAX);
+        pad.buttons != 0
+            || pad.left_trigger > trigger
+            || pad.right_trigger > trigger
+            || outside(pad.left_x, pad.left_y, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE)
+            || outside(
+                pad.right_x,
+                pad.right_y,
+                XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE,
+            )
+    }
+
+    #[derive(Default)]
+    struct PadActivity {
+        last_reset: Option<Instant>,
+    }
+
+    impl PadActivity {
+        /// Checks all physical pads once per poll, then returns slot zero
+        /// with the scripted keys it would get anyway.
+        fn first_pad(
+            &mut self,
+            pads: &[Option<PadState>; PADS],
+            clock: impl FnOnce() -> Instant,
+            is_foreground: impl FnOnce() -> bool,
+            reset_idle: impl FnOnce(),
+            scripted_keys: impl FnOnce() -> Vec<u8>,
+        ) -> Option<PadState> {
+            if pads.iter().flatten().copied().any(pad_active) {
+                let now = clock();
+                if self
+                    .last_reset
+                    .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
+                    && is_foreground()
+                {
+                    reset_idle();
+                    self.last_reset = Some(now);
+                }
+            }
+            let mut pad = pads[0]?;
+            // Scripted keys also press the first pad's buttons: with a real
+            // pad connected, the title's start screen sees no stand-in pad.
+            for vk in scripted_keys() {
+                if let Some(&(_, button)) = FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
+                    pad.buttons |= button;
+                }
+            }
+            Some(pad)
+        }
+    }
+
+    fn reset_idle_timers() {
+        // SAFETY: supported flags combined without ES_CONTINUOUS, so this
+        // only restarts the current display and system idle timers.
+        unsafe { SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
+    }
+
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
@@ -1457,6 +1629,7 @@ mod host {
         /// The input snapshot for this poll and the HID connection owning each slot.
         pads: [Option<PadState>; PADS],
         hid_slots: [Option<u64>; PADS],
+        pad_activity: PadActivity,
     }
 
     impl Host {
@@ -1545,21 +1718,22 @@ mod host {
                     }
                     pads
                 });
-            }
-            #[allow(unused_mut)]
-            let mut pad = self.pads[slot]?;
-            // The scripted keys (`VICTORY_KEYS`) also press the first
-            // pad's buttons, by the stand-in pad's table: with a real pad
-            // connected the stand-in is not there, and a title that listens
-            // to the pad (the title's start screen) saw nothing.
-            if slot == 0 {
-                for vk in scripted() {
-                    if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
-                        pad.buttons |= button;
-                    }
+                // A Stadia controller takes the first slot XInput and the
+                // PlayStation pads leave empty (`VICTORY_HID_PADS=0`: not).
+                if let Some(stadia) = super::stadia::latest()
+                    && let Some(free) = self.pads.iter_mut().find(|p| p.is_none())
+                {
+                    *free = Some(stadia);
                 }
+                return self.pad_activity.first_pad(
+                    &self.pads,
+                    Instant::now,
+                    focused,
+                    reset_idle_timers,
+                    scripted,
+                );
             }
-            Some(pad)
+            self.pads[slot]
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
@@ -1777,6 +1951,116 @@ mod host {
     }
 
     #[test]
+    fn all_physical_pad_slots_share_one_idle_reset_per_second() {
+        let mut activity = PadActivity::default();
+        let start = Instant::now();
+        let pressed = Some(PadState {
+            buttons: A,
+            ..Default::default()
+        });
+        let pads = [None, pressed, pressed, None];
+        let mut resets = 0;
+        for (ms, expected) in [(0, 1), (999, 1), (1000, 2)] {
+            let first = activity.first_pad(
+                &pads,
+                || start + Duration::from_millis(ms),
+                || true,
+                || resets += 1,
+                Vec::new,
+            );
+            assert_eq!(first, None);
+            assert_eq!(resets, expected);
+        }
+    }
+
+    #[test]
+    fn pad_idle_reset_uses_normalized_xinput_thresholds() {
+        let quiet = PadState {
+            left_x: 7848.0 / 32767.0,
+            right_y: -8689.0 / 32767.0,
+            left_trigger: 30.0 / 255.0,
+            right_trigger: 29.0 / 255.0,
+            ..Default::default()
+        };
+        let mut activity = PadActivity::default();
+        for pads in [[None; PADS], [Some(quiet); PADS]] {
+            assert_eq!(
+                activity.first_pad(
+                    &pads,
+                    Instant::now,
+                    || true,
+                    || panic!("idle input reset the timers"),
+                    Vec::new,
+                ),
+                pads[0]
+            );
+        }
+        for pad in [
+            PadState {
+                left_x: 7850.0 / 32767.0,
+                ..quiet
+            },
+            PadState {
+                right_y: -8690.0 / 32767.0,
+                ..quiet
+            },
+            PadState {
+                left_trigger: 31.0 / 255.0,
+                ..quiet
+            },
+            PadState {
+                right_trigger: 31.0 / 255.0,
+                ..quiet
+            },
+            PadState {
+                left_x: 0.2,
+                left_y: 0.2,
+                ..quiet
+            },
+        ] {
+            assert!(pad_active(pad));
+        }
+    }
+
+    #[test]
+    fn a_background_pad_does_not_reset_idle_or_delay_the_first_foreground_reset() {
+        let mut activity = PadActivity::default();
+        let now = Instant::now();
+        let pad = Some(PadState {
+            buttons: B,
+            ..Default::default()
+        });
+        let pads = [pad, None, None, None];
+        let mut resets = 0;
+        for (foreground, expected) in [(false, 0), (true, 1)] {
+            let first = activity.first_pad(&pads, || now, || foreground, || resets += 1, Vec::new);
+            assert_eq!(first, pad);
+            assert_eq!(resets, expected);
+        }
+    }
+
+    #[test]
+    fn scripted_buttons_are_delivered_without_resetting_idle() {
+        let mut activity = PadActivity::default();
+        let pads = [Some(PadState::default()), None, None, None];
+        let first = activity.first_pad(
+            &pads,
+            Instant::now,
+            || true,
+            || panic!("a scripted button reset the timers"),
+            || vec![0x0D], // Enter -> A
+        );
+        assert_eq!(
+            first,
+            Some(PadState {
+                buttons: A,
+                ..Default::default()
+            })
+        );
+        assert_eq!(pads[0], Some(PadState::default()));
+    }
+
+    #[test]
     fn host_pads_convert_to_console_pads() {
         let pad = XINPUT_GAMEPAD {
             wButtons: XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_DPAD_LEFT,
@@ -1808,6 +2092,45 @@ mod tests {
     use crate::HostPolicy;
     use victory_loader::Provenance;
     use victory_pe::ImportSymbol;
+
+    /// The eight entries after the table's first `old_len` (what it had
+    /// before they were added) are there, are all different and answer like
+    /// the table's unwritten ones: `E_NOTIMPL`, or 0 for a reading's.
+    fn assert_room<const N: usize>(table: &super::Table<N>, old_len: usize, reading: bool) {
+        assert!(N >= old_len + 8, "{N} entries, {old_len} before");
+        let spare = &table.0[old_len..old_len + 8];
+        for (i, &entry) in spare.iter().enumerate() {
+            assert!(!entry.is_null(), "entry {}", old_len + i);
+            assert!(!spare[..i].contains(&entry), "entry {i} repeats");
+            if reading {
+                type Spare = extern "system" fn(*const std::ffi::c_void) -> usize;
+                // SAFETY: a spare entry, which takes the object and returns a value.
+                let spare: Spare = unsafe { std::mem::transmute(entry) };
+                assert_eq!(spare(std::ptr::null()), 0);
+            } else {
+                type Spare = extern "system" fn(*const std::ffi::c_void) -> i32;
+                // SAFETY: a spare entry, which takes the object and returns a result.
+                let spare: Spare = unsafe { std::mem::transmute(entry) };
+                assert_eq!(spare(std::ptr::null()), super::E_NOTIMPL);
+            }
+        }
+    }
+
+    #[test]
+    fn the_input_table_has_room_after_its_last_method() {
+        assert_room(&super::INPUT, 22, false);
+    }
+
+    #[test]
+    fn the_device_table_has_room_after_its_last_method() {
+        // 0xa0 is the last of the table, 21 entries.
+        assert_room(&super::DEVICE, 21, false);
+    }
+
+    #[test]
+    fn the_reading_table_has_room_after_its_last_method() {
+        assert_room(&super::READING, 25, true);
+    }
 
     #[derive(Default)]
     struct FakeHost {
@@ -2084,6 +2407,47 @@ mod tests {
         release(rest);
     }
 
+    /// A pad a receiver answers for while it is switched off comes back as a
+    /// success and an all-zero state. It is not a device the title can use:
+    /// counting it as one takes the keyboard's stand-in pad away, and the
+    /// title then waits for input from a pad nobody can press.
+    #[test]
+    fn an_all_zero_pad_is_not_a_device_the_title_can_use() {
+        let (hub, host) = fake();
+        let log = Log::default();
+        register(hub, GAMEPAD_KIND, 2, &log);
+        assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
+
+        // The receiver answers, the pad is off: still only the stand-in.
+        host.lock().unwrap().pads[0] = Some(PadState::default());
+        hub.poll();
+        assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
+
+        // Its first input makes it a device.
+        host.lock().unwrap().pads[0] = Some(PadState {
+            buttons: A,
+            ..Default::default()
+        });
+        hub.poll();
+        assert_eq!(
+            log.lock().unwrap()[1..],
+            [(0, STATUS_CONNECTED, 0), (FALLBACK, 0, STATUS_CONNECTED)]
+        );
+
+        // At rest it stays connected: it has shown it is there.
+        host.lock().unwrap().pads[0] = Some(PadState::default());
+        hub.poll();
+        assert_eq!(log.lock().unwrap().len(), 3);
+
+        // The receiver stops answering: it goes, the stand-in returns.
+        host.lock().unwrap().pads[0] = None;
+        hub.poll();
+        assert_eq!(
+            log.lock().unwrap()[3..],
+            [(0, 0, STATUS_CONNECTED), (FALLBACK, STATUS_CONNECTED, 0)]
+        );
+    }
+
     #[test]
     fn keys_feed_the_keyboard_and_the_stand_in_pad() {
         let (hub, host) = fake();
@@ -2118,6 +2482,39 @@ mod tests {
         release(r);
         // A keyboard reading is no gamepad reading.
         assert_eq!(current(hub, GAMEPAD_KIND, KEYBOARD), Err(READING_NOT_FOUND));
+    }
+
+    /// The platform refuses a reading-callback registration (measured on the
+    /// host's GameInput.dll: E_NOTIMPL, the token cleared), so a title that
+    /// checks the HRESULT falls back to polling instead of waiting for
+    /// callbacks this runtime never calls.
+    #[test]
+    fn a_reading_callback_registration_is_refused_like_the_platform_does() {
+        let (hub, _host) = fake();
+        type Register = extern "system" fn(
+            This,
+            *const c_void,
+            u32,
+            f32,
+            *mut c_void,
+            *const c_void,
+            *mut u64,
+        ) -> HRESULT;
+        let register = slot::<Register, _>(&hub.object, 0x40);
+        let mut token = 0xdead_beef_u64;
+        assert_eq!(
+            register(
+                &hub.object,
+                std::ptr::null(),
+                0,
+                0.0,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &mut token
+            ),
+            E_NOTIMPL
+        );
+        assert_eq!(token, 0, "the token is cleared");
     }
 
     #[test]
@@ -2226,7 +2623,12 @@ mod tests {
             register(&hub.object, std::ptr::null(), GAMEPAD_KIND, 1, 0, context, Some(slow), &mut token),
             S_OK
         );
-        host.lock().unwrap().pads[1] = Some(PadState::default());
+        // A pad with input is a device: the registration's callback runs
+        // when it connects.
+        host.lock().unwrap().pads[1] = Some(PadState {
+            buttons: A,
+            ..Default::default()
+        });
         let poller = std::thread::spawn(|| hub.poll());
         while !INSIDE.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(1));
@@ -2270,5 +2672,39 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    /// RegisterSystemButtonCallback (slot 0x50) takes six arguments: the button
+    /// filter comes before the context and the callback. It used to share the
+    /// five-argument keyboard-layout handler, so its fifth argument (the
+    /// title's callback) was taken for the token out: the token was written
+    /// over the title's callback instead of into the title's token.
+    #[test]
+    fn a_system_button_registration_writes_its_token_and_not_the_callback() {
+        let (hub, _host) = fake();
+        type Register = extern "system" fn(
+            This,
+            *const Device,
+            u32,
+            *mut c_void,
+            *const c_void,
+            *mut u64,
+        ) -> HRESULT;
+        let register = slot::<Register, _>(&hub.object, 0x50);
+        // What a title's callback code would be: writable, so the old
+        // handler's stray write is observable here instead of fatal.
+        let callback = [0xa5u8; 8];
+        let mut token = 0;
+        let hr = register(
+            &hub.object,
+            std::ptr::null(),
+            1,
+            std::ptr::null_mut(),
+            callback.as_ptr().cast(),
+            &mut token,
+        );
+        assert_eq!(hr, S_OK);
+        assert_ne!(token, 0, "the token out is written");
+        assert_eq!(callback, [0xa5u8; 8], "the callback is not written over");
     }
 }

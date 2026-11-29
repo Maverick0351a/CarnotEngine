@@ -136,6 +136,24 @@ impl Asked {
     pub fn any(&self) -> bool {
         self.dlss || self.framegen
     }
+
+    /// The mode set to the one this console's title takes ([`Mode::on_console`]:
+    /// on Series S, quality for DLAA), said in the log; true if it changed. The
+    /// caller sets [`Asked::series_s`] first, and calls it before [`init`] and
+    /// before patching the title's renderer to the mode's scale.
+    pub fn fit_console(&mut self) -> bool {
+        let mode = self.mode.on_console(self.series_s);
+        if mode == self.mode {
+            return false;
+        }
+        tracing::warn!(
+            asked = self.mode.name(),
+            mode = mode.name(),
+            "Series S: no DLAA, its 1920x1080 scene stops the title during the boot screens (0x80000003 at +0x2219650); the scene stays at the title's own 1280x720"
+        );
+        self.mode = mode;
+        true
+    }
 }
 
 /// What [`init`] made available: the upscaling (the title's renderer may be
@@ -417,7 +435,10 @@ pub fn init(asked: &Asked) -> Available {
     // title's own FidelityFX takes the Series S sizes only and the title fails without DLSS; on
     // Series S, with its own FidelityFX upscaler running beside our frame generation, the title
     // stopped on a check (0x80000003 at +0x2219650) seconds into the start (2026-11-27: muted
-    // runs here, issues #272, #308 and #331; with DLSS on, both consoles ran).
+    // runs here, issues #272, #308 and #331; with DLSS on, both consoles ran). Those Series S
+    // starts had the scene at DLAA's scale (frame generation alone keeps it at the picture's
+    // size, #308's logs: `images/upscaler-dlaa`), which stops that title with or without FSR 3:
+    // `Asked::fit_console` keeps Series S at quality.
     let fsr_needs_dlss = fsr_needs_dlss(asked.fsr_framegen, asked.mode, available.dlss);
     if fsr_needs_dlss {
         tracing::warn!(
@@ -591,7 +612,12 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
         lines.push("NVIDIA DOES NOT SUPPORT IT: IF IT FAILS, REMOVE IT".into());
     } else if dlss_live {
         lines.push("FRAME GEN: DLSS, SUPPORTED HERE (F1 MENU: 2X-6X)".into());
-        lines.push("MORE THAN 2X NEEDS AN RTX 50 CARD".into());
+        // FORCE 3X ON RTX 40 (F1): MFG Unlocker answers for the card past 2x.
+        if std::env::var_os("VICTORY_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) {
+            lines.push("MORE THAN 2X: UNLOCKED BY MFG UNLOCKER (A MOD)".into());
+        } else {
+            lines.push("MORE THAN 2X NEEDS AN RTX 50 CARD".into());
+        }
     } else if fsr_live {
         lines.push(if no_dlss_fg {
             "USING AMD FSR 3 FRAME GEN INSTEAD: 2X AT MOST".into()
@@ -811,11 +837,12 @@ pub fn adapter_name() -> Option<String> {
 /// The workstation cards are named apart from the GeForce ones, and their
 /// numbers say nothing of the generation: "Quadro RTX 5000" is Turing,
 /// "NVIDIA RTX A4500" Ampere, "NVIDIA RTX 2000 Ada Generation" Ada and
-/// "NVIDIA RTX PRO 4000 Blackwell SFF Edition" Blackwell (#312).
+/// "NVIDIA RTX PRO 4000 Blackwell SFF Edition" Blackwell (#312). A GeForce
+/// card's number is read past marks in its name ([`rtx_model`], #1028).
 pub fn rtx_generation(name: &str) -> Option<(u32, bool)> {
-    let name = name.to_ascii_uppercase();
-    let words: Vec<&str> = name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let at = words.iter().position(|w| *w == "RTX")?;
+    let name = letters_and_digits(name);
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let at = words.iter().position(|w| w.starts_with("RTX"))?;
     let has = |w: &str| words.contains(&w);
     if has("BLACKWELL") || words.get(at + 1) == Some(&"PRO") {
         return Some((50, true));
@@ -823,20 +850,17 @@ pub fn rtx_generation(name: &str) -> Option<(u32, bool)> {
     if has("ADA") {
         return Some((40, true));
     }
-    let next = words.get(at + 1)?;
-    if let Some(digits) = next.strip_prefix('A')
+    if let Some(next) = words.get(at + 1)
+        && let Some(digits) = next.strip_prefix('A')
         && digits.starts_with(|c: char| c.is_ascii_digit())
     {
         return Some((30, true));
     }
-    let model: String = next.chars().take_while(char::is_ascii_digit).collect();
-    if model.len() != 4 {
-        return None;
-    }
+    let model = rtx_model(&name)?;
     if has("QUADRO") {
         return Some((20, true));
     }
-    Some((model[..2].parse().ok()?, false))
+    Some((model / 100, false))
 }
 
 /// Whether a card of this name runs DLSS Frame Generation: an RTX of the
@@ -844,6 +868,32 @@ pub fn rtx_generation(name: &str) -> Option<(u32, bool)> {
 /// Laptop GPU", "NVIDIA RTX 4000 Ada Generation", "NVIDIA RTX PRO 6000 Blackwell").
 pub fn dlss_framegen_card(name: &str) -> bool {
     rtx_generation(name).is_some_and(|(series, _)| series >= 40)
+}
+
+/// A card name's ASCII letters (upper case) and digits, anything else a
+/// space.
+fn letters_and_digits(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { ' ' }).collect()
+}
+
+/// The model number of a GeForce RTX card in its name: the four digits after
+/// "RTX" (4080 in "NVIDIA GeForce RTX 4080 SUPER"); `None` for another name.
+/// It is read on the name's letters and digits alone, past a mark: a name can
+/// carry signs the notice's font leaves out (a trademark sign, a zero-width
+/// space), and the number stopped at them. #1028: "GPU: NVIDIA GEFORCE RTX
+/// 5080" over "DLSS FRAME GEN: NOT ON THIS CARD (RTX 40 AND UP)".
+pub fn rtx_model(name: &str) -> Option<u32> {
+    let name = letters_and_digits(name);
+    let at = name.find("RTX")?;
+    let mut rest = name[at + 3..].trim_start();
+    // "RTX(TM) 5080", "RTX(R) 5080": the mark's letters come before the number.
+    for mark in ["TM ", "R "] {
+        if let Some(after) = rest.strip_prefix(mark) {
+            rest = after.trim_start();
+        }
+    }
+    let model: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if model.len() == 4 { model.parse().ok() } else { None }
 }
 
 /// The card the host device is made on (`hardware_adapter`; else the first
@@ -1768,6 +1818,23 @@ fn evaluated(code: i32) -> Option<bool> {
     }
 }
 
+/// Whether `slDLSSGGetState` filled the state it returned `code` for: on 0,
+/// and on [`OUT_OF_VRAM`], which it returns like the evaluation does, with
+/// the state read and the card's memory past its budget. #856, an RTX 5060
+/// 8 GB past its budget: 39 with `presented=2` and `generate_max=5` in every
+/// sampled call. Taken as a failure, 3X was cut to 2X ("more frames asked
+/// than this card generates") and no generated frame was counted.
+fn state_read(code: i32) -> bool {
+    matches!(code, 0 | OUT_OF_VRAM)
+}
+
+/// The most frames frame generation makes for each rendered one, from a state
+/// `slDLSSGGetState` returned `code` for: its `num_frames_to_generate_max`,
+/// or one where it read nothing ([`state_read`]).
+fn most_generated(code: i32, max: u32) -> u32 {
+    if state_read(code) { max.max(1) } else { 1 }
+}
+
 /// The DLSS evaluation of `textures` recorded into the open command list
 /// `list`: the mode whose render size holds the title's, the options, the
 /// frame's constants (frame `id` of the upscaling's viewport), the textures
@@ -2324,7 +2391,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
                 let mut state = abi::DlssgState::default();
                 // SAFETY: a structure to fill, no options.
                 let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
-                if code == abi::RESULT_OK { state.num_frames_to_generate_max } else { 1 }
+                most_generated(code, state.num_frames_to_generate_max)
             })
         });
         if let Some(asked) = clamped_from {
@@ -2565,7 +2632,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
                 );
             }
         }
-        if code == 0 {
+        if state_read(code) {
             FG_PER.store(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
@@ -3156,8 +3223,43 @@ mod tests {
 }
 
 #[cfg(test)]
+mod card_tests {
+    use super::{dlss_framegen_card, rtx_model};
+
+    /// A card's model number is read past signs in its name that the
+    /// notice's font leaves out, so an RTX 5080 named with one is still
+    /// a card of the 50 series (#1028).
+    #[test]
+    fn a_card_name_reads_as_its_model_past_marks() {
+        for (name, model) in [
+            ("NVIDIA GeForce RTX 5080", Some(5080)),
+            ("NVIDIA GeForce RTX\u{2122} 5080", Some(5080)),
+            ("NVIDIA GeForce RTX \u{200b}5080", Some(5080)),
+            ("NVIDIA GeForce RTX\u{a0}5090 Laptop GPU", Some(5090)),
+            ("NVIDIA GeForce RTX(TM) 4070 SUPER", Some(4070)),
+            ("NVIDIA GeForce RTX\u{ae} 3080 Ti", Some(3080)),
+            ("NVIDIA GeForce RTX5060", Some(5060)),
+            ("NVIDIA RTX A4000", None),
+            ("NVIDIA GeForce GTX 1080", None),
+            ("AMD Radeon RX 7900 XTX", None),
+            ("", None),
+        ] {
+            assert_eq!(rtx_model(name), model, "{name:?}");
+        }
+        assert!(dlss_framegen_card("NVIDIA GeForce RTX\u{2122} 5080"));
+        assert!(dlss_framegen_card("NVIDIA GeForce RTX \u{200b}5080"));
+        assert!(dlss_framegen_card("NVIDIA GeForce RTX 4060 Laptop GPU"));
+        assert!(!dlss_framegen_card("NVIDIA GeForce RTX\u{2122} 3080"));
+        assert!(!dlss_framegen_card("Quadro RTX 4000"));
+        assert!(!dlss_framegen_card("NVIDIA RTX A6000"));
+        assert!(dlss_framegen_card("NVIDIA RTX 2000 Ada Generation"));
+        assert!(dlss_framegen_card("NVIDIA RTX PRO 4000 Blackwell SFF Edition"));
+    }
+}
+
+#[cfg(test)]
 mod failing_tests {
-    use super::{Mode, OUT_OF_VRAM, abi, dlss_failing, evaluated, fsr_needs_dlss, past_budget};
+    use super::{Mode, OUT_OF_VRAM, abi, dlss_failing, evaluated, fsr_needs_dlss, most_generated, past_budget, state_read};
 
     #[test]
     fn an_upscaling_with_the_card_past_its_budget_is_recorded() {
@@ -3171,6 +3273,24 @@ mod failing_tests {
         }
         assert_eq!(past_budget(0, 15.0), "");
         assert_eq!(past_budget(15, 15.0), "; 1.00 of them with the card's memory past its budget");
+    }
+
+    /// Frame generation's state read with the card past its memory budget
+    /// (39) is read like an ok one: the frames the card makes are not cut to
+    /// one, and the frames shown are counted. #856: an RTX 5060 8 GB got 39 with
+    /// `generate_max=5` and `presented=2` in every sampled call, and 3X became
+    /// 2X with no generated frame counted.
+    #[test]
+    fn frame_generation_state_read_past_the_budget_counts() {
+        assert!(state_read(0));
+        assert!(state_read(OUT_OF_VRAM));
+        for code in [15, 20, 25] {
+            assert!(!state_read(code), "{}", abi::result_name(code));
+        }
+        assert_eq!(most_generated(0, 5), 5);
+        assert_eq!(most_generated(OUT_OF_VRAM, 5), 5);
+        assert_eq!(most_generated(15, 5), 1);
+        assert_eq!(most_generated(0, 0), 1);
     }
 
     #[test]

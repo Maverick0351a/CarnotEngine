@@ -972,17 +972,54 @@ pub(crate) extern "system" fn allocation_info(
     out
 }
 
-/// The newer description: the plain one, then a sampler feedback mip
-/// region (width, height, depth).
+/// The newer description: the plain one's fields, then a sampler feedback
+/// mip region (width, height, depth). As a C structure the region follows
+/// the flags at once, in the 4 bytes the plain description ends with as
+/// padding: 64 bytes, as the host's `D3D12_RESOURCE_DESC1`, not the 72 of
+/// a plain description with the region after it. An array of them is read
+/// at that stride.
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct ResourceDesc1 {
-    desc: ResourceDesc,
+    dimension: u32,
+    alignment: u64,
+    width: u64,
+    height: u32,
+    depth_or_array_size: u16,
+    mip_levels: u16,
+    format: u32,
+    sample_count: u32,
+    sample_quality: u32,
+    layout: u32,
+    flags: u32,
     mip_region: [u32; 3],
 }
-const _: () = assert!(size_of::<ResourceDesc1>() == 72);
+const _: () = assert!(size_of::<ResourceDesc1>() == 64);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc1, flags) == 48);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc1, mip_region) == 52);
+
+impl ResourceDesc1 {
+    /// The plain description it starts with.
+    fn plain(&self) -> ResourceDesc {
+        ResourceDesc {
+            dimension: self.dimension,
+            alignment: self.alignment,
+            width: self.width,
+            height: self.height,
+            depth_or_array_size: self.depth_or_array_size,
+            mip_levels: self.mip_levels,
+            format: self.format,
+            sample_count: self.sample_count,
+            sample_quality: self.sample_quality,
+            layout: self.layout,
+            flags: self.flags,
+        }
+    }
+}
 
 /// Where one resource goes in [`allocation_info2`]'s placement.
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct AllocationInfo1 {
     offset: u64,
     alignment: u64,
@@ -1005,7 +1042,8 @@ pub(crate) extern "system" fn allocation_info2(
         // SAFETY: the title passes `count` descriptions.
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
-    let total = place(descs.iter().map(|d| &d.desc), |i, info| {
+    let plain: Vec<ResourceDesc> = descs.iter().map(ResourceDesc1::plain).collect();
+    let total = place(plain.iter(), |i, info| {
         if !each.is_null() {
             // SAFETY: the title passes room for `count` entries.
             unsafe { each.add(i).write(info) };
@@ -3044,6 +3082,43 @@ const FAST_BACK_MS: u64 = 2_000;
 #[cfg(windows)]
 const PROTECT_MS: u64 = 60_000;
 
+/// For the frame-rate line, with `VICTORY_SLOT_EVICT=1`: what [`slot_evict`]
+/// did since the last line, when it did anything. Its counts were kept but
+/// written nowhere, so a log could not tell whether eviction was at work
+/// while textures came and went (#955).
+#[cfg(windows)]
+pub(crate) fn slot_evict_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if slot_evict_settings().is_none() {
+        return;
+    }
+    let counts = SLOT_EVICT.each_ref().map(|c| c.swap(0, Relaxed));
+    let state = SLOT_STATE.each_ref().map(|c| c.load(Relaxed));
+    if let Some(text) = slot_evict_text(counts, state) {
+        tracing::info!("{text}");
+    }
+}
+
+/// [`slot_evict_line`]'s text from [`SLOT_EVICT`]'s counts since the last
+/// line and [`SLOT_STATE`]; `None` when nothing was let go, put back to
+/// waiting, made again or given up.
+#[cfg(windows)]
+fn slot_evict_text(counts: [u64; 8], state: [u64; 4]) -> Option<String> {
+    let [gone, bytes, waiting, back, soon, away, given_up, _] = counts;
+    if gone + waiting + back + given_up == 0 {
+        return None;
+    }
+    let [on, kept, blocked, idle] = state;
+    // Tenths of a second, summed over the textures made again.
+    let away = if back == 0 { 0.0 } else { away as f64 / 10.0 / back as f64 };
+    Some(format!(
+        "slot eviction since the last line (VICTORY_SLOT_EVICT=1): {gone} host copies of textures let go though slots showed them ({:.1} MB), {waiting} slots put back to waiting; {back} let go before and made again, {soon} of them within {} s (let go too soon), away {away:.1} s on average; {given_up} given up as a draw used the texture meanwhile. Evicting: {}; of the last {idle} idle-looking textures, {kept} kept as a draw's table showed them, {blocked} not to be taken (a slot shaders pick by index shows them)",
+        bytes as f64 / 1e6,
+        FAST_BACK_MS / 1000,
+        if on != 0 { "yes" } else { "no" },
+    ))
+}
+
 /// `VICTORY_SLOT_EVICT=1` (off by default): under pressure, idle host
 /// copies of textures the title fills are let go although title slots a
 /// draw reads through a table show them. Two lines: eviction starts above
@@ -3063,6 +3138,12 @@ fn slot_evict_settings() -> Option<(u64, u64, u64)> {
             (high, low, num("VICTORY_SLOT_EVICT_MB").unwrap_or(256).clamp(16, 2048) << 20)
         })
     })
+}
+
+/// Whether [`slot_evict`] is on (`VICTORY_SLOT_EVICT=1`), for its log line.
+#[cfg(windows)]
+pub(crate) fn slot_evict_on() -> bool {
+    slot_evict_settings().is_some()
 }
 
 /// How many bytes over `percent` of `budget` the card's `used` is.
@@ -4563,6 +4644,33 @@ mod tests {
     // Slot eviction's tests: memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0).
 
+    /// The slot eviction line says nothing while nothing happened, and what
+    /// was let go, made again and given up when something did (#955).
+    #[test]
+    #[cfg(windows)]
+    fn the_slot_eviction_line_tells_what_eviction_did() {
+        assert_eq!(slot_evict_text([0; 8], [1, 5, 2, 40]), None);
+        // 50 tenths of a second away for the two made again.
+        let text = slot_evict_text([3, 12_000_000, 7, 2, 1, 50, 1, 0], [1, 5, 2, 40]).unwrap();
+        for part in [
+            "3 host copies",
+            "(12.0 MB)",
+            "7 slots put back",
+            "2 let go before and made again",
+            "1 of them within 2 s",
+            "away 2.5 s",
+            "1 given up",
+            "Evicting: yes",
+            "40 idle-looking",
+            "5 kept",
+            "2 not to be taken",
+        ] {
+            assert!(text.contains(part), "{part:?} in {text:?}");
+        }
+        // Only made again, nothing let go this time: still told.
+        assert!(slot_evict_text([0, 0, 0, 1, 0, 30, 0, 0], [0, 0, 0, 0]).is_some_and(|t| t.contains("Evicting: no")));
+    }
+
     /// Between the lines nothing starts; over the high one eviction starts
     /// and takes the excess over the low one, a capped step at a time, until
     /// the card is under the low one.
@@ -4917,6 +5025,63 @@ mod tests {
         );
         allocation_info(&mut info, std::ptr::null(), 0, 1, &texture(1, 1, 999, 1));
         assert_eq!(info.size, u64::MAX);
+    }
+
+    /// The newer description has the host's C layout: the mip region right
+    /// after the flags, 64 bytes in all, so an array of them is read at the
+    /// stride the caller wrote it with.
+    #[cfg(windows)]
+    #[test]
+    fn newer_descriptions_have_the_host_layout() {
+        use std::mem::offset_of;
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1;
+        assert_eq!(size_of::<ResourceDesc1>(), size_of::<D3D12_RESOURCE_DESC1>());
+        assert_eq!(
+            offset_of!(ResourceDesc1, flags),
+            offset_of!(D3D12_RESOURCE_DESC1, Flags)
+        );
+        assert_eq!(
+            offset_of!(ResourceDesc1, mip_region),
+            offset_of!(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion)
+        );
+    }
+
+    /// Two newer descriptions, laid out one after another as a C array:
+    /// both are read whole, and placed as the plain ones are.
+    #[test]
+    fn newer_descriptions_place_as_the_plain_ones() {
+        let newer = |d: ResourceDesc| ResourceDesc1 {
+            dimension: d.dimension,
+            alignment: d.alignment,
+            width: d.width,
+            height: d.height,
+            depth_or_array_size: d.depth_or_array_size,
+            mip_levels: d.mip_levels,
+            format: d.format,
+            sample_count: d.sample_count,
+            sample_quality: d.sample_quality,
+            layout: d.layout,
+            flags: d.flags,
+            mip_region: [0; 3],
+        };
+        let plain = [buffer(100), texture(256, 256, 28, 0)];
+        let descs = plain.map(newer);
+        let no_info = AllocationInfo {
+            size: 0,
+            alignment: 0,
+        };
+        let (mut want, mut got) = (no_info, no_info);
+        allocation_info(&mut want, std::ptr::null(), 0, 2, plain.as_ptr());
+        let mut each = [AllocationInfo1 {
+            offset: 0,
+            alignment: 0,
+            size: 0,
+        }; 2];
+        allocation_info2(&mut got, std::ptr::null(), 0, 2, descs.as_ptr(), each.as_mut_ptr());
+        assert_eq!(got, want);
+        assert_eq!(each[0].offset, 0);
+        assert_eq!(each[1].offset, KIB_64);
+        assert_eq!(each[1].size, footprint(&plain[1]).unwrap().size);
     }
 
     #[test]

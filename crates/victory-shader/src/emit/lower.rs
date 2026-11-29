@@ -86,6 +86,12 @@ pub(crate) struct Lowered {
     /// IR blocks where a group barrier was emitted in place of a meet.
     #[cfg(test)]
     pub group_sync_blocks: Vec<usize>,
+    /// Comparisons and selects in the emitted module, for tests of guarded
+    /// accesses.
+    #[cfg(test)]
+    pub cmp_preds: Vec<u8>,
+    #[cfg(test)]
+    pub selects: usize,
 }
 
 pub(crate) struct Parts<'a> {
@@ -587,9 +593,8 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
 }
 
 /// [`lane_regions`]; with `group`, the wave-wide branches too ([`all_lane_blocks_of`]).
-/// With console waves meeting on their own ([`with_pair_meetings`]), a branch that closes a
-/// loop (the code leads back to it) is in its own region: a lane that left the loop does not
-/// run it again. (Not yet for the other programs: their translations stay as they were.)
+/// A branch that closes a loop (the code leads back to it) is in its own region: a lane
+/// that left the loop does not run it again.
 fn lane_regions_of(st: &Structured, group: bool) -> Option<Vec<(usize, Vec<bool>)>> {
     control_regions(st, !group)
 }
@@ -608,8 +613,9 @@ fn every_thread_blocks(st: &Structured) -> Option<Vec<bool>> {
 }
 
 /// Per-lane branch regions. `skip_wide` leaves out branches the wave takes together.
+/// A branch that closes a loop (the code leads back to it) is in its own region: a lane
+/// that left the loop does not run it again.
 fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<bool>)>> {
-    let loops = PAIR_MEETINGS.get();
     let n = st.exits.len();
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (b, e) in st.exits.iter().enumerate() {
@@ -660,7 +666,7 @@ fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<b
         let mut seen = vec![false; n];
         let mut stack: Vec<usize> = succ[d].clone();
         while let Some(b) = stack.pop() {
-            if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 && !(loops && b == d) {
+            if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 && b != d {
                 continue;
             }
             seen[b] = true;
@@ -2269,9 +2275,14 @@ impl<'a> Lower<'a> {
                 && matches!(x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 32)
                 && !i.writes.first().is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
         };
-        let writes_uavs = insts().any(|i| {
-            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                && (i.name().contains("store") || i.name().contains("atomic"))
+        let writes_uavs = insts().any(|i| match i.fields {
+            Fields::Image { .. } | Fields::Buffer { .. } => {
+                i.name().contains("store") || i.name().contains("atomic")
+            }
+            Fields::Flat { .. } => {
+                i.name().starts_with("global_") && !i.name().starts_with("global_load_")
+            }
+            _ => false,
         });
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
@@ -2298,6 +2309,8 @@ impl<'a> Lower<'a> {
                 LdsOrder { looped, ..LdsOrder::default() }
             }
         };
+        let lds_no_meeting: HashSet<(usize, usize)> =
+            lds_order.unordered.union(&lds_order.looped).copied().collect();
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -2357,7 +2370,7 @@ impl<'a> Lower<'a> {
                     let lds = |b: usize, k: usize, i: &Inst| {
                         matches!(i.fields, Fields::Ds { .. })
                             && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
-                            && !lds_order.unordered.contains(&(b, k))
+                            && !lds_no_meeting.contains(&(b, k))
                     };
                     if let Some(all) = all_lane_blocks(x.st) {
                         let ok = p.blocks.iter().enumerate().all(|(b, blk)| {
@@ -2368,7 +2381,7 @@ impl<'a> Lower<'a> {
                         let mut lds_ok = !(s.lds_dwords > 0 && group > 32) || ok;
                         let mut lds_refusal: Option<super::lds::Refusal> = None;
                         if !lds_ok {
-                            match lds_analyze(p, x.st, x.io, x.res, cs, &all, &lds_order.unordered) {
+                            match lds_analyze(p, x.st, x.io, x.res, cs, &all, &lds_no_meeting) {
                                 Ok(meet) => {
                                     lds_meet = Some((all.clone(), meet));
                                     lds_ok = true;
@@ -2800,7 +2813,7 @@ impl<'a> Lower<'a> {
             if let Some(bias) = self.root_bias(a.param) {
                 off = self.s.m.bin(c, Bin::Add, off, bias);
             }
-            match self.root_memory(&src, off, guard, false) {
+            match self.root_memory(&src, off, guard, false, None) {
                 Some((h, byte)) => {
                     off = byte;
                     Some(h)
@@ -3496,6 +3509,10 @@ impl<'a> Lower<'a> {
             half_meets: self.half_meet_count,
             #[cfg(test)]
             group_sync_blocks: self.group_sync_blocks,
+            #[cfg(test)]
+            cmp_preds: self.s.m.cmp_preds(),
+            #[cfg(test)]
+            selects: self.s.m.select_count(),
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -4553,10 +4570,19 @@ impl<'a> Lower<'a> {
     /// and the byte in it of the view's byte `off` (signed: an offset below
     /// the address stays below it). [`Lower::handle`] gives the same view for
     /// the rest of the instruction. None for any other source. Goes on in
-    /// another block.
+    /// another block. Lanes where `inside` is false touch nothing: their
+    /// loads read zeros and their stores are dropped, as the console's
+    /// range check does.
     /// shortcut: an access of several dwords is taken not to cross the end
     /// of a host copy (the builder's records lie on their size).
-    fn root_memory(&mut self, src: &Source, off: V, guard: Option<V>, store: bool) -> Option<(V, V)> {
+    fn root_memory(
+        &mut self,
+        src: &Source,
+        off: V,
+        guard: Option<V>,
+        store: bool,
+        inside: Option<V>,
+    ) -> Option<(V, V)> {
         let (lo, hi) = self.root_address(src)?;
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -4568,6 +4594,18 @@ impl<'a> Lower<'a> {
         let hi = self.s.m.bin(c, Bin::Add, hi, carry);
         let mut hi = self.s.m.bin(c, Bin::Add, hi, sign);
         let mut sum = sum;
+        let mut guard = guard;
+        if let Some(inside) = inside {
+            // Address 0 is a page without a copy: it reads zeros and drops
+            // writes, and no shader fault is noted for it.
+            let zero = self.s.m.i32(0);
+            sum = self.s.m.select(c, inside, sum, zero);
+            hi = self.s.m.select(c, inside, hi, zero);
+            guard = Some(match guard {
+                Some(g) => self.s.m.bin(c, Bin::And, g, inside),
+                None => inside,
+            });
+        }
         if super::builder_bounds() {
             // No structure is near 64 MiB (the greatest seen has 14). One
             // whose memory was written over says it has gigabytes, and the
@@ -7491,35 +7529,36 @@ impl<'a> Lower<'a> {
         if self.split_lds
             && matches!(inst.fields, Fields::Ds { .. })
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
-            && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b])
             && !self.lds_unordered.contains(&(b, i))
         {
-            if self.half_meet {
-                // The face-relocation group meets each console wave on its own.
-                // Consecutive reads in one block already saw those writes at the first read.
-                // A write still meets: the original wave finished the previous access on every
-                // lane before the next one, and two writes may name the same dword.
-                let write = !name.starts_with("ds_read");
-                let owed = write || self.lds_run != Some(false);
-                if owed {
-                    if !self.reached_by_group() && self.both_halves(self.cur_ir) {
-                        if write {
-                            self.lds_writes += 1;
-                        } else {
-                            self.lds_reads += 1;
-                        }
-                    }
-                    self.cur = self.order_waves(self.cur, self.reached_by_group());
-                }
-                self.lds_run = Some(write);
-            } else if self.lds_looped.contains(&(b, i)) {
+            if self.lds_looped.contains(&(b, i)) {
                 // (in a loop the host waves take each on its own: a fence, no wait)
                 let (fence, void) = (self.s.m.i32(8), self.s.t.void);
                 self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
-            } else {
-                // the two host waves of a console wave meet before each LDS access: what the
-                // other half wrote is visible, and what it still reads is not overwritten
-                self.meet();
+            } else if self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]) {
+                if self.half_meet {
+                    // The face-relocation group meets each console wave on its own.
+                    // Consecutive reads in one block already saw those writes at the first read.
+                    // A write still meets: the original wave finished the previous access on every
+                    // lane before the next one, and two writes may name the same dword.
+                    let write = !name.starts_with("ds_read");
+                    let owed = write || self.lds_run != Some(false);
+                    if owed {
+                        if !self.reached_by_group() && self.both_halves(self.cur_ir) {
+                            if write {
+                                self.lds_writes += 1;
+                            } else {
+                                self.lds_reads += 1;
+                            }
+                        }
+                        self.cur = self.order_waves(self.cur, self.reached_by_group());
+                    }
+                    self.lds_run = Some(write);
+                } else {
+                    // the two host waves of a console wave meet before each LDS access: what the
+                    // other half wrote is visible, and what it still reads is not overwritten
+                    self.meet();
+                }
             }
         }
         // The structure builder's threads take turns through atomics (a tree
@@ -8566,7 +8605,7 @@ impl<'a> Lower<'a> {
                 && matches!(soffset, Operand::Scalar { code: NULL, .. })
                 && super::builder_bounds();
             let mut root = false;
-            let h = match self.root_memory(src, addr, None, false) {
+            let h = match self.root_memory(src, addr, None, false, None) {
                 Some((h, byte)) => {
                     addr = byte;
                     root = true;
@@ -14295,6 +14334,9 @@ impl<'a> Lower<'a> {
             .copied()
             .ok_or("an untracked buffer")?;
         let used = self.used_kind(src);
+        // The element the console's range check sees, before the host's
+        // byte offset is made from it.
+        let asked = index;
         let (base, extra) = self.built_offset(src)?;
         if base != 0 {
             let b = self.s.m.i32(base);
@@ -14381,7 +14423,19 @@ impl<'a> Lower<'a> {
                 off = self.s.m.bin(c, Bin::Add, element, off);
                 index = None;
             }
-            if let Some((_, byte)) = self.root_memory(src, off, guard, store || atomic.is_some()) {
+            // RDNA2 range checking with dword 3's OOB_SELECT 1 (structured,
+            // element only): an element at or past num_records touches
+            // nothing. Other modes go unchecked, as before; check them once
+            // their offsets and strides are known exactly.
+            let inside = match (&src, asked) {
+                (Source::Built { words, .. }, Some(element)) if (words[1] >> 28) & 3 == 1 => {
+                    let n = self.s.m.i32(words[0]);
+                    Some(self.s.m.cmp(c, pred::IULT, element, n))
+                }
+                _ => None,
+            };
+            let written = store || atomic.is_some();
+            if let Some((_, byte)) = self.root_memory(src, off, guard, written, inside) {
                 off = byte;
             }
         }
@@ -15463,10 +15517,11 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::{Lowered, Numeric, Parts, buffer_format, code_table_start, half_shift, lower};
+    use super::super::bitcode::pred;
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
-    use crate::{io, ir, resource, structure};
+    use crate::{io, ir, resource, spill, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
@@ -15875,6 +15930,97 @@ mod tests {
             prims: vec![],
             mesh_stride: 0,
         })
+    }
+
+    /// Lowers a compute program that reads a root UAV descriptor from the
+    /// spilled user-data table and indexes it with the lane's v0. The
+    /// descriptor's dword 2 is `records`, dword 3 is `word3`; `idxen` selects
+    /// the index-only form rather than an offset-only one.
+    fn lower_spilled_root_buffer(
+        records: u32,
+        word3: u32,
+        idxen: bool,
+    ) -> Result<Lowered, crate::ShaderError> {
+        let words = vec![
+            0x8703_FF01,
+            0x0000_00FF, // s_and_b32 s3, s1, 0xff
+            0xBE82_0300, // s_mov_b32 s2, s0
+            0xF404_0001,
+            0xFA00_0000, // s_load_dwordx2 s[0:1], s[2:3], 0
+            0xBE80_03FF | 18 << 16,
+            records, // s_mov_b32 s18, records
+            0xBE80_03FF | 19 << 16,
+            word3, // s_mov_b32 s19, word3
+            if idxen { 0xE030_2000 } else { 0xE030_1000 },
+            0x8004_0100, // buffer_load_dword v1, v0, s[16:19], idxen or offen
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 256,
+            layout: vec![RootParam {
+                sgprs: 2,
+                ..root(RootType::Descriptor, 16, 0)
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 4,
+                dwords: 4,
+                user_data: 16,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 15 | 2 << 1 | 1 << 7,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = spill::build(&native)?;
+        let st = structure::structure(&p)?;
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let io = io::raise(&p, &native)?;
+        lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+    }
+
+    fn iult_count(l: &Lowered) -> usize {
+        l.cmp_preds.iter().filter(|&&p| p == pred::IULT).count()
+    }
+
+    #[test]
+    fn oob_select_one_checks_only_indexed_elements_past_num_records() {
+        let oob_select_one = 1 << 28;
+        let checked = lower_spilled_root_buffer(4, oob_select_one, true).unwrap();
+        let other_mode = lower_spilled_root_buffer(4, 0, true).unwrap();
+        let offset_only = lower_spilled_root_buffer(4, oob_select_one, false).unwrap();
+        assert_eq!(
+            iult_count(&checked),
+            iult_count(&other_mode) + 1,
+            "OOB_SELECT 1 idxen adds the element check"
+        );
+        assert_eq!(
+            iult_count(&checked),
+            iult_count(&offset_only) + 1,
+            "an offset-only access has no element to check"
+        );
+        // The out-of-range address and its high half are replaced with zero.
+        assert_eq!(checked.selects, other_mode.selects + 2);
+        assert_eq!(checked.selects, offset_only.selects + 2);
     }
 
     /// Root parameter `slot` in user SGPRs from `user_data` on.

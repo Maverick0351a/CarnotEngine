@@ -64,6 +64,7 @@
   there offers to fetch Microsoft's newer Direct3D 12 runtime (the D3D12 Agility
   SDK, `D3D12Core.dll`, about 22 MB from nuget.org). It goes into a `D3D12`
   folder beside `victory.exe`. `victory.exe get-d3d12` does the same by hand,
+  `Get-D3D12.cmd` does it for a build of your own (into `target\release\D3D12`),
   and `scripts\play-foxhound.ps1` (with `play-nvidia.ps1` and `PLAY_FRAMEGEN.cmd`)
   runs it when that folder is missing and no device runs shader model 6.6.
   The file is checked against Microsoft's signature and the tested SHA-256.
@@ -110,6 +111,27 @@
   add `VICTORY_MFG_UNLOCKER=` to `%LOCALAPPDATA%\victory\victory-settings.txt`).
   FSR 3 frame generation (2x) is the fully supported way on those cards. A
   `winmm.dll` copy of the mod beside `victory.exe` still works too.
+- RTX 20 and 30 cards can also run
+  [DLSS Enabler](https://www.nexusmods.com/site/mods/757) (not ours either;
+  tried on an RTX 2080 with the script launcher): frame generation from 2x to
+  6x by Streamline's count. It takes four steps of set-up and has known faults,
+  in [docs/dlss.md](docs/dlss.md#rtx-20-and-30-cards-dlss-enabler-a-mod-not-ours).
+
+**Choosing a GPU on a PC with more than one**
+
+If VIctory picks a different GPU than you intended, open PowerShell in the
+folder containing `victory.exe`. Set `VICTORY_ADAPTER` and launch from the same
+window.
+
+```powershell
+$env:VICTORY_ADAPTER = 'RTX 5070 Ti'
+.\victory.exe
+```
+
+Replace `RTX 5070 Ti` with a distinctive part of your GPU's name. VIctory
+uses the first hardware adapter whose name contains that text, ignoring case.
+If no name matches, it uses its default selection. Check the `adapter` field
+on the `host device on the card` line in the play log to see which GPU it chose.
 
 **In the game**
 
@@ -347,6 +369,7 @@ git clone https://github.com/trustno1-coder/VIctory-NVIDIA
 cd VIctory-NVIDIA
 copy victory.example.toml victory.toml      # then set game_dir to your dump's folder, outside this one
 .\Get-NVIDIA-DLSS.cmd                        # once: NVIDIA's DLSS and frame generation files, about 70 MB
+.\Get-D3D12.cmd                              # once, Windows 10 only: Microsoft's newer Direct3D 12 runtime, about 22 MB
 scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```
 
@@ -371,6 +394,8 @@ fork has always had; its options:
 | `-Res 1080to1440` / `4k` | scene at 1080p upscaled by the title / the stock 3840x2160 output |
 | `-FrameGenReady` | frame generation made ready but off, so the F1 menu can switch it while playing (costs frame rate: ready, frames go through Streamline's swap chain; without it, a change in F1 takes effect at the next start) |
 | `-FgType auto` / `dlss` / `fsr` | which frame generation (see the top of this page); FSR 3's DLLs from `VICTORY_FIDELITYFX_DIR`, else `amd-sdk\FidelityFX\bin` here |
+| `-Preload` | every shader and the pipelines of earlier runs made before the game starts (once per build or driver; what is done is kept), with a progress window over the title's own splash screen: the step, how far it is, about how long is left, and Skip (or Esc) to start the game at once |
+| `-Splash <file or URL>` / `-NoPreloadWindow` | another picture behind the preload's window (a URL is fetched once into `%LOCALAPPDATA%\victory\splash`) / the preload's progress in the console only |
 | `-Build diag` | the diagnostics build (slower; captures, timelines, recording time in the F3 panel) |
 | `-More @{VICTORY_X='1'}` | add or override any switch |
 

@@ -6,7 +6,11 @@
 #   .\scripts\play-foxhound.ps1 -Exe ... -Dlss balanced -FrameGen
 #   .\scripts\play-foxhound.ps1 -Exe ... -SeriesS             Series S profile (1280x720 inside, faster, softer)
 #   .\scripts\play-foxhound.ps1 -Exe ... -Build diag          diagnostics build (slower; captures, timelines)
+#   .\scripts\play-foxhound.ps1 -Exe ... -FrameGen -ForceMfg   3x DLSS frame generation on an RTX 40 through MFG Unlocker (a mod)
 #   .\scripts\play-foxhound.ps1 -Exe ... -More @{VICTORY_AMBIENT_SPECULAR='0'}   add or override switches
+#   .\scripts\play-foxhound.ps1 -Exe ... -Preload             every shader and pipeline made first, with a progress
+#                                                             window over the title's splash screen (-Splash <file or
+#                                                             URL> for another picture, -NoPreloadWindow for none)
 #
 # In the game, F1 opens a settings menu (arrow keys pick and change, Enter does it). What it saves goes to
 # victory-settings.txt under VICTORY_HOME, or in the repository folder by default. The script reads it at each start.
@@ -45,12 +49,20 @@ param(
     # time that passed: with only our clock faster, each frame still moved game time 1/30 s and above 30 fps the game
     # ran fast. -FixedStep: our clock alone (VICTORY_FRAME_INTERVAL_US), as before.
     [switch]$FixedStep,
+    [switch]$ForceMfg,
     # Every shader and the loading pipelines made first (`victory preload`), then the game; the F1 menu's
     # PRELOAD SHADERS starts this again with it.
     [switch]$Preload,
+    # The preload shows its progress in a window (scripts\preload-window.ps1) over the title's own splash screen
+    # (SplashScreenImage in MicrosoftGame.config beside -Exe), or over the picture -Splash names: a file, or an
+    # http(s) URL fetched once into %LOCALAPPDATA%\victory\splash. -NoPreloadWindow: in this window only.
+    [string]$Splash = '',
+    [switch]$NoPreloadWindow,
     [hashtable]$More = @{}
 )
 $repo = Split-Path $PSScriptRoot -Parent
+. (Join-Path $PSScriptRoot 'preload-window.ps1')
+$preloadWindow = $null
 # The F1 menu's "PRELOAD SHADERS" restarts this with -Preload (and VICTORY_PRELOAD=1, read here before the
 # switches below are cleared).
 $preload = $Preload -or $env:VICTORY_PRELOAD -eq '1'
@@ -80,6 +92,11 @@ if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
     if ($menu['VICTORY_MENU_FRAMEGEN'] -match '^[2-6]$') { $timesWanted = [int]$menu['VICTORY_MENU_FRAMEGEN'] }
 }
 if ($menu['VICTORY_MENU_FG_TYPE'] -in 'auto', 'dlss', 'fsr') { $FgType = $menu['VICTORY_MENU_FG_TYPE'] }
+# F1's FORCE 3X ON RTX 40: MFG Unlocker (github.com/dashdogy/MFG-Unlocker, someone else's MIT mod, fetched and
+# checked by scripts\get-mfg-unlocker.ps1) loaded by victory.exe, and 3x where frame generation is on at 2x. The
+# layer keeps 2x if the card still reports one generated frame at most.
+if ($menu.Contains('VICTORY_FORCE_MFG_RTX40')) { $ForceMfg = $menu['VICTORY_FORCE_MFG_RTX40'] -eq '1' }
+if ($ForceMfg -and $timesWanted -eq 2) { $timesWanted = 3 }
 if ($menu['VICTORY_MENU_FPS'] -match '^\d+$' -and [int]$menu['VICTORY_MENU_FPS'] -ge 1 -and [int]$menu['VICTORY_MENU_FPS'] -le 1000) { $fpsWanted = [int]$menu['VICTORY_MENU_FPS'] }
 $settings = @{
     # Submission and copy machinery
@@ -208,13 +225,24 @@ $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 $settings.VICTORY_MENU_CONSOLE = $console
 $settings.VICTORY_MENU_RES = $Res
 $settings.VICTORY_MENU_DLSS = if ($hasSavedDlss -or $settings.VICTORY_DLSS -eq '1') { $Dlss } else { 'off' }
+if ($ForceMfg -and $settings.VICTORY_DLSS -eq '1') {
+    $mfgDir = Join-Path $env:LOCALAPPDATA 'victory\mfg-unlocker'
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'get-mfg-unlocker.ps1') -To $mfgDir
+    $mfgDll = Join-Path $mfgDir 'MFGUnlocker.dll'
+    if (Test-Path -LiteralPath $mfgDll) {
+        $settings.VICTORY_MFG_UNLOCKER = '1'; $settings.VICTORY_MFG_UNLOCKER_DLL = $mfgDll; $settings.VICTORY_FORCE_MFG_RTX40 = '1'
+    } else {
+        Write-Warning 'MFG Unlocker did not arrive: frame generation stays at what the card gives (2x on RTX 40).'
+    }
+}
 $settings.VICTORY_MENU_FRAMEGEN = if ($settings.VICTORY_FRAMEGEN -eq '1' -or $settings.VICTORY_FSR_FRAMEGEN -eq '1') { [string]$settings.VICTORY_FRAMEGEN_X } else { '0' }
 $settings.VICTORY_MENU_FG_TYPE = $FgType
 $settings.VICTORY_MENU_FPS = [string]$fpsWanted
 $settings.VICTORY_MENU_FILE = $menuFile
 $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
 $settings.VICTORY_MENU_CWD = $PWD.ProviderPath
-$settings.VICTORY_MENU_ARGS = "-Exe `$env:VICTORY_MENU_EXE -Build $Build$(if ($FrameGenReady -and -not $NoFrameGenReady) { ' -FrameGenReady' })$(if ($FixedStep) { ' -FixedStep' })"
+$settings.VICTORY_MENU_ARGS = "-Exe `$env:VICTORY_MENU_EXE -Build $Build$(if ($FrameGenReady -and -not $NoFrameGenReady) { ' -FrameGenReady' })$(if ($FixedStep) { ' -FixedStep' })" +
+    $(if ($Splash) { " -Splash '$($Splash -replace "'", "''")'" }) + $(if ($NoPreloadWindow) { ' -NoPreloadWindow' })
 
 $victory = Join-Path $repo "target\$Build\victory.exe"
 if (-not (Test-Path $victory)) {
@@ -247,8 +275,29 @@ if (-not (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $victory) 'D3D12
     }
 }
 $settings.VICTORY_MENU_EXE = $Exe
-# Switches left over in this window are cleared; path settings stay (victory.toml gives them otherwise).
-$paths = 'VICTORY_HOME', 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR'
+# The optional ReShade host has its own application directory. DXGI and its
+# add-ons are discovered next to that executable, including at process start.
+# For an RTX 40, install the full add-on edition of ReShade and the optional
+# mavismmg/MFGAdaUnlock-RenoDx add-on in target/<build>/ada-mfg. In a new
+# PowerShell session set $env:GTA6_ADA_MFG='1' and $env:GTA6_FRAMEGEN_X='4',
+# then run .\PLAY_FRAMEGEN.cmd 3. The multiplier override accepts 2 through 6.
+if ($env:GTA6_ADA_MFG -eq '1') {
+    $hostDir = Join-Path $repo "target\$Build\ada-mfg"
+    foreach ($file in 'dxgi.dll', 'renodx-mfgunlock.addon64') {
+        if (-not (Test-Path -LiteralPath (Join-Path $hostDir $file) -PathType Leaf)) {
+            throw "The optional Ada MFG host is missing $file in $hostDir"
+        }
+    }
+    $hostExe = Join-Path $hostDir 'victory.exe'
+    if (-not (Test-Path -LiteralPath $hostExe) -or (Get-FileHash $victory).Hash -ne (Get-FileHash $hostExe).Hash) {
+        Copy-Item -LiteralPath $victory -Destination $hostExe -Force -ErrorAction Stop
+    }
+    $victory = $hostExe
+}
+# Switches left over in this window are cleared; path settings and the card stay, as the launcher's KEPT
+# keeps them (apps\victory\src\play.rs; victory.toml gives the paths otherwise). Cleared, VICTORY_HOME sent
+# the preload's and the game's caches to %LOCALAPPDATA% (#751).
+$paths = 'VICTORY_HOME', 'VICTORY_ADAPTER', 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR', 'VICTORY_LOG'
 Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 
@@ -266,16 +315,36 @@ try {
         # With this start's switches (the translations depend on them); its lines go to the log too.
         Write-Host 'Preloading shaders before the game starts. This takes a while (see the lines below).'
         $began = Get-Date
+        if (-not $NoPreloadWindow) {
+            $preloadWindow = Start-PreloadWindow -Splash (Get-SplashImage $Exe $Splash) -Icon (Get-SplashIcon $Exe) `
+                -StateFile (Join-Path $env:LOCALAPPDATA 'victory\preload-last.txt')
+        }
         # (Split-Path -LiteralPath with -Parent: no such parameter set in Windows PowerShell 5.1.)
-        & $victory preload ([IO.Path]::GetDirectoryName($Exe)) 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine("# preload: $line"); $line }
-        $how = if ($LASTEXITCODE -eq 0) { 'done' } else { "ended with code $LASTEXITCODE" }
-        $said = 'Preload {0} after {1:N1} min. Starting the game.' -f $how, ((Get-Date) - $began).TotalMinutes
+        & $victory preload ([IO.Path]::GetDirectoryName($Exe)) 2>&1 | ForEach-Object {
+            $line = "$_"; $writer.WriteLine("# preload: $line"); Update-PreloadWindow $preloadWindow $line; $line
+        }
+        $code = $LASTEXITCODE
+        $minutes = ((Get-Date) - $began).TotalMinutes
+        $how = if ($preloadWindow -and $preloadWindow.Skipped) { 'skipped (what it did is kept)' } elseif ($code -eq 0) { 'done' } else { "ended with code $code" }
+        $said = 'Preload {0} after {1:N1} min. Starting the game.' -f $how, $minutes
         $writer.WriteLine("# $said"); Write-Host $said
+        Complete-PreloadWindow $preloadWindow ('Preload {0} after {1:N1} min.' -f $how, $minutes) ($code -eq 0)
     }
 }
 finally { Pop-Location }
 Push-Location $repo
-try { & $victory run $Exe --console $console --execute 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line } }
-finally { Pop-Location; $writer.Dispose() }
+try {
+    # DLSS Enabler (winmm.dll beside victory.exe) stays off in a process with a console window or console output,
+    # so the layer runs without a window and its output comes through a pipe.
+    $env:VFG_BIN = $victory; $env:VFG_EXE = $Exe
+    $psi = [Diagnostics.ProcessStartInfo]::new('cmd.exe', ('/d /s /c ""%VFG_BIN%" run "%VFG_EXE%" --console {0} --execute 2>&1"' -f $console))
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true
+    $psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false); $psi.WorkingDirectory = $repo
+    $p = [Diagnostics.Process]::Start($psi)
+    while ($null -ne ($line = $p.StandardOutput.ReadLine())) { $writer.WriteLine($line); $line }
+    $p.WaitForExit()
+    $global:LASTEXITCODE = $p.ExitCode
+}
+finally { Pop-Location; $writer.Dispose(); Close-PreloadWindow $preloadWindow }
 # What `victory run` returned: a title that failed is a failed start for whoever called this script.
 exit $LASTEXITCODE

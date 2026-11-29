@@ -297,13 +297,22 @@ fn mouse_capture_enabled() -> bool {
     }
 }
 
+static MOUSE_DRAGGING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn mouse_dragging() -> bool {
+    MOUSE_DRAGGING.load(Ordering::Relaxed)
+}
+
 fn capture_mouse(hwnd: HWND, active: bool) {
-    if !mouse_capture_enabled() { return; }
+    if !mouse_capture_enabled() || offscreen() { return; }
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: runs on the window thread; local geometry, balanced cursor count.
     unsafe {
         if active && !wm::GetParent(hwnd).is_null() { return; }
-        let active = active && wm::GetForegroundWindow() == hwnd && wm::IsIconic(hwnd) == 0;
+        let active = active
+            && !MOUSE_DRAGGING.load(Ordering::Relaxed)
+            && wm::GetForegroundWindow() == hwnd
+            && wm::IsIconic(hwnd) == 0;
         if !active {
             if state.window == hwnd as usize {
                 wm::ClipCursor(std::ptr::null());
@@ -335,7 +344,12 @@ pub(super) fn captured_mouse_delta() -> Option<(i64, i64)> {
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: sampling and warping serialize with capture/focus messages.
     unsafe {
-        if state.window == 0 || wm::GetForegroundWindow() as usize != state.window { return None; }
+        if state.window == 0
+            || MOUSE_DRAGGING.load(Ordering::Relaxed)
+            || wm::GetForegroundWindow() as usize != state.window
+        {
+            return None;
+        }
         let mut point = POINT::default();
         if wm::GetCursorPos(&mut point) == 0 { state.reference = None; return None; }
         let point = (point.x, point.y);
@@ -369,6 +383,7 @@ pub extern "system" fn CreateWindowExW(
 ) -> HWND {
     let (orig_w, orig_h) = (width, height);
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (ex_style, x, y) = offscreen_at_creation(parent, ex_style, x, y);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
@@ -396,6 +411,7 @@ pub extern "system" fn CreateWindowExA(
 ) -> HWND {
     let (orig_w, orig_h) = (width, height);
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (ex_style, x, y) = offscreen_at_creation(parent, ex_style, x, y);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
@@ -404,6 +420,33 @@ pub extern "system" fn CreateWindowExA(
     };
     hook(hwnd, orig_w, orig_h);
     hwnd
+}
+
+/// Whether the title's window is kept off every screen
+/// (`VICTORY_WINDOW_OFFSCREEN=1`; off by default): background test runs
+/// (nothing of a test may show on the user's screen). The top-level window
+/// is made at -32000,-32000 with no taskbar button, is never activated (it
+/// does not take the keyboard from the user), and every later move of it
+/// stays there ([`window_proc`], `WM_WINDOWPOSCHANGING`, on the title's own
+/// thread, so no move from outside can lose a race with it). It is not
+/// minimized or hidden: the title renders and presents as on screen. The
+/// scripted keys (`VICTORY_KEYS`) work without focus. Fullscreen and mouse
+/// capture are skipped for it. (Port of ScarlettPort 5831360.)
+fn offscreen() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_OFFSCREEN").is_some_and(|v| v == "1"))
+}
+
+/// Where [`offscreen`] puts a window.
+const OFFSCREEN: i32 = -32000;
+
+/// [`offscreen`]: a top-level window's extended style and place at creation.
+fn offscreen_at_creation(parent: HWND, ex_style: u32, x: i32, y: i32) -> (u32, i32, i32) {
+    if !offscreen() || !parent.is_null() {
+        return (ex_style, x, y);
+    }
+    tracing::info!("the title's window is kept off the screen (VICTORY_WINDOW_OFFSCREEN=1)");
+    (ex_style | wm::WS_EX_TOOLWINDOW | wm::WS_EX_NOACTIVATE, OFFSCREEN, OFFSCREEN)
 }
 
 /// A console title sizes its window to its render target (
@@ -507,7 +550,7 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
-        if wm::GetParent(hwnd).is_null() {
+        if wm::GetParent(hwnd).is_null() && !offscreen() {
             fullscreen(hwnd, orig_w, orig_h);
             english_input();
             capture_mouse(hwnd, true);
@@ -537,9 +580,24 @@ extern "system" fn window_proc(
         english_input();
     }
     match message {
-        wm::WM_KILLFOCUS | wm::WM_NCDESTROY => capture_mouse(hwnd, false),
+        wm::WM_KILLFOCUS | wm::WM_NCDESTROY => {
+            MOUSE_DRAGGING.store(false, Ordering::Relaxed);
+            capture_mouse(hwnd, false);
+        }
+        wm::WM_ENTERSIZEMOVE | wm::WM_NCLBUTTONDOWN => {
+            MOUSE_DRAGGING.store(true, Ordering::Relaxed);
+            capture_mouse(hwnd, false);
+        }
+        wm::WM_EXITSIZEMOVE | wm::WM_LBUTTONDOWN => {
+            if MOUSE_DRAGGING.swap(false, Ordering::Relaxed) || message == wm::WM_LBUTTONDOWN {
+                capture_mouse(hwnd, true);
+            }
+        }
         wm::WM_ACTIVATE => {
             let active = wparam & 0xffff != wm::WA_INACTIVE as usize;
+            if !active {
+                MOUSE_DRAGGING.store(false, Ordering::Relaxed);
+            }
             capture_mouse(hwnd, active);
             if active {
                 // SAFETY: `backdrop` was stored by `spawn_backdrop` for this window.
@@ -559,13 +617,19 @@ extern "system" fn window_proc(
                 }
             }
         }
-        wm::WM_SETFOCUS | wm::WM_MOVE | wm::WM_SIZE => capture_mouse(hwnd, true),
+        wm::WM_SETFOCUS => capture_mouse(hwnd, true),
+        wm::WM_MOVE | wm::WM_SIZE => {
+            if !MOUSE_DRAGGING.load(Ordering::Relaxed) {
+                capture_mouse(hwnd, true);
+            }
+        }
         _ => {}
     }
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
-        end_title("window closed", Box::new(|| {}));
+    // A close asked of the window ends the title as the console would (`close_request`).
+    // SAFETY: the window this procedure runs for.
+    let top_level = message == wm::WM_CLOSE && unsafe { wm::GetParent(hwnd) }.is_null();
+    if let Some(why) = close_request(message, wparam, top_level) {
+        end_title(why, Box::new(|| {}));
         return 0;
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
@@ -576,6 +640,20 @@ extern "system" fn window_proc(
     // menu. The mouse still opens it from the title bar.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
+    }
+    // `VICTORY_WINDOW_OFFSCREEN`: a move of a top-level window stays off the
+    // screen, and nothing activates it.
+    if message == wm::WM_WINDOWPOSCHANGING
+        && lparam != 0
+        && offscreen()
+        // SAFETY: a plain query of the window this message is for.
+        && unsafe { wm::GetParent(hwnd) }.is_null()
+    {
+        // SAFETY: the system passes a WINDOWPOS with this message.
+        let pos = unsafe { &mut *(lparam as *mut wm::WINDOWPOS) };
+        pos.x = OFFSCREEN;
+        pos.y = OFFSCREEN;
+        pos.flags = (pos.flags & !wm::SWP_NOMOVE) | wm::SWP_NOACTIVATE;
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
@@ -589,6 +667,20 @@ extern "system" fn window_proc(
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
+    }
+}
+
+/// How a close asked of the window is said in the log, if `message` is one: the
+/// user's (close button, Alt+F4, the window or taskbar menu: `SC_CLOSE`), or a
+/// `WM_CLOSE` to the top-level window from another program (`Process.CloseMainWindow`,
+/// `taskkill` without `/F`). A console title never sees either. Passed on to the
+/// title, a `WM_CLOSE` destroyed the window while the title went on presenting to
+/// it, until the process was killed (#726).
+fn close_request(message: u32, wparam: WPARAM, top_level: bool) -> Option<&'static str> {
+    match message {
+        wm::WM_SYSCOMMAND if wparam & 0xFFF0 == wm::SC_CLOSE as usize => Some("window closed"),
+        wm::WM_CLOSE if top_level => Some("window closed (WM_CLOSE)"),
+        _ => None,
     }
 }
 
@@ -969,5 +1061,22 @@ mod tests {
         }
         let seen = COMMANDS.with(|c| c.borrow().clone());
         assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
+    }
+
+    /// The user's close and another program's WM_CLOSE to the top-level window
+    /// end the title; nothing else does.
+    #[test]
+    fn closes_asked_of_the_window_end_the_title() {
+        let command = |c: u32| close_request(wm::WM_SYSCOMMAND, c as usize, true);
+        assert_eq!(command(wm::SC_CLOSE), Some("window closed"));
+        assert_eq!(command(wm::SC_CLOSE | 2), Some("window closed")); // the low bits are the system's
+        assert_eq!(close_request(wm::WM_CLOSE, 0, true), Some("window closed (WM_CLOSE)"));
+        assert_eq!(close_request(wm::WM_CLOSE, 0, false), None); // a child window's
+        for c in [wm::SC_KEYMENU, wm::SC_MINIMIZE, wm::SC_MAXIMIZE] {
+            assert_eq!(command(c), None);
+        }
+        for message in [wm::WM_DESTROY, wm::WM_NCDESTROY, wm::WM_SIZE] {
+            assert_eq!(close_request(message, wm::SC_CLOSE as usize, true), None);
+        }
     }
 }

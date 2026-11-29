@@ -5,12 +5,14 @@
 //! writes it (view creation and descriptor copies) and again when a draw
 //! reads it through a table and finds the slot changed.
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+use super::slots::DynamicSlots;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
@@ -174,24 +176,12 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
-    /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset), 64 slots per `u64` word.
-    next: Mutex<(u32, Vec<u64>)>,
-    /// How many dynamic slots are free (changed under `next`'s lock): with
-    /// fewer than a table needs, the search is not made. Once the world
-    /// had taken them all, every later table of the frame searched every
-    /// slot before it was refused.
+    /// Two-level 64-bit bitmap allocator for dynamic slots (taken by lists
+    /// not yet reset), with its next-fit cursor and `too_long` watermark.
+    next: Mutex<DynamicSlots>,
+    /// How many dynamic slots are free (mirrored from `next` under its lock
+    /// so lock-free readers and tests can observe it without locking).
     free: std::sync::atomic::AtomicU32,
-    /// The shortest table that found no run of free slots since slots were
-    /// last given back (changed under `next`'s lock; `u32::MAX`: none).
-    /// Until something is given back the free runs only shrink, so a table
-    /// of that length or longer is refused without the search. Enough
-    /// slots were free, but in pieces, and every such table walked the
-    /// whole ring before it was refused: 0.33 ms each with 131,072 slots,
-    /// 1.0 s of the recording threads in a frame that refused 3,143 (run
-    /// 45), under the lock all of them need. (A free run that lies across
-    /// the place the search starts from is seen by neither.)
-    too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
@@ -240,6 +230,8 @@ pub(crate) struct HostHeap {
     /// another's view made stale stays, which says only "may"): a write of
     /// any other view needs nothing of `placed` ([`spans_quick`]).
     spanned: Slots,
+    /// Last remap processed by this heap. The lock also serializes its passes.
+    remap_cursor: Mutex<u64>,
 }
 
 /// Since the last frame line: writes that left `placed` alone
@@ -901,6 +893,8 @@ const PAGE_WRITE_AFTER: u64 = 2;
 /// ([`HostHeap::texture_slots_page_written`]), as [`remapped`] keeps its
 /// ranges; locks one mutex and calls nothing.
 pub(crate) fn page_written(at: usize, len: usize) {
+    // The hooked view heap's slots there changed with no hooked write.
+    crate::heap_hooks::changed(at, len);
     use std::sync::atomic::Ordering::Relaxed;
     /// Ranges kept until a pass takes them.
     const MOST: usize = 1 << 15;
@@ -923,9 +917,56 @@ pub(crate) fn page_written(at: usize, len: usize) {
     ranges.push((start, end));
 }
 
-/// Title memory the runtime mapped, unmapped or is about to write since a
-/// texture pass last took the ranges ([`remapped`]).
-static REMAPPED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// Recent title memory mappings, unmaps and writes, shared by all view heaps.
+static REMAPPED: Mutex<RemapQueue> = Mutex::new(RemapQueue::new());
+const REMAP_LIMIT: usize = 1 << 15;
+
+struct RemapQueue {
+    ranges: VecDeque<(u64, (u64, u64))>,
+    latest: u64,
+    evicted: u64,
+    published: u64,
+}
+
+impl RemapQueue {
+    const fn new() -> Self {
+        Self {
+            ranges: VecDeque::new(),
+            latest: 0,
+            evicted: 0,
+            published: 0,
+        }
+    }
+
+    /// Coalesce consecutive pages until a heap takes a snapshot of the range.
+    fn record(&mut self, start: u64, end: u64, limit: usize) -> bool {
+        self.latest += 1;
+        if let Some((sequence, (_, last_end))) = self.ranges.back_mut()
+            && *sequence > self.published
+            && *last_end == start
+        {
+            *sequence = self.latest;
+            *last_end = end;
+            return false;
+        }
+        let overflow = self.ranges.len() == limit;
+        if overflow {
+            self.evicted = self.ranges.pop_front().unwrap().0;
+        }
+        self.ranges.push_back((self.latest, (start, end)));
+        overflow
+    }
+
+    /// `None` means the heap missed an evicted range and must rescan.
+    fn snapshot(&mut self, cursor: u64) -> Option<Vec<(u64, u64)>> {
+        self.published = self.latest;
+        if cursor < self.evicted {
+            return None;
+        }
+        let first = self.ranges.partition_point(|(sequence, _)| *sequence <= cursor);
+        Some(self.ranges.iter().skip(first).map(|&(_, range)| range).collect())
+    }
+}
 
 /// The lowest start and the highest end of any span of [`Spans`] so far
 /// (the start is `u64::MAX` until there is one): what the runtime does to
@@ -963,29 +1004,29 @@ fn stale_rule() -> Rule {
 /// ([`HostHeap::texture_slots_remapped`]). Called with the runtime's own
 /// locks held: this locks one mutex of its own and calls nothing.
 pub(crate) fn remapped(at: usize, len: usize) {
+    remapped_ranges([(at, len)]);
+}
+
+/// Notes ranges in order while holding the texture invalidation queue once.
+pub(crate) fn remapped_ranges(spans: impl IntoIterator<Item = (usize, usize)>) {
     use std::sync::atomic::Ordering::Relaxed;
-    /// Ranges kept until a pass takes them.
-    const MOST: usize = 1 << 15;
-    let (start, end) = (at as u64, at.saturating_add(len) as u64);
-    if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
-        return;
+    // The queue's lock is taken once, for the first range that touches made
+    // memory; each range is recorded as `remapped` did.
+    let mut ranges = None;
+    for (at, len) in spans {
+        // The hooked view heap's slots there changed with no hooked write, and
+        // what shows them may have (lock-free: `heap_hooks::changed`).
+        crate::heap_hooks::changed(at, len);
+        let (start, end) = (at as u64, at.saturating_add(len) as u64);
+        if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
+            continue;
+        }
+        let ranges = ranges.get_or_insert_with(|| REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
+        STALE[1].fetch_add(1, Relaxed);
+        if ranges.record(start, end, REMAP_LIMIT) {
+            STALE[2].fetch_add(1, Relaxed);
+        }
     }
-    let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
-    STALE[1].fetch_add(1, Relaxed);
-    // Pages are mapped one after the other.
-    if let Some(last) = ranges.last_mut()
-        && last.1 == start
-    {
-        last.1 = end;
-        return;
-    }
-    if ranges.len() >= MOST {
-        // No pass runs (no shader that picks textures by index is bound):
-        // the slots there are looked at when they are due, as before.
-        STALE[2].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
-    }
-    ranges.push((start, end));
 }
 
 /// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
@@ -2133,11 +2174,7 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = {
-                let guard = host.next.lock().unwrap_or_else(|e| e.into_inner());
-                let bit = (index - host.count) as usize;
-                guard.1.get(bit / 64).map(|w| (w >> (bit % 64)) & 1 != 0)
-            };
+            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).is_taken(index - host.count);
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -2236,6 +2273,41 @@ fn raw_twins() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_VIEWS").is_none_or(|v| v != "0"))
 }
 
+/// Maximum shader-visible CBV/SRV/UAV descriptor heap size reported by `device`
+/// (`OPTIONS19.MaxViewDescriptorHeapSize`, or `PORTABLE_VIEWS` below binding
+/// tier 3); `None` when the runtime predates `OPTIONS19` on a tier 3 device.
+pub(crate) fn max_shader_visible_views(device: &ID3D12Device) -> Option<u32> {
+    let mut o19 = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+    // SAFETY: writes `o19` of the given size; older runtimes return Err.
+    if unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS19,
+            (&raw mut o19).cast(),
+            size_of_val(&o19) as u32,
+        )
+    }
+    .is_ok()
+        && o19.MaxViewDescriptorHeapSize > 0
+    {
+        return Some(o19.MaxViewDescriptorHeapSize);
+    }
+    let mut o0 = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    // SAFETY: writes `o0` of the given size.
+    if unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS,
+            (&raw mut o0).cast(),
+            size_of_val(&o0) as u32,
+        )
+    }
+    .is_ok()
+        && o0.ResourceBindingTier.0 < D3D12_RESOURCE_BINDING_TIER_3.0
+    {
+        return Some(PORTABLE_VIEWS);
+    }
+    None
+}
+
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
 /// heap is made: a shader keeps the limit it was translated with, and the
@@ -2253,8 +2325,12 @@ pub(crate) fn probe_view_limit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let Some(host) = host() else { return };
+        let max_views = max_shader_visible_views(&host.device);
         let fits = |count: u32| {
-            // SAFETY: plain heap creation; the heap is released at once.
+            if max_views.is_some_and(|max| count > max) {
+                return false;
+            }
+            // SAFETY: plain heap creation within the reported limit; released at once.
             let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
                 host.device
                     .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -2368,107 +2444,6 @@ fn dynamic_slots(count: u32, null: u32, requested: Option<u32>) -> u32 {
         });
     }
     extra
-}
-
-/// Finds the first contiguous run of `n` zero bits in `words` within `[lo, hi)`.
-fn find_free_run(words: &[u64], lo: usize, hi: usize, n: usize) -> Option<usize> {
-    if lo >= hi || hi - lo < n {
-        return None;
-    }
-    let first_word = lo / 64;
-    let last_word = (hi - 1) / 64;
-    let lo_bit = lo % 64;
-    let hi_bit = hi % 64;
-    let mut run = 0usize;
-    for (w, &raw) in words.iter().enumerate().take(last_word + 1).skip(first_word) {
-        let mut taken = raw;
-        if w == first_word && lo_bit != 0 {
-            taken |= (1u64 << lo_bit) - 1;
-        }
-        if w == last_word && hi_bit != 0 {
-            taken |= !0u64 << hi_bit;
-        }
-        if taken == u64::MAX {
-            run = 0;
-            continue;
-        }
-        if taken == 0 {
-            if n <= 64 {
-                return Some(w * 64 - run);
-            }
-            run += 64;
-            if run >= n {
-                return Some((w + 1) * 64 - run);
-            }
-            continue;
-        }
-        let mut free = !taken;
-        if run > 0 {
-            let prefix = taken.trailing_zeros() as usize;
-            if run + prefix >= n {
-                return Some(w * 64 - run);
-            }
-            if prefix > 0 {
-                free &= !((1u64 << prefix) - 1);
-            }
-            run = 0;
-        }
-        while free != 0 {
-            let b = free.trailing_zeros() as usize;
-            let len = (free >> b).trailing_ones() as usize;
-            if len >= n {
-                return Some(w * 64 + b);
-            }
-            if b + len == 64 {
-                run = len;
-                break;
-            }
-            free &= !(((1u64 << len) - 1) << b);
-        }
-    }
-    None
-}
-
-/// Sets `n` bits starting at `first` in `words`.
-fn set_bits(words: &mut [u64], first: usize, n: usize) {
-    let end = first + n;
-    let first_word = first / 64;
-    let last_word = (end - 1) / 64;
-    let lo_mask = !0u64 << (first % 64);
-    let hi_bit = end % 64;
-    let hi_mask = if hi_bit == 0 { !0u64 } else { (1u64 << hi_bit) - 1 };
-    if first_word == last_word {
-        words[first_word] |= lo_mask & hi_mask;
-    } else {
-        words[first_word] |= lo_mask;
-        words[first_word + 1..last_word].fill(!0u64);
-        words[last_word] |= hi_mask;
-    }
-}
-
-/// Clears bits in `[start, end)` in `words` and returns how many were set.
-fn clear_and_count_bits(words: &mut [u64], start: usize, end: usize) -> u32 {
-    let first_word = start / 64;
-    let last_word = (end - 1) / 64;
-    let lo_mask = !0u64 << (start % 64);
-    let hi_bit = end % 64;
-    let hi_mask = if hi_bit == 0 { !0u64 } else { (1u64 << hi_bit) - 1 };
-    if first_word == last_word {
-        let mask = lo_mask & hi_mask;
-        let given = (words[first_word] & mask).count_ones();
-        words[first_word] &= !mask;
-        given
-    } else {
-        let mut given = (words[first_word] & lo_mask).count_ones();
-        words[first_word] &= !lo_mask;
-        for w in &mut words[first_word + 1..last_word] {
-            given += w.count_ones();
-            *w = 0;
-        }
-        given += (words[last_word] & hi_mask).count_ones();
-        words[last_word] &= !hi_mask;
-        given
-    }
 }
 
 impl HostHeap {
@@ -2606,18 +2581,8 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
-            next: {
-                let mut words = vec![0u64; (extra as usize).div_ceil(64)];
-                let rem = (extra as usize) % 64;
-                if rem != 0
-                    && let Some(last) = words.last_mut()
-                {
-                    *last = !0u64 << rem;
-                }
-                Mutex::new((0, words))
-            },
+            next: Mutex::new(DynamicSlots::new(extra)),
             free: std::sync::atomic::AtomicU32::new(extra),
-            too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
@@ -2638,6 +2603,7 @@ impl HostHeap {
                 spans
             },
             spanned: Slots::new((count + extra) as usize),
+            remap_cursor: Mutex::new(REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).latest),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -2794,26 +2760,9 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (next, taken) = &mut *guard;
-        let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
-            && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-        let n = n as usize;
-        // Search from `next` on, then from the start (extending past cursor by
-        // n - 1 so contiguous runs crossing the cursor are not missed).
-        let cursor = *next as usize;
-        let end = self.dynamic as usize;
-        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-        let found = if enough {
-            find_free_run(taken, cursor, end, n)
-                .or_else(|| find_free_run(taken, 0, second_end, n))
-        } else {
-            None
-        };
-        let Some(first) = found else {
-            if enough {
-                self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
-            }
+        let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(first) = slots.alloc(n) else {
+            drop(slots);
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
             #[cfg(feature = "diagnostics")]
@@ -2824,12 +2773,11 @@ impl HostHeap {
             }
             return None;
         };
+        self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
+        drop(slots);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        set_bits(taken, first, n);
-        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
-        *next = ((first + n) % end) as u32;
-        Some(self.count + first as u32)
+        Some(self.count + first)
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -2922,7 +2870,7 @@ impl HostHeap {
     }
 
     /// A number that changes when a slot is written or made due anew, and
-    /// whether memory was noted since a pass last took the notes.
+    /// whether memory was noted since this heap's pass last took the notes.
     pub(crate) fn texture_news(&self) -> (u64, bool) {
         let writes = if queue_marks() {
             self.marks.writes()
@@ -2930,7 +2878,15 @@ impl HostHeap {
             self.queue(super::queue_site::OTHER).writes
         };
         let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
+        // This heap's cursor, then the history under one lock in that order
+        // (`refresh_remapped` does the same): a range another heap took is
+        // still news here.
+        let cursor = *self.remap_cursor.lock().unwrap_or_else(|e| e.into_inner());
+        let remapped = {
+            let history = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
+            history.latest != cursor
+        };
+        (writes, remapped || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
     }
 
     /// Every title slot of the queue that is due at `frame`, and whether
@@ -3012,20 +2968,35 @@ impl HostHeap {
     /// went makes the slot null ([`HostHeap::texture_slot_gone`]), and a
     /// texture streamed into the place of another of the same description
     /// is uploaded although no descriptor says so. Slots tables read are
-    /// left to their draws. Returns how many slots it made due.
-    /// shortcut: the ranges are kept in one place for all heaps; the heap
-    /// whose pass runs first takes them (a title has one view heap).
+    /// left to their draws. A heap that lags behind the retained ranges
+    /// rescans its placed slots once. Returns how many slots it made due.
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
-        use std::sync::atomic::Ordering::Relaxed;
         self.texture_slots_page_written(frame);
-        let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
-        if ranges.is_empty() {
-            return 0;
+        self.refresh_remapped(&REMAPPED, frame)
+    }
+
+    fn refresh_remapped(&self, history: &Mutex<RemapQueue>, frame: u64) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut cursor = self.remap_cursor.lock().unwrap_or_else(|e| e.into_inner());
+        let (latest, mut ranges) = {
+            let mut remapped = history.lock().unwrap_or_else(|e| e.into_inner());
+            if remapped.latest == *cursor {
+                return 0;
+            }
+            (remapped.latest, remapped.snapshot(*cursor))
+        };
+        // The history coalesces pages mapped one after the other, but what a
+        // heap takes can still touch or overlap: one lookup each.
+        if let Some(ranges) = ranges.as_mut() {
+            join(ranges);
         }
-        join(&mut ranges);
         let mut slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            ranges.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect()
+            if let Some(ranges) = ranges {
+                ranges.into_iter().flat_map(|(start, end)| placed.slots_in(start, end)).collect()
+            } else {
+                placed.by_slot.keys().copied().collect()
+            }
         };
         slots.sort_unstable();
         slots.dedup();
@@ -3037,6 +3008,7 @@ impl HostHeap {
         for &slot in &slots {
             textures.changed(slot, frame, frame + 1);
         }
+        *cursor = latest;
         STALE[3].fetch_add(slots.len() as u64, Relaxed);
         slots.len()
     }
@@ -4126,14 +4098,31 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let start = at as usize;
-        let end = (at + n).min(self.dynamic) as usize;
-        if start < end {
-            let given = clear_and_count_bits(&mut guard.1, start, end);
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        slots.release(at, n);
+        self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Gives back a batch of `(first, n)` dynamic slot ranges belonging to
+    /// `id` under a single lock acquisition.
+    pub(crate) fn release_batch(&self, id: u64, ranges: impl IntoIterator<Item = (u32, u32)>) {
+        if id != self.id {
+            return;
         }
+        let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let base = self.count;
+        slots.release_batch(
+            ranges
+                .into_iter()
+                .filter_map(|(first, n)| Some((first.checked_sub(base)?, n))),
+        );
+        self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Number of currently free dynamic slots (for tests).
+    #[cfg(test)]
+    pub(crate) fn free_dynamic(&self) -> u32 {
+        self.free.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
@@ -7213,8 +7202,15 @@ mod tests {
         let Some(host) = host() else {
             return; // no host GPU here
         };
-        let memory = vec![0u64; 1 << 13];
-        let start = (memory.as_ptr() as u64).next_multiple_of(4096);
+        // The host copy of this memory is the 4 MiB window over it
+        // (`crate::shadow`), and a view is off its elements by where it lies
+        // in that copy. The views are placed from a window's start, so that
+        // this does not depend on where the allocator put `memory`: from a
+        // page start, the 456-byte structured view at +8 lay on its elements
+        // in some runs (about one in ten), and got the window.
+        const WINDOW: u64 = 4 << 20;
+        let memory = vec![0u64; (2 * WINDOW / 8) as usize];
+        let start = (memory.as_ptr() as u64).next_multiple_of(WINDOW);
         // SAFETY: a plain CPU-side heap of one view.
         let cpu: ID3D12DescriptorHeap = unsafe {
             host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -7620,6 +7616,22 @@ mod tests {
         assert!(spans.by_start.is_empty() && spans.by_slot.is_empty());
     }
 
+    #[test]
+    fn remap_history_delivers_extended_ranges_and_detects_eviction() {
+        let mut history = RemapQueue::new();
+        assert!(!history.record(10, 20, 2));
+        assert!(!history.record(20, 30, 2));
+        let captured = history.latest;
+        assert_eq!(history.snapshot(0), Some(vec![(10, 30)]));
+        assert!(!history.record(30, 40, 2));
+        assert_eq!(history.snapshot(captured), Some(vec![(30, 40)]));
+        assert!(history.record(60, 70, 2));
+        assert_eq!(history.snapshot(0), None);
+        assert_eq!(history.snapshot(captured), Some(vec![(30, 40), (60, 70)]));
+        assert_eq!(history.snapshot(history.latest), Some(Vec::new()));
+        assert_eq!(history.ranges.len(), 2);
+    }
+
     /// Memory the runtime maps under a slot's texture makes the slot due
     /// again from the next frame; a stale slot leaves the queue.
     #[test]
@@ -7627,6 +7639,7 @@ mod tests {
         let Some(heap) = HostHeap::new(false, 8) else {
             return; // no host GPU
         };
+        let other = HostHeap::new(false, 8).expect("second view heap");
         let slots = |at: u64| -> Vec<u32> { heap.texture_slots_due(at, 8).0.into_iter().map(|d| d.0).collect() };
         // 64x64 BC7, one mip, at an address no test and no title uses.
         let at = 0x7fee_0000_0000u64;
@@ -7641,12 +7654,41 @@ mod tests {
         assert_eq!(queued, 1);
         heap.texture_slot_done(1, write, None);
         assert_eq!(slots(u64::MAX), []);
+        assert!(other.note_buffer(3, Some(&view(at, 64)), false).is_empty());
+        let (queued, write) = other.texture_slots_due(u64::MAX, 8).0[0];
+        assert_eq!(queued, 3);
+        other.texture_slot_done(3, write, None);
         // Memory elsewhere: nothing. Under the texture: due from the next frame.
-        remapped((at + 2 * len) as usize, 0x1000);
-        remapped(at as usize, 0x1000);
+        remapped_ranges([((at + 2 * len) as usize, 0x1000), (at as usize, 0x1000)]);
         assert_eq!(heap.texture_slots_remapped(50), 1);
+        assert_eq!(other.texture_slots_remapped(50), 1);
+        assert!(other.texture_slots_due(50, 8).0.is_empty());
+        assert_eq!(other.texture_slots_due(51, 8).0[0].0, 3);
+        assert_eq!(other.texture_slots_remapped(51), 0);
         assert_eq!(slots(50), []);
         assert_eq!(slots(51), [1]);
+        heap.texture_slot_done(1, heap.texture_slots_due(51, 8).0[0].1, None);
+        other.tabled_in(3, true, 51);
+        assert!(other.note_buffer(4, Some(&view(at - 4 * len, 64)), false).is_empty());
+        other.texture_slot_done(4, other.texture_slots_due(u64::MAX, 8).0[0].1, None);
+        // Lose the relevant range behind a burst in a small, isolated history.
+        let history = Mutex::new(RemapQueue::new());
+        *heap.remap_cursor.lock().unwrap() = 0;
+        *other.remap_cursor.lock().unwrap() = 0;
+        {
+            let mut ranges = history.lock().unwrap();
+            ranges.record(at, at + 0x1000, 2);
+            ranges.record(at + 4 * len, at + 4 * len + 0x1000, 2);
+            ranges.record(at + 8 * len, at + 8 * len + 0x1000, 2);
+        }
+        // Both heaps catch up once. A draw-table-owned slot still waits for
+        // its draw, even when its heap has to rescan all placed slots.
+        assert_eq!(other.refresh_remapped(&history, 52), 1);
+        assert_eq!(heap.refresh_remapped(&history, 52), 1);
+        assert_eq!(other.refresh_remapped(&history, 53), 0);
+        assert_eq!(other.texture_slots_due(53, 8).0[0].0, 4);
+        assert_eq!(heap.refresh_remapped(&history, 53), 0);
+        assert_eq!(slots(53), [1]);
         // A wider texture written at the same address: slot 1 is stale.
         assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [(1, 0)]);
         assert_eq!(slots(u64::MAX), [2]);
@@ -9181,5 +9223,101 @@ mod audit_regressions {
             !order.iter().any(|&(i, _)| i == 0),
             "shared bulk mirror left slot 0 queued: {order:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod view_limit_tests {
+    use super::*;
+
+    /// Verifies `max_shader_visible_views`, `probe_view_limit`, and
+    /// `HostHeap::new` on the hardware adapter without triggering
+    /// `D3D12_MESSAGE_ID_CREATE_DESCRIPTOR_HEAP_INVALID_DESC` (`id=645`).
+    #[test]
+    fn shader_visible_view_heap_stays_within_device_limit() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::core::Interface;
+
+        // SAFETY: optional debug-layer enablement before creating a standalone test device.
+        unsafe {
+            let mut dbg: Option<ID3D12Debug> = None;
+            // Only when asked: the layer turned on after the host device was made (an
+            // earlier test in this process) removes that device, and every later GPU
+            // test fails (VICTORY_TEST_DEBUG_LAYER=1, the test alone).
+            if std::env::var_os("VICTORY_TEST_DEBUG_LAYER").is_some_and(|v| v == "1")
+                && D3D12GetDebugInterface(&mut dbg).is_ok()
+                && let Some(d) = &dbg
+            {
+                d.EnableDebugLayer();
+            }
+        }
+        let Some((adapter, _, _)) = victory_shader::emit::host::hardware_adapter() else {
+            return;
+        };
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain hardware device creation.
+        if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            return;
+        }
+        let Some(device) = device else { return };
+        let info = device.cast::<ID3D12InfoQueue>().ok();
+        if let Some(q) = &info {
+            // SAFETY: clears startup messages before probing.
+            unsafe { q.ClearStoredMessages() };
+        }
+
+        let max = max_shader_visible_views(&device);
+        if let Some(limit) = max {
+            assert!(limit >= PORTABLE_VIEWS, "unexpected view heap limit {limit}");
+            // Creating a heap at the reported limit (or PORTABLE_VIEWS) must succeed cleanly.
+            let probe_size = limit.min(2 * RAW_TWINS);
+            // SAFETY: plain shader-visible heap creation within `limit`.
+            let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
+                device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: probe_size,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+            };
+            assert!(made.is_ok(), "heap of {probe_size} views within limit {limit} must succeed");
+        }
+
+        probe_view_limit();
+        let chosen_null = victory_shader::emit::view_heap_limit();
+        let chosen_raw = victory_shader::emit::raw_views();
+        let chosen_total = if chosen_raw == 0 { chosen_null + 1 } else { 2 * chosen_raw };
+        if let Some(limit) = max {
+            assert!(
+                chosen_total <= limit,
+                "chosen host view heap size {chosen_total} exceeds device limit {limit}"
+            );
+        }
+        let heap = HostHeap::new(false, 1024).expect("host view heap");
+        assert!(heap.count() > 0);
+
+        if let Some(q) = &info {
+            let mut bad = Vec::new();
+            // SAFETY: reads stored messages into buffers sized by `GetMessage`.
+            unsafe {
+                for i in 0..q.GetNumStoredMessages() {
+                    let mut size = 0;
+                    if q.GetMessage(i, None, &mut size).is_err() || size == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u64; size.div_ceil(8)];
+                    let m = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    if q.GetMessage(i, Some(m), &mut size).is_ok()
+                        && ((*m).Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0
+                            || (*m).ID == D3D12_MESSAGE_ID_CREATE_DESCRIPTOR_HEAP_INVALID_DESC)
+                    {
+                        let text = std::slice::from_raw_parts((*m).pDescription, (*m).DescriptionByteLength);
+                        bad.push(format!("id={} sev={}: {}", (*m).ID.0, (*m).Severity.0, String::from_utf8_lossy(text).trim_end_matches('\0')));
+                    }
+                }
+                q.ClearStoredMessages();
+            }
+            assert!(bad.is_empty(), "unexpected D3D12 heap validation errors: {bad:?}");
+        }
     }
 }

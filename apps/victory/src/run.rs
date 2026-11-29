@@ -126,6 +126,24 @@ pub fn run(
     // FidelityFX path, which DLSS takes over (`native_1440p::prepare_upscaler`).
     let mut asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
     asked.series_s = matches!(console, Console::SeriesS);
+    // No DLAA on Series S (`Mode::on_console`): the scene stays the title's own 1280x720,
+    // also when frame generation alone would keep it at the picture's size.
+    if asked.fit_console() {
+        println!("upscaling      no DLAA on Series S: its 1920x1080 scene stops the game at the start; the game's 1280x720 (quality) instead");
+    }
+    // A full-size scene fits only where it is no larger than the title's own:
+    // Series X with the 1440p output (below), not its 2160p one nor Series S.
+    let output_1440p = ["VICTORY_RENDER_1080P", "VICTORY_NATIVE_1440P"].iter().any(|v| std::env::var(v).as_deref() == Ok("1"));
+    let full_size_fits = matches!(console, Console::SeriesX) && output_1440p;
+    let mode = asked.mode.for_scene(full_size_fits);
+    if mode != asked.mode {
+        println!(
+            "upscaling      {} needs a scene the size of the output, which the title has no room for here (only Series X with the 1440p output): {} instead",
+            asked.mode.name(),
+            mode.name()
+        );
+        asked.mode = mode;
+    }
     let available = victory_hle::streamline::init(&asked);
     // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
@@ -359,6 +377,31 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
     }
+    // Descriptor heap hooks (VICTORY_HEAP_HOOKS=1): every store of the title's
+    // into its view heap goes through our view of its pages and notes its
+    // slots, so a round of the heaps' records reads those slots and no others
+    // (`victory-gpu`'s `heap_hooks`). All of them or none: a site whose bytes
+    // differ leaves the title as it is, and says which.
+    #[cfg(windows)]
+    if execute && victory_hle::heap_hooks::on() {
+        use victory_loader::heap_sites::{apply, sites};
+        let size = image.info().size_of_image as usize;
+        let sites = sites();
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // cells and the call are statics of `victory-gpu`.
+        match unsafe { apply(image.base(), size, victory_hle::heap_hooks::cells_address(), victory_hle::heap_hooks::resolve_address(), &sites) } {
+            Ok((hooked, mirror)) => {
+                println!("heap hooks: {} places of the title's stores into its view heap hooked", hooked.len());
+                victory_hle::heap_hooks::hooked(image.base(), size, hooked.iter().map(|h| (h.span, h.stub, h.len)).collect(), mirror);
+                // The trace of the writers no hook took, beside the crash log.
+                victory_hle::heap_hooks::trace_to(temp.with_file_name("heap-writers.tsv"));
+            }
+            Err(why) => {
+                println!("heap hooks: off for this executable: {why}");
+                victory_hle::heap_hooks::refused(&why);
+            }
+        }
+    }
     // The frame rate. VICTORY_FRAME_INTERVAL_MS, or else
     // VICTORY_FRAME_INTERVAL_US (the launcher's no-cap default of 1000):
     // our frame clock ticks at that interval (victory-gpu), and the title
@@ -420,6 +463,8 @@ pub fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
+    #[cfg(windows)]
+    victory_hle::heap_hooks::write_trace();
     Ok(())
 }
 

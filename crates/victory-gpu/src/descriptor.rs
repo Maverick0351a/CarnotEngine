@@ -12,6 +12,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+#[cfg(any(windows, test))]
+mod slots;
 
 thread_local! {
     /// Set while this thread runs the pass over textures picked by index
@@ -207,20 +209,25 @@ fn mirror(handle: u64) {
     let Some(index) = heap.index(handle) else {
         return;
     };
-    if let Some(host) = heap.host.get() {
-        if let Some(host) = host {
-            host.mirror(index, handle, false);
+    mirror_slots(heap, [(index, handle)]);
+}
+
+#[cfg(windows)]
+fn mirror_slots(heap: &Heap, slots: impl IntoIterator<Item = (u32, u64)>) {
+    let host = match heap.host.get() {
+        Some(host) => host,
+        None => {
+            let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(host) = heap.host.get() else {
+                pending.extend(slots.into_iter().map(|(index, _)| index));
+                return;
+            };
+            host
         }
-        return;
-    }
-    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
-    match heap.host.get() {
-        None => pending.push(index),
-        Some(host) => {
-            drop(pending);
-            if let Some(host) = host {
-                host.mirror(index, handle, false);
-            }
+    };
+    if let Some(host) = host {
+        for (index, handle) in slots {
+            host.mirror(index, handle, false);
         }
     }
 }
@@ -271,37 +278,8 @@ fn mirror_range(dst: u64, count: u32, step: u64) {
         }
         return;
     }
-    if let Some(host) = heap.host.get() {
-        if let Some(host) = host {
-            for i in 0..count {
-                let index = first + i;
-                if index >= heap.desc.count {
-                    break;
-                }
-                host.mirror(index, dst + u64::from(i) * step, false);
-            }
-        }
-        return;
-    }
-    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
-    match heap.host.get() {
-        None => {
-            let avail = heap.desc.count.saturating_sub(first).min(count);
-            pending.extend(first..first + avail);
-        }
-        Some(host) => {
-            drop(pending);
-            if let Some(host) = host {
-                for i in 0..count {
-                    let index = first + i;
-                    if index >= heap.desc.count {
-                        break;
-                    }
-                    host.mirror(index, dst + u64::from(i) * step, false);
-                }
-            }
-        }
-    }
+    let count = heap.desc.count.saturating_sub(first).min(count);
+    mirror_slots(heap, (0..count).map(|i| (first + i, dst + u64::from(i) * step)));
 }
 
 /// Whether [`sync_heaps`] is done (`VICTORY_HEAP_SYNC=0`: not).
@@ -560,24 +538,46 @@ pub(crate) fn sync_heaps() {
         kinds[4] += before.len() as u64 - of_tables;
         // Those of the changed pages, made together at the end.
         let mut make: Vec<u32> = Vec::new();
-        let began = std::time::Instant::now();
-        let taken = written.take(start as usize, end as usize);
-        spent[0] += since(began);
+        // Ranges of the heap to look at.
         let mut parts: Vec<(usize, usize)> = Vec::new();
-        for (range_from, range_end) in taken {
-            let mut page = range_from & !(crate::watch::PAGE - 1);
-            while page < range_end {
-                parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
-                page += crate::watch::PAGE;
+        // Descriptor heap hooks: the slots the title's hooked writers and our own
+        // calls wrote records into, in place of the changed pages.
+        let hooked = crate::heap_hooks::adopted(start);
+        if hooked {
+            // First, a block that is not guarded any more (a change of mapping
+            // opened it) is guarded again, and what was written there meanwhile is
+            // noted: every write into the heap is a hooked one, or faults.
+            let began = std::time::Instant::now();
+            crate::heap_hooks::reguard(start, |from, to| written.take(from, to));
+            spent[0] += since(began);
+            for (first, n) in crate::heap_hooks::take(start).unwrap_or_default() {
+                let from = start as usize + first as usize * step as usize;
+                parts.push((from, from + n as usize * step as usize));
+            }
+        } else {
+            let began = std::time::Instant::now();
+            let taken = written.take(start as usize, end as usize);
+            spent[0] += since(began);
+            for (range_from, range_end) in taken {
+                let mut page = range_from & !(crate::watch::PAGE - 1);
+                while page < range_end {
+                    parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
+                    page += crate::watch::PAGE;
+                }
             }
         }
+        // The hooks' runs are short: more of them a job.
+        let pages_a_job = if hooked { pages_a_job.max(parts.len() / 48) } else { pages_a_job };
         // A few pages a thread at a time: read, compared with what was last
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6).
         let began = std::time::Instant::now();
         let copied = host.copied_begin(step as usize);
         let samplers = heap.samplers();
-        let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
+        // (A hooked round is read through the kernel, as the donor's: a run of
+        // marked slots is no page, and the heap's memory is read-only at the
+        // title's addresses by design.)
+        let in_place = sync_in_place() && step == 32 && crate::safecopy::on() && !hooked;
         let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
         crate::land::each_view(true, found.len(), &|n| {
             let mut out = SyncPart::default();
@@ -617,8 +617,12 @@ pub(crate) fn sync_heaps() {
                     if !crate::host::read_into(from as *const u8, &mut page_bytes) {
                         continue;
                     }
-                    out.pages += 1;
-                    out.views += u64::from(crate::watch::guarded(from, to));
+                    // (A hooked run of marked slots is no page; nor does it ask
+                    // the guards.)
+                    if !hooked {
+                        out.pages += 1;
+                        out.views += u64::from(crate::watch::guarded(from, to));
+                    }
                     out.bytes += (to - from) as u64;
                     let Some(records) = page_bytes.get(lead.wrapping_sub(from)..) else {
                         continue;
@@ -828,6 +832,7 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 /// Nothing while no heap page changed.
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
+    crate::heap_hooks::line(frames);
     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
         tracing::info!(
@@ -937,6 +942,7 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that host heap instance (`id`) still exists.
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
@@ -944,6 +950,49 @@ pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.release(id, first, n);
+    }
+}
+
+/// Gives back a batch of `(heap, id, first, n)` dynamic slot ranges, acquiring
+/// `SHADER_HEAPS` once for the whole batch and each host heap's dynamic-slot
+/// lock once per distinct `(heap, id)` pair.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_batch(ranges: &[(usize, u64, u32, u32)]) {
+    let Some(&(first_heap, first_id, _, _)) = ranges.first() else {
+        return;
+    };
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let host_for = |heap: usize| -> Option<&host::HostHeap> {
+        if heaps.iter().any(|&(_, _, h)| h == heap) {
+            // SAFETY: registered heaps are live (removed when dropped, which
+            // takes the `SHADER_HEAPS` write lock we hold shared here).
+            unsafe { &*(heap as *const Heap) }.host.get()?.as_ref()
+        } else {
+            None
+        }
+    };
+
+    // Fast path (the 99% case): every entry belongs to the same `(heap, id)`.
+    // Single `SHADER_HEAPS` lookup, single `HostHeap` lock, zero allocations.
+    if ranges
+        .iter()
+        .all(|&(h, id, _, _)| h == first_heap && id == first_id)
+    {
+        if let Some(host) = host_for(first_heap) {
+            host.release_batch(first_id, ranges.iter().map(|&(_, _, first, n)| (first, n)));
+        }
+        return;
+    }
+
+    // General path: group entries by `(heap, id)` so each distinct live host
+    // heap is looked up and locked at most once per identity.
+    let mut grouped = ranges.to_vec();
+    grouped.sort_unstable_by_key(|&(h, id, _, _)| (h, id));
+    for group in grouped.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
+        let (heap, id, _, _) = group[0];
+        if let Some(host) = host_for(heap) {
+            host.release_batch(id, group.iter().map(|&(_, _, first, n)| (first, n)));
+        }
     }
 }
 
@@ -990,6 +1039,7 @@ impl Drop for Heap {
             let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
             heaps.retain(|&(_, _, h)| h != at);
         }
+        crate::heap_hooks::let_go(self.start);
         if let Some(Some(host)) = self.host.get() {
             crate::memory::release_heap(std::ptr::from_ref(host) as usize);
         }
@@ -1904,8 +1954,23 @@ fn record(handle: u64, view: View) {
         return;
     }
     let [i, generation] = words_for(view);
-    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    let words = [VIEW_TAG, i, generation];
+    // Descriptor heap hooks: into the hooked view heap through our view of
+    // it (its pages are read-only at the title's address), and noted.
+    #[cfg(windows)]
+    let hooked = {
+        let mut bytes = [0u8; 12];
+        for (k, word) in words.iter().enumerate() {
+            bytes[4 * k..4 * k + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        crate::heap_hooks::write(handle, &bytes)
+    };
+    #[cfg(not(windows))]
+    let hooked = false;
+    if !hooked {
+        // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+        unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
+    }
     #[cfg(windows)]
     mirror(handle);
 }
@@ -2158,11 +2223,14 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         return;
     };
     let len = u64::from(count) * step;
-    if dst != 0 && src != 0 {
+    if dst != 0 && src != 0 && count != 0 {
         // SAFETY: both ranges are descriptor slots the title owns.
+        // (Into the hooked view heap: through our view, and noted.)
         #[cfg(windows)]
         unsafe {
-            crate::titlewrite::put(dst as *mut u8, src as *const u8, len as usize)
+            if !crate::heap_hooks::copy(dst, src, len as usize) {
+                crate::titlewrite::put(dst as *mut u8, src as *const u8, len as usize)
+            }
         };
         // SAFETY: as above.
         #[cfg(not(windows))]
@@ -2294,6 +2362,11 @@ pub(crate) extern "system" fn create_heap(
             .then(|| crate::watch::track(start as usize, size as usize, true))
             .flatten(),
     });
+    // Descriptor heap hooks: the title's hooked writers tell this heap's slots.
+    #[cfg(windows)]
+    if placed && visible && desc.kind == VIEWS_KIND {
+        crate::heap_hooks::adopt(start, desc.count);
+    }
     #[cfg(windows)]
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
@@ -2860,6 +2933,40 @@ mod tests {
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn contiguous_descriptor_copies_replay_pending_and_update_live_slots() {
+        let null = std::ptr::null();
+        let desc = HeapDesc { kind: SAMPLERS, count: 320, flags: SHADER_VISIBLE, nodes: 0 };
+        let mut h = null;
+        assert_eq!(create(desc, Placement { address: 0, size: 0 }, &mut h), S_OK);
+        let heap = heap(h);
+        let dst = heap.start;
+        let mut source = [[0u64; 2]; 304];
+        let src = source.as_mut_ptr() as u64;
+        for i in [0, 255, 256, 303] {
+            create_sampler(null, &[21, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0], src + i * 16);
+        }
+        copy_simple(null, 304, dst, src, SAMPLERS);
+        assert_eq!(heap.pending.lock().unwrap().as_slice(), (0..304).collect::<Vec<_>>());
+        if crate::host::host().is_some() {
+            let host = heap.host().expect("host sampler heap");
+            for i in [0, 255, 256, 303] {
+                assert!(host.made(i));
+            }
+            // SAFETY: these are full descriptors in the live source and destination.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src as *const u8, (dst + 16) as *mut u8, 16);
+                (dst as *mut [u64; 2]).write_unaligned([0; 2]);
+            }
+            copy_simple(null, 304, dst, dst, SAMPLERS);
+            assert!(!host.made(0));
+            assert!(host.made(1));
+            assert!(host.made(303));
+        }
+        release(h);
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -2905,5 +3012,118 @@ mod audit_regressions {
         let expected = take();
         mirror_range(start, 3, 32);
         assert_eq!(take(), expected);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod dynamic_slots_tests {
+    use super::*;
+    use crate::object::S_OK;
+
+    #[repr(C)]
+    struct Extended(HeapDesc, Placement);
+
+    fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
+        let extended = Extended(desc, placement);
+        create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
+    }
+
+    /// Batched dynamic-slot reclamation handles empty batches, single-heap
+    /// fast path, multi-heap grouping, wrong host-heap identities, title-slot
+    /// indices below `host.count()`, and mixed valid/stale/dropped heap entries.
+    #[test]
+    fn release_dynamic_batch_handles_empty_single_multi_wrong_id_and_stale() {
+        // Empty batch is a safe no-op.
+        release_dynamic_batch(&[]);
+
+        let desc = HeapDesc { kind: VIEWS_KIND, count: 16, flags: SHADER_VISIBLE, nodes: 1 };
+        let make_heap = || -> This {
+            let mut h = std::ptr::null();
+            assert_eq!(create(desc, Placement { address: 0, size: 0 }, &mut h), S_OK);
+            h
+        };
+
+        let h1 = make_heap();
+        let Some(host1) = heap(h1).host() else {
+            release(h1);
+            return; // no host GPU
+        };
+        let h2 = make_heap();
+        let Some(host2) = heap(h2).host() else {
+            release(h2);
+            release(h1);
+            return;
+        };
+        let h_stale = make_heap();
+        let Some(host_stale) = heap(h_stale).host() else {
+            release(h_stale);
+            release(h2);
+            release(h1);
+            return;
+        };
+        let stale_addr = h_stale as usize;
+        let stale_id = host_stale.id();
+        let stale_slot = host_stale.dynamic(4).expect("stale heap slots");
+        // Drop `h_stale` so its address is removed from `SHADER_HEAPS`.
+        release(h_stale);
+
+        let addr1 = h1 as usize;
+        let id1 = host1.id();
+        let addr2 = h2 as usize;
+        let id2 = host2.id();
+        let free1_init = host1.free_dynamic();
+        let free2_init = host2.free_dynamic();
+
+        // Single-heap fast path: allocate several ranges, test wrong-id fast
+        // path first (no-op), then release with the right id (including
+        // duplicate and a title-slot index below `host1.count()`).
+        let a1 = host1.dynamic(5).unwrap();
+        let a2 = host1.dynamic(7).unwrap();
+        let a3 = host1.dynamic(3).unwrap();
+        assert_eq!(host1.free_dynamic(), free1_init - 15);
+
+        release_dynamic_batch(&[
+            (addr1, id1.wrapping_add(999), a1, 5),
+            (addr1, id1.wrapping_add(999), a2, 7),
+        ]);
+        assert_eq!(host1.free_dynamic(), free1_init - 15, "wrong id must not free");
+
+        release_dynamic_batch(&[
+            (addr1, id1, 0, 4),  // title slot (< host1.count()), ignored safely
+            (addr1, id1, a1, 5),
+            (addr1, id1, a2, 7),
+            (addr1, id1, a2, 7), // duplicate
+            (addr1, id1, a3, 3),
+        ]);
+        assert_eq!(host1.free_dynamic(), free1_init, "single-heap fast path frees all once");
+
+        // Multi-heap + wrong-id + stale dropped heap + unknown address mixed in one batch.
+        let b1 = host1.dynamic(6).unwrap();
+        let b2 = host1.dynamic(4).unwrap();
+        let c1 = host2.dynamic(8).unwrap();
+        let c2 = host2.dynamic(2).unwrap();
+        let keep1 = host1.dynamic(3).unwrap();
+        assert_eq!(host1.free_dynamic(), free1_init - 13);
+        assert_eq!(host2.free_dynamic(), free2_init - 10);
+
+        release_dynamic_batch(&[
+            (addr2, id2, c1, 8),
+            (stale_addr, stale_id, stale_slot, 4), // dropped heap
+            (addr1, id1, b1, 6),
+            (addr1, id2, keep1, 3),                // wrong id for h1
+            (0xDEAD_BEEF, 12345, 16, 4),           // unregistered address
+            (addr2, id2, c2, 2),
+            (addr1, id1, b2, 4),
+            (addr2, id1, c2, 2),                   // wrong id for h2
+        ]);
+        assert_eq!(host1.free_dynamic(), free1_init - 3, "only valid h1 ranges freed; keep1 stays taken");
+        assert_eq!(host2.free_dynamic(), free2_init, "all valid h2 ranges freed");
+
+        // Release remaining slot via single-range helper and verify cleanup.
+        release_dynamic(addr1, id1, keep1, 3);
+        assert_eq!(host1.free_dynamic(), free1_init);
+
+        release(h2);
+        release(h1);
     }
 }

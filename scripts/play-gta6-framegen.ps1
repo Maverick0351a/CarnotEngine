@@ -32,12 +32,12 @@ function Test-GameDir([string]$d) {
 }
 function Find-GameDir {
     $txt = Join-Path $repo 'game_dir.txt'
-    if (Test-Path $txt) {
-        $d = (Get-Content $txt -Encoding UTF8 -TotalCount 1).Trim().Trim('"')
+    if (Test-Path -LiteralPath $txt) {
+        $d = (Get-Content -LiteralPath $txt -Encoding UTF8 -TotalCount 1).Trim().Trim('"')
         if (Test-GameDir $d) { return $d }
     }
     foreach ($drive in (Get-PSDrive -PSProvider FileSystem | Where-Object { $null -ne $_.Free })) {
-        $cands = @(Get-ChildItem $drive.Root -Directory -ErrorAction SilentlyContinue)
+        $cands = @(Get-ChildItem -LiteralPath $drive.Root -Directory -ErrorAction SilentlyContinue)
         $cands += @($cands | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Directory -ErrorAction SilentlyContinue })
         foreach ($c in $cands) { if (Test-GameDir $c.FullName) { return $c.FullName } }
     }
@@ -106,7 +106,7 @@ if (-not $NoBackup) {
         $dst = Join-Path $root ('7952987A-{0:yyyyMMdd-HHmmss}-before-nvidia' -f (Get-Date))
         New-Item -ItemType Directory -Force $root | Out-Null
         Copy-Item -LiteralPath $src -Destination $dst -Recurse -Force
-        $files = @(Get-ChildItem -LiteralPath $src -Recurse -File)
+        $files = @(Get-ChildItem -LiteralPath $src -Recurse -File -Force)
         $bad = 0
         foreach ($f in $files) {
             $t = Join-Path $dst $f.FullName.Substring($src.Length)

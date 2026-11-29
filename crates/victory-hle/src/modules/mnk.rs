@@ -161,23 +161,42 @@ fn mouse() -> std::sync::MutexGuard<'static, Mouse> {
 }
 
 // Sample cursor displacement on the input polling thread, independently of frame delivery.
-fn recenter(hwnd: HWND) -> Option<[i32; 2]> {
+fn recenter(hwnd: HWND, centered: bool) -> Option<[i32; 2]> {
+    if crate::modules::lifecycle::mouse_dragging() {
+        return None;
+    }
     let mut rect = RECT::default();
     let mut cursor = POINT::default();
     unsafe {
         if wm::GetClientRect(hwnd, &mut rect) == 0 || rect.right <= 0 || rect.bottom <= 0 {
             return None;
         }
-        let mut center = POINT {
-            x: rect.right / 2,
-            y: rect.bottom / 2,
+        let mut top_left = POINT { x: 0, y: 0 };
+        let mut bottom_right = POINT {
+            x: rect.right,
+            y: rect.bottom,
         };
-        if windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut center) == 0
+        if windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut top_left) == 0
+            || windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut bottom_right) == 0
             || wm::GetCursorPos(&mut cursor) == 0
             || wm::GetForegroundWindow() != hwnd
         {
             return None;
         }
+        // Do not pull the cursor from the title bar or outside the client area
+        // before mouse look is already centered.
+        if !centered
+            && (cursor.x < top_left.x
+                || cursor.x >= bottom_right.x
+                || cursor.y < top_left.y
+                || cursor.y >= bottom_right.y)
+        {
+            return None;
+        }
+        let center = POINT {
+            x: top_left.x + (bottom_right.x - top_left.x) / 2,
+            y: top_left.y + (bottom_right.y - top_left.y) / 2,
+        };
         let delta = [cursor.x - center.x, cursor.y - center.y];
         if delta != [0, 0] && wm::SetCursorPos(center.x, center.y) == 0 {
             return None;
@@ -223,8 +242,8 @@ impl Mouse {
 pub(super) fn sample() -> Option<PadState> {
     let b = config()?;
     let mut m = mouse();
-    // F1 open: the mouse is left free and no key reaches the game.
-    if victory_gpu::SETTINGS_MENU_OPEN.load(Relaxed) {
+    // F1 open or window being dragged/resized: leave the cursor free.
+    if victory_gpu::SETTINGS_MENU_OPEN.load(Relaxed) || crate::modules::lifecycle::mouse_dragging() {
         *m = Mouse::default();
         return Some(PadState::default());
     }
@@ -246,7 +265,7 @@ pub(super) fn sample() -> Option<PadState> {
         .last
         .map_or(Duration::from_millis(8), |last| now.duration_since(last));
     if elapsed >= Duration::from_millis(8) {
-        let displacement = recenter(hwnd);
+        let displacement = recenter(hwnd, m.centered);
         let delta = if m.centered {
             displacement.unwrap_or_default()
         } else {

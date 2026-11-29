@@ -49,6 +49,8 @@ mod gpudetile;
 #[cfg(windows)]
 mod heap_marks;
 #[cfg(windows)]
+pub mod heap_hooks;
+#[cfg(windows)]
 mod host;
 /// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
 /// (read by the input module).
@@ -180,7 +182,9 @@ pub fn frames_begun() -> u64 {
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
-pub use shadow::title_memory_write_combined;
+pub use shadow::{
+    title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_write_combined,
+};
 #[cfg(windows)]
 pub use watch::{
     SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,
