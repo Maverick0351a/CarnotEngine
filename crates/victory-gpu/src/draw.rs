@@ -653,6 +653,12 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
+    /// The host list (its address) and its epoch the tracking above is valid
+    /// for. Another list, or the same list once its `HostList::reset` gave it
+    /// a new epoch, has none of what the tracking says bound: a change here
+    /// clears it, so a pipeline whose root signature a previous recording
+    /// bound does not skip `Set*RootSignature` on a list without one (#2237).
+    host_list: (usize, u64),
     /// The host list's [`HostList::rests`] when this state last bound: a
     /// rest pipeline since replaced the pipeline and graphics root
     /// signature it bound (`crate::mesh_rest`).
@@ -2517,6 +2523,21 @@ impl State {
         let Some(p) = masked.or_else(|| crate::pipeline::host_pipeline(self.pipeline as This)) else {
             return false;
         };
+        // The tracking of what the host list already has (`host_roots` and the
+        // rest) is valid for one recording of one host list: another list, or
+        // the same list after a reset began a new recording, has none of it
+        // bound, so the tracking is cleared when either changed. Without
+        // this, a pipeline whose root signature the previous recording bound
+        // skipped `Set*RootSignature` on the new recording, whose draws the
+        // driver refused at `Close` (0x80070057).
+        let list_now = (std::ptr::from_ref(list) as usize, list.epoch());
+        if self.host_list != list_now {
+            self.host_list = list_now;
+            self.host_pipeline = 0;
+            self.host_roots = [0; 2];
+            self.host_heaps = [0; 2];
+            self.host_heaps_set = false;
+        }
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
             return false;
