@@ -14,7 +14,7 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{Clamp, uav_barrier};
+use super::{Clamp, pre_clamp_barriers};
 use crate::host::transition;
 
 /// The jobs of one pass.
@@ -305,18 +305,29 @@ impl WriteLog {
 }
 
 /// Records the pass over the table at `jobs` (a host address) into `dst`,
-/// which is in state `before` and left in `INDIRECT_ARGUMENT`: after every
-/// earlier shader write (the title's argument passes) if `wait`, before
-/// what reads the clamped records.
+/// which is in state `before` and left in `INDIRECT_ARGUMENT`: ordered after
+/// earlier shader writes to `source_bufs` (the title's argument passes) and
+/// `budget.0` (earlier clamps on this list) when `wait` is set, before what
+/// reads the clamped records.
 pub(super) fn record(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
-    budget: u64,
-    sources: [u64; SOURCES],
+    (budget_buf, budget_gpu): (&ID3D12Resource, u64),
+    (source_bufs, sources): (&[&ID3D12Resource], [u64; SOURCES]),
     jobs: u64,
     wait: bool,
 ) {
+    #[cfg(feature = "diagnostics")]
+    let waits = crate::copystat::barrier_test() & 2 == 0;
+    #[cfg(not(feature = "diagnostics"))]
+    let waits = true;
+    let mut uavs: [&ID3D12Resource; SOURCES + 1] = [budget_buf; SOURCES + 1];
+    let n = source_bufs.len().min(SOURCES);
+    uavs[..n].copy_from_slice(&source_bufs[..n]);
+    uavs[n] = budget_buf;
+    let (first, first_len) =
+        pre_clamp_barriers::<{ SOURCES + 2 }>(&uavs[..=n], dst, before, wait && waits);
     let after = transition(
         dst,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -325,12 +336,7 @@ pub(super) fn record(
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        let moved = transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        if wait {
-            crate::barstat::rb(l, &[uav_barrier(), moved]);
-        } else {
-            crate::barstat::rb(l, &[moved]);
-        }
+        crate::barstat::rb(l, &first[..first_len]);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {
@@ -338,10 +344,11 @@ pub(super) fn record(
         }
         l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
+        l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget_gpu);
         l.Dispatch(JOBS.div_ceil(64), 1, 1);
-        // Nothing else the pass writes is read before the next full wait
-        // (the budget, by the next pass): only the records have to be there.
+        // `dst`'s transition makes the clamped records visible to
+        // `ExecuteIndirect`; `budget_buf` is ordered by the next clamp's
+        // scoped UAV barrier or `card_budget_out`'s copy transition.
         crate::barstat::rb(l, &[after]);
     }
 }

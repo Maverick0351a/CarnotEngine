@@ -10973,9 +10973,9 @@ impl HostList {
             .sum()
     }
 
-    /// The host address of the list's indirect-work budget, zeroed at each
-    /// submission of the list from the first use after a reset on.
-    pub(crate) fn budget(&self) -> Option<u64> {
+    /// The resource and host address of the list's indirect-work budget,
+    /// zeroed at each submission of the list from the first use after a reset on.
+    pub(crate) fn budget(&self) -> Option<(&ID3D12Resource, u64)> {
         // (`VICTORY_BUDGET_PACK=1`: a slot of a shared buffer; memory stack by skornuta,
         // skornuta/victory-memory-stack 57fb136, GPL-3.0.)
         let budget = self.budget.get_or_init(Budget::new).as_ref()?;
@@ -11011,7 +11011,13 @@ impl HostList {
             }
         }
         // SAFETY: a live buffer; a packed budget lies `offset` into its own.
-        Some(unsafe { card.map_or_else(|| buffer.GetGPUVirtualAddress() + offset, |card| card.GetGPUVirtualAddress()) })
+        let (resource, gpu) = unsafe {
+            card.map_or_else(
+                || (buffer, buffer.GetGPUVirtualAddress() + offset),
+                |card| (card, card.GetGPUVirtualAddress()),
+            )
+        };
+        Some((resource, gpu))
     }
 
     /// The budget's words in the card's own memory ([`card_budget`]), if
