@@ -58,6 +58,15 @@ const RAW: [&str; 5] = [
     "an address from a phi",
 ];
 
+const UNTRACKED_HIGH: &str = "an address with an untracked high half";
+
+/// With `VICTORY_RAW_HIGH=1` a compute address whose high half is not traced is also taken as
+/// it stands ([`MEMORY`]), so the program translates where it was refused.
+fn raw_high() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_HIGH").is_some_and(|v| v == "1"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     /// Dwords `first..` of what the scalar load at `load` reads (see
@@ -893,7 +902,8 @@ impl<'a> Tracer<'a> {
     /// says how it failed): title memory at the address as it stands, in a
     /// compute program or a geometry shader.
     fn by_address(&self, why: &'static str) -> Result<Address, &'static str> {
-        if matches!(self.stage, HwStage::Cs | HwStage::Gs) && RAW.contains(&why) {
+        let raw = RAW.contains(&why) || (why == UNTRACKED_HIGH && raw_high());
+        if matches!(self.stage, HwStage::Cs | HwStage::Gs) && raw {
             Ok(Address {
                 param: MEMORY,
                 offset: 0,
@@ -975,7 +985,7 @@ impl<'a> Tracer<'a> {
             // A table in the code: the base is the next instruction's offset.
             let high = pc.writes.get(1).map(|w| w.1);
             if !self.high_half(hi, high) && !high.is_some_and(|h| self.carried(hi, h)) {
-                return Err("an address with an untracked high half");
+                return Err(UNTRACKED_HIGH);
             }
             // A join of paths into tables in the code is the byte in the code
             // already: each path's `s_getpc_b64` counts as its own offset.
@@ -1006,7 +1016,7 @@ impl<'a> Tracer<'a> {
         if !self.high_half(hi, high)
             && !(dynamic.is_some() && high.is_some_and(|h| self.carried(hi, h)))
         {
-            return Err("an address with an untracked high half");
+            return Err(UNTRACKED_HIGH);
         }
         Ok(Address {
             param,
