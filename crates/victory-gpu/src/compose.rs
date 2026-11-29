@@ -104,6 +104,7 @@ impl Composer {
             let bytes = |b: &ID3DBlob| {
                 std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
             };
+            crate::pipeline::samplers::know_own(device, bytes(&vs));
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes(&vs))?;
             let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
                 pShaderBytecode: b.GetBufferPointer(),
