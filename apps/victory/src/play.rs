@@ -860,6 +860,31 @@ pub(crate) fn load_mfg_from_menu() {
     }
 }
 
+/// Loads every mod DLL of `%LOCALAPPDATA%\victory\mods`, by name, after MFG Unlocker's own
+/// slot: mods that are not it, in their own place, each named in the log. A DLL that does not
+/// load says so and costs the run nothing.
+pub(crate) fn load_mods() {
+    let Some(dir) = home().ok().map(|h| h.join("mods")) else {
+        return;
+    };
+    let Ok(listed) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut dlls: Vec<PathBuf> = listed
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")))
+        .collect();
+    dlls.sort();
+    for dll in dlls {
+        let name = dll.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        match victory_hle::streamline::load_mod(&format!("mod {name} (victory\\mods)"), &dll) {
+            Ok(()) => println!("Mod {name} loaded ({}).", dll.display()),
+            Err(code) => println!("Mod {name} did not load (Windows error {code}): running without it."),
+        }
+    }
+}
+
 /// `D3D12` beside this program: where Windows looks for Microsoft's newer
 /// Direct3D 12 runtime (main.rs's `D3D12SDKPath`).
 fn d3d12_dir() -> Result<PathBuf> {
