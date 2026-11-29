@@ -835,6 +835,90 @@ const NO_FOOTPRINT: PlacedFootprint = PlacedFootprint {
     row_pitch: 0,
 };
 
+/// Rows written by one texture-to-buffer copy. The compact host copy has no
+/// gaps between its slices. The guest advances by its full footprint height.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub(crate) struct ReadbackRows {
+    pub(crate) row: usize,
+    pub(crate) rows: usize,
+    pub(crate) depth: usize,
+    pub(crate) pitch: usize,
+    pub(crate) slice_pitch: usize,
+}
+
+#[cfg(windows)]
+impl ReadbackRows {
+    pub(crate) fn guest_bytes(&self) -> usize {
+        (self.depth - 1) * self.slice_pitch + (self.rows - 1) * self.pitch + self.row
+    }
+}
+
+#[cfg(windows)]
+impl PlacedFootprint {
+    /// A compact host footprint and the first byte and row layout to update
+    /// in the guest. Padding and texels outside the destination box stay put.
+    pub(crate) fn readback_region(
+        &self,
+        origin: [u32; 3],
+        extent: [u32; 3],
+    ) -> Option<(Self, u64, u64, ReadbackRows)> {
+        let bounds = [self.width, self.height, self.depth];
+        for i in 0..3 {
+            if extent[i] == 0 || origin[i].checked_add(extent[i])? > bounds[i] {
+                return None;
+            }
+        }
+        let (element, block) = element(self.format)?;
+        let (bytes, wide, high) = if matches!(self.format, 68 | 69) {
+            (4, 2, 1)
+        } else {
+            (element, block, block)
+        };
+        let [x, y, z] = origin.map(u64::from);
+        if x % wide != 0 || y % high != 0 {
+            return None;
+        }
+        let pitch = u64::from(self.row_pitch);
+        if u64::from(self.width).div_ceil(wide) * bytes > pitch {
+            return None;
+        }
+        let slice_pitch = pitch.checked_mul(u64::from(self.height).div_ceil(high))?;
+        let offset = self
+            .offset
+            .checked_add(z.checked_mul(slice_pitch)?)?
+            .checked_add((y / high).checked_mul(pitch)?)?
+            .checked_add(x / wide * bytes)?;
+        let [width, height, depth] = extent;
+        // Placed footprints describe whole blocks even when the source mip is
+        // narrower than one. A logical 1x1 BC mip has a 4x4 host footprint.
+        let compact = Self {
+            width: width.checked_next_multiple_of(wide as u32)?,
+            height: height.checked_next_multiple_of(high as u32)?,
+            depth: 1,
+            ..*self
+        };
+        let (mut host, [slice_bytes, row, rows, _]) = compact.host_rows()?;
+        host.depth = depth;
+        let size = slice_bytes.checked_mul(u64::from(depth))?;
+        let span = (u64::from(depth) - 1)
+            .checked_mul(slice_pitch)?
+            .checked_add((rows - 1).checked_mul(pitch)?)?
+            .checked_add(row)?;
+        offset.checked_add(span)?;
+        usize::try_from(size).ok()?;
+        usize::try_from(span).ok()?;
+        let shape = ReadbackRows {
+            row: row.try_into().ok()?,
+            rows: rows.try_into().ok()?,
+            depth: depth as usize,
+            pitch: pitch.try_into().ok()?,
+            slice_pitch: slice_pitch.try_into().ok()?,
+        };
+        Some((host, size, offset, shape))
+    }
+}
+
 /// One subresource's upload footprint (offset 0), row count and unpadded row size.
 fn subresource(desc: &ResourceDesc, index: u32) -> Option<(PlacedFootprint, u32, u64)> {
     const PITCH: u64 = 256;
@@ -5656,6 +5740,32 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn readback_regions_preserve_row_and_slice_offsets() {
+        let footprint = PlacedFootprint { offset: 512, format: 28, width: 8, height: 5, depth: 4, row_pitch: 256 };
+        let (host, bytes, offset, rows) = footprint.readback_region([3, 1, 1], [2, 2, 2]).unwrap();
+        assert_eq!((host.width, host.height, host.depth, host.row_pitch), (2, 2, 2, 256));
+        assert_eq!((bytes, offset, rows.row, rows.rows, rows.depth), (1024, 2060, 8, 2, 2));
+        assert_eq!((rows.pitch, rows.slice_pitch, rows.guest_bytes()), (256, 1280, 1544));
+        assert!(footprint.readback_region([7, 0, 0], [2, 1, 1]).is_none());
+        assert!(footprint.readback_region([0, 1, 1], [1, 0, 1]).is_none());
+        assert!(PlacedFootprint { offset: u64::MAX - 1, ..footprint }.readback_region([0; 3], [1; 3]).is_none());
+
+        let bc1 = PlacedFootprint { offset: 0, format: 71, width: 12, height: 8, depth: 1, row_pitch: 24 };
+        let (_, _, offset, rows) = bc1.readback_region([4, 4, 0], [4, 4, 1]).unwrap();
+        assert_eq!((offset, rows.row, rows.rows), (32, 8, 1));
+        assert!(bc1.readback_region([2, 0, 0], [4, 4, 1]).is_none());
+        for logical in 1..=3 {
+            let (host, _, _, rows) = bc1.readback_region([0; 3], [logical, logical, 1]).unwrap();
+            assert_eq!((host.width, host.height, rows.row, rows.rows), (4, 4, 8, 1));
+        }
+
+        let packed = PlacedFootprint { format: 68, width: 5, height: 3, row_pitch: 12, ..bc1 };
+        let (_, _, offset, rows) = packed.readback_region([2, 1, 0], [3, 2, 1]).unwrap();
+        assert_eq!((offset, rows.row, rows.rows), (16, 8, 2));
+    }
+
     /// A 4x4 texture filled from a title buffer through our list and queue,
     /// then read back from the host GPU.
     #[cfg(windows)]
@@ -5763,6 +5873,17 @@ mod tests {
         type Copy =
             extern "system" fn(This, *const Location, u32, u32, u32, *const Location, *const u8);
         slot::<Copy>(list, 0x80)(list, &to, 0, 0, 0, &from, null.cast());
+        // A small source box updates just two texels on each of two rows in the guest buffer.
+        let mut destination = null;
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &buffer(2048), 0, null.cast(), iid, &mut destination), S_OK);
+        let (output, _) = buffer_bytes(destination).unwrap();
+        // SAFETY: the newly created buffer owns all 2048 bytes until the GPU work has landed.
+        unsafe { std::ptr::write_bytes(output, 0xa5, 2048) };
+        let destination_location = Location { resource: destination, kind: 1, footprint: PlacedFootprint { width: 8, height: 8, ..rows } };
+        let source_box = [1u32, 1, 0, 3, 3, 1];
+        slot::<Copy>(list, 0x80)(list, &destination_location, 0, 0, 0, &to, source_box.as_ptr().cast());
+        // A null box copies the full 4x4 source into a different corner of the larger footprint.
+        slot::<Copy>(list, 0x80)(list, &destination_location, 3, 3, 0, &to, null.cast());
         slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list);
         slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
 
@@ -5801,7 +5922,7 @@ mod tests {
         let readback = readback.unwrap();
         let host_image = host_resource(image).unwrap();
         let back = host.new_list().unwrap();
-        let (_, before) = host_transition(image, 0x800).unwrap();
+        let before = host_transition(image, 0x800);
         // The upload list holds the texture until it is reset.
         assert!(std::sync::Arc::strong_count(&host_copy(image).unwrap()) > 2);
         use windows::core::Interface;
@@ -5817,11 +5938,11 @@ mod tests {
         };
         // SAFETY: an open list, live resources, locations in the host layout.
         unsafe {
-            crate::barstat::rb(&back.list, &[crate::host::transition(
-                host_image,
-                D3D12_RESOURCE_STATES(before as i32),
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
+            if let Some((_, before)) = before {
+                crate::barstat::rb(&back.list, &[crate::host::transition(
+                    host_image, D3D12_RESOURCE_STATES(before as i32), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+            }
             back.list.CopyTextureRegion(
                 (&raw const out_to).cast(),
                 0,
@@ -5852,6 +5973,20 @@ mod tests {
             let at = row * 256;
             assert_eq!(read[at..at + 16], bytes[at..at + 16], "row {row}");
         }
+        let mut expected = [0xa5; 2048];
+        for line in 0..2 {
+            let from = (1 + line) * 256 + 4;
+            expected[line * 256..line * 256 + 8].copy_from_slice(&bytes[from..from + 8]);
+        }
+        for line in 0..4 {
+            let from = line * 256;
+            let to = (3 + line) * 256 + 12;
+            expected[to..to + 16].copy_from_slice(&bytes[from..from + 16]);
+        }
+        // SAFETY: the queue and all readback work completed before the check.
+        let actual = unsafe { std::slice::from_raw_parts(output, 2048) };
+        assert_eq!(actual.iter().zip(expected).position(|(a, b)| *a != b), None, "guest readback changed an unrelated byte or lost a copied texel");
+        object::release(destination);
     }
 
     /// A 16-bit depth texture the title also asks unordered access for gets

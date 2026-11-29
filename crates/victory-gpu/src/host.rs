@@ -3816,7 +3816,7 @@ struct Deferred {
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
-    backs: Vec<(crate::texback::ReadBack, usize, [usize; 3])>,
+    backs: Vec<(crate::texback::ReadBack, usize, crate::resource::ReadbackRows)>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
     back_wanted: Vec<crate::texback::Target>,
@@ -5189,7 +5189,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     for list in &ahead {
         let deferred = list.deferred();
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
-        written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
+        written.extend(deferred.backs.iter().map(|&(_, at, shape)| (at, at + shape.guest_bytes())));
         written.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
     }
     let mut joined = Vec::new();
@@ -6464,9 +6464,10 @@ fn read_backs(list: &HostList) {
     for back in &list.deferred().texture_backs {
         crate::texback::land(back);
     }
-    for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
+    for (buffer, at, shape) in &list.deferred().backs {
+        let crate::resource::ReadbackRows { row, rows, depth, pitch, slice_pitch } = *shape;
         let stride = row.next_multiple_of(256);
-        let needed = rows.saturating_sub(1) * stride + *row;
+        let needed = (rows * depth - 1) * stride + row;
         if needed > buffer.capacity() as usize {
             continue;
         }
@@ -6475,19 +6476,23 @@ fn read_backs(list: &HostList) {
         // the list that has run; the title's destination holds every row
         // (checked when the copy was recorded).
         unsafe {
-            for line in 0..*rows {
-                std::ptr::copy_nonoverlapping(from.add(line * stride), (*at as *mut u8).add(line * pitch), *row);
+            for slice in 0..depth {
+                for line in 0..rows {
+                    let source = from.add((slice * rows + line) * stride);
+                    let destination = (*at as *mut u8).add(slice * slice_pitch + line * pitch);
+                    std::ptr::copy_nonoverlapping(source, destination, row);
+                }
             }
             // The walls trace: what the title is handed (one row of at
             // most 24 values: its 5x1 and 1x1 float targets).
-            if walls_trace() && *rows == 1 && *row <= 96 {
+            if walls_trace() && depth == 1 && rows == 1 && row <= 96 {
                 let mut values = [0f32; 24];
-                std::ptr::copy_nonoverlapping(from, values.as_mut_ptr().cast::<u8>(), *row & !3);
+                std::ptr::copy_nonoverlapping(from, values.as_mut_ptr().cast::<u8>(), row & !3);
                 tracing::info!(
                     frame = crate::frame::current(),
                     to = format_args!("{:#x}", *at),
-                    bytes = *row,
-                    values = ?&values[..*row / 4],
+                    bytes = row,
+                    values = ?&values[..row / 4],
                     "walls trace: a read-back lands in title memory"
                 );
             }
@@ -10841,8 +10846,8 @@ impl HostList {
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
-    pub(crate) fn defer_read_back(&self, buffer: crate::texback::ReadBack, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
-        self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+    pub(crate) fn defer_read_back(&self, buffer: crate::texback::ReadBack, dst: *mut u8, shape: crate::resource::ReadbackRows) {
+        self.deferred().backs.push((buffer, dst as usize, shape));
     }
 
     #[cfg(test)]

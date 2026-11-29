@@ -933,7 +933,9 @@ mod tests {
                     };
                     host_list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                 }
-                host_list.defer_read_back(exp_rb, exp_dst, [EXP_ROW_BYTES, EXP_ROWS, EXP_DST_PITCH]);
+                host_list.defer_read_back(exp_rb, exp_dst, crate::resource::ReadbackRows {
+                    row: EXP_ROW_BYTES, rows: EXP_ROWS, depth: 1, pitch: EXP_DST_PITCH, slice_pitch: EXP_ROWS * EXP_DST_PITCH,
+                });
             };
 
             // Warmup 3 iterations so steady-state pool/driver state is measured cleanly.
