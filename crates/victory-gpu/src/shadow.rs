@@ -7281,3 +7281,6 @@ mod arena_card_tests {
         assert!(!take_under(&windows, 1, 1 << 30));
     }
 }
+
+#[cfg(test)]
+mod file_backing_tests;
