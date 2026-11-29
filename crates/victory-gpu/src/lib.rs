@@ -100,6 +100,8 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
+mod pairmiss;
+#[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
 mod tiles;

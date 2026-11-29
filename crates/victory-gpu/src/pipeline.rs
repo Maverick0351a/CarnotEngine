@@ -176,6 +176,11 @@ impl Shader {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
+                if let Ok(t) = &done
+                    && t.host.root_uavs.contains(&victory_shader::emit::SLOT_PAIR_MISSES)
+                {
+                    crate::pairmiss::name(&self.container, &self.hash);
+                }
                 match &done {
                     Ok(t) => tracing::info!(
                         stage = self.stage,
