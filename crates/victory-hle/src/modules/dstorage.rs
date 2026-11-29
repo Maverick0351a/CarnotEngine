@@ -665,7 +665,10 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
 /// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
-    let done = status_result(this, index) != E_PENDING;
+    let mut done = status_result(this, index) != E_PENDING;
+    if !done && poll_wait() > 0 {
+        done = wait_written(this, index, poll_wait());
+    }
     if done && stream_log::on() {
         // SAFETY: as above.
         let written = &unsafe { &*this }.state.written;
@@ -674,6 +677,48 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
         }
     }
     done
+}
+
+/// `VICTORY_DSTORAGE_POLL_WAIT_US=<n>` (0 by default, off; at most 2000):
+/// a poll of a pending entry waits up to n us for it to be written, so a
+/// batch that lands just after the poll is seen now and not a `Sleep(1)`
+/// later, when the title asks again.
+fn poll_wait() -> u64 {
+    static WAIT: OnceLock<u64> = OnceLock::new();
+    *WAIT.get_or_init(|| {
+        let us = std::env::var("VICTORY_DSTORAGE_POLL_WAIT_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .min(2000);
+        tracing::info!(us, "dstorage: a pending status poll waits (VICTORY_DSTORAGE_POLL_WAIT_US)");
+        us
+    })
+}
+
+/// Woken at each status entry written, while [`poll_wait`] is on.
+static WRITTEN: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+
+fn wake_pollers() {
+    // Taken first, so a poll between its check and its wait is not missed.
+    drop(WRITTEN.0.lock());
+    WRITTEN.1.notify_all();
+}
+
+/// Waits up to `us` microseconds for entry `index` to be written; whether it was.
+fn wait_written(this: Array, index: u32, us: u64) -> bool {
+    let until = std::time::Instant::now() + std::time::Duration::from_micros(us);
+    let mut guard = WRITTEN.0.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if status_result(this, index) != E_PENDING {
+            return true;
+        }
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        guard = WRITTEN.1.wait_timeout(guard, left).unwrap_or_else(|e| e.into_inner()).0;
+    }
 }
 
 /// Padded as `FILE_VTABLE`.
@@ -1475,6 +1520,9 @@ impl Lane {
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
+            if poll_wait() > 0 {
+                wake_pollers();
+            }
         }
     }
 }
@@ -3462,6 +3510,25 @@ mod tests {
         assert!(l.start().is_none());
         l.finish(&second, Ok(()));
         assert!(l.start().is_some());
+    }
+
+    #[test]
+    fn a_poll_sees_an_entry_written_while_it_waits() {
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        // SAFETY: an array we created.
+        let entry = || &unsafe { &*array }.state.entries[0];
+        entry().store(E_PENDING, Ordering::Release);
+        assert!(!wait_written(array, 0, 100), "nothing writes it");
+        let at = array as usize;
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            // SAFETY: as above, held until the join.
+            unsafe { &*(at as Array) }.state.entries[0].store(S_OK, Ordering::Release);
+            wake_pollers();
+        });
+        assert!(wait_written(array, 0, 5_000_000));
+        writer.join().unwrap();
+        void(array.cast(), 0x10);
     }
 
     #[test]
