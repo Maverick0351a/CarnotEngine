@@ -1075,6 +1075,44 @@ fn title_wait(this: This, global: bool) {
     }
 }
 
+/// `VICTORY_WAIT_SHARE=1`: a full wait of the title is left out when the
+/// call recorded before it on the same host list was a full wait too, with
+/// only bindings since (pipeline, tables, views, constants, fixed function
+/// state): no shader ran that a second wait could order. Only in lists whose
+/// calls are written down ([`thin`]), where every call between the two is
+/// seen ([`thin::binds_only`]).
+fn wait_share() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WAIT_SHARE").as_deref() == Ok("1"))
+}
+
+thread_local! {
+    /// While a written-down list is made ([`thin`]) with `wait_share`: the
+    /// host list whose last recorded call was a full wait, 0 if the last
+    /// was other work. `None` otherwise.
+    static QUIET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a full wait on `list` can be left out (`wait_share`). If not,
+/// the one about to be recorded is noted.
+#[cfg(windows)]
+fn wait_shared(list: &crate::host::HostList) -> bool {
+    use windows::core::Interface;
+    let at = list.list.as_raw() as usize;
+    match QUIET.get() {
+        Some(q) if q == at => {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::WaitsLeftOut, 1);
+            true
+        }
+        Some(_) => {
+            QUIET.set(Some(at));
+            false
+        }
+        None => false,
+    }
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -1217,7 +1255,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 .iter()
                 .filter_map(|b| host_barrier(list, b))
                 .collect();
-            if needs_uav {
+            if needs_uav && (!host.is_empty() || !wait_shared(list)) {
                 host.push(UAV_BARRIER);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
@@ -2394,7 +2432,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 crate::host::place::NARROW_STATS[8].fetch_add(1, Relaxed);
             }
             title_wait(this, true);
-            if wait_needed(this) {
+            if wait_needed(this) && !wait_shared(list) {
                 // SAFETY: the same layout; no resource named.
                 let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
                 // SAFETY: an open list.
@@ -3713,7 +3751,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                 return;
             }
             title_wait(this, true);
-            if wait_needed(this) {
+            if wait_needed(this) && !wait_shared(list) {
                 // SAFETY: the same layout; no resource named.
                 let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
                 // SAFETY: an open list.

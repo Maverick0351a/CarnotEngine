@@ -171,6 +171,9 @@ pub(crate) enum C {
     /// (`VICTORY_SAME_TABLES`).
     FreshSameUsed,
     FreshSameUsedSlots,
+    /// Full waits of the title left out for following one with only
+    /// bindings since (`VICTORY_WAIT_SHARE`).
+    WaitsLeftOut,
 }
 // (Raised from 80 when the PR wave took the counters past it.)
 const COUNTERS: usize = 128;
@@ -1868,12 +1871,14 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
          for its barriers on buffers; {:.0} indirect commands bounded (a dispatch of ours between two \
-         such waits each), {:.0} batched clamps ended by a record written since the last; {:.0} of all these after nothing that writes; barrier experiment {}",
+         such waits each), {:.0} batched clamps ended by a record written since the last; {:.0} of all these after nothing that writes; \
+         {:.0} title waits left out after one with only bindings since; barrier experiment {}",
         c[C::WaitsForGroups as usize],
         c[C::WaitsForBuffers as usize],
         c[C::IndirectBounded as usize],
         c[C::BatchArgsWritten as usize],
         c[C::WaitsQuiet as usize],
+        c[C::WaitsLeftOut as usize],
         barrier_test()
     );
     tracing::info!(
