@@ -290,6 +290,59 @@ unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
+/// Timings for the "title memory by address" line, taken (swapped to 0) when
+/// it is written: calls of [`ready`] and the nanoseconds in them; the calls
+/// that found [`MEMORY`] locked and the nanoseconds they waited for it (the
+/// clock is read for the wait only when the lock is not free at once); the
+/// arenas tried ([`Memory::another`] past its once-a-frame refusal) and their
+/// nanoseconds; the deferred [`Memory::land`] calls at submissions, with
+/// their own wait for the lock, and their nanoseconds; the
+/// [`Memory::bring_up`] calls (refreshes of every copy recorded into a list)
+/// and their nanoseconds.
+mod timing {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub(super) static READY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    pub(super) static WAIT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    pub(super) static ANOTHER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    pub(super) static LAND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    pub(super) static BRING_UP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    /// Counts a call into `what` and its nanoseconds when it is dropped.
+    pub(super) struct Timed(&'static [AtomicU64; 2], std::time::Instant);
+
+    impl Timed {
+        pub(super) fn new(what: &'static [AtomicU64; 2]) -> Timed {
+            Timed(what, std::time::Instant::now())
+        }
+    }
+
+    impl Drop for Timed {
+        fn drop(&mut self) {
+            self.0[0].fetch_add(1, Relaxed);
+            self.0[1].fetch_add(self.1.elapsed().as_nanos() as u64, Relaxed);
+        }
+    }
+
+    /// `(calls, nanoseconds)` of `what` since it was last taken.
+    pub(super) fn take(what: &[AtomicU64; 2]) -> (u64, u64) {
+        (what[0].swap(0, Relaxed), what[1].swap(0, Relaxed))
+    }
+}
+
+/// [`MEMORY`], locked; the wait counted in [`timing::WAIT`] when it was not
+/// free at once.
+fn lock_memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
+    match MEMORY.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let _waited = timing::Timed::new(&timing::WAIT);
+            MEMORY.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    }
+}
+
 /// What a draw binds.
 pub(crate) struct Ready {
     pub(crate) directory: u64,
@@ -487,6 +540,7 @@ impl Memory {
         if FAILED.load(Relaxed) == frame {
             return false;
         }
+        let _timed = timing::Timed::new(&timing::ANOTHER);
         let arenas = self.arenas.len();
         let failed = |why: usize| {
             FAILED.store(frame, Relaxed);
@@ -913,6 +967,7 @@ impl Memory {
     /// Every copy is brought up to date when `list` is submitted, after what
     /// it deferred so far (once until a copy of the title's intervenes).
     fn bring_up(&self, list: &HostList) {
+        let _timed = timing::Timed::new(&timing::BRING_UP);
         let (start, len) = self.directory.1.span();
         self.directory.1.refresh(list, start, len);
         for shadow in &self.copies {
@@ -931,11 +986,22 @@ impl Memory {
         let frames = self.frame.wrapping_sub(frame).max(1) as f64;
         let s = std::mem::take(&mut self.stats);
         let (on_card, spilled, most) = crate::shadow::arena_bytes();
+        let ms = |(_, nanos): (u64, u64)| nanos as f64 / 1e6 / frames;
+        let calls = |(calls, _): (u64, u64)| calls as f64 / frames;
+        let (ready, wait, another, land, bring_up) = (
+            timing::take(&timing::READY),
+            timing::take(&timing::WAIT),
+            timing::take(&timing::ANOTHER),
+            timing::take(&timing::LAND),
+            timing::take(&timing::BRING_UP),
+        );
         tracing::info!(
             "title memory by address: {} pages ({} MB) in {} arenas ({} MB on the card of at most {}, {} MB in shared memory), {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
-             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}",
+             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; \
+             timings per frame: {:.3} ms in ready over {:.0} calls, of it {:.3} ms waiting for the lock ({:.1} waits), \
+             {:.3} ms making arenas ({:.2} tried), {:.3} ms in bring-ups ({:.1}), {:.3} ms landing at submissions ({:.0})",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
             self.arenas.len(),
@@ -960,7 +1026,17 @@ impl Memory {
             s.came[1],
             s.came[2],
             s.came[3],
-            self.fault_held.len()
+            self.fault_held.len(),
+            ms(ready),
+            calls(ready),
+            ms(wait),
+            calls(wait),
+            ms(another),
+            calls(another),
+            ms(bring_up),
+            calls(bring_up),
+            ms(land),
+            calls(land)
         );
         self.stats.from = Some((now, self.frame));
     }
@@ -1092,7 +1168,8 @@ pub(crate) fn ready(
     use_: Use,
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
-    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let _timed = timing::Timed::new(&timing::READY);
+    let mut guard = lock_memory();
     if guard.is_none() {
         *guard = Memory::new();
     }
@@ -1172,6 +1249,7 @@ pub(crate) fn ready(
                 m.bring(at / PAGE, (at + len - 1) / PAGE + 1);
             }
             list.defer_host(move || {
+                let _timed = timing::Timed::new(&timing::LAND);
                 if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                     m.land(at);
                 }
@@ -1547,6 +1625,22 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A timed call is counted once with its time, and taking the numbers
+    /// leaves them at zero for the next line.
+    #[test]
+    fn timings_are_taken_once() {
+        use std::sync::atomic::AtomicU64;
+        static WHAT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        drop(timing::Timed::new(&WHAT));
+        {
+            let _timed = timing::Timed::new(&WHAT);
+            std::hint::black_box(0);
+        }
+        let (calls, _nanos) = timing::take(&WHAT);
+        assert_eq!(calls, 2);
+        assert_eq!(timing::take(&WHAT), (0, 0));
+    }
 
     #[test]
     fn a_piece_takes_what_changed() {
