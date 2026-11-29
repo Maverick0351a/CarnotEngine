@@ -4756,14 +4756,13 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    ranges.dedup_by(|next, previous| {
+        if next.0 > previous.1 {
+            return false;
         }
-    }
-    *ranges = out;
+        previous.1 = previous.1.max(next.1);
+        true
+    });
 }
 
 /// Whether anything is in the air.
@@ -5051,30 +5050,33 @@ fn blocked_with(written: &[(usize, usize)], runs: &[&HostList], count: bool, fil
 /// refresh leaves ranges shaders are writing alone (`Shadow::update`), so
 /// the title's bytes there would reach the card a submission late.
 fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    stale_of(pending_refresh_spans(runs))
+}
+
+fn pending_refresh_spans(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
     use std::sync::Arc;
     // Per copy, the span of what is refreshed (a flush brings that much
     // up to date at most).
     let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-    // Where each copy is in it, if shaders may be writing it (none begins to
-    // while this runs): a frame has 20,000 refreshes of some 4,500 copies.
-    let mut places: ByCopy<Option<usize>> = ByCopy::default();
+    // Only index copies that have pending writes. A frame has 20,000
+    // refreshes of some 4,500 copies. No flight starts writing while we scan;
+    // if the last writer lands, `stale_of` finds no writes left to resolve.
+    let mut places: ByCopy<usize> = ByCopy::default();
     for list in runs {
         for step in &list.deferred().copies {
-            if let Step::Refresh(shadow, address, len) = step {
-                let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
-                    shadow.writes_pending().then(|| {
-                        spans.push((shadow.clone(), *address, *address + *len));
-                        spans.len() - 1
-                    })
-                });
-                if let Some(i) = *place {
-                    let s = &mut spans[i];
-                    (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len));
-                }
+            let Step::Refresh(shadow, address, len) = step else { continue };
+            if !shadow.writes_pending() {
+                continue;
             }
+            let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
+                spans.push((shadow.clone(), *address, *address + *len));
+                spans.len() - 1
+            });
+            let s = &mut spans[*place];
+            (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len));
         }
     }
-    stale_of(spans)
+    spans
 }
 
 /// Of `spans` (a copy shaders may be writing, and the span of what a
@@ -6297,6 +6299,50 @@ pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
 #[cfg(test)]
 mod late_tests {
     use super::{continues, join_ranges, touches};
+
+    #[test]
+    fn joining_flight_ranges_reuses_storage_and_keeps_covering_later_ranges() {
+        let mut ranges = Vec::with_capacity(16);
+        ranges.extend([(10, 40), (60, 70), (80, 110)]);
+        let storage = ranges.as_ptr();
+        join_ranges(&mut ranges, [(35, 64), (86, 90), (40, 42), (69, 80), (0, 0), (100, 90), (120, 130)]);
+        assert_eq!(ranges, [(10, 110), (120, 130)]);
+        assert_eq!(ranges.as_ptr(), storage);
+    }
+
+    #[test]
+    fn only_pending_refreshes_of_the_same_copy_join_across_lists() {
+        use super::{Step, pending_refresh_spans};
+        use crate::shadow::Shadow;
+        use std::sync::Arc;
+
+        let Some(host) = super::host() else { return };
+        let first = host.new_list().unwrap();
+        let second = host.new_list().unwrap();
+        let start = 0x1_0000_0000;
+        let a = Shadow::unbacked(start, std::ptr::null_mut(), 4096, true);
+        let b = Shadow::unbacked(start, std::ptr::null_mut(), 4096, true);
+        let clean = Shadow::unbacked(start, std::ptr::null_mut(), 4096, true);
+        let start = start as usize;
+        a.writing(start, 256);
+        b.writing(start, 256);
+        first.deferred().copies.extend([
+            Step::Refresh(clean.clone(), start, 256),
+            Step::Refresh(b.clone(), start + 32, 16),
+            Step::Refresh(a.clone(), start + 96, 32),
+        ]);
+        second.deferred().copies.extend([
+            Step::Refresh(a.clone(), start + 8, 16),
+            Step::Refresh(clean, start, 4096),
+            Step::Refresh(b.clone(), start + 64, 8),
+        ]);
+        let spans = pending_refresh_spans(&[&first, &second]);
+        assert_eq!(spans.len(), 2);
+        assert!(Arc::ptr_eq(&spans[0].0, &b));
+        assert_eq!((spans[0].1, spans[0].2), (start + 32, start + 72));
+        assert!(Arc::ptr_eq(&spans[1].0, &a));
+        assert_eq!((spans[1].1, spans[1].2), (start + 8, start + 128));
+    }
 
     /// Copies join only when both ends continue and the whole does not
     /// overlap itself.
