@@ -6,6 +6,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
@@ -4070,12 +4071,19 @@ pub(crate) extern "system" fn create_committed3(
     create_committed(this, heap, heap_flags, desc, COMMON, clear, iid, out)
 }
 
-/// Registered page pools (64 KiB pages the title maps into tiled
-/// resources by page index): first address and page count; a handle is an
-/// index plus one, a removed pool leaves `None`.
-static PAGE_POOLS: std::sync::Mutex<Vec<Option<(u64, u32)>>> = std::sync::Mutex::new(Vec::new());
+/// Keep the records of live registrations. Issued handles stay retired so a
+/// late unregister cannot remove a newer pool at the same address.
+struct PagePools {
+    last_handle: usize,
+    live: BTreeMap<usize, (u64, u32)>,
+}
 
-fn page_pools() -> std::sync::MutexGuard<'static, Vec<Option<(u64, u32)>>> {
+static PAGE_POOLS: std::sync::Mutex<PagePools> = std::sync::Mutex::new(PagePools {
+    last_handle: 0,
+    live: BTreeMap::new(),
+});
+
+fn page_pools() -> std::sync::MutexGuard<'static, PagePools> {
     PAGE_POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -4091,20 +4099,22 @@ pub(crate) extern "system" fn register_page_pool(
     }
     tracing::debug!(address = format_args!("{address:#x}"), pages, "page pool");
     let mut pools = page_pools();
-    pools.push(Some((address, pages)));
+    let Some(handle) = pools.last_handle.checked_add(1) else {
+        return E_OUTOFMEMORY;
+    };
+    pools.live.insert(handle, (address, pages));
+    pools.last_handle = handle;
     // SAFETY: checked non-null; the title passes room for a handle.
-    unsafe { out.write(pools.len()) };
+    unsafe { out.write(handle) };
     S_OK
 }
 
 /// Device method 0x258.
 pub(crate) extern "system" fn unregister_page_pool(_: This, handle: usize) -> HRESULT {
-    match page_pools().get_mut(handle.wrapping_sub(1)) {
-        Some(pool @ Some(_)) => {
-            *pool = None;
-            S_OK
-        }
-        _ => E_INVALIDARG,
+    if page_pools().live.remove(&handle).is_some() {
+        S_OK
+    } else {
+        E_INVALIDARG
     }
 }
 
@@ -4550,6 +4560,29 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn unregistering_page_pools_reclaims_their_records() {
+        let device = crate::device::device();
+        let register = slot::<extern "system" fn(This, u64, u32, *mut usize) -> HRESULT>(device, 0x250);
+        let unregister = slot::<extern "system" fn(This, usize) -> HRESULT>(device, 0x258);
+        let before = page_pools().live.len();
+        let backing = Memory::zeroed(2 * KIB_64, KIB_64).unwrap();
+        let base = backing.address();
+        let mut keep = 0;
+        assert_eq!(register(device, base, 1, &mut keep), S_OK);
+        let mut previous = 0;
+        for _ in 0..4096 {
+            let mut handle = 0;
+            assert_eq!(register(device, base + KIB_64, 1, &mut handle), S_OK);
+            assert_ne!(handle, keep);
+            assert_eq!(unregister(device, previous), E_INVALIDARG);
+            assert_eq!(unregister(device, handle), S_OK);
+            previous = handle;
+        }
+        assert_eq!(unregister(device, keep), S_OK);
+        assert_eq!(page_pools().live.len(), before);
+    }
 
     // Slot eviction's tests: memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0).
