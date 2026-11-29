@@ -2964,13 +2964,13 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
     let began = std::time::Instant::now();
     // SAFETY: a marker for this frame's token.
     unsafe { marker(abi::PRESENT_END, token) };
-    let mut calls = calls();
-    if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
-        // SAFETY: as above, for the next frame.
-        unsafe { marker(abi::SIMULATION_START, next) };
-        calls.simulating = Some(frame.wrapping_add(1));
-    }
     spent(T_MARKERS, began);
+    let mut calls = calls();
+    // Query state and switch frame generation off for a rearm while Streamline
+    // is still on `frame`, before `SIMULATION_START` moves it to `frame + 1`:
+    // otherwise `set_options(DLSSG_OFF)` here and `set_options(DLSSG_ON)` in
+    // `present_begins` both fall in `frame + 1`, and Streamline refuses the
+    // second call with `Repeated slDLSSGSetOptions() call for the frame`.
     if calls.framegen_on {
         let mut state = abi::DlssgState::default();
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -3033,6 +3033,13 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
                 );
             }
         }
+    }
+    if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
+        let next_began = std::time::Instant::now();
+        // SAFETY: as above, for the next frame.
+        unsafe { marker(abi::SIMULATION_START, next) };
+        calls.simulating = Some(frame.wrapping_add(1));
+        spent(T_MARKERS, next_began);
     }
     spent(T_AFTER, began);
 }
