@@ -2749,6 +2749,39 @@ fn empty_working_set() -> bool {
     unsafe { K32EmptyWorkingSet(windows_sys::Win32::System::Threading::GetCurrentProcess()) != 0 }
 }
 
+/// `VICTORY_TEXTURE_SOFT_MB`: past this many bytes of host copies of
+/// textures the title fills, the sweep lets go of those idle
+/// [`SOFT_IDLE_MS`] and more down to it ([`soft_keep`]). Unset: none.
+/// Unlike `VICTORY_TEXTURE_BUDGET_MB` it never refuses a new copy: at 5,000
+/// that limit turned the cafe black (run f-l12: 4,731 passes made none for
+/// lack of room) while copies idle for seconds stayed.
+pub(crate) fn soft_budget() -> Option<u64> {
+    static SOFT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *SOFT.get_or_init(|| {
+        let mb = std::env::var("VICTORY_TEXTURE_SOFT_MB").ok()?.trim().parse::<u64>().ok()?;
+        (mb > 0).then_some(mb << 20)
+    })
+}
+
+/// Idle time of a copy that may go past the soft budget.
+const SOFT_IDLE_MS: u64 = 5_000;
+
+/// Sweeps that went past the soft budget ([`soft_budget`]), since the start.
+pub(crate) static SOFT_SWEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The sweep's idle time and bytes at most (`kept`) with `filled` bytes of
+/// copies against a soft budget of `soft`: under it as they are; over it,
+/// the copies idle [`SOFT_IDLE_MS`] go down to it at least, and what the
+/// card's own rule lets go as well.
+fn soft_keep(filled: u64, soft: u64, kept: (u64, u64)) -> (u64, u64) {
+    let (idle_ms, most) = kept;
+    if filled <= soft {
+        return kept;
+    }
+    let over = filled - soft;
+    if idle_ms > SOFT_IDLE_MS { (SOFT_IDLE_MS, over) } else { (idle_ms, most.max(over)) }
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -2817,10 +2850,81 @@ pub(crate) fn let_go_idle() {
             _ => (crate::host::vram_idle_ms(memory), u64::MAX),
         },
     };
+    // Past the soft budget the copies idle for a while go down to it, as on
+    // a full card; nothing is refused for it ([`room`] stands).
+    let (idle_ms, most) = match soft_budget() {
+        Some(soft) => {
+            let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+            let kept = soft_keep(filled, soft, (idle_ms, most));
+            if kept != (idle_ms, most) {
+                SOFT_SWEEPS.fetch_add(1, Relaxed);
+            }
+            kept
+        }
+        None => (idle_ms, most),
+    };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let all = textures();
+    // First, whatever the card's use: copies of placed textures the title
+    // streamed out (their first page unmapped) that nothing holds and nothing
+    // asked for in `STREAMED_OUT_IDLE_MS`. The title cannot read them, and by
+    // age alone they stayed (census run f-h1: 2.0 GB of them on average,
+    // 4.4 GB at most, three quarters held by nothing and idle 30 s and more,
+    // while the sweep let go older copies still mapped and 9,224 of those were
+    // made and uploaded again). A part of the table at each look.
+    if sweep_unmapped_on() {
+        const PART: usize = 8192;
+        static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let (mut looked, mut next) = (0, 0);
+        for &at in all.range(FROM.load(Relaxed)..).take(PART) {
+            looked += 1;
+            next = at + 1;
+            // SAFETY: as below.
+            let r = unsafe { &*(at as *const Resource) };
+            let used = r.host.used.load(Relaxed);
+            if !streamed_out_candidate(
+                r.host.placed.load(Relaxed),
+                fills(&r.desc),
+                used,
+                used != 0 && crate::host::long_ago(used, STREAMED_OUT_IDLE_MS, IDLE_FRAMES),
+                crate::texture::host_wrote(at),
+            ) || crate::texture::committed(r.data().cast_const(), 1)
+            {
+                continue;
+            }
+            let gone = {
+                let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                let free = made.as_ref().is_some_and(|(host, _)| {
+                    crate::host::long_ago(r.host.used.load(Relaxed), STREAMED_OUT_IDLE_MS, IDLE_FRAMES)
+                        && std::sync::Arc::strong_count(host) == 1
+                        && crate::host::references(&host.texture) == 1
+                });
+                if free {
+                    crate::texture::unstage(at as This);
+                    r.host.wanted.store(u32::MAX, Relaxed);
+                    made.take()
+                } else {
+                    None
+                }
+            };
+            if let Some((host, _)) = gone {
+                r.host.gone.store(true, Relaxed);
+                KINDS[2].fetch_add(1, Relaxed);
+                KINDS[3].fetch_add(host.bytes, Relaxed);
+                STREAMED_OUT[0].fetch_add(1, Relaxed);
+                STREAMED_OUT[1].fetch_add(host.bytes, Relaxed);
+                went += 1;
+                bytes += host.bytes;
+                if first.is_none() {
+                    first = Some(at);
+                }
+                crate::host::retire(host);
+            }
+        }
+        FROM.store(if looked == PART { next } else { 0 }, Relaxed);
+    }
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
@@ -2987,6 +3091,12 @@ pub(crate) fn let_go_idle() {
     // 07: the hang of every run with `VICTORY_SLOT_EVICT=1` as soon as the
     // card passed its line).
     drop(all);
+    if most != u64::MAX {
+        SWEEP_LIMITED[0].fetch_add(1, Relaxed);
+        SWEEP_LIMITED[1].fetch_add(most, Relaxed);
+        SWEEP_LIMITED[2].fetch_add(bytes, Relaxed);
+        SWEEP_LIMITED[3].fetch_add(by_age.len() as u64, Relaxed);
+    }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
@@ -3305,6 +3415,106 @@ pub(crate) fn host_pressure_reclaimed() -> [u64; 2] {
     ]
 }
 
+
+/// Since the start: host copies of placed textures the title streamed out
+/// that [`let_go_idle`] let go first, and their bytes.
+#[cfg(windows)]
+pub(crate) static STREAMED_OUT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// How long a copy of a streamed-out texture must have been unused (ms):
+/// twice as long as the pass over textures picked by index waits before it
+/// gives up a streamed-out slot (`VICTORY_TEXTURE_AWAY_MS`, 3,000), so that a
+/// texture the title moves in its streaming memory (unmapped, then mapped
+/// again soon) keeps its copy. At 3,000 the copies of streamed-out textures
+/// fell from 2.0 to 0.3 GB on average, but 17,190 copies (3.7 GB) were made
+/// and uploaded again against 9,226 (1.3 GB) without it (runs f-s1, f-h1).
+#[cfg(windows)]
+const STREAMED_OUT_IDLE_MS: u64 = 6_000;
+
+/// Whether [`let_go_idle`] lets go of copies of streamed-out textures first,
+/// whatever the card's use (`VICTORY_SWEEP_UNMAPPED=0`: not, as before: by age
+/// alone and only past the line).
+#[cfg(windows)]
+fn sweep_unmapped_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_UNMAPPED").is_none_or(|v| v != "0"))
+}
+
+/// Whether a host copy is one to look at for [`let_go_idle`]'s first part,
+/// before its memory is asked about and its holders counted: of a placed
+/// texture the title fills, asked for once (`used` not 0) and not for a
+/// while (`idle`), and not written by the host (its contents are the host's
+/// alone).
+#[cfg(any(windows, test))]
+fn streamed_out_candidate(placed: bool, fills: bool, used: u64, idle: bool, host_wrote: bool) -> bool {
+    placed && fills && used != 0 && idle && !host_wrote
+}
+
+/// Since the start, of the sweeps that had a limit (the card over its
+/// line, [`crate::host::vram_keep_below`]): how many, the bytes they were to
+/// let go, the bytes they let go, and the copies old enough they looked at.
+#[cfg(windows)]
+pub(crate) static SWEEP_LIMITED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// For the memory line: what holds the host copies of placed textures the
+/// title fills whose title memory is not mapped now (their first page), from
+/// every 4th such copy: pairs of count and bytes for all of them; held by a
+/// list not reset yet (another `Arc` of the copy); held by another reference
+/// to the host texture (a slot, a list's transition, a twin); never asked for
+/// (`used` 0, which the sweep passes over); asked for within the last 5 s;
+/// within 5 to 30 s; written by the host (the sweep keeps those); and the
+/// rest, which nothing holds and the sweep may let go (idle 30 s and more).
+/// A copy is counted in the first of these that applies after "all".
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn unmapped_holders() -> [u64; 16] {
+    use std::sync::atomic::Ordering::Relaxed;
+    const EVERY: u64 = 4;
+    let mut c = [0u64; 16];
+    let mut seen = 0u64;
+    let all = textures();
+    for &at in all.iter() {
+        // SAFETY: as in `let_go_idle`.
+        let r = unsafe { &*(at as *const Resource) };
+        if !r.host.placed.load(Relaxed) {
+            continue;
+        }
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, _)) = made.as_ref() else {
+            continue;
+        };
+        if !host.filled {
+            continue;
+        }
+        seen += 1;
+        if !seen.is_multiple_of(EVERY) || crate::texture::committed(r.data().cast_const(), 1) {
+            continue;
+        }
+        let bytes = host.bytes * EVERY;
+        let mut add = |i: usize| {
+            c[2 * i] += EVERY;
+            c[2 * i + 1] += bytes;
+        };
+        add(0);
+        let used = r.host.used.load(Relaxed);
+        let which = if std::sync::Arc::strong_count(host) > 1 {
+            1
+        } else if crate::host::references(&host.texture) > 1 {
+            2
+        } else if used == 0 {
+            3
+        } else if !crate::host::long_ago(used, 5_000, 4) {
+            4
+        } else if !crate::host::long_ago(used, 30_000, 4) {
+            5
+        } else if crate::texture::host_wrote(at) {
+            6
+        } else {
+            7
+        };
+        add(which);
+    }
+    c
+}
 
 /// For the memory line: the host copies the sweep never lets go
 /// ([`let_go_idle`] takes only copies of textures the title fills that the
@@ -6030,6 +6240,33 @@ float4 lit() : SV_Target { return 1.0; }
         // The resource keeps the heap alive.
         assert_eq!(slot::<Release>(heap, 0x10)(heap), 1);
         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
+    }
+
+    /// The first part of the sweep looks only at copies of placed textures
+    /// the title fills, asked for once and not lately, and not written by the
+    /// host; whether their memory went is asked of those alone.
+    /// Under the soft budget the sweep is the card's; over it, copies idle
+    /// five seconds go down to it, and never fewer than the card's rule lets go.
+    #[test]
+    fn past_the_soft_budget_idle_copies_go_down_to_it() {
+        let gb = 1u64 << 30;
+        assert_eq!(soft_keep(6 * gb, 7 * gb, (600_000, u64::MAX)), (600_000, u64::MAX));
+        assert_eq!(soft_keep(9 * gb, 7 * gb, (600_000, u64::MAX)), (SOFT_IDLE_MS, 2 * gb));
+        assert_eq!(soft_keep(9 * gb, 7 * gb, (1_500, 3 * gb)), (1_500, 3 * gb));
+        assert_eq!(soft_keep(9 * gb, 7 * gb, (5_000, gb)), (5_000, 2 * gb));
+    }
+
+    #[test]
+    fn streamed_out_candidates_are_idle_placed_filled_copies() {
+        assert!(streamed_out_candidate(true, true, 7, true, false));
+        // A texture object of its own: not streamed.
+        assert!(!streamed_out_candidate(false, true, 7, true, false));
+        // A render target or a texture shaders write: the host's contents.
+        assert!(!streamed_out_candidate(true, false, 7, true, false));
+        assert!(!streamed_out_candidate(true, true, 7, true, true));
+        // Never asked for (no copy made yet) or asked for lately.
+        assert!(!streamed_out_candidate(true, true, 0, true, false));
+        assert!(!streamed_out_candidate(true, true, 7, false, false));
     }
 
     #[test]

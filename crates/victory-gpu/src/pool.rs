@@ -87,7 +87,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => spare_kept(),
         _ => SPARE,
     }
 }
@@ -101,6 +101,25 @@ pub(crate) fn let_go() -> [u64; 2] {
     [LET_GO[0].load(Ordering::Relaxed), LET_GO[1].load(Ordering::Relaxed)]
 }
 
+/// [`SPARE_KEPT`], or `VICTORY_SPARE_BLOCKS` (from [`SPARE`] to it): the
+/// empty blocks of textures kept while the card has room. They are the
+/// card's memory, which the system counts against the PC's commit: 64 of
+/// them are 4 GiB.
+fn spare_kept() -> usize {
+    static KEPT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| {
+        std::env::var("VICTORY_SPARE_BLOCKS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(SPARE_KEPT, |n| n.clamp(SPARE, SPARE_KEPT))
+    })
+}
+
+/// How many empty blocks of textures are kept now, for the log.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn spares_now() -> usize {
+    SPARES.load(Ordering::Relaxed)
+}
 
 /// Milliseconds until a piece given back is used again. (It was three
 /// frames, a tenth of a second while the title shows a loading screen at 30
@@ -237,6 +256,8 @@ struct Block<B> {
     /// When that was (ms).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     since: u64,
+    /// Bytes of its pieces taken and not free again (resting ones count).
+    held: u64,
 }
 
 struct Pool<B> {
@@ -314,8 +335,14 @@ impl<B: Clone> Pool<B> {
         }
         self.rested(now);
         let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
+        // The fullest block with room first ([`fullest_first`]), else the
+        // first one with room.
+        let mut order: Vec<usize> = (0..self.blocks.len()).collect();
+        if fullest_first() {
+            order.sort_by_key(|&i| std::cmp::Reverse(self.blocks[i].as_ref().map_or(0, |b| b.held)));
+        }
+        for i in order {
+            if let Some(block) = self.blocks[i].as_mut()
                 && ripe.is(block)
                 && let Some(start) = block.free.take(len, align)
             {
@@ -375,6 +402,7 @@ impl<B: Clone> Pool<B> {
         }
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
+        block.held += len;
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
     }
 
@@ -386,7 +414,7 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
+        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms(), held: 0 });
         self.free_bytes += BLOCK;
         i
     }
@@ -410,6 +438,7 @@ impl<B: Clone> Pool<B> {
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
                 self.free_bytes += piece.len;
+                block.held = block.held.saturating_sub(piece.len);
                 any |= block.free.whole(BLOCK);
             }
         }
@@ -459,6 +488,29 @@ impl<B: Clone> Pool<B> {
         c.resting = self.resting.iter().map(|(_, piece)| piece.len).sum();
         c
     }
+
+    /// The blocks by how full they are: under a quarter, a quarter to a
+    /// half, a half to three quarters, and more.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    fn fullness(&self) -> [u64; 4] {
+        let mut n = [0u64; 4];
+        for block in self.blocks.iter().flatten() {
+            n[((block.held * 4 / BLOCK) as usize).min(3)] += 1;
+        }
+        n
+    }
+}
+
+/// Whether a piece is cut from the fullest block that has room for it
+/// (`VICTORY_POOL_FULLEST=0`: from the first one, as before). Cut from the
+/// first one, new textures filled the holes old ones left in every block, so
+/// that a block was seldom empty and let go: in run f-s1 the texture blocks
+/// held 9.3 GB with 0.6 to 1.9 GB of them free. Cut from the fullest, the
+/// sparse ones empty as their textures go and are let go
+/// ([`Pool::reclaim`]).
+fn fullest_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FULLEST").is_none_or(|v| v != "0"))
 }
 
 /// A pool's blocks at one moment: how many there are and how many of them
@@ -733,6 +785,12 @@ fn stats() {
         mb(smaller[2]),
         mb(smaller[1]),
     );
+}
+
+/// For the memory line: texture blocks by how full they are ([`Pool::fullness`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn texture_fullness() -> [u64; 4] {
+    lock(&TEXTURES).fullness()
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
@@ -1468,6 +1526,46 @@ mod tests {
         assert!(!r.whole(1024));
         r.give(100, 28);
         assert!(r.whole(1024));
+    }
+
+    /// A piece is cut from the fullest block with room, so that a sparse
+    /// block empties as its pieces go and is let go.
+    #[test]
+    fn pieces_are_cut_from_the_fullest_block_with_room() {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        // Two blocks: a quarter of each taken in eight pieces.
+        let mut pieces = Vec::new();
+        for _ in 0..16 {
+            pieces.push(pool.take(BLOCK / 32, 65536, 0, make).unwrap().0);
+        }
+        let first = pieces[0].block;
+        let mut more = Vec::new();
+        while more.len() < 32 {
+            let (p, _, _) = pool.take(BLOCK / 32, 65536, 0, make).unwrap();
+            more.push(p);
+        }
+        assert!(pool.blocks() >= 2);
+        // Every piece of the first block but one back: it is the sparse one.
+        let (sparse, dense): (Vec<Piece>, Vec<Piece>) = pieces.into_iter().chain(more).partition(|p| p.block == first);
+        let kept = sparse[0];
+        for p in sparse.into_iter().skip(1) {
+            pool.give(p, 0);
+        }
+        pool.rested(REST);
+        let (p, _, _) = pool.take(BLOCK / 32, 65536, REST, make).unwrap();
+        assert_ne!(p.block, kept.block, "a new piece goes to a fuller block");
+        assert!(dense.iter().any(|d| d.block == p.block));
+        // The last piece of the sparse block back: the block goes.
+        let blocks = pool.blocks();
+        pool.give(kept, REST);
+        pool.reclaim(2 * REST, 0, true);
+        assert_eq!(pool.blocks(), blocks - 1);
+        assert_eq!(pool.fullness().iter().sum::<u64>(), pool.blocks() as u64);
     }
 
     #[test]
