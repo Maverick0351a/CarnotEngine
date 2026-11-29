@@ -663,6 +663,12 @@ fn translate_programs(
                     match emit::emit(container, &p, &program, &s, &i, &r) {
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
+                            // `VICTORY_EMIT_OUT=<dir>`: each emitted shader's DXIL, to read with `dxc -dumpbin`
+                            if let Some(dir) = std::env::var_os("VICTORY_EMIT_OUT") {
+                                let name: String = label().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+                                let _ = std::fs::create_dir_all(&dir);
+                                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.dxil")), &shader.dxil);
+                            }
                             let line = label();
                             if line.contains("02384a60fda6f2d0") {
                                 let (lds_reads, lds_writes) = emit::defrag_lds_sites();
