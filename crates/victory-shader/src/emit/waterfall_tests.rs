@@ -452,3 +452,203 @@ fn immediate_sampler_chosen_by_control_flow() {
         }
     }
 }
+
+/// With `VICTORY_SAMPLED_MARKS=1`, repeated texture samples of the same heap
+/// slot along dominated IR paths emit only one mark, while distinct slots and
+/// non-dominated sibling branches each emit their own mark.
+#[test]
+fn sampled_marks_deduplicated_along_dominated_paths_only() {
+    use super::bitcode::census;
+    use super::shader::SLOT_SAMPLED;
+
+    let s_mov_lit = |dst: u8, lit: u32| [0xBE80_03FF | (dst as u32) << 16, lit];
+    let s_mov_zero = |dst: u8| 0xBE80_0380 | (dst as u32) << 16;
+    let s_load_x8_off = |dst: u8, base: u8, off: u32| {
+        [
+            0x3D << 26 | 0x03 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            125 << 25 | off,
+        ]
+    };
+    let s_load_x4_off = |dst: u8, base: u8, off: u32| {
+        [
+            0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            125 << 25 | off,
+        ]
+    };
+    let sample_lz = |vdst: u8, tsr_base: u8| -> [u32; 2] {
+        [
+            0x3C << 26 | 0x21 << 18 | 1 << 8 | 1 << 3,
+            (16u32 >> 2) << 21 | (tsr_base as u32 >> 2) << 16 | (vdst as u32) << 8 | 2,
+        ]
+    };
+    let v_add_f32 = |vdst: u8, vsrc0: u8, vsrc1: u8| -> u32 {
+        0x06 << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (256 + vsrc0 as u32)
+    };
+    let buf_store: [u32; 2] = [0x38 << 26 | 0x1C << 18, 0x80 << 24 | (20u32 >> 2) << 16 | 4 << 8];
+    let samp: [u32; 4] = [0x0000_0092, 0x00C0_0000, 0x1850_0000, 0];
+
+    let lower_and_count = |words: &[u32]| -> (u32, u32) {
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 1,
+                    slot: 1,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 16,
+                    user_data: 0,
+                    slot: 0,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 16,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 0,
+                    slot: 0,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 2 << 1,
+                threads: [32, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, false, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        super::lower::SAMPLED_MARKS_HERE.set(Some(true));
+        let lowered = census::counting(|| {
+            lower::lower(&lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+        })
+        .expect("lower");
+        super::lower::SAMPLED_MARKS_HERE.set(None);
+        assert!(lowered.root_uavs.contains(&SLOT_SAMPLED));
+        if let Ok(mut v) =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+        {
+            v.validate(&mut lowered.dxil.clone())
+                .expect("DXIL validation failed");
+        }
+        let c = census::take(&lowered.dxil).expect("census");
+        let tex_reads = c.counts[census::KINDS.iter().position(|&k| k == "texture_read").unwrap()];
+        let atomics = c.counts[census::KINDS.iter().position(|&k| k == "atomic").unwrap()];
+        (tex_reads, atomics)
+    };
+
+    let preamble = || {
+        let mut w = Vec::new();
+        w.push(0xBE80_0300 | (2 << 16)); // s_mov_b32 s2, s0
+        w.push(s_mov_zero(3));
+        w.extend_from_slice(&s_load_x8_off(8, 2, 0)); // s[8:15] = tex0
+        w.extend_from_slice(&s_load_x4_off(20, 2, 64)); // s[20:23] = raw UAV
+        for (i, &sw) in samp.iter().enumerate() {
+            w.extend_from_slice(&s_mov_lit(16 + i as u8, sw));
+        }
+        w.push(0x7E00_02F0 | (2 << 17)); // v2 = 0.5
+        w.push(0x7E00_02F0 | (3 << 17)); // v3 = 0.5
+        w
+    };
+
+    // 1. Same block: repeated sample of tex0 (both same load and a reload at offset 0) -> 1 mark.
+    {
+        let mut w = preamble();
+        w.extend_from_slice(&s_load_x8_off(24, 2, 0)); // s[24:31] = reload tex0 (same slot)
+        w.extend_from_slice(&sample_lz(4, 8));
+        w.push(0x7E00_02F2 | (2 << 17)); // v_mov_b32 v2, 1.0 (distinct coord so LOADS keeps all 3)
+        w.extend_from_slice(&sample_lz(5, 8));
+        w.push(0x7E00_02F4 | (2 << 17)); // v_mov_b32 v2, 2.0
+        w.extend_from_slice(&sample_lz(6, 24));
+        w.push(v_add_f32(4, 4, 5));
+        w.push(v_add_f32(4, 4, 6));
+        w.extend_from_slice(&buf_store);
+        w.push(0xBF81_0000);
+        let (reads, atomics) = lower_and_count(&w);
+        assert_eq!((reads, atomics), (3, 1), "same-block same-slot dedup");
+    }
+
+    // 2. Dominated block: entry marks tex0, branch arm samples tex0 again -> still 1 mark.
+    {
+        let mut w = preamble();
+        w.extend_from_slice(&sample_lz(4, 8));
+        w.push(0xBF00_8001); // s_cmp_eq_u32 s1, 0
+        let br_skip = w.len();
+        w.push(0);
+        w.extend_from_slice(&sample_lz(5, 8));
+        w.push(v_add_f32(4, 4, 5));
+        let join = w.len();
+        w[br_skip] = 0xBF84_0000 | ((join - br_skip - 1) as u32 & 0xFFFF);
+        w.extend_from_slice(&buf_store);
+        w.push(0xBF81_0000);
+        let (reads, atomics) = lower_and_count(&w);
+        assert_eq!((reads, atomics), (2, 1), "dominated-block dedup");
+    }
+
+    // 3. Sibling branches: neither arm dominates the other -> both arms must mark tex0.
+    {
+        let mut w = preamble();
+        w.push(0xBF00_8001); // s_cmp_eq_u32 s1, 0
+        let br_else = w.len();
+        w.push(0);
+        w.extend_from_slice(&sample_lz(4, 8));
+        let br_join = w.len();
+        w.push(0);
+        let else_pc = w.len();
+        w.extend_from_slice(&sample_lz(4, 8));
+        let join_pc = w.len();
+        w[br_else] = 0xBF84_0000 | ((else_pc - br_else - 1) as u32 & 0xFFFF);
+        w[br_join] = 0xBF82_0000 | ((join_pc - br_join - 1) as u32 & 0xFFFF);
+        w.extend_from_slice(&buf_store);
+        w.push(0xBF81_0000);
+        let (reads, atomics) = lower_and_count(&w);
+        assert_eq!((reads, atomics), (2, 2), "sibling arms both mark");
+    }
+
+    // 4. Two distinct texture slots (offset 0 and offset 32) -> 2 marks.
+    {
+        let mut w = preamble();
+        w.extend_from_slice(&s_load_x8_off(24, 2, 32)); // s[24:31] = tex1
+        w.extend_from_slice(&sample_lz(4, 8));
+        w.extend_from_slice(&sample_lz(5, 24));
+        w.push(v_add_f32(4, 4, 5));
+        w.extend_from_slice(&buf_store);
+        w.push(0xBF81_0000);
+        let (reads, atomics) = lower_and_count(&w);
+        assert_eq!((reads, atomics), (2, 2), "distinct slots both mark");
+    }
+}
