@@ -38,6 +38,10 @@ const SPARE_KEPT: usize = 64;
 const STAGING_KEPT: usize = 2;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+// CPU-visible pools must never inherit the texture/VRAM spare budget on
+// their allocation path. Publish these even if a pool is busy during room().
+static STAGING_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+static BUFFER_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
@@ -46,7 +50,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let host_low = crate::residency::host_room_low();
     let limit = if host_low { SPARE } else { spares(memory, crate::host::keep_freed() && !pressure) };
+    let critical = crate::residency::critical_commit();
+    let (staging_limit, buffers_limit) = host_spares(limit, pressure, host_low, critical);
     SPARES.store(limit, Ordering::Relaxed);
+    STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
+    BUFFER_SPARES.store(buffers_limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
@@ -56,22 +64,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         }
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
-            0
-        } else if pressure || host_low {
-            1
-        } else {
-            limit
-        };
         pool.reclaim(tick, staging_limit, true);
     }
-    let buffers_limit = if crate::residency::critical_commit() {
-        0
-    } else if pressure {
-        1
-    } else {
-        BUFFERS_KEPT
-    };
     for buffers in [&UPLOADS, &SHARED] {
         if let Ok(mut pool) = buffers.try_lock() {
             pool.reclaim(tick, buffers_limit, true);
@@ -82,6 +76,18 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         if ASKED.fetch_add(1, Ordering::Relaxed).is_multiple_of(5) {
             stats();
         }
+    }
+}
+
+/// The independent idle-block budgets for CPU-visible storage. No live
+/// allocations or pieces still within REST are affected.
+fn host_spares(texture_limit: usize, pressure: bool, host_low: bool, critical: bool) -> (usize, usize) {
+    if critical {
+        (0, 0)
+    } else if pressure || host_low {
+        (1, 1)
+    } else {
+        (texture_limit.min(STAGING_KEPT), BUFFERS_KEPT)
     }
 }
 
@@ -270,6 +276,7 @@ struct Pool<B> {
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
+    budget: &'static AtomicUsize,
     retry_growth_at: u64,
     /// Blocks being made ahead by a thread outside the lock ([`take_from`]),
     /// counted as empty ones so that no two threads make the same one.
@@ -278,7 +285,11 @@ struct Pool<B> {
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), free_bytes: 0, resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, making_ahead: 0 }
+        Self::with_budget(most, &SPARES)
+    }
+
+    const fn with_budget(most: usize, budget: &'static AtomicUsize) -> Pool<B> {
+        Pool { blocks: Vec::new(), free_bytes: 0, resting: VecDeque::new(), spare: 0, most, budget, retry_growth_at: 0, making_ahead: 0 }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -426,7 +437,7 @@ impl<B: Clone> Pool<B> {
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past [`SPARE`].
     fn rested(&mut self, now: u64) {
-        self.reclaim(now, SPARES.load(Ordering::Relaxed), false);
+        self.reclaim(now, self.budget.load(Ordering::Relaxed), false);
     }
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
@@ -562,9 +573,9 @@ fn pool_for(alignment: u64, apart: bool) -> (&'static Mutex<Pool<ID3D12Heap>>, b
     let small = apart && alignment < 64 << 10;
     (if small { &SMALL } else { &TEXTURES }, small)
 }
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
-static UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(BUFFERS_KEPT));
-static SHARED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(BUFFERS_KEPT));
+static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_budget(STAGING_KEPT, &STAGING_SPARES));
+static UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES));
+static SHARED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1651,6 +1662,58 @@ mod tests {
         }
         assert_eq!(calls.get(), 1);
         assert!(pool.take(24080, 512, 1012, || Some(1)).is_some());
+    }
+
+    #[test]
+    fn host_spare_budget_is_independent_of_vram_and_recovers() {
+        assert_eq!(host_spares(SPARE_KEPT, false, false, false), (STAGING_KEPT, BUFFERS_KEPT));
+        assert_eq!(host_spares(SPARE_KEPT, false, true, false), (1, 1));
+        assert_eq!(host_spares(SPARE_KEPT, true, false, false), (1, 1));
+        assert_eq!(host_spares(SPARE_KEPT, false, false, true), (0, 0));
+        assert_eq!(host_spares(SPARE, false, false, false), (SPARE, BUFFERS_KEPT));
+    }
+
+    #[test]
+    fn host_budget_survives_four_hundred_allocation_cycles() {
+        // Independent fixture budgets: no modifications to production globals.
+        static BUDGET: AtomicUsize = AtomicUsize::new(0);
+        BUDGET.store(0, Ordering::Relaxed);
+        let mut pool = Pool::with_budget(STAGING_KEPT, &BUDGET);
+        // Hold half a block across all cycles. A resting piece cannot be
+        // reclaimed or reused until REST has elapsed.
+        let (live, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(1u32)).unwrap();
+        let (resting, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(2)).unwrap();
+        pool.give(resting, 0);
+        pool.rested(REST - 1);
+        assert_eq!(pool.resting.len(), 1);
+        assert_eq!(pool.blocks(), 1);
+        for i in 0..400u64 {
+            let tick = REST + i * (REST + 1);
+            // Fill the free half of the live block, then force one new
+            // block. Returning both must leave no entirely idle blocks.
+            let (half, _, _) = pool.take(BLOCK / 2, 1, tick, || Some(3)).unwrap();
+            assert_eq!(half.block, live.block);
+            let (piece, _, _) = pool.take(BLOCK / 2, 1, tick, || Some(4)).unwrap();
+            assert_ne!(piece.block, live.block);
+            pool.give(half, tick);
+            pool.give(piece, tick);
+            pool.rested(tick + REST);
+            assert_eq!(pool.census().empty, 0);
+            assert_eq!(pool.blocks(), 1);
+            assert!(pool.blocks[live.block].is_some());
+            assert!(pool.blocks[piece.block].is_none());
+        }
+        // Recovery restores a bounded spare budget on the allocation path.
+        BUDGET.store(2, Ordering::Relaxed);
+        for i in 0..4 {
+            pool.add(i, 0);
+        }
+        pool.reclaim(1_000_000, BUDGET.load(Ordering::Relaxed), true);
+        assert_eq!(pool.census().empty, 2);
+        assert_eq!(pool.blocks(), 3);
+        BUDGET.store(0, Ordering::Relaxed);
+        pool.rested(1_000_001);
+        assert_eq!(pool.blocks(), 1);
     }
 
     #[test]
