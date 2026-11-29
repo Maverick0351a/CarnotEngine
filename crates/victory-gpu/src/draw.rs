@@ -246,6 +246,15 @@ fn early_budgets() -> (u64, u64) {
     })
 }
 
+/// Whether the flights in the air are settled before a bake reads title
+/// memory on the CPU (`VICTORY_BAKE_SETTLE=0`: no).
+///
+/// 2026-11-28: skin with colour noise like TV static at night.
+fn bake_settle() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_SETTLE").is_none_or(|v| v != "0"))
+}
+
 /// Whether a draw of the title's bake finds the textures it picks by index
 /// as title memory has them at that moment (`VICTORY_BAKE_EXACT=0`: as the
 /// pass leaves them, as before). The pass looks at a slot whose memory was
@@ -3739,6 +3748,15 @@ impl State {
             let exact = bake_exact();
             if let (Some(gpu), Some(BakeList(bake_list))) = (gpu, bake_slot.as_ref()) {
                 let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
+                // The flights in the air settled first: with `PLACED_READS` /
+                // `PLACED_ORDER` a submission no longer waits for them, and
+                // `bake_sources` reads the title's constants and records on
+                // the CPU, which flights still in the air may be writing
+                // (colour noise on skin).
+                // `VICTORY_BAKE_SETTLE=0`: not.
+                if bake_settle() {
+                    crate::host::settle_for_fence();
+                }
                 crate::texture::BAKING.set(exact);
                 self.flush_for_bake(bake_list, host, Some(&mut sync));
                 let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
