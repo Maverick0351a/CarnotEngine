@@ -206,6 +206,9 @@ impl Bools {
         self.memo.get(&(f, g, h)).copied()
     }
 
+    /// Evaluates an if-then-else without making native recursion proportional
+    /// to the ordered decision diagram's depth. Adapted from ghptc's
+    /// trustno1-coder/VIctory-NVIDIA#1103, commit 1a35cb3.
     fn ite(&mut self, mut f: Bool, mut g: Bool, mut h: Bool) -> Bool {
         struct Branch {
             key: (Bool, Bool, Bool),

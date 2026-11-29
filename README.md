@@ -102,7 +102,10 @@
   restart. On, the next start
   downloads it by itself from the mod's own GitHub release (v1.7.2, about 5 MB,
   checked against the SHA-256 its author published) into
-  `%LOCALAPPDATA%\victory\mfg-unlocker`, and every start loads it. Nothing is
+  `%LOCALAPPDATA%\victory\mfg-unlocker`, and every start with DLSS frame
+  generation on (or ready) loads it. With frame generation off, or FSR 3 picked,
+  it is left out: it has nothing to unlock there, and with frame generation off
+  it still gave an RTX 3060 black, glitching textures (#955). Nothing is
   renamed or copied. On an RTX 20 or 30 the first start also asks once (No unless
   you type y). `victory.exe get-mfg` downloads it by hand. The mod writes its own
   `RTXMFG-...` logs and settings beside `victory.exe`, and Backspace opens its
@@ -139,6 +142,25 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
 
 - **F1** brings up the settings menu (arrow keys pick and change, Enter does
   it): DLSS, frame generation, frame rate cap and more.
+- For controller navigation in F1, set `VICTORY_MENU_PAD=menu` before
+  launch. Open F1 with the keyboard or a spare controller button mapped
+  to F1 in your input software. On the physical pad in slot 0, D-pad
+  up/down picks a row, left/right changes its value, A (Cross) activates it
+  and B (Circle) goes back. Select **STATS PANEL (F3)** to toggle F3.
+- To also open or close F1 with L3+R3, use `VICTORY_MENU_PAD=1`. Press the
+  two sticks within 250 ms of each other while they overlap. Release both
+  to rearm. When the game uses that pad, both clicks reach it on their original samples,
+  so this shortcut can also trigger a game binding. Use `menu` with a
+  dedicated F1 binding if the game uses that combination.
+- Controller navigation is off by default. It takes only fresh navigation
+  presses while F1 is open, focused and has no controller toggle pending.
+  A consumed press stays held back until release or focus loss. In the
+  background the full pad passes through. Other controller slots, analog
+  sticks and triggers pass through.
+- In mouse and keyboard mode, the menu can still read the slot-zero XInput
+  pad while the game keeps its keyboard and mouse input. In **Key Bindings**,
+  select a row with A, then press the keyboard key or mouse button to assign.
+  B cancels a pending assignment or returns to Settings.
 - **F3** shows the stats panel (frame rate, frame generation, draws, GPU and
   memory numbers).
 - **Pads**: Xbox (XInput) pads, PlayStation 4 and 5 pads, and generic HID
@@ -364,6 +386,12 @@ Build Tools with "Desktop development with C++", and **your own dump** of the
 title's Xbox Series build v1.0.2.1 (the folder with
 `game_scarlett_master.exe`).
 
+The translated shaders need a D3D12 runtime and GPU driver that support Shader
+Model 6.6 with directly indexed descriptor heaps. Parts of the world drawn with
+mesh shaders also require GPU support (`D3D12_OPTIONS7`). GeForce RTX 20 series
+and later have this feature. GeForce GTX 10 series cards lack it even with the
+Agility SDK installed.
+
 ```powershell
 git clone https://github.com/trustno1-coder/VIctory-NVIDIA
 cd VIctory-NVIDIA
@@ -424,6 +452,8 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
   and the light estimate.
 - [docs/asset-policy.md](docs/asset-policy.md): what may and may not be in this
   repository.
+- [docs/crash-addresses.md](docs/crash-addresses.md): the stops seen most often,
+  by their address in `crashes.log`, with what is known of each.
 
 ## Credits
 

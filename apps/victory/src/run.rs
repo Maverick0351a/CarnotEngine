@@ -7,6 +7,18 @@ use crate::{Console, Unimplemented};
 #[path = "native_1440p.rs"]
 mod native_1440p;
 
+#[path = "heap_budget.rs"]
+mod heap_budget;
+
+/// The image folder `images` with `suffix` added to its name, made if it is
+/// missing: an image patched further goes beside the others.
+fn image_folder_with(images: &Path, suffix: &str) -> Result<std::path::PathBuf> {
+    let name = images.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let dir = images.with_file_name(format!("{name}-{suffix}"));
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(dir)
+}
+
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
 
@@ -24,6 +36,129 @@ fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()>
         "this CPU does not support AVX2, which Xbox Series titles require; \
          set {SKIP_CPU_CHECK_ENV}=1 to bypass this check (for example under CPU emulation such as Intel SDE)"
     );
+}
+
+/// Pre-flight check of a known build's startup archive (`KnownBuild::startup_archive`):
+/// there, readable, and an RPF9 archive ("9FPR"), else an error that names the file.
+/// Ported from Marvisak/VIctory a3acc87 (Peter Bonanni).
+#[cfg(windows)]
+fn check_startup_archive(path: &Path) -> Result<()> {
+    use std::io::Read;
+    let mut magic = [0; 4];
+    std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut magic)).with_context(|| {
+        format!(
+            "cannot read the startup archive {}: the title stops at its start without it. \
+             Check that this file from your package is there and readable",
+            path.display()
+        )
+    })?;
+    anyhow::ensure!(
+        magic == *b"9FPR",
+        "{} is not an RPF9 archive (it starts with {magic:02X?}): the title stops at its start with it. \
+         Restore it from your package",
+        path.display()
+    );
+    Ok(())
+}
+
+/// `VICTORY_ARCHIVE_CHECK=0`: [`check_archives`] is not done.
+#[cfg(windows)]
+const ARCHIVE_CHECK_ENV: &str = "VICTORY_ARCHIVE_CHECK";
+
+/// The package's archives that do not start as RPF9 ones ("9FPR"): every `.rpf` beside the
+/// executable and under its `pack` folder. All 22 of Series 1.0.2.1's are RPF9 (counted by
+/// superboynick in Marvisak/VIctory#12), so one that is not is damaged. In
+/// Marvisak/VIctory#3492 a resumed download had left a file of the right size with its first
+/// 16 MiB zeroed (`pack\story000_restofworld\story000_restofworld.rpf`), and the title
+/// trapped at +0x29defb1 one to four minutes into the start, which names nothing. Blocks
+/// zeroed further in are not seen here.
+#[cfg(windows)]
+fn damaged_archives(title_dir: &Path) -> Vec<std::path::PathBuf> {
+    use std::io::Read;
+    let is_rpf = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rpf"));
+    let beside = std::fs::read_dir(title_dir).into_iter().flatten().flatten().map(|e| e.path());
+    let pack = walkdir::WalkDir::new(title_dir.join("pack")).into_iter().flatten().map(|e| e.into_path());
+    let mut damaged: Vec<std::path::PathBuf> = beside
+        .chain(pack)
+        .filter(|p| is_rpf(p) && p.is_file())
+        .filter(|p| {
+            let mut magic = [0; 4];
+            !std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut magic)).is_ok_and(|()| magic == *b"9FPR")
+        })
+        .collect();
+    damaged.sort();
+    damaged
+}
+
+/// The archives of `names` not beside the executable, each with the files there whose name
+/// begins as its own and ends in `.rpf`: a second copy of a download is saved as
+/// `appdata0 (1).rpf`, which the title never opens (#1190: its stop was the one a missing
+/// `appdata0.rpf` gives, until the files were renamed).
+#[cfg(windows)]
+fn missing_archives(title_dir: &Path, names: &[&str]) -> Vec<(String, Vec<String>)> {
+    let present: Vec<String> = std::fs::read_dir(title_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names
+        .iter()
+        .filter(|name| !title_dir.join(name).is_file())
+        .map(|name| {
+            let stem = name.strip_suffix(".rpf").unwrap_or(name).to_ascii_lowercase();
+            let mut alike: Vec<String> = present
+                .iter()
+                .filter(|p| {
+                    let p = p.to_ascii_lowercase();
+                    p.starts_with(&stem) && p.ends_with(".rpf")
+                })
+                .cloned()
+                .collect();
+            alike.sort();
+            ((*name).to_owned(), alike)
+        })
+        .collect()
+}
+
+/// Before a known build runs: its archives are beside the executable by their names
+/// ([`missing_archives`]) and start as RPF9 ones ([`damaged_archives`]), else an error that
+/// names them, unless `VICTORY_ARCHIVE_CHECK=0`.
+#[cfg(windows)]
+fn check_archives(title_dir: &Path, names: &[&str]) -> Result<()> {
+    if std::env::var(ARCHIVE_CHECK_ENV).is_ok_and(|v| v.trim() == "0") {
+        return Ok(());
+    }
+    let missing: Vec<String> = missing_archives(title_dir, names)
+        .into_iter()
+        .map(|(name, alike)| match alike.as_slice() {
+            [] => name,
+            _ => format!("{name} (there is {}: rename it if it is that archive)", alike.join(", ")),
+        })
+        .collect();
+    anyhow::ensure!(
+        missing.is_empty(),
+        "{} of the game's archives are not beside {}: {}. The title stops without them. Put the \
+         package's archives in the folder of game_scarlett_master.exe (`--set {ARCHIVE_CHECK_ENV}=0` \
+         starts anyway)",
+        missing.len(),
+        title_dir.display(),
+        missing.join("; ")
+    );
+    let damaged = damaged_archives(title_dir);
+    let names: Vec<String> =
+        damaged.iter().map(|p| p.strip_prefix(title_dir).unwrap_or(p).display().to_string()).collect();
+    anyhow::ensure!(
+        names.is_empty(),
+        "{} of the game's archives do not start as RPF9 archives, so they are damaged (often blocks \
+         zeroed by an interrupted or resumed download): {}. The title stops on them later, at an \
+         address that names nothing. Restore them from your package (`--set {ARCHIVE_CHECK_ENV}=0` \
+         starts anyway)",
+        names.len(),
+        names.join(", ")
+    );
+    Ok(())
 }
 
 /// Pre-flight check before executing title code: Xbox Series binaries are
@@ -64,16 +199,23 @@ fn changed_copy(exe: &Path) -> String {
         .find(|p| std::fs::read(p).is_ok_and(|bytes| blake3::hash(&bytes).to_hex().as_str() == native_1440p::RETAIL_BUILD));
     match stock {
         Some(stock) => format!(
-            "{} is not the unchanged retail executable: it was changed in place (for example by an FPS patch). The unchanged one is {}: copy it back over the changed one, or choose the 1080p class or DLSS off. (For more than 30 fps use the launcher's frame-rate setting.)",
+            "{} is not the unchanged retail executable: it was changed in place (for example by an FPS patch). The unchanged one is {}: copy it back over the changed one. {WITHOUT_THE_1440P_PATCH} (For more than 30 fps, F1's FRAME RATE CAP needs no patch.)",
             exe.display(),
             stock.display()
         ),
         None => format!(
-            "{} is not the unchanged retail executable of version 1.0.2.1 (another build, or changed in place, for example by an FPS patch). 1440p output and DLSS need the unchanged file: restore it, or choose the 1080p class or DLSS off.",
+            "{} is not the unchanged retail executable of version 1.0.2.1 (another build, or changed in place, for example by an FPS patch): restore it. {WITHOUT_THE_1440P_PATCH}",
             exe.display()
         ),
     }
 }
+
+/// What starts with an executable the 1440p patch does not know ([`changed_copy`]): that patch
+/// is what the Series X 2560x1440 picture (`1440`, `1080to1440`) needs, with DLSS on or off,
+/// so "DLSS off", as this said before, did not help (#1300).
+const WITHOUT_THE_1440P_PATCH: &str = "The 2560x1440 picture needs that file, with DLSS on or off. Without it, \
+     set SERIES X PICTURE to 3840X2160 (`VICTORY_MENU_RES=4k` in victory-settings.txt) or CONSOLE to SERIES S: \
+     those start with this file, though DLSS may then leave the game's own upscaling in place.";
 
 fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
     if !given.is_dir() {
@@ -120,6 +262,9 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
+    if let Some(dir) = cfg.prepare_page_files()? {
+        victory_hle::modules::xmem::use_page_files(dir);
+    }
     // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`): Streamline
     // is loaded before anything of the title or the host GPU, and fails soft;
     // only if it offers one of them does the title render through its
@@ -145,13 +290,25 @@ pub fn run(
         asked.mode = mode;
     }
     let available = victory_hle::streamline::init(&asked);
+    let pc_fsr = execute
+        && !available.dlss
+        && std::env::var("VICTORY_PC_FSR").as_deref() == Ok("1")
+        && victory_hle::modules::fidelityfx::init_pc(&asked.fidelityfx_dir);
+    let pc_fg4 = pc_fsr && asked.fsr_framegen
+        && victory_hle::streamline::enable_host_fsr4(&asked.fidelityfx_dir);
     // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
     // comparison, and on Series X what that path alone looks like.
     let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
     // (FSR 3 frame generation reads the upscaling's inputs as DLSS Frame
     // Generation does: the title renders through its FidelityFX path too.)
-    let upscaler = (available.dlss || available.framegen || available.fsr_framegen || fsr_path).then_some(asked.mode);
+    // Series S keeps its established title dimensions. Series X uses the
+    // existing startup scale patch only when the host upscaler passed preflight.
+    let pc_mode = pc_fsr && matches!(console, Console::SeriesX);
+    let upscaler = (available.dlss || available.framegen || available.fsr_framegen || pc_mode || fsr_path).then_some(asked.mode);
+    if pc_fsr {
+        println!("upscaling      PC FidelityFX; experimental FSR 4 frame generation {}", if pc_fg4 { "requested" } else { "off" });
+    }
     // What this card does for frame generation (also on the picture for the first seconds).
     for (i, line) in victory_hle::streamline::notice_at_start().iter().enumerate() {
         println!("{}{line}", if i == 0 { "frame gen      " } else { "               " });
@@ -184,7 +341,19 @@ pub fn run(
     let hash = prepared.original_hash.to_hex();
     let build = victory_game::identify(&hash);
     match build {
-        Some(build) => println!("build          {} ({hash})", build.label),
+        Some(build) => {
+            println!("build          {} ({hash})", build.label);
+            // The archive the title opens first: without it, or with another file in its
+            // place, the title stops in its package mounts at a breakpoint (+0x2237178)
+            // before any window, which names nothing (Marvisak/VIctory#8 and #12).
+            if execute {
+                let title_dir = exe.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                // Every archive of the package first, by name (a look-alike named) and by its
+                // start (`missing_archives`, `damaged_archives`), then upstream's check.
+                check_archives(title_dir, build.archives)?;
+                check_startup_archive(&title_dir.join(build.startup_archive))?;
+            }
+        }
         None => println!("build          unknown ({hash})"),
     }
     // (Not with the title's FidelityFX path asked for: DLSS, frame
@@ -251,8 +420,52 @@ pub fn run(
                 cfg.cache_subdir("images")?
             }
         }
+    } else if std::env::var("VICTORY_NATIVE_4K").as_deref() == Ok("1") && matches!(console, Console::SeriesX) {
+        // The scene at the output's size with no upscaler at all: the stock
+        // path, its temporal pass at scale 1 (`prepare_native_scene`). With
+        // DLSS on, `VICTORY_DLSS_MODE=dlaa` above is the full-size scene.
+        match native_1440p::prepare_native_scene(&mut prepared) {
+            Ok(()) => {
+                println!("display        the title's output, scene at its full size through the title's own temporal pass (no upscaler)");
+                cfg.cache_subdir("images/native-scene")?
+            }
+            Err(e) => {
+                println!("display        the full-size scene was not patched in: {e:#}");
+                cfg.cache_subdir("images")?
+            }
+        }
     } else {
         cfg.cache_subdir("images")?
+    };
+    // Room for a full-size scene on Series X (`heap_budget`): the title's
+    // render-target heap and its scene pool made bigger, each in a folder of
+    // its own beside the others.
+    let series_x = matches!(console, Console::SeriesX);
+    let images = match heap_budget::rt_heap_asked().filter(|_| series_x) {
+        Some(bytes) => match heap_budget::prepare_rt_heap(&mut prepared, bytes) {
+            Ok(()) => {
+                println!("memory         render-target heap {} MB (stock 2199 MB)", bytes >> 20);
+                image_folder_with(&images, &format!("rtheap{}", bytes >> 20))?
+            }
+            Err(e) => {
+                println!("memory         the render-target heap was not made bigger: {e:#}");
+                images
+            }
+        },
+        None => images,
+    };
+    let images = match heap_budget::scene_pool_asked().filter(|_| series_x) {
+        Some(units) => match heap_budget::prepare_scene_pool(&mut prepared, units) {
+            Ok(array) => {
+                println!("memory         scene pool {} MB (stock 710 MB), its array of units in a new section at +{array:#x}", units / 16);
+                image_folder_with(&images, &format!("scenepool{}", units / 16))?
+            }
+            Err(e) => {
+                println!("memory         the scene pool was not made bigger: {e:#}");
+                images
+            }
+        },
+        None => images,
     };
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
@@ -446,6 +659,8 @@ pub fn run(
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
+    // In every build, so a release run can be timed on the game clock.
+    timers(image.base(), image.info().size_of_image as usize);
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -476,7 +691,6 @@ fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) 
     victory_loader::profile_on_schedule(victory_hle::frame_phase);
     victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
-    timers(image.base(), image.info().size_of_image as usize);
     poke(image.base(), image.info().size_of_image as usize);
     // Debugging aid: `VICTORY_CRASH_SAVE=<rva>:<len>,...` (hex) writes those
     // title ranges to `crash-<rva>.bin` in the cache dir on a crash.
@@ -529,7 +743,7 @@ fn watch(base: usize, size: usize) {
 /// second (`victory_loader::frame_rate`): its frame time and limiter flag,
 /// and each timer's two times, step in seconds and in milliseconds. Whether
 /// game time keeps to the wall clock at any frame rate is read from these.
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 fn timers(base: usize, size: usize) {
     use victory_loader::frame_rate::{FRAME_US, LIMITER_ON, TIMERS};
     if std::env::var("VICTORY_TIMER_LOG").ok().as_deref() != Some("1") {
@@ -812,6 +1026,21 @@ mod absent_tests {
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    /// An executable the 1440p patch does not know is told what starts without it, the 4K
+    /// picture or the Series S profile, and not "DLSS off", which does not help (#1300).
+    #[test]
+    fn a_changed_executable_is_told_what_starts_without_the_patch() {
+        let dir = std::env::temp_dir().join(format!("victory-changed-exe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("game_scarlett_master.exe");
+        std::fs::write(&exe, b"not the retail build").unwrap();
+        let told = super::changed_copy(&exe);
+        assert!(told.contains(&exe.display().to_string()) && told.contains("restore it"), "{told}");
+        assert!(told.contains("VICTORY_MENU_RES=4k") && told.contains("SERIES S"), "{told}");
+        assert!(!told.contains("DLSS off") && !told.contains("1080p class"), "{told}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn loader_lock_is_reentrant_and_exclusive() {
         let lock = Arc::new(super::LoaderLock::default());
@@ -839,6 +1068,107 @@ mod tests {
         #[cfg(not(target_arch = "x86_64"))]
         let expected_ok = true;
         assert_eq!(super::check_cpu_features().is_ok(), expected_ok);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod startup_archive_tests {
+    /// Series 1.0.2.1 is known with its startup archive, which is checked before the title
+    /// runs: an RPF9 one passes; another file, one too short and none at all are named.
+    #[test]
+    fn the_startup_archive_is_checked_before_the_title_runs() {
+        let build = victory_game::identify("B99F876B74D4A77F03AF5F878223B27BD647B5C35A79D5DECD9F716504239E93").unwrap();
+        assert_eq!((build.label, build.startup_archive), ("Xbox Series master", "appdata0.rpf"));
+        let dir = std::env::temp_dir().join(format!("victory-startup-archive-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        assert!(super::check_startup_archive(&file("rpf9.rpf", b"9FPR\0\0\0\0")).is_ok());
+        let cases = [
+            (file("rpf7.rpf", b"RPF7\0\0\0\0"), "is not an RPF9 archive"),
+            (file("short.rpf", b"9F"), "cannot read the startup archive"),
+            (dir.join("missing.rpf"), "cannot read the startup archive"),
+        ];
+        for (path, says) in cases {
+            let error = format!("{:#}", super::check_startup_archive(&path).unwrap_err());
+            assert!(error.contains(says) && error.contains(&path.display().to_string()), "{error}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every `.rpf` beside the executable and under `pack` must start as RPF9: a zeroed one
+    /// (as Marvisak/VIctory#3492's), a short one and a foreign one are named, in order and
+    /// relative to the folder; other files and folders are not looked at.
+    #[test]
+    fn damaged_archives_of_the_package_are_named() {
+        let dir = std::env::temp_dir().join(format!("victory-archives-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for sub in ["pack/story000_restofworld", "pack/story000/data", "backup"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let file = |name: &str, bytes: &[u8]| std::fs::write(dir.join(name), bytes).unwrap();
+        file("appdata0.rpf", b"9FPR\0\0\0\0");
+        file("levels.RPF", b"9FPR\0\0\0\0");
+        file("audio.rpf", &[0; 64]);
+        file("pack/story000/data/maps.rpf", b"9FPR\0\0\0\0");
+        file("pack/story000_restofworld/story000_restofworld.rpf", &[0; 64]);
+        file("pack/story000/data/short.rpf", b"9F");
+        file("pack/story000/data/maps.ttpf", &[0; 64]);
+        file("backup/appdata0.rpf", &[0; 64]);
+        file("notes.txt", b"not an archive");
+        let damaged: Vec<String> = super::damaged_archives(&dir)
+            .iter()
+            .map(|p| p.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert_eq!(
+            damaged,
+            ["audio.rpf", "pack/story000/data/short.rpf", "pack/story000_restofworld/story000_restofworld.rpf"]
+        );
+        let error = format!("{:#}", super::check_archives(&dir, &[]).unwrap_err());
+        assert!(error.starts_with("3 of the game's archives") && error.contains("audio.rpf"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+        // a whole package passes
+        let whole = std::env::temp_dir().join(format!("victory-archives-whole-{}", std::process::id()));
+        std::fs::create_dir_all(whole.join("pack/a")).unwrap();
+        std::fs::write(whole.join("common.rpf"), b"9FPR\0\0\0\0").unwrap();
+        std::fs::write(whole.join("pack/a/b.rpf"), b"9FPR\0\0\0\0").unwrap();
+        assert!(super::check_archives(&whole, &["common.rpf"]).is_ok());
+        let _ = std::fs::remove_dir_all(&whole);
+    }
+
+    /// An archive of the known build missing beside the executable is named, with a download's
+    /// second copy beside it (`appdata0 (1).rpf`, as in #1190) offered as what it may be; the
+    /// build's own list names the twelve.
+    #[test]
+    fn missing_archives_are_named_with_their_look_alikes() {
+        let build = victory_game::identify("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").unwrap();
+        assert_eq!(build.archives.len(), 12);
+        assert!(build.archives.contains(&build.startup_archive));
+        let dir = std::env::temp_dir().join(format!("victory-archives-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in build.archives.iter().filter(|n| !["appdata0.rpf", "levels.rpf", "data.rpf"].contains(n)) {
+            std::fs::write(dir.join(name), b"9FPR\0\0\0\0").unwrap();
+        }
+        std::fs::write(dir.join("appdata0 (1).rpf"), b"9FPR\0\0\0\0").unwrap();
+        std::fs::write(dir.join("levels(2).rpf"), b"9FPR\0\0\0\0").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+        let missing = super::missing_archives(&dir, build.archives);
+        assert_eq!(
+            missing,
+            [
+                ("appdata0.rpf".to_owned(), vec!["appdata0 (1).rpf".to_owned()]),
+                ("data.rpf".to_owned(), vec![]),
+                ("levels.rpf".to_owned(), vec!["levels(2).rpf".to_owned()]),
+            ]
+        );
+        let error = format!("{:#}", super::check_archives(&dir, build.archives).unwrap_err());
+        assert!(error.starts_with("3 of the game's archives are not beside"), "{error}");
+        assert!(error.contains("appdata0.rpf (there is appdata0 (1).rpf: rename it"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

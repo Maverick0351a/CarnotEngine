@@ -79,30 +79,72 @@ struct Pass {
     pso: ID3D12PipelineState,
 }
 
+/// Whether the submitting thread leaves the pass to a thread of its own
+/// (`VICTORY_SEND_PASS_AWAY=1`; off by default): until it is made, the
+/// changed words go up as copies, as with `VICTORY_SEND_OWN=0`.
+///
+/// Made by the submitting thread at its first use, the create can wait in
+/// the driver for its shader cache while pipeline workers compile, longer
+/// than 30 s in a run with an empty cache. The title's present waits on
+/// the submitting thread (`Lane::wait_presents`), so its watchdog ends the
+/// run.
+fn away() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_PASS_AWAY").is_some_and(|v| v == "1"))
+}
+
 fn pass(host: &Host) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| {
-        let code = compile(SCATTER, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
-        // SAFETY: the code lives through the calls; the root signature is
-        // inside it.
-        unsafe {
-            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
-            let pso: ID3D12PipelineState = host
-                .device
-                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: code.as_ptr().cast(),
-                        BytecodeLength: code.len(),
-                    },
-                    ..Default::default()
-                })
-                .ok()?;
-            name(&pso, || "victory: changed words sent to the card".into());
-            Some(Pass { root, pso })
+    if !away() {
+        return PASS.get_or_init(|| make_pass(&host.device)).as_ref();
+    }
+    if let Some(made) = PASS.get() {
+        return made.as_ref();
+    }
+    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let device = host.device.clone();
+        let began = std::time::Instant::now();
+        let spawned = std::thread::Builder::new()
+            .name("victory-send-pass".into())
+            .spawn(move || {
+                PASS.get_or_init(|| make_pass(&device));
+                tracing::info!(
+                    ms = began.elapsed().as_millis() as u64,
+                    "the pass for changed words is made (VICTORY_SEND_PASS_AWAY)"
+                );
+            });
+        if spawned.is_err() {
+            return PASS.get_or_init(|| make_pass(&host.device)).as_ref();
         }
-    })
-    .as_ref()
+    }
+    None
+}
+
+fn make_pass(device: &ID3D12Device) -> Option<Pass> {
+    let code = compile(
+        SCATTER,
+        windows::core::s!("main"),
+        windows::core::s!("cs_5_1"),
+    )
+    .ok()?;
+    // SAFETY: the code lives through the calls; the root signature is
+    // inside it.
+    unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code).ok()?;
+        let pso: ID3D12PipelineState = device
+            .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
+                ..Default::default()
+            })
+            .ok()?;
+        name(&pso, || "victory: changed words sent to the card".into());
+        Some(Pass { root, pso })
+    }
 }
 
 /// Memory a submission's sends come from, mapped.
@@ -251,7 +293,7 @@ fn pack_copy_tasks(moves: &[(usize, usize, usize)]) -> (Vec<(usize, usize, usize
 }
 
 /// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
@@ -259,16 +301,37 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
+    let mut chunk_plans: Vec<(usize, usize, usize, u64)> = Vec::new();
     let mut total_run_bytes = 0u64;
+    let mut total_moves = 0usize;
     let mut total_pair_words = 0u64;
-    for (_, ranges) in dirty {
+    for (dirty_idx, (_, ranges)) in dirty.iter().enumerate() {
         let mut runs = Vec::new();
-        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push((a, at, b - a));
-            total_run_bytes += (b - a) as u64;
-            at += ((b - a) as u64).next_multiple_of(16);
+        let mut words = 0usize;
+        let mut chunk_start = 0usize;
+        let mut chunk_words = 0usize;
+        let mut chunk_rel_words = 0usize;
+        for (idx, &(a, b)) in ranges.iter().enumerate() {
+            let len = b - a;
+            if short(&(a, b)) {
+                let w = len / 4;
+                words += w;
+                chunk_words += w;
+            } else {
+                runs.push((a, at, len));
+                at += (len as u64).next_multiple_of(16);
+                total_run_bytes += len as u64;
+            }
+            if idx + 1 - chunk_start == RUNS_AT_A_TIME || idx + 1 == ranges.len() {
+                if chunk_words > 0 {
+                    chunk_plans.push((dirty_idx, chunk_start, idx + 1, (chunk_rel_words * 8) as u64));
+                    chunk_rel_words += chunk_words;
+                    chunk_words = 0;
+                }
+                chunk_start = idx + 1;
+            }
         }
-        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
+        total_moves += runs.len();
         total_pair_words += words as u64;
         copies.push(Copy { runs, pairs: (at, words as u32) });
         at += (words as u64 * 8).next_multiple_of(16);
@@ -277,21 +340,22 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         return None;
     }
     let memory = memory(host, at)?;
-    let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
-    for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
-        let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
-        // (80,000 runs of some words a frame: in pieces of work.)
-        let mut to = memory.data + copy.pairs.0 as usize;
-        for ranges in ranges.chunks(RUNS_AT_A_TIME) {
-            let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-            if words > 0 {
-                work.push((from, ranges, to));
-                to += words * 8;
-            }
+    let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(total_moves);
+    for ((shadow, _), copy) in dirty.iter().zip(&copies) {
+        if !copy.runs.is_empty() {
+            let from = shadow.card_data() as usize;
+            moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
         }
     }
+    let work: Vec<(usize, &[(usize, usize)], usize)> = chunk_plans
+        .into_iter()
+        .map(|(dirty_idx, start, end, rel_bytes)| {
+            let (shadow, ranges) = &dirty[dirty_idx];
+            let from = shadow.card_data() as usize;
+            let to = memory.data + copies[dirty_idx].pairs.0 as usize + rel_bytes as usize;
+            (from, &ranges[start..end], to)
+        })
+        .collect();
     let run_scatter = |i: usize| {
         let (from, ranges, to) = work[i];
         let mut to = to as *mut [u32; 2];
@@ -367,7 +431,7 @@ impl Own {
         &self,
         host: &Host,
         list: &ID3D12GraphicsCommandList,
-        dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+        dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
         looked: impl Fn(&Shadow) -> bool,
         from: Option<&ID3D12Resource>,
     ) {
@@ -484,5 +548,65 @@ mod tests {
         ]);
         assert_eq!(pieces, vec![(0x10_0000, 0x20_0000, COPY_TASK_BYTES)]);
         assert_eq!(tasks, vec![(0, 1)]);
+    }
+
+    use super::*;
+
+    /// A compiler that drops the embedded root signature must not silently
+    /// turn submission-owned short uploads into missing writes.
+    #[test]
+    #[ignore = "requires a D3D12 adapter and a working helper-shader compiler"]
+    fn scatter_updates_selected_words_and_keeps_the_rest() {
+        let host = host().expect("a real D3D12 host is required");
+        let pass = pass(host).expect("the submission-owned scatter shader must be available");
+        let initial: [u32; 64] = std::array::from_fn(|i| 0x1234_0000 | i as u32);
+        let updates = [(3usize, 0xdead_beefu32), (29, 0x0123_4567), (61, 0x89ab_cdef)];
+        let mut expected = initial;
+        for &(index, value) in &updates {
+            expected[index] = value;
+        }
+        let (upload, data) = host.upload_buffer(296).expect("upload buffer");
+        let output = host.uav_buffer(256).expect("scatter destination");
+        let readback = host.read_back_buffer(256).expect("readback buffer");
+        let commands = host.new_list().expect("command list");
+        // SAFETY: all mappings and copies stay inside their owned buffers.
+        // Every resource remains alive until the synchronous submission ends.
+        let actual = unsafe {
+            data.cast::<u32>().copy_from_nonoverlapping(initial.as_ptr(), initial.len());
+            data.add(256).write_bytes(0, 40);
+            for (i, &(index, value)) in updates.iter().enumerate() {
+                let pair = data.add(272 + i * 8).cast::<u32>();
+                pair.write((index * 4) as u32);
+                pair.add(1).write(value);
+            }
+            commands.list.ResourceBarrier(&[transition(
+                &output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+            commands.list.CopyBufferRegion(&output, 0, &upload, 0, 256);
+            commands.list.ResourceBarrier(&[transition(
+                &output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            commands.list.SetComputeRootSignature(&pass.root);
+            commands.list.SetPipelineState(&pass.pso);
+            let constants = [16u32, updates.len() as u32];
+            commands.list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+            commands.list.SetComputeRootShaderResourceView(1, upload.GetGPUVirtualAddress() + 256);
+            commands.list.SetComputeRootUnorderedAccessView(2, output.GetGPUVirtualAddress());
+            commands.list.Dispatch(1, 1, 1);
+            commands.list.ResourceBarrier(&[transition(
+                &output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            commands.list.CopyBufferRegion(&readback, 0, &output, 0, 256);
+            commands.list.Close().expect("close scatter list");
+            host.execute_sync_internal(&commands);
+            let mut mapped = std::ptr::null_mut();
+            readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 256 }), Some(&mut mapped))
+                .expect("map completed readback");
+            let words = *mapped.cast::<[u32; 64]>();
+            readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+            host.device.GetDeviceRemovedReason().expect("device remains healthy");
+            words
+        };
+        assert_eq!(actual, expected, "changed words and untouched neighbors");
     }
 }

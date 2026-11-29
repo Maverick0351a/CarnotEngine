@@ -25,9 +25,9 @@
 //! MFG Unlocker, someone else's mod that unlocks DLSS Frame Generation on RTX
 //! 20 and 30 cards, is an option (F1, MFG UNLOCKER; off by default, asked once
 //! on such a card): on, it is fetched from its author's GitHub release into
-//! `%LOCALAPPDATA%\victory\mfg-unlocker` and loaded by this program at the
-//! start (`victory get-mfg` fetches it by hand). It writes its own logs and
-//! settings beside the program.
+//! `%LOCALAPPDATA%\victory\mfg-unlocker` and loaded by this program at a start
+//! with DLSS frame generation on or ready (`victory get-mfg` fetches it by
+//! hand). It writes its own logs and settings beside the program.
 
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
@@ -125,7 +125,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_BUDGET_PACK", "1"),
 ];
 
-/// Path settings a start keeps from its surroundings; every other
+/// Settings a start keeps from its surroundings; every other
 /// `VICTORY_...` variable is cleared before the settings are put in (a
 /// restart from the menu inherits the last run's).
 ///
@@ -146,6 +146,7 @@ const KEPT: &[&str] = &[
     "VICTORY_FIDELITYFX_DIR",
     "VICTORY_LOG",
     "VICTORY_ALLOW_MODDED",
+    "VICTORY_MENU_PAD",
 ];
 
 /// A `VICTORY_...` variable (in any case, as Windows reads the names) that is not a kept path.
@@ -153,7 +154,7 @@ fn stale_switch(name: &str) -> bool {
     name.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("VICTORY_")) && !KEPT.iter().any(|kept| name.eq_ignore_ascii_case(kept))
 }
 
-const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
+const FG_TYPES: [&str; 4] = ["auto", "dlss", "fsr", "fsr4"];
 /// The default mouse and keyboard bindings, written beside the settings on first use.
 const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
 
@@ -200,7 +201,8 @@ pub(crate) struct Play {
     #[arg(long)]
     no_framegen_ready: bool,
     /// Which frame generation: auto (DLSS frame generation where the card has
-    /// it, RTX 40 and later, else AMD FSR 3), dlss, or fsr (2X at most). FSR 3
+    /// it, RTX 40 and later, else AMD FSR 3), dlss, fsr, or experimental fsr4 (2X at most).
+    /// FSR 4 can use the SDK's PC FidelityFX upscaler. FSR 3
     /// needs AMD's FidelityFX DLLs (`VICTORY_FIDELITYFX_DIR`, else a
     /// `fidelityfx` folder beside this program) and, on Series X, DLSS.
     #[arg(long, default_value = "auto", value_parser = FG_TYPES)]
@@ -416,6 +418,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
     }
     let fg_type = saved("VICTORY_MENU_FG_TYPE").filter(|t| FG_TYPES.contains(t)).unwrap_or(&o.fg_type);
+    let pc_fsr = fg_type == "fsr4";
     let fps = saved("VICTORY_MENU_FPS")
         .and_then(|f| f.parse::<u32>().ok())
         .filter(|f| (1..=1000).contains(f))
@@ -431,7 +434,11 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
     }
     let (mut dlss_on, mut framegen_x) = (false, None);
-    if dlss != "off"
+    if pc_fsr {
+        set("VICTORY_PC_FSR", "1");
+        set("VICTORY_DLSS_MODE", "quality");
+    }
+    if !pc_fsr && dlss != "off"
         && let Some(dir) = streamline
     {
         dlss_on = true;
@@ -460,9 +467,10 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // without DLSS's upscaling, and made ready without it (the
     // title's FidelityFX then left with AMD's files) the title stopped during the boot screens
     // (0x80000003 at +0x2219650, or exit code 3; #331, #459: --no-framegen-ready avoided it).
-    if dlss_on && dlss != "dlaa" && fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
-        set("VICTORY_FSR_FRAMEGEN", "1");
-        if fg_type == "fsr" {
+    let wants_fg = framegen || o.framegen_ready && !o.no_framegen_ready;
+    if (pc_fsr || dlss_on && dlss != "dlaa" && fg_type != "dlss") && wants_fg {
+        set("VICTORY_FSR_FRAMEGEN", if pc_fsr { "4" } else { "1" });
+        if matches!(fg_type, "fsr" | "fsr4") {
             s.remove("VICTORY_FRAMEGEN");
         }
         let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
@@ -498,7 +506,8 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     set("VICTORY_MENU_S_RES", if dlss_on { s_res } else { "720" });
     // A failed SDK download disables the runtime for this start. F1 still edits the saved mode.
     set("VICTORY_MENU_DLSS", if dlss_on { dlss } else { saved_dlss.unwrap_or("off") });
-    set("VICTORY_MENU_FRAMEGEN", &framegen_x.unwrap_or(0).to_string());
+    let menu_framegen = if pc_fsr && framegen { times } else { framegen_x.unwrap_or(0) };
+    set("VICTORY_MENU_FRAMEGEN", &menu_framegen.to_string());
     set("VICTORY_MENU_FG_TYPE", fg_type);
     set("VICTORY_MENU_FPS", &fps.to_string());
     (s, series_s)
@@ -725,8 +734,9 @@ fn offer_mfg(card: &str, menu_file: &Path) -> bool {
     println!("This card ({card}) runs DLSS, but NVIDIA's DLSS frame generation only on RTX 40 and later.");
     println!("MFG Unlocker, someone else's mod (github.com/dashdogy/MFG-Unlocker, MIT licence, about 5 MB),");
     println!("unlocks it on RTX 20 and 30 cards. NVIDIA does not support that, and it was not tested with");
-    println!("this game. On, it is downloaded now and at every start loaded by victory.exe; F1, MFG UNLOCKER");
-    println!("turns it off again. Off, the game uses AMD's FSR 3 frame generation (2x) on this card.");
+    println!("this game. On, it is downloaded now and loaded by victory.exe at every start with DLSS frame");
+    println!("generation on or ready; F1, MFG UNLOCKER turns it off again. Off, the game uses AMD's FSR 3");
+    println!("frame generation (2x) on this card.");
     print!("Turn MFG Unlocker on? [y/N] ");
     let _ = std::io::stdout().flush();
     let mut answer = String::new();
@@ -773,6 +783,16 @@ fn mfg_dll() -> Option<PathBuf> {
     Some(dll)
 }
 
+/// Whether a start with these settings loads MFG Unlocker: on (F1, MFG UNLOCKER), with DLSS frame
+/// generation on or made ready (`VICTORY_FRAMEGEN=1`), the one thing it unlocks. Without that
+/// (off, AMD's FSR 3 picked, or no DLSS) it would only be someone else's hooks in the game's
+/// DirectX, for nothing: on an RTX 3060 with frame generation off, black and glitching textures
+/// went away once it was off (#955).
+fn mfg_loaded(s: &BTreeMap<String, String>) -> bool {
+    let on = |k: &str| s.get(k).is_some_and(|v| v.trim() == "1");
+    on("VICTORY_MFG_UNLOCKER") && on("VICTORY_FRAMEGEN")
+}
+
 /// Loads MFG Unlocker (`VICTORY_MFG_UNLOCKER_DLL`, set by [`prepare`] with the option on) into
 /// this process, before the layer makes its device or loads Streamline: it wraps NVIDIA's frame
 /// generation from there, as it would loaded by Windows in place of `winmm.dll`. It writes its
@@ -794,10 +814,11 @@ fn d3d12_dir() -> Result<PathBuf> {
     Ok(program.parent().map(Path::to_path_buf).unwrap_or_default().join("D3D12"))
 }
 
-/// The highest shader model the card the game runs on runs, asked by a process of our
-/// own (`victory shader-model`: a process keeps the first Direct3D 12 runtime
-/// it loads, and this one is yet to choose). `None`: no answer.
-fn shader_model() -> Option<(u32, u32)> {
+/// The highest shader model the game's GPU runs, and that GPU's name, asked by
+/// a process of our own (`victory shader-model`: a process keeps the first
+/// Direct3D 12 runtime it loads, and this one is yet to choose). `None`: no
+/// answer.
+fn shader_model() -> Option<((u32, u32), Option<String>)> {
     let program = std::env::current_exe().ok()?;
     let out = std::process::Command::new(program)
         .arg("shader-model")
@@ -806,9 +827,15 @@ fn shader_model() -> Option<(u32, u32)> {
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
+    read_shader_model(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// What `victory shader-model` printed: the model (the last line with a dot) and the card it
+/// asked (its `card ...` line), so that a refusal names the card it measured (#1035).
+fn read_shader_model(text: &str) -> Option<((u32, u32), Option<String>)> {
     let (major, minor) = text.lines().rev().find_map(|l| l.trim().split_once('.'))?;
-    Some((major.parse().ok()?, minor.parse().ok()?))
+    let card = text.lines().find_map(|l| l.trim().strip_prefix("card ")).map(str::trim).filter(|c| !c.is_empty());
+    Some(((major.parse().ok()?, minor.parse().ok()?), card.map(str::to_owned)))
 }
 
 /// Runs the fetcher: Microsoft's D3D12Core.dll from nuget.org into `to`.
@@ -860,7 +887,9 @@ fn check_shader_model() -> Result<()> {
     let needed = victory_hle::streamline::SHADER_MODEL_NEEDED;
     // None: no device was made at all (Windows 10 22H2 with main.rs's D3D12SDKVersion and no
     // D3D12\ beside victory.exe), so there is no shader model to answer: fetch as below 6.6.
-    let found = shader_model();
+    let asked = shader_model();
+    let on = asked.as_ref().and_then(|(_, card)| card.as_deref()).map(|c| format!(" on {c}")).unwrap_or_default();
+    let found = asked.map(|(model, _)| model);
     let to = d3d12_dir()?;
     let had = to.join("D3D12Core.dll").is_file();
     let windows_10 = !had && crate::windows_build().is_some_and(|build| build < 22000);
@@ -870,7 +899,7 @@ fn check_shader_model() -> Result<()> {
     if !had {
         match found {
             Some(found) if found < needed => {
-                println!("This PC's Direct3D 12 runs shader model {}.{}, and the game's translated shaders need 6.6.", found.0, found.1);
+                println!("This PC's Direct3D 12 runs shader model {}.{}{on}, and the game's translated shaders need 6.6.", found.0, found.1);
                 println!("Windows 10's own Direct3D 12 stops at 6.5; Microsoft's newer runtime (the D3D12 Agility SDK)");
                 println!("runs 6.6.");
             }
@@ -900,13 +929,13 @@ fn check_shader_model() -> Result<()> {
                 Ok(()) => {
                     // This process is yet to load Direct3D 12: it asks for the file now there.
                     crate::match_d3d12_core();
-                    match shader_model() {
+                    match shader_model().map(|(model, _)| model) {
                         Some(now) if now >= needed => {
                             println!("Shader model {}.{} with Microsoft's runtime. Starting the game.", now.0, now.1);
                             return Ok(());
                         }
                         Some(now) => {
-                            println!("With Microsoft's runtime the GPU still runs shader model {}.{}.", now.0, now.1);
+                            println!("With Microsoft's runtime the GPU{on} still runs shader model {}.{}.", now.0, now.1);
                         }
                         None => println!("With Microsoft's runtime still no Direct3D 12 device could be made."),
                     }
@@ -921,12 +950,12 @@ fn check_shader_model() -> Result<()> {
         return Ok(());
     }
     // No answer either way: the start goes on, as it always did, and the host's log says why.
-    let Some(now) = shader_model().or(found) else { return Ok(()) };
+    let Some(now) = shader_model().map(|(model, _)| model).or(found) else { return Ok(()) };
     if now >= needed {
         return Ok(());
     }
     anyhow::bail!(
-        "this PC's Direct3D 12 runs shader model {}.{}, and the game needs 6.6: every shader would be \
+        "this PC's Direct3D 12 runs shader model {}.{}{on}, and the game needs 6.6: every shader would be \
          refused and the game would close at once. {}",
         now.0,
         now.1,
@@ -1094,7 +1123,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let menu_file = home.join("victory-settings.txt");
     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
-    if picked.unwrap_or(o.dlss.as_str()) != "off" && streamline_dir(&here).is_none() {
+    let (planned, _) = settings(o, &menu, Some(Path::new(".")));
+    let uses_pc_fsr = planned.get("VICTORY_PC_FSR").is_some_and(|v| v == "1");
+    if !uses_pc_fsr && planned.contains_key("VICTORY_DLSS") && streamline_dir(&here).is_none() {
         offer_dlss(picked.is_some_and(|d| DLSS_MODES.contains(&d)));
     }
     let streamline = streamline_dir(&here);
@@ -1114,9 +1145,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     // FSR 3 made ready: AMD's files, asked for only where they would be used (FSR 3 chosen,
     // or a card without DLSS Frame Generation).
-    if s.contains_key("VICTORY_FSR_FRAMEGEN") {
-        if fidelityfx_dir(&here).is_none() {
-            let chosen = s.get("VICTORY_MENU_FG_TYPE").is_some_and(|t| t == "fsr");
+    if s.contains_key("VICTORY_FSR_FRAMEGEN") || uses_pc_fsr {
+        if !uses_pc_fsr && fidelityfx_dir(&here).is_none() {
+            let chosen = s.get("VICTORY_MENU_FG_TYPE").is_some_and(|t| matches!(t.as_str(), "fsr" | "fsr4"));
             let card = victory_hle::streamline::adapter_name().unwrap_or_default();
             if chosen || !victory_hle::streamline::dlss_framegen_card(&card) {
                 offer_fsr(if chosen { "" } else { &card });
@@ -1147,10 +1178,16 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     if forced {
         force_mfg(&mut s);
     }
+    // Fetched once it is on, as turning it on said; loaded only where it unlocks something.
     if s.get("VICTORY_MFG_UNLOCKER").is_some_and(|v| v == "1")
         && let Some(dll) = mfg_dll()
     {
-        s.insert("VICTORY_MFG_UNLOCKER_DLL".to_owned(), dll.to_string_lossy().into_owned());
+        if mfg_loaded(&s) {
+            s.insert("VICTORY_MFG_UNLOCKER_DLL".to_owned(), dll.to_string_lossy().into_owned());
+        } else {
+            println!("MFG Unlocker is on but not loaded: this start has no DLSS frame generation (off, or");
+            println!("AMD's FSR 3 picked), the one thing it unlocks. A start with it on or ready loads it.");
+        }
     }
     // The first start of this victory.exe (no mark for its bytes yet): the game plays a little
     // and starts again by itself (crates\victory-gpu\src\host\menu.rs, `warmup`), since a new
@@ -1498,6 +1535,20 @@ mod tests {
     }
 
     #[test]
+    fn experimental_fsr4_uses_pc_upscaling_without_streamline() {
+        let mut options = options();
+        options.fg_type = "fsr4".to_owned();
+        options.framegen = Some(2);
+        let (settings, _) = settings(&options, &[], None);
+        assert_eq!(settings["VICTORY_PC_FSR"], "1");
+        assert_eq!(settings["VICTORY_FSR_FRAMEGEN"], "4");
+        assert_eq!(settings["VICTORY_DLSS_MODE"], "quality");
+        assert_eq!(settings["VICTORY_MENU_FRAMEGEN"], "2");
+        assert!(!settings.contains_key("VICTORY_DLSS"));
+        assert!(!settings.contains_key("VICTORY_FRAMEGEN"));
+    }
+
+    #[test]
     fn fsr_chosen_leaves_dlss_frame_generation_unasked() {
         let mut o = options();
         o.framegen = Some(3);
@@ -1677,12 +1728,56 @@ VICTORY_MENU_S_RES=360
         assert!(!older_rtx("NVIDIA RTX 2000 Ada Generation") && !older_rtx("NVIDIA RTX 3000 Ada Generation Laptop GPU"));
     }
 
+    /// `victory shader-model`'s answer is read as the model and the card asked, so that a
+    /// refusal names the card it measured (#1035); an answer without a card line still reads.
+    #[test]
+    fn the_shader_model_answer_names_its_card() {
+        let answer = "card NVIDIA GeForce RTX 5070 Ti\r\nruntime C:\\WINDOWS\\SYSTEM32\\D3D12Core.dll\r\n6.8\r\n";
+        assert_eq!(read_shader_model(answer), Some(((6, 8), Some("NVIDIA GeForce RTX 5070 Ti".to_owned()))));
+        let older = "runtime C:\\Games\\D3D12\\D3D12Core.dll\r\n6.5\r\n";
+        assert_eq!(read_shader_model(older), Some(((6, 5), None)));
+        // no model: no answer, whatever else was printed
+        let none = "card Intel(R) UHD Graphics 630\r\nruntime C:\\WINDOWS\\SYSTEM32\\D3D12Core.dll\r\nnone\r\n";
+        assert_eq!(read_shader_model(none), None);
+        assert_eq!(read_shader_model(""), None);
+    }
+
+    /// MFG Unlocker on is loaded only in a start with DLSS frame generation on or ready, the one
+    /// thing it unlocks: not with it off, as in #955's run, nor with FSR 3 picked.
+    #[test]
+    fn mfg_unlocker_is_loaded_only_with_dlss_frame_generation() {
+        let dir = Path::new(r"C:\nvidia");
+        let on = parse_menu("VICTORY_MFG_UNLOCKER=1\r\n");
+        let loaded = |o: &Play, menu: &[(String, String)]| mfg_loaded(&settings(o, menu, Some(dir)).0);
+        let mut o = options();
+        // frame generation off and not made ready, the default
+        assert!(!loaded(&o, &on));
+        o.framegen = Some(2);
+        assert!(loaded(&o, &on));
+        assert!(!loaded(&o, &parse_menu("VICTORY_MFG_UNLOCKER=1\r\nVICTORY_MENU_FG_TYPE=fsr\r\n")));
+        // the option off: never asked, or turned off in the menu
+        assert!(!loaded(&o, &[]));
+        assert!(!loaded(&o, &parse_menu("VICTORY_MFG_UNLOCKER=1\r\nVICTORY_MFG_UNLOCKER=\r\n")));
+        // ready but off: the F1 menu switches it on while playing, so the mod is there for it
+        o.framegen = None;
+        o.framegen_ready = true;
+        assert!(loaded(&o, &on));
+        // without NVIDIA's files there is no DLSS, nor its frame generation
+        assert!(!mfg_loaded(&settings(&o, &on, None).0));
+    }
+
     /// Settings read again after `prepare` clears the others survive it.
     #[test]
     fn paths_and_the_named_card_are_kept() {
         for k in ["VICTORY_HOME", "VICTORY_ADAPTER", "VICTORY_CACHE_DIR", "VICTORY_DATA_DIR"] {
             assert!(KEPT.contains(&k), "{k}");
         }
+    }
+
+    #[test]
+    fn controller_menu_mode_survives_startup_cleanup() {
+        assert!(KEPT.contains(&"VICTORY_MENU_PAD"));
+        assert!(!KEPT.contains(&"VICTORY_MENU_ARGS"));
     }
 
     #[test]

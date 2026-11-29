@@ -273,27 +273,23 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 /// its last 1,905 tiles, the lowest of the picture. The console runs what it
 /// is asked (its dispatch counts are 32 bits), and so does an AMD card, whose
 /// dispatch packets and group numbers are the same; D3D12 does not look at
-/// indirect counts. So does an NVIDIA card (its compute launches take 2^31 - 1
-/// groups in x, as its Vulkan driver reports): clamped at 65,535, the bottom
-/// fifth of dense 1440p tile lists never ran final gather passes. Other cards
-/// stay at 65,535.
-fn widest(wide: bool) -> u32 {
-    let on = std::env::var_os("VICTORY_INDIRECT_WIDE").is_none_or(|v| v != "0");
-    if wide && on { 1 << 20 } else { 65_535 }
+/// indirect counts.
+///
+/// An NVIDIA card runs them too (`card_runs_wide_indirect_dispatches` on an
+/// RTX 5090: every group of 67,440, 115,200 and 2^20, each under its own
+/// number). There the cut cost more than the lowest tiles: with the scene at
+/// 3840x2160 (DLAA) the two lists hold 259,200 tiles, at most 131,070 of them
+/// ran, and the tiles left out kept an earlier frame's light: streaks and
+/// blocks across faces wherever something moved. Other cards stay at 65,535
+/// unless `VICTORY_INDIRECT_WIDE=force`.
+fn widest(wide_card: bool) -> u32 {
+    let asked = std::env::var("VICTORY_INDIRECT_WIDE").ok();
+    let forced = asked.as_deref() == Some("force");
+    let on = asked.as_deref() != Some("0");
+    if forced || (wide_card && on) { 1 << 20 } else { 65_535 }
 }
 
-/// Whether `device` runs indirect dispatches wider than 65,535 groups in x
-/// as asked ([`widest`]): AMD or NVIDIA adapters.
-pub(crate) fn runs_wide(device: &ID3D12Device) -> bool {
-    matches!(vendor(device), Some(0x1002 | 0x10de))
-}
-
-/// Whether `device` is an AMD card's.
-pub(crate) fn amd(device: &ID3D12Device) -> bool {
-    vendor(device) == Some(0x1002)
-}
-
-/// PCI vendor ID of `device`'s adapter.
+/// The vendor of `device`'s card (PCI id), if the system tells.
 fn vendor(device: &ID3D12Device) -> Option<u32> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
     // SAFETY: plain queries.
@@ -304,6 +300,17 @@ fn vendor(device: &ID3D12Device) -> Option<u32> {
             .ok()
             .map(|d| d.VendorId)
     }
+}
+
+/// Whether `device` is an AMD card's.
+pub(crate) fn amd(device: &ID3D12Device) -> bool {
+    vendor(device) == Some(0x1002)
+}
+
+/// Whether `device`'s card runs indirect dispatches of more than 65,535
+/// groups in x as asked ([`widest`]): AMD's and NVIDIA's.
+fn wide_card(device: &ID3D12Device) -> bool {
+    matches!(vendor(device), Some(0x1002 | 0x10de))
 }
 
 /// Whether a record that does not fit in what is left of its list's budget
@@ -317,7 +324,7 @@ fn rest() -> u32 {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(runs_wide(device)), rest());
+    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(wide_card(device)), rest());
     // The system's compiler, else DXC (`crate::hlsl`): Wine's builtin
     // d3dcompiler_47 refuses this shader's raw buffer loads, and without it
     // every indirect draw and dispatch is dropped (kc/nvidia).
@@ -830,27 +837,10 @@ void main() {
     }
 
     fn compile_cs(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-        let mut code: Option<ID3DBlob> = None;
-        // SAFETY: source and entry names outlive `D3DCompile`.
+        let code = crate::host::compile(source, s!("main"), s!("cs_5_1"))?;
+        // SAFETY: the bytecode and its embedded root signature live through both calls.
         unsafe {
-            D3DCompile(
-                source.as_ptr().cast(),
-                source.len(),
-                s!("worker"),
-                None,
-                None,
-                s!("main"),
-                s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                None,
-            )?;
-            let code = code.unwrap();
-            let bytes = std::slice::from_raw_parts(
-                code.GetBufferPointer().cast::<u8>(),
-                code.GetBufferSize(),
-            );
+            let bytes = code.as_slice();
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
             let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
@@ -874,10 +864,19 @@ void main() {
     /// compare before it, also a change back.
     #[test]
     fn warp_card_compare_stores_the_hash_it_made_when_told() {
-        let Some(mut warp) = WarpHarness::new() else {
-            return;
-        };
-        let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile on WARP");
+        let Some(gpu) = WarpHarness::new() else { return };
+        check_card_compare(gpu);
+    }
+
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter"]
+    fn hardware_card_compare_stores_the_hash_it_made_when_told() {
+        let gpu = WarpHarness::on(false).expect("a hardware D3D12 adapter");
+        check_card_compare(gpu);
+    }
+
+    fn check_card_compare(mut warp: WarpHarness) {
+        let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile");
         const PIECE: usize = 64 << 10;
         const PIECES: u32 = 3;
         let size = PIECE * PIECES as usize;
@@ -2962,7 +2961,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let Some(mut gpu) = WarpHarness::on(false) else {
             return;
         };
-        if !runs_wide(&gpu.device) || widest(true) == 65_535 {
+        if !wide_card(&gpu.device) || widest(true) == 65_535 {
             return;
         }
         let worker = compile_cs(&gpu.device, CS).expect("the worker must compile");

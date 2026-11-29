@@ -8,7 +8,8 @@
 use std::ffi::{CStr, CString};
 use std::sync::Arc;
 
-use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
+use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, USER_VIEW_BIAS, UserData};
+use victory_shader::RootType;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -385,17 +386,33 @@ pub(crate) fn bounded_root_srvs() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ROOT_SRV_DIRECT").is_none())
 }
 
+/// One root view in the title and its parameter in the host root signature.
+#[derive(Clone, Copy)]
+pub(crate) struct RootViewBinding {
+    pub(crate) slot: u8,
+    pub(crate) param: u32,
+    /// The shader adds the byte offset of a raw SRV whose view starts early.
+    pub(crate) biased: bool,
+}
+
+impl RootViewBinding {
+    fn new(slot: u8, param: u32, kind: D3D12_ROOT_PARAMETER_TYPE, words: &[UserData]) -> Self {
+        let biased = kind == D3D12_ROOT_PARAMETER_TYPE_SRV
+            && words.iter().any(|word| word.slot == slot && word.root == RootType::Other(USER_VIEW_BIAS));
+        Self { slot, param, biased }
+    }
+}
+
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
-    /// Root parameters of its root views: (title root parameter, ours).
-    pub(crate) root_cbvs: Vec<(u8, u32)>,
-    pub(crate) root_srvs: Vec<(u8, u32)>,
+    pub(crate) root_cbvs: Vec<RootViewBinding>,
+    pub(crate) root_srvs: Vec<RootViewBinding>,
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
-    pub(crate) root_uavs: Vec<(u8, u32)>,
+    pub(crate) root_uavs: Vec<RootViewBinding>,
 }
 
 impl Stage {
@@ -535,6 +552,9 @@ impl HostPipeline {
                 ),
             ] {
                 for &slot in slots {
+                    out.push(RootViewBinding::new(
+                        slot, params.len() as u32, kind, &t.user_data,
+                    ));
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
                     // Ours, not the title's, stay root descriptors: the
                     // table of strides, the directory of title memory by
@@ -566,7 +586,6 @@ impl HostPipeline {
                             OffsetInDescriptorsFromTableStart: 0,
                         }));
                         let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
-                        out.push((slot, params.len() as u32));
                         params.push(D3D12_ROOT_PARAMETER1 {
                             ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                             Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -579,7 +598,6 @@ impl HostPipeline {
                         });
                         continue;
                     }
-                    out.push((slot, params.len() as u32));
                     params.push(D3D12_ROOT_PARAMETER1 {
                         ParameterType: kind,
                         Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -620,9 +638,16 @@ impl HostPipeline {
                 return None;
             }
         };
-        // Not from the library if it has static samplers (their places in the
-        // driver's table differ between runs: `library::with_static_samplers`).
-        let _samplers = super::library::with_static_samplers(!samplers.is_empty());
+        // Not from the library if it has static samplers whose places in the
+        // driver's table may differ between runs; those `samplers::prime` made
+        // hold theirs (`library::with_static_samplers`).
+        let places = if samplers.is_empty() {
+            None
+        } else {
+            let all: Vec<_> = stages.iter().filter_map(|(s, _)| s.translated()).flat_map(|t| t.host.static_samplers.iter().copied()).collect();
+            super::samplers::primed_places(&all)
+        };
+        let _samplers = super::library::with_static_samplers(!samplers.is_empty(), places.as_deref());
         let code = |i: usize| {
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -1320,6 +1345,34 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    #[test]
+    fn root_view_bias_is_specific_to_the_srv_and_its_title_slot() {
+        use victory_shader::emit::USER_VIEW_ADDRESS;
+
+        let word = |slot, root| UserData { index: 0, slot, root, dword: 0 };
+        let bias = RootType::Other(USER_VIEW_BIAS);
+        let words = [
+            word(2, RootType::Constants),
+            word(64, RootType::Other(USER_VIEW_ADDRESS)),
+            word(2, bias),
+            word(255, bias),
+            word(2, bias),
+        ];
+        for kind in [
+            D3D12_ROOT_PARAMETER_TYPE_CBV,
+            D3D12_ROOT_PARAMETER_TYPE_SRV,
+            D3D12_ROOT_PARAMETER_TYPE_UAV,
+        ] {
+            for slot in 0..=u8::MAX {
+                let view = RootViewBinding::new(slot, 17, kind, &words);
+                assert_eq!((view.slot, view.param), (slot, 17));
+                let expected = kind == D3D12_ROOT_PARAMETER_TYPE_SRV && matches!(slot, 2 | 255);
+                assert_eq!(view.biased, expected);
+            }
+        }
+        assert!(!RootViewBinding::new(2, 17, D3D12_ROOT_PARAMETER_TYPE_SRV, &[]).biased);
+    }
 
     /// A triangle mesh shader of our own and a pixel shader for it.
     const MS: &str = "struct V { float4 p : SV_Position; };

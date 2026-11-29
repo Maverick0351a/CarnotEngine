@@ -313,6 +313,7 @@ The on/off switches below (`...=1`) are off when unset or set to `0`.
 | `VICTORY_WATCH=<rva>,...` | logs a title u32 when it changes |
 | `VICTORY_POKE=<rva>:<byte>,...` | writes a title byte twice a second (a hang watchdog's tick, say) |
 | `VICTORY_KEYS=30:Enter,35:X` | presses keys at those seconds, focus or not |
+| `VICTORY_KEYS_FROM=world` | `VICTORY_KEYS` counts from the world's first frame (500 draws or more), so a route starts at the same place whatever loading took; `VICTORY_KEYS_FILE` is not held back |
 | `VICTORY_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
 | `VICTORY_CAPTURE=<dir>` | saves presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`) |
 | `VICTORY_CAPTURE_ON_REQUEST=1` | create an empty `next-frame.request` in the capture directory to record one upcoming frame, including its operations and any enabled target dumps |

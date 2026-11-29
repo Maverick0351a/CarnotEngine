@@ -67,6 +67,22 @@ fn bad_keys<'a>(text: &'a str, fingerprint: &str) -> HashSet<&'a str> {
         .collect()
 }
 
+fn used_list_has_pipelines(list: &str) -> bool {
+    list.lines().any(|line| !line.trim().is_empty())
+}
+
+/// Whether an earlier run left pipelines for `preload` to select by default.
+/// A missing list is normal before the first run; other read errors are not
+/// silently turned into an expensive all-pipeline warm-up.
+pub fn used_pipelines_recorded() -> Result<bool> {
+    let file = folder()?.join("early-pipelines.txt");
+    match std::fs::read_to_string(&file) {
+        Ok(list) => Ok(used_list_has_pipelines(&list)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("reading {}", file.display())),
+    }
+}
+
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
@@ -182,6 +198,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     Ok(())
 }
 
+fn library_workers(jobs: Option<usize>, pipelines: usize) -> usize {
+    let requested = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3);
+    requested.max(1).min(pipelines)
+}
+
 /// `victory preload`'s last step: the pipelines a run makes while it loads
 /// (the early list) and those that take a second or more, made again in this
 /// process and stored in the host pipeline library the runs load at their
@@ -208,7 +229,7 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
-    let threads = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3).max(1);
+    let threads = library_workers(jobs, all.len());
     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
     let began = Instant::now();
     let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
@@ -340,5 +361,21 @@ mod tests {
         // A fingerprint is compared without case; a word that is not one is a reason.
         assert!(bad_keys(&format!("{current} fp=1234567890ABCDEF x"), fp).contains(current.as_str()));
         assert!(bad_keys(&format!("{current} fp=nothex x"), other).contains(current.as_str()));
+    }
+
+    #[test]
+    fn library_workers_each_have_a_pipeline() {
+        assert_eq!(library_workers(Some(64), 0), 0);
+        assert_eq!(library_workers(Some(64), 3), 3);
+        assert_eq!(library_workers(Some(2), 9), 2);
+        assert_eq!(library_workers(Some(0), 1), 1);
+    }
+
+    #[test]
+    fn used_list_ignores_empty_lines() {
+        assert!(!super::used_list_has_pipelines(""));
+        assert!(!super::used_list_has_pipelines("  \n\t\n"));
+        assert!(super::used_list_has_pipelines("0123456789abcdef\n"));
+        assert!(super::used_list_has_pipelines("\n  \n0123456789abcdef"));
     }
 }

@@ -265,6 +265,32 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
     }
 }
 
+/// The shaders and graphics states of the pipelines known in `dir` whose keys
+/// `wanted` holds (as the early list writes them), in the file's order.
+#[allow(clippy::type_complexity)]
+pub(super) fn recipes(dir: &Path, wanted: &HashSet<String>) -> Vec<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
+    let mut places = HashMap::new();
+    walk_shaders(dir, |stage, hash, at, len| {
+        places.insert(hash, (stage, at, len));
+    });
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
+    let mut entries = Vec::new();
+    walk_pipelines(dir, |_, bytes| {
+        let key: String = bytes.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect();
+        if wanted.contains(&key) {
+            entries.push(bytes.to_vec());
+        }
+    });
+    let mut read = |hash: &[u8; 32]| {
+        let &(_, at, len) = places.get(hash)?;
+        let mut bytes = vec![0; len as usize];
+        file.seek(SeekFrom::Start(at)).ok()?;
+        file.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    };
+    entries.iter().filter_map(|entry| parse(entry, &mut read)).collect()
+}
+
 #[allow(clippy::type_complexity)]
 fn parse(
     entry: &[u8],

@@ -62,6 +62,9 @@ pub fn monitor_pads(seconds: u64) {
 #[cfg(windows)]
 mod stadia;
 
+#[cfg(any(windows, test))]
+mod menu_pad;
+
 /// Stops the motors of the PlayStation pads read over HID, before the
 /// process ends (XInput pads stop by themselves when it does).
 pub(crate) fn stop_rumble() {
@@ -1626,6 +1629,7 @@ mod host {
         empty_until: [Option<Instant>; PADS],
         shim_slots: [bool; PADS],
         mouse: MouseState,
+        menu_pad: menu_pad::MenuPad,
         /// The input snapshot for this poll and the HID connection owning each slot.
         pads: [Option<PadState>; PADS],
         hid_slots: [Option<u64>; PADS],
@@ -1634,9 +1638,6 @@ mod host {
 
     impl Host {
         fn xinput(&mut self, slot: usize) -> Option<PadState> {
-            if super::mnk::enabled() {
-                return None;
-            }
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return None;
             }
@@ -1705,12 +1706,15 @@ mod host {
             // 1 too. The F1 menu's DualSense source: both, no XInput.
             if slot == 0 {
                 use super::playstation::Mode;
+                // Mouse and keyboard owns the gameplay slot: no XInput pad there.
+                let mnk = super::mnk::enabled();
                 let dualsense_only = controls() == Controls::DualSense;
-                let xinput = if dualsense_only { [None; PADS] } else { std::array::from_fn(|slot| self.xinput(slot)) };
+                let xinput = if dualsense_only || mnk { [None; PADS] } else { std::array::from_fn(|slot| self.xinput(slot)) };
                 let sony = if dualsense_only { Mode::Both } else { super::playstation::mode() };
                 let generic = super::generic::enabled();
-                let mode = if sony == Mode::Off && generic { Mode::Auto } else { sony };
-                self.pads = super::playstation::slots(mode, xinput, &mut self.hid_slots, || {
+                let hid_mode = if sony == Mode::Off && generic { Mode::Auto } else { sony };
+                let previous_hid = self.hid_slots[0];
+                self.pads = super::playstation::slots(hid_mode, xinput, &mut self.hid_slots, || {
                     let mut pads =
                         if sony == Mode::Off { Vec::new() } else { super::playstation::pads() };
                     if generic {
@@ -1725,6 +1729,30 @@ mod host {
                 {
                     *free = Some(stadia);
                 }
+                let mode = victory_gpu::settings_pad_mode();
+                // XInput and Sony HID can trade slot zero without an empty sample in between.
+                if mode != victory_gpu::SettingsPadMode::Off && previous_hid != self.hid_slots[0] {
+                    self.menu_pad.disconnected(victory_gpu::settings_pad_key);
+                }
+                // Mouse and keyboard owns the gameplay slot. A physical XInput
+                // sample for menu navigation must never enter the game snapshot.
+                let mut menu_only;
+                let input = if mnk && mode != victory_gpu::SettingsPadMode::Off && self.pads[0].is_none() {
+                    menu_only = self.xinput(0);
+                    &mut menu_only
+                } else {
+                    &mut self.pads[0]
+                };
+                self.menu_pad.filter(
+                    input,
+                    mode,
+                    || {
+                        let (open, pending) = victory_gpu::settings_pad_capture();
+                        (focused(), open, pending)
+                    },
+                    Instant::now,
+                    victory_gpu::settings_pad_key,
+                );
                 return self.pad_activity.first_pad(
                     &self.pads,
                     Instant::now,
@@ -1815,11 +1843,33 @@ mod host {
         })
     }
 
+    /// `VICTORY_KEYS_FROM=world`: scripted keys count from the world's first
+    /// frame (the first of 500 draws or more, `victory_gpu::world_since`)
+    /// instead of from when input starts, and none is pressed before it. A
+    /// route then begins at the same place whatever the loading took.
+    fn from_world() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("VICTORY_KEYS_FROM").is_ok_and(|v| v.trim().eq_ignore_ascii_case("world"));
+            if on {
+                tracing::info!("scripted keys count from the world's first frame (VICTORY_KEYS_FROM=world)");
+            }
+            on
+        })
+    }
+
+    /// What `VICTORY_KEYS` times count from: when input started, or with
+    /// [`from_world`] the world's first frame (none before it).
+    fn script_base(start: Instant, world: Option<Instant>, from_world: bool) -> Option<Instant> {
+        if from_world { world } else { Some(start) }
+    }
+
     /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
     /// 0.2 s that long after input starts (`<from>-<to>:<key>`: all that
-    /// time), with or without focus. Keys as [`key_code`] names them (the
-    /// stand-in pad's table maps them to buttons). Also the keys of
-    /// [`live`] (`VICTORY_KEYS_FILE`).
+    /// time; with `VICTORY_KEYS_FROM=world`, after the world's first frame),
+    /// with or without focus. Keys as [`key_code`] names them (the stand-in
+    /// pad's table maps them to buttons). Also the keys of [`live`]
+    /// (`VICTORY_KEYS_FILE`).
     fn scripted() -> Vec<u8> {
         static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
@@ -1836,12 +1886,13 @@ mod host {
             (Instant::now(), keys.collect())
         });
         let (start, keys) = &*SCRIPT;
-        let now = start.elapsed();
-        let mut down: Vec<u8> = keys
-            .iter()
-            .filter(|&&(from, to, _)| (from..to).contains(&now))
-            .map(|&(_, _, vk)| vk)
-            .collect();
+        let mut down: Vec<u8> = match script_base(*start, victory_gpu::world_since(), from_world()) {
+            Some(base) => {
+                let now = base.elapsed();
+                keys.iter().filter(|&&(from, to, _)| (from..to).contains(&now)).map(|&(_, _, vk)| vk).collect()
+            }
+            None => Vec::new(),
+        };
         for vk in live() {
             if !down.contains(&vk) {
                 down.push(vk);
@@ -1875,7 +1926,9 @@ mod host {
     /// (keys as [`key_code`] names them), e.g. `Enter`, `W 3` (walk ahead for
     /// three seconds) or `Enter 0.2 5`. A thread of ours reads what was
     /// appended every 50 ms; lines in the file before the run are skipped.
-    /// With or without focus, as [`scripted`]. The keys held now.
+    /// With or without focus, as [`scripted`]; not held back by
+    /// `VICTORY_KEYS_FROM` (a driver passes the menus this way). The keys
+    /// held now.
     fn live() -> Vec<u8> {
         use std::io::{Read, Seek, SeekFrom};
         use std::sync::Mutex;
@@ -1938,6 +1991,17 @@ mod host {
         assert_eq!(live_line("D x", t).unwrap().hold, Duration::from_millis(200));
         assert!(live_line("Shift", t).is_none());
         assert!(live_line("", t).is_none());
+    }
+
+    #[test]
+    fn keys_from_the_world() {
+        let t = Instant::now();
+        let world = t + Duration::from_secs(90);
+        // VICTORY_KEYS: from input's start, or from the world (nothing before it).
+        assert_eq!(script_base(t, None, false), Some(t));
+        assert_eq!(script_base(t, Some(world), false), Some(t));
+        assert_eq!(script_base(t, None, true), None);
+        assert_eq!(script_base(t, Some(world), true), Some(world));
     }
 
     /// The foreground window is one of ours (the title's or our fallback).

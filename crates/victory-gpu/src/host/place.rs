@@ -388,14 +388,27 @@ const LATE_MOST: usize = 64;
 /// bottom-of-pipe write, from title memory, which by then has what the card
 /// stored. Otherwise it stays at submission.
 pub(crate) fn late_size_copy(dst: usize, src: usize, len: usize) -> bool {
-    if !by_address_sources() || len > LATE_MOST || crate::shadow::peek(dst as u64, len as u64).is_some_and(|s| !s.in_place()) {
+    if !by_address_sources() || len > LATE_MOST {
         return false;
     }
-    match crate::shadow::peek(src as u64, len as u64) {
+    let dst_copy = crate::shadow::peek(dst as u64, len as u64).is_some_and(|s| !s.in_place());
+    let source = crate::shadow::peek(src as u64, len as u64).map(|s| (s.written(), s.in_place(), s.stores_kept()));
+    late(true, len, dst_copy, source, || crate::memory::in_size_pages(src as u64, len as u64))
+}
+
+/// [`late_size_copy`] of what was found: the switch, the length, whether the
+/// destination has a host copy (not in place), the source's host copy
+/// (written, in place, stores kept) if it has one, and whether its range lies
+/// in the builder's size pages. Pure, for testing.
+fn late(on: bool, len: usize, dst_copy: bool, source: Option<(bool, bool, bool)>, in_size_pages: impl FnOnce() -> bool) -> bool {
+    if !on || len > LATE_MOST || dst_copy {
+        return false;
+    }
+    match source {
         // (A size the builder stored there comes back with the landing of its
         // list: `crate::memory::small` declares it.)
-        None => crate::memory::in_size_pages(src as u64, len as u64),
-        Some(s) => owned(s.written(), s.in_place(), s.stores_kept(), true),
+        None => in_size_pages(),
+        Some((written, in_place, kept)) => owned(written, in_place, kept, true),
     }
 }
 
@@ -733,6 +746,29 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_size_copy_goes_behind_its_list_only_when_each_condition_holds() {
+        use super::late;
+        let yes = || true;
+        let no = || false;
+        // Switch off.
+        assert!(!late(false, 8, false, None, yes));
+        // Longer than a size.
+        assert!(!late(true, 65, false, None, yes));
+        assert!(late(true, 64, false, None, yes));
+        // The destination has a host copy (not in place).
+        assert!(!late(true, 8, true, None, yes));
+        // No source copy: only out of the builder's size pages.
+        assert!(!late(true, 8, false, None, no));
+        assert!(late(true, 8, false, None, yes));
+        // A source copy: the shaders' (written or stores kept), never in place;
+        // the size pages are not asked.
+        assert!(late(true, 8, false, Some((false, false, true)), no));
+        assert!(late(true, 8, false, Some((true, false, false)), no));
+        assert!(!late(true, 8, false, Some((false, false, false)), yes));
+        assert!(!late(true, 8, false, Some((true, true, true)), yes));
+    }
+
     #[test]
     fn by_address_sources_are_the_shaders_only_when_asked() {
         // (written, in place, stores kept, switch)

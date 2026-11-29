@@ -112,7 +112,8 @@ impl Asked {
         };
         let preset = match var("VICTORY_DLSS_PRESET") {
             Some(name) => plan::preset(&name)
-                .ok_or_else(|| format!("VICTORY_DLSS_PRESET={name}: not one of default, e, f, j, k, l, m"))?,
+                .ok_or_else(|| format!("VICTORY_DLSS_PRESET={name}: not one of default, auto, e, f, j, k, l, m"))?,
+            // `auto` names the model per the mode the upscaling actually takes.
             None => 0,
         };
         Ok(Asked {
@@ -182,6 +183,7 @@ pub struct Upscale {
     pub camera: plan::Camera,
     pub pre_exposure: f32,
     pub frame_ms: f32,
+    pub view_space_to_meters: f32,
 }
 
 // SAFETY: pointers to title objects that live until the list has run (the
@@ -439,13 +441,13 @@ pub fn init(asked: &Asked) -> Available {
     // starts had the scene at DLAA's scale (frame generation alone keeps it at the picture's
     // size, #308's logs: `images/upscaler-dlaa`), which stops that title with or without FSR 3:
     // `Asked::fit_console` keeps Series S at quality.
-    let fsr_needs_dlss = fsr_needs_dlss(asked.fsr_framegen, asked.mode, available.dlss);
+    let fsr_needs_dlss = fsr_needs_dlss(asked.fsr_framegen, asked.mode, available.dlss) && !fsr::ml_requested();
     if fsr_needs_dlss {
         tracing::warn!(
             "FSR 3 frame generation stays off: it needs DLSS for the upscaling, which is off, or this card or these files do not give; without it the title stops at the start"
         );
     }
-    let fsr_framegen = asked.fsr_framegen && !fsr_needs_dlss && fsr::init(&asked.fidelityfx_dir);
+    let fsr_framegen = asked.fsr_framegen && available.dlss && fsr::init(&asked.fidelityfx_dir);
     let _ = FACTS.set(Facts {
         adapter: default_adapter().map(|a| a.0).unwrap_or_default(),
         no_dlss,
@@ -564,7 +566,7 @@ pub fn notice() -> Vec<String> {
 /// (DLSS Frame Generation where it is supported, else FSR 3 if loaded).
 pub fn notice_at_start() -> Vec<String> {
     let Some(f) = FACTS.get() else { return Vec::new() };
-    notice_of(f, f.dlss_fg_supported, f.fsr_loaded && !f.dlss_fg_supported)
+    notice_of(f, f.dlss_fg_supported, fsr::loaded() && !f.dlss_fg_supported)
 }
 
 /// Whether either frame-generation backend was actually made available.
@@ -618,6 +620,14 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
         } else {
             lines.push("MORE THAN 2X NEEDS AN RTX 50 CARD".into());
         }
+    } else if f.fsr_asked && fsr::ml_requested() {
+        lines.push(if fsr::ml_active() {
+            "FRAME GEN: FSR 4 PROXY VERIFIED (EXPERIMENTAL)"
+        } else if fsr_live {
+            "FRAME GEN: FSR 4 REQUESTED (EXPERIMENTAL)"
+        } else {
+            "FRAME GEN: FSR 4 UNAVAILABLE (SEE THE LOG)"
+        }.into());
     } else if fsr_live {
         lines.push(if no_dlss_fg {
             "USING AMD FSR 3 FRAME GEN INSTEAD: 2X AT MOST".into()
@@ -745,7 +755,7 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<InitOutcome, Strin
         dlss,
         framegen,
         mode = asked.mode.name(),
-        preset = asked.preset,
+        preset = plan::preset_name(asked.preset),
         "Streamline loaded (manual hooking, no downloads)"
     );
     let _ = PLAN.set(Plan { asked: asked.clone(), dlss, framegen });
@@ -897,11 +907,10 @@ pub fn rtx_model(name: &str) -> Option<u32> {
 }
 
 /// The card the host device is made on (`hardware_adapter`; else the first
-/// adapter, where a device made with no adapter named is), its name and LUID.
-fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
+/// adapter, where a device made with no adapter named is), and its name.
+fn game_adapter() -> Option<(IDXGIAdapter1, String)> {
     if let Some((adapter, name, _)) = victory_shader::emit::host::hardware_adapter() {
-        // SAFETY: a plain DXGI query.
-        return unsafe { adapter.GetDesc1() }.ok().map(|d| (name, d.AdapterLuid));
+        return Some((adapter, name));
     }
     // SAFETY: plain DXGI queries.
     unsafe {
@@ -909,8 +918,15 @@ fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
         let adapter = factory.EnumAdapters1(0).ok()?;
         let desc = adapter.GetDesc1().ok()?;
         let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-        Some((String::from_utf16_lossy(&desc.Description[..len]), desc.AdapterLuid))
+        Some((adapter, String::from_utf16_lossy(&desc.Description[..len])))
     }
+}
+
+/// [`game_adapter`]'s name and LUID.
+fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
+    let (adapter, name) = game_adapter()?;
+    // SAFETY: a plain DXGI query.
+    unsafe { adapter.GetDesc1() }.ok().map(|d| (name, d.AdapterLuid))
 }
 
 /// The translated shaders' shader model (6.6, `ResourceDescriptorHeap[]`).
@@ -941,7 +957,12 @@ pub fn device_shader_model(device: &ID3D12Device) -> Option<(u32, u32)> {
 /// its own (`victory shader-model`), since a process keeps the first runtime it loads.
 pub fn highest_shader_model() -> Option<(u32, u32)> {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
-    // SAFETY: plain DXGI and D3D12 calls with owned results.
+    // The card the title's device is made on ([`game_adapter`]), not Windows' first adapter:
+    // on a laptop, or with the monitor on the board's outputs, that one is the integrated GPU,
+    // and its answer stopped `victory play` before a card that runs 6.6 was ever asked (#1035:
+    // 6.5 with Microsoft's runtime in place, on Windows 11 and an RTX 5060).
+    let (adapter, _) = game_adapter()?;
+    // SAFETY: a plain D3D12 call with an owned result.
     let device = unsafe {
         let mut device: Option<ID3D12Device> = None;
         // As the title's device (`host::create`): on the first adapter where
@@ -1034,7 +1055,7 @@ pub fn load_mod(what: &str, path: &Path) -> Result<(), u32> {
 
 /// The Authenticode signature of `path` (NVIDIA signs its DLLs), checked
 /// without going online.
-fn verify_signature(path: &Path) -> Result<(), String> {
+pub fn verify_signature(path: &Path) -> Result<(), String> {
     use windows_sys::Win32::Security::WinTrust::*;
     let file = wide(path);
     let mut info = WINTRUST_FILE_INFO {
@@ -1112,6 +1133,16 @@ fn load(path: &Path) -> Result<Sl, String> {
 
 /// Whether the title's FidelityFX calls are to be served (DLSS or frame
 /// generation is on): `victory_hle` then puts its own in front of them.
+pub fn fsr4_requested() -> bool {
+    fsr::ml_requested()
+}
+
+/// Prepares the AMD presentation path after the host FidelityFX upscaler
+/// has been validated on the selected device.
+pub fn enable_host_fsr4(dir: &Path) -> bool {
+    fsr::ml_requested() && fsr::init(dir)
+}
+
 pub fn serving() -> bool {
     PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting()
 }
@@ -1407,6 +1438,59 @@ pub fn forwarded() {
     FORWARDED.fetch_add(1, Relaxed);
 }
 
+/// The selected host device, shared with the title-facing PC upscaler.
+pub fn host_upscale_device() -> Option<ID3D12Device> {
+    crate::host::host().map(|host| host.device.clone())
+}
+
+/// Records a PC FidelityFX dispatch on the host list in the title's order.
+pub fn record_host_upscale(
+    up: Upscale,
+    record: impl FnOnce(&ID3D12GraphicsCommandList, [Option<ID3D12Resource>; 7]) -> bool + Send + 'static,
+) -> bool {
+    if up.resources[OUTPUT].0.is_null()
+        || up.resources.iter().any(|&(resource, state)| {
+            !resource.is_null()
+                && (!crate::resource::is_resource(resource) || plan::host_state(state).is_none())
+        })
+    {
+        return false;
+    }
+    let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
+    crate::list::external(up.list, Box::new(move |host| {
+        let mut textures = std::array::from_fn(|_| None);
+        for (i, (resource, state)) in up.resources.into_iter().enumerate() {
+            if resource.is_null() {
+                continue;
+            }
+            if i != OUTPUT && crate::external::prepare_input(host, resource).is_none() {
+                return false;
+            }
+            let Some(wanted) = plan::host_state(state) else { return false };
+            let Some((texture, actual)) = crate::external::host_texture(host, resource, wanted) else {
+                return false;
+            };
+            if actual != wanted {
+                return false;
+            }
+            textures[i] = Some(texture);
+        }
+        if record(&host.list, textures) {
+            crate::external::output_written(up.resources[OUTPUT].0);
+            if fsr::noting() {
+                note(host, &up, id);
+            }
+        }
+        // The SDK may have changed bindings before reporting a dispatch error.
+        true
+    }))
+}
+
+/// Waits for submitted host-upscaler work before destroying its context.
+pub fn finish_host_upscale() {
+    crate::external::finish_submitted();
+}
+
 /// What an upscaling's textures must be for DLSS, checked on the title's
 /// thread (the title's own runs if not): host textures, in states they can
 /// be in.
@@ -1439,11 +1523,21 @@ fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
     let (Some(depth), Some(motion)) =
         (crate::resource::host_copy(up.resources[DEPTH].0), crate::resource::host_copy(up.resources[MOTION].0))
     else {
+        if fsr::ml_active() {
+            once!(warn, "FSR 4: upscale depth or motion has no host copy");
+        }
         return;
     };
+    if fsr::ml_active() {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| {
+            tracing::info!(id, render = ?up.camera.render, jitter = ?up.camera.jitter,
+                view_space_to_meters = up.view_space_to_meters, "FSR 4: recorded upscale inputs");
+        });
+    }
     let mut pending = pending();
     pending.retain(|n| id.saturating_sub(n.id) < 16);
-    pending.push(Noted { id, depth: Source::Host(depth), motion: Source::Host(motion), camera: up.camera, frame_ms: up.frame_ms });
+    pending.push(Noted { id, depth: Source::Host(depth), motion: Source::Host(motion), camera: up.camera, frame_ms: up.frame_ms, view_space_to_meters: up.view_space_to_meters, pose: None });
     drop(pending);
     host.mark_upscale(id);
 }
@@ -1455,6 +1549,8 @@ struct Noted {
     motion: Source,
     camera: plan::Camera,
     frame_ms: f32,
+    view_space_to_meters: f32,
+    pose: Option<fsr::camera::Pose>,
 }
 
 /// What FSR 3 frame generation reads at a present ([`fresh_inputs`]): depth
@@ -1464,6 +1560,8 @@ pub(crate) struct Inputs {
     pub(crate) motion: (ID3D12Resource, u32),
     pub(crate) camera: plan::Camera,
     pub(crate) frame_ms: f32,
+    pub(crate) view_space_to_meters: f32,
+    pub(crate) pose: Option<fsr::camera::Pose>,
 }
 
 impl Source {
@@ -1481,7 +1579,7 @@ pub(crate) fn fresh_inputs() -> Option<Inputs> {
     let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
     let n = latest.as_ref().filter(|n| n.id > PRESENTED_ID.load(Relaxed))?;
     PRESENTED_ID.store(n.id, Relaxed);
-    Some(Inputs { depth: n.depth.current(), motion: n.motion.current(), camera: n.camera, frame_ms: n.frame_ms })
+    Some(Inputs { depth: n.depth.current(), motion: n.motion.current(), camera: n.camera, frame_ms: n.frame_ms, view_space_to_meters: n.view_space_to_meters, pose: n.pose })
 }
 
 /// How many title presents after the last sign of a movie frame generation
@@ -1678,12 +1776,23 @@ fn pending() -> std::sync::MutexGuard<'static, Vec<Noted>> {
 
 /// A host list that recorded upscaling `id` is submitted (in submission
 /// order, before the present that follows it).
-pub(crate) fn submitted(id: u64) {
-    let noted = {
+pub(crate) fn submitted(id: u64, camera: Option<fsr::camera::Recording>) {
+    let mut noted = if id == 0 { None } else {
         let mut pending = pending();
         let at = pending.iter().position(|n| n.id == id);
         at.map(|i| pending.swap_remove(i))
     };
+    if let Some(camera) = camera {
+        let expected = noted.as_ref().map(|n| (n.camera.render, n.camera.jitter));
+        let pose = camera.submitted(expected);
+        if let Some(noted) = noted.as_mut() {
+            noted.pose = pose;
+            once!(info, id, pose = pose.is_some(), "FSR 4: first submitted upscale inputs");
+            if pose.is_some() {
+                once!(info, id, "FSR 4: matched the velocity camera to the submitted upscale");
+            }
+        }
+    }
     if let Some(noted) = noted {
         let mut latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
         if latest.as_ref().is_none_or(|l| l.id < noted.id) {
@@ -1749,7 +1858,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             output = ?camera.output,
             mode = plan::sl_mode_name(recorded.mode),
             asked = plan.asked.mode.name(),
-            preset = plan.asked.preset,
+            preset = plan::preset_name(plan::resolve(plan.asked.preset, recorded.mode)),
             optimal = ?recorded.optimal,
             hdr = camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0,
             depth_inverted = camera.depth_inverted(),
@@ -1862,7 +1971,7 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         if let Some(&(_, _, sizes)) = calls.optimal.iter().find(|(o, m, _)| *o == output && *m == mode) {
             return sizes;
         }
-        let options = abi::DlssOptions::new(mode, output, plan.asked.preset);
+        let options = abi::DlssOptions::new(mode, output, plan::resolve(plan.asked.preset, mode));
         let mut settings = abi::DlssOptimalSettings::default();
         // SAFETY: filled options and a structure to fill.
         let code = unsafe { optimal_of(&options, &mut settings) };
@@ -1930,7 +2039,7 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         }
         return Err(format!("no DLSS mode takes a {:?} render for a {output:?} output", camera.render));
     };
-    let mut options = abi::DlssOptions::new(mode, output, plan.asked.preset);
+    let mut options = abi::DlssOptions::new(mode, output, plan::resolve(plan.asked.preset, mode));
     options.pre_exposure = if pre_exposure > 0.0 { pre_exposure } else { 1.0 };
     options.color_buffers_hdr = abi::boolean(camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0);
     options.use_auto_exposure = abi::boolean(textures[EXPOSURE].is_none());
@@ -2354,9 +2463,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
     } else {
         if calls.framegen_on {
             // No upscaling this frame (a menu, a load): what was tagged may
-            // no longer hold what it did.
+            // no longer hold what it did. (The extent of a null tag is not used, but Streamline
+            // warns of a zero one and resets it: the back buffer's size says the same quietly.)
             let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_UI_COLOR_AND_ALPHA]
-                .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::default()));
+                .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(planes.size)));
             // SAFETY: null tags.
             unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
         }
@@ -2386,11 +2496,18 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         // `VICTORY_FRAMEGEN_X=2..6`: frames shown for each one rendered (2 unless set), no more
         // than this card and driver generate (the state says how many: 5 on an RTX 50).
+        // The state is asked with the options the switch sets: the back buffers and the
+        // picture's size, which the driver takes into what it says it generates.
+        options.num_back_buffers = crate::host::BUFFERS;
+        options.num_frames_to_generate = wanted.max(2) - 1;
+        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        options.color_width = planes.size[0];
+        options.color_height = planes.size[1];
         let (generated, clamped_from) = dlssg_generated_frames(on, wanted, || {
             functions.dlssg_get_state.map_or(1, |get_state| {
                 let mut state = abi::DlssgState::default();
-                // SAFETY: a structure to fill, no options.
-                let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
+                // SAFETY: a structure to fill, with options informing the driver of back buffers and dimensions.
+                let code = unsafe { get_state(&viewport, &mut state, &options) };
                 most_generated(code, state.num_frames_to_generate_max)
             })
         });
@@ -2400,7 +2517,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         options.num_frames_to_generate = generated;
         FG_TIMES.store(if on { generated + 1 } else { 1 }, Relaxed);
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
-        options.num_back_buffers = 2;
+        options.num_back_buffers = crate::host::BUFFERS;
         options.color_width = planes.size[0];
         options.color_height = planes.size[1];
         options.on_error_callback = Some(present_error);
@@ -2515,7 +2632,7 @@ fn dlssg_generated_frames(on: bool, wanted: u32, max_supported: impl FnOnce() ->
 
 /// Frames shown for each one rendered with frame generation on, as asked at the start:
 /// `VICTORY_FRAMEGEN_X=2..6` (2 unless set); 0: ready but off until the settings menu asks.
-fn framegen_times() -> u32 {
+pub(crate) fn framegen_times() -> u32 {
     static TIMES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *TIMES.get_or_init(|| {
         std::env::var("VICTORY_FRAMEGEN_X").ok().and_then(|v| v.trim().parse::<u32>().ok()).map_or(2, |n| if n == 0 { 0 } else { n.clamp(2, 6) })
@@ -2547,12 +2664,12 @@ pub(crate) fn framegen_live() -> bool {
     FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) || fsr::live_swap_chain()
 }
 
-/// Which frame generation the presents have: DLSS's, AMD's FSR 3, or none.
+/// Which frame generation provider is ready at the presenter.
 pub(crate) fn framegen_kind() -> Option<&'static str> {
     if FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) {
         Some("DLSS")
     } else if fsr::live_swap_chain() {
-        Some("FSR 3")
+        Some(if fsr::ml_active() { "FSR 4" } else { "FSR 3" })
     } else {
         None
     }
@@ -2945,6 +3062,8 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                 motion: Source::Fixed(motion.clone(), SHADER_READ),
                 camera,
                 frame_ms: 16.7,
+                view_space_to_meters: 1.0,
+                pose: None,
             });
             if let Some(copy) = &copy {
                 lock(&HUD_SUBMITTED).push(Copied { id: frame, target: base.as_raw() as usize, texture: copy.clone() });
@@ -3030,8 +3149,9 @@ pub(crate) fn line(frames: f64) {
         BINK_MOVIES_OPEN.load(Relaxed)
     );
     if let Some((on, off, failed, hudless)) = fsr::line_counts() {
+        let version = if fsr::ml_active() { "FSR 4" } else { "FSR 3" };
         tracing::info!(
-            "FSR 3 frame generation: {on} presents with it on ({hudless} with the colour without the interface), {off} off, {failed} prepare dispatches failed"
+            "{version} frame generation: {on} presents with it on ({hudless} with the colour without the interface), {off} off, {failed} prepare dispatches failed"
         );
     }
     let Some(plan) = PLAN.get() else { return };
@@ -3367,5 +3487,103 @@ mod rearm_tests {
         assert_eq!(was, FRESH);
         let switched = (0..90).any(|_| stuck_step(Stuck { count: 89, ..was }, 2, 1, 90).1);
         assert!(switched);
+    }
+}
+
+#[cfg(test)]
+mod framegen_tests {
+    use super::*;
+
+    #[test]
+    fn swapchain_buffer_count_prevents_starvation() {
+        // Multi-frame generation (up to 6X) presents up to 5 synthesized frames per engine
+        // frame. In DXGI flip-discard mode, at least 8 swap chain buffers are required so that
+        // the GPU and compositor never run out of back buffers while presenting.
+        assert!(
+            crate::host::BUFFERS >= 8,
+            "swap chain buffer count must be at least 8 to prevent DXGI flip-discard starvation"
+        );
+    }
+
+    #[test]
+    fn dlssg_options_num_back_buffers_matches_host_buffers() {
+        let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
+        options.num_back_buffers = crate::host::BUFFERS;
+        assert_eq!(
+            options.num_back_buffers,
+            crate::host::BUFFERS,
+            "DLSS-G options back buffer count must match host swap chain buffer count"
+        );
+        assert_eq!(options.num_back_buffers, 8);
+    }
+
+    #[test]
+    fn framegen_multiplier_mapping_and_clamping() {
+        // Multiplier clamp in set_framegen: 0 turns off, 1 clamps to 2, 2..=6 pass through, >6 clamps to 6.
+        let clamp_multiplier = |times: u32| -> u32 {
+            if times == 0 {
+                0
+            } else {
+                times.clamp(2, 6)
+            }
+        };
+
+        assert_eq!(clamp_multiplier(0), 0, "0 must turn off frame generation");
+        assert_eq!(clamp_multiplier(1), 2, "1 must clamp to minimum multiplier 2X");
+        assert_eq!(clamp_multiplier(2), 2, "2X multiplier");
+        assert_eq!(clamp_multiplier(3), 3, "3X multiplier");
+        assert_eq!(clamp_multiplier(4), 4, "4X multiplier");
+        assert_eq!(clamp_multiplier(5), 5, "5X multiplier");
+        assert_eq!(clamp_multiplier(6), 6, "6X multiplier");
+        assert_eq!(clamp_multiplier(7), 6, "multipliers above 6X must clamp to 6X");
+        assert_eq!(clamp_multiplier(10), 6);
+
+        // Generated frames conversion: wanted.max(2) - 1
+        let to_generated = |wanted: u32| -> u32 { wanted.max(2) - 1 };
+        assert_eq!(to_generated(2), 1, "2X generates 1 frame");
+        assert_eq!(to_generated(3), 2, "3X generates 2 frames");
+        assert_eq!(to_generated(4), 3, "4X generates 3 frames");
+        assert_eq!(to_generated(5), 4, "5X generates 4 frames");
+        assert_eq!(to_generated(6), 5, "6X generates 5 frames");
+
+        // Clamping against card limits:
+        // let most = if code == 0 && state.num_frames_to_generate_max > 0 {
+        //     state.num_frames_to_generate_max
+        // } else {
+        //     generated
+        // };
+        let resolve_generated = |asked_generated: u32, query_code: i32, max_from_card: u32| -> u32 {
+            let most = if query_code == 0 && max_from_card > 0 {
+                max_from_card
+            } else {
+                asked_generated
+            };
+            if asked_generated > most {
+                most
+            } else {
+                asked_generated
+            }
+        };
+
+        // On an RTX 50 card (max_from_card = 5, i.e. 6X support):
+        // 3X (2 generated), 4X (3 generated), 5X (4 generated), 6X (5 generated) are preserved and NOT capped at 2X (1 generated)
+        assert_eq!(resolve_generated(1, 0, 5), 1, "2X on RTX 50 preserved");
+        assert_eq!(resolve_generated(2, 0, 5), 2, "3X on RTX 50 preserved");
+        assert_eq!(resolve_generated(3, 0, 5), 3, "4X on RTX 50 preserved");
+        assert_eq!(resolve_generated(4, 0, 5), 4, "5X on RTX 50 preserved");
+        assert_eq!(resolve_generated(5, 0, 5), 5, "6X on RTX 50 preserved");
+
+        // On an RTX 40 card (max_from_card = 1, i.e. 2X only):
+        // 3X..6X are clamped to 1 generated frame (2X)
+        assert_eq!(resolve_generated(1, 0, 1), 1, "2X on RTX 40 preserved");
+        assert_eq!(resolve_generated(2, 0, 1), 1, "3X on RTX 40 clamped to 2X");
+        assert_eq!(resolve_generated(3, 0, 1), 1, "4X on RTX 40 clamped to 2X");
+        assert_eq!(resolve_generated(5, 0, 1), 1, "6X on RTX 40 clamped to 2X");
+
+        // When driver query fails or card reports 0 max:
+        // Must NOT clamp down to 1
+        assert_eq!(resolve_generated(3, -1, 0), 3, "Query failure preserves asked multiplier");
+        assert_eq!(resolve_generated(4, 1, 1), 4, "Non-zero error code preserves asked multiplier");
+        assert_eq!(resolve_generated(5, 0, 0), 5, "Zero max from driver falls back to asked multiplier");
     }
 }

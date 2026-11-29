@@ -241,6 +241,9 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
 
 /// Whether frame `n` is saved.
 pub(crate) fn wanted(n: u64) -> bool {
+    let Some(folder) = folder() else {
+        return false;
+    };
     // Before the world, with `VICTORY_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
     let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;
@@ -249,7 +252,25 @@ pub(crate) fn wanted(n: u64) -> bool {
     // run, so single frames cannot be compared between runs).
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(8);
-    folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
+    n.is_power_of_two() || listed(n) || before_world || in_world || asked(folder, n)
+}
+
+/// A file named `now` in the capture folder asks for the next frame (and
+/// is removed), so a tool (`scripts\bench.ps1`) can look at the screen of a
+/// title running in the background whenever it wants. The frame asked for
+/// stays wanted for every check of it.
+fn asked(folder: &std::path::Path, n: u64) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ASKED: AtomicU64 = AtomicU64::new(u64::MAX);
+    if ASKED.load(Relaxed) == n {
+        return true;
+    }
+    let now = folder.join("now");
+    if now.exists() && std::fs::remove_file(&now).is_ok() {
+        ASKED.store(n, Relaxed);
+        return true;
+    }
+    false
 }
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
@@ -670,6 +691,7 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
     let mut out = Vec::with_capacity(w * h * 4);
     let px = |x: usize, y: usize, n: usize| &rows[y * pitch + x * n..][..n];
     let u16_at = |b: &[u8], i: usize| u16::from_le_bytes([b[2 * i], b[2 * i + 1]]);
+    let i16_at = |b: &[u8], i: usize| i16::from_le_bytes([b[2 * i], b[2 * i + 1]]);
     let u32_at = |b: &[u8], i: usize| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap_or([0; 4]));
     // Channel values as floats, then scaled.
     type Decode = Box<dyn Fn(&[u8]) -> [f32; 3]>;
@@ -702,13 +724,15 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
             [small_float(v & 0x7ff, 6), small_float(v >> 11 & 0x7ff, 6), small_float(v >> 22, 5)]
         })),
         9..=10 => (8, Box::new(move |b| [half(u16_at(b, 0)), half(u16_at(b, 1)), half(u16_at(b, 2))])),
-        11..=14 => (8, Box::new(move |b| [0, 1, 2].map(|i| f32::from(u16_at(b, i))))),
+        11 | 12 => (8, Box::new(move |b| [0, 1, 2].map(|i| f32::from(u16_at(b, i))))),
+        13 | 14 => (8, Box::new(move |b| [0, 1, 2].map(|i| f32::from(i16_at(b, i))))),
         33..=34 => (4, Box::new(move |b| [half(u16_at(b, 0)), half(u16_at(b, 1)), 0.0])),
         1..=2 => (16, Box::new(move |b| {
             [0, 1, 2].map(|i| f32::from_bits(u32_at(b, i)))
         })),
         15..=16 => (8, Box::new(move |b| [f32::from_bits(u32_at(b, 0)), f32::from_bits(u32_at(b, 1)), 0.0])),
-        35..=38 => (4, Box::new(move |b| [f32::from(u16_at(b, 0)), f32::from(u16_at(b, 1)), 0.0])),
+        35 | 36 => (4, Box::new(move |b| [f32::from(u16_at(b, 0)), f32::from(u16_at(b, 1)), 0.0])),
+        37 | 38 => (4, Box::new(move |b| [f32::from(i16_at(b, 0)), f32::from(i16_at(b, 1)), 0.0])),
         48..=52 => (2, Box::new(move |b| [f32::from(b[0]), f32::from(b[1]), 0.0])),
         // Single channels (and depth planes): shown as grey.
         39..=43 => (4, Box::new(move |b| [f32::from_bits(u32_at(b, 0)); 3])),
@@ -967,6 +991,113 @@ mod tests {
         assert!(requests.contains(45));
         assert!(!requests.contains(43));
         assert!(!requests.contains(46));
+    }
+
+    #[test]
+    fn signed_normal_targets_keep_negative_channels_dark() {
+        // Two synthetic normals on separate rows, including inter-row padding.
+        let words = [
+            -16384i16, 8192, 16384, 32767, 0, 0, 0, 0, 32767, -32768, 0, 32767,
+        ];
+        let rows: Vec<u8> = words.into_iter().flat_map(i16::to_le_bytes).collect();
+        for format in [13, 14] {
+            // RGBA16_SNORM and RGBA16_SINT
+            assert_eq!(
+                super::to_rgba(format, 1, 2, 16, &rows),
+                Some(vec![0, 63, 127, 255, 255, 0, 0, 255])
+            );
+        }
+        for format in [37, 38] {
+            // RG16_SNORM and RG16_SINT
+            assert_eq!(
+                super::to_rgba(format, 1, 2, 16, &rows),
+                Some(vec![0, 63, 0, 255, 255, 0, 0, 255])
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device with an RGBA16_SNORM render target"]
+    fn signed_normal_readback_matches_the_captured_image() {
+        use super::*;
+        use windows::Win32::Foundation::RECT;
+
+        let host = crate::host::host().expect("D3D12 device");
+        let list = host.new_list().unwrap();
+        let format = DXGI_FORMAT_R16G16B16A16_SNORM;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 2,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        // SAFETY: all objects outlive synchronous execution. The single row contains 16 bytes.
+        unsafe {
+            let mut tex = None;
+            host.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    target,
+                    None,
+                    &mut tex,
+                )
+                .unwrap();
+            let tex = tex.unwrap();
+            let rtv = host.rtv(Some(&tex), None);
+            list.list
+                .ClearRenderTargetView(rtv, &[-0.5, 0.25, 0.5, 1.0], None);
+            list.list.ClearRenderTargetView(
+                rtv,
+                &[1.0, -1.0, 0.0, 1.0],
+                Some(&[RECT {
+                    left: 1,
+                    top: 0,
+                    right: 2,
+                    bottom: 1,
+                }]),
+            );
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &tex,
+                target,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let (buffer, fp) = read_back(&host.device, &list.list, &tex).unwrap();
+            list.close();
+            host.execute(&[&list]);
+            host.device.GetDeviceRemovedReason().unwrap();
+            let mut ptr = std::ptr::null_mut();
+            buffer.Map(0, None, Some(&mut ptr)).unwrap();
+            let bytes = std::slice::from_raw_parts(ptr.cast::<u8>().add(fp.Offset as usize), 16);
+            let rgba = to_rgba(
+                fp.Footprint.Format.0 as u32,
+                2,
+                1,
+                fp.Footprint.RowPitch as usize,
+                bytes,
+            )
+            .unwrap();
+            buffer.Unmap(0, Some(&D3D12_RANGE::default()));
+            eprintln!("Signed normal RGBA readback: {rgba:?}");
+            assert!(
+                rgba.iter()
+                    .zip([0, 63, 127, 255, 255, 0, 0, 255])
+                    .all(|(v, e)| v.abs_diff(e) <= 1)
+            );
+        }
     }
 
     #[test]

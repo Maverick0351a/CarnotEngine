@@ -9,17 +9,26 @@ use windows_sys::Wdk::System::Threading::{
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext,
+    CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext, ReadProcessMemory,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
     SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
-use crate::crash::{MAX_FRAMES, locate, unwind_into};
+use crate::crash::{MAX_FRAMES, locate, unwind_copy};
+
+/// The most of a stack copied for a walk ([rames_of]), and the zeros after.
+const COPY_BYTES: usize = 512 << 10;
+const COPY_SLACK: usize = 64 << 10;
+
+thread_local! {
+    /// A walking thread's copy of the stack it walks, made before any suspend.
+    static COPY: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; COPY_BYTES + COPY_SLACK]);
+}
 
 /// Reads `VICTORY_STACKS` and, if set, starts a thread that prints every
 /// thread's stack at each listed time (seconds from now).
@@ -132,6 +141,9 @@ pub fn dump_stacks() {
 /// The thread's frames and its current and base scheduling priority (0-31).
 pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);
+    // The copy's buffer is made now, before the suspend below (a suspended
+    // thread may hold the heap's lock).
+    COPY.with(|_| ());
     let mut info: BasicInfo = BasicInfo {
         exit_status: 0,
         teb: std::ptr::null(),
@@ -167,15 +179,36 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     // SAFETY: zeroed is a valid CONTEXT.
     let mut context = Aligned(unsafe { std::mem::zeroed() });
     context.0.ContextFlags = CONTEXT_FULL_AMD64;
-    // SAFETY: reads and resumes the thread suspended above; nothing until
-    // the resume allocates or takes a lock the thread could hold besides
-    // the unwinder's own.
-    unsafe {
-        if GetThreadContext(thread, &mut context.0) != 0 {
-            unwind_into(context.0, low, high, &mut frames);
+    // (Local addition, port-3090.) The stack is copied while the thread is
+    // suspended and unwound after the resume, in the copy (unwind_copy):
+    // unwinding the live stack read pages the thread had not committed and
+    // faulted. The read goes through the kernel, which fails where memory is
+    // missing instead of faulting; the buffer was made before the suspend.
+    let _ = (low, high);
+    let copied = COPY.with(|copy| {
+        let mut copy = copy.borrow_mut();
+        let mut got = None;
+        // SAFETY: reads and resumes the thread suspended above; nothing until
+        // the resume allocates or takes a lock the thread could hold.
+        unsafe {
+            if GetThreadContext(thread, &mut context.0) != 0 {
+                let rsp = context.0.Rsp as usize;
+                let want = high.saturating_sub(rsp).min(COPY_BYTES);
+                let mut read = 0usize;
+                let ok = rsp >= low
+                    && want > 0
+                    && ReadProcessMemory(GetCurrentProcess(), rsp as *const c_void, copy.as_mut_ptr().cast(), want, &mut read) != 0;
+                got = Some(if ok { want } else { read });
+            }
+            ResumeThread(thread);
         }
-        ResumeThread(thread);
-    }
+        if let Some(len) = got {
+            copy[len..].fill(0);
+            unwind_copy(context.0, &copy, len, &mut frames);
+        }
+        got.is_some()
+    });
+    let _ = copied;
     (frames, (info.priority, info.base_priority, info.affinity))
 }
 

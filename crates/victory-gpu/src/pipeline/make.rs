@@ -560,10 +560,77 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     p.made.get().is_some_and(|made| made.is_some())
 }
 
+/// `VICTORY_PIPELINE_PREFETCH=0`: the early list's pipelines are started only
+/// when the title creates them, as before.
+fn prefetch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_PREFETCH").is_none_or(|v| v != "0"))
+}
+
+/// The early list's pipelines by key, made ready from the book of known
+/// pipelines (`known::recipes`) before the title creates them, or as the
+/// title created them first: one for each key, kept for the run.
+static PREFETCHED: Mutex<Option<std::collections::HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+
+/// The pending pipeline for a title pipeline just described: the one made
+/// ready for its key if there is one (it may be made already), else `p`.
+///
+/// Why: the title creates about 900 of the early list's pipelines only when
+/// it loads a save, seconds before the world's first frame; loaded from the
+/// library then, at 0.2 s each while the title's threads run, 150 were still
+/// queued at that frame and the world came in at 3 to 15 fps for 30 to 45 s
+/// (RTX 3060). Started from the book at the title's first pipeline, they
+/// are loaded during the logos and the menu.
+pub(crate) fn adopt(p: Pending) -> Arc<Pending> {
+    if !prefetch_on() || !super::library::wanted_early(&p.key) {
+        return Arc::new(p);
+    }
+    let mut map = PREFETCHED.lock().unwrap_or_else(|e| e.into_inner());
+    map.get_or_insert_default().entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+}
+
+/// At the title's first pipeline: the early list's pipelines are described
+/// from the book and started (once, on a thread of their own).
+fn prefetch() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if !prefetch_on() {
+        return;
+    }
+    ONCE.call_once(|| {
+        let Some(dir) = super::library::folder() else { return };
+        let _ = std::thread::Builder::new().name("victory-pipeline-prefetch".into()).spawn(move || {
+            let began = Instant::now();
+            let wanted = super::library::early_keys();
+            let recipes = super::known::recipes(&dir, &wanted);
+            let described = recipes.len();
+            let mut started = 0;
+            for (shaders, graphics) in recipes {
+                let p = adopt(Pending::new(shaders, graphics));
+                if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED && p.made.get().is_none() {
+                    started += 1;
+                }
+                early_start(&p);
+            }
+            tracing::info!(
+                wanted = wanted.len(),
+                described,
+                started,
+                ms = began.elapsed().as_millis() as u64,
+                "the early list's pipelines started from the book (VICTORY_PIPELINE_PREFETCH=0: not)"
+            );
+        });
+    });
+}
+
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it),
 /// or if it is a confirmed opening-scene / bake producer.
 pub(crate) fn early(p: &Arc<Pending>) {
+    prefetch();
+    early_start(p);
+}
+
+fn early_start(p: &Arc<Pending>) {
     if p.left_out.is_some() {
         return;
     }
@@ -641,11 +708,69 @@ fn boost(p: &Pending, up: bool) {
     }
 }
 
+/// When a frame last reached our window, in microseconds from [`EPOCH`]
+/// plus one (0: none yet), for [`held_room`].
+static PRESENTED_US: AtomicU64 = AtomicU64::new(0);
+static EPOCH: OnceLock<Instant> = OnceLock::new();
+/// The present whose held frame was told of (one line per held frame).
+static HELD_TOLD: AtomicU64 = AtomicU64::new(0);
+
+fn since_epoch_us() -> u64 {
+    EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+/// A frame reached our window.
+pub(crate) fn presented() {
+    if held_limit().is_some() {
+        PRESENTED_US.store(since_epoch_us() + 1, Ordering::Relaxed);
+    }
+}
+
+/// How long the title may go without a present before pipeline waits stop
+/// (`VICTORY_HELD_FRAME_MS`, off by default). The title's GPU watchdog (the
+/// thread at image+0x2215a60) counts 30 one-second looks at the frame tick
+/// and then writes to address 0. Budgets are per title frame, so on a cold
+/// library one frame that is held can still wait a whole budget for each of
+/// several passes and stay held past 30 s.
+fn held_limit() -> Option<Duration> {
+    static LIMIT: OnceLock<Option<Duration>> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let millis = std::env::var("VICTORY_HELD_FRAME_MS")
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()?;
+        tracing::info!(millis, "pipeline waits stop once a frame is held this long");
+        (millis > 0).then(|| Duration::from_millis(millis))
+    })
+}
+
+/// What is left of [`held_limit`] since the last present (`None`: no limit,
+/// or nothing presented yet). Past it, says so once for that present.
+fn held_room() -> Option<Duration> {
+    let limit = held_limit()?;
+    let at = PRESENTED_US.load(Ordering::Relaxed);
+    if at == 0 {
+        return None;
+    }
+    let held = Duration::from_micros(since_epoch_us().saturating_sub(at - 1));
+    let room = limit.saturating_sub(held);
+    if room.is_zero() && HELD_TOLD.swap(at, Ordering::Relaxed) != at {
+        tracing::warn!(
+            held_ms = held.as_millis() as u64,
+            still_being_made = waiting(),
+            "a frame held past VICTORY_HELD_FRAME_MS: its draws do not wait for pipelines until the next present"
+        );
+    }
+    Some(room)
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
     let budget = if screen { screen_budget() } else { wait_budget() };
-    if budget.is_zero() {
+    let room = held_room();
+    if budget.is_zero() || room.is_some_and(|r| r.is_zero()) {
         return;
     }
     // The frame the budget belongs to, and what was waited of it (or is
@@ -658,7 +783,9 @@ fn wait(p: &Pending, frame: u64) {
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
-        let left = budget.saturating_sub(spent.1);
+        let left = budget
+            .saturating_sub(spent.1)
+            .min(room.unwrap_or(Duration::MAX));
         if shared {
             spent.1 += left;
         }
@@ -680,6 +807,7 @@ fn wait(p: &Pending, frame: u64) {
         if rest.is_zero() {
             break;
         }
+        let _span = crate::timeline::span("wait for demanded pipeline");
         held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(held);
@@ -775,6 +903,7 @@ struct Queue {
     /// being made ([`slow_limit`]).
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
+    promotions_since_sweep: usize,
     requested: VecDeque<Arc<Pending>>,
 }
 
@@ -785,6 +914,7 @@ impl Queue {
             early: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
+            promotions_since_sweep: 0,
             requested: VecDeque::new(),
         }
     }
@@ -810,10 +940,22 @@ impl Queue {
         } else {
             self.early.push_back(p.clone());
         }
+        if prev == EARLY {
+            self.promotions_since_sweep += 1;
+        }
         Some(prev == NOT_QUEUED)
     }
 
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
+        // Requested work can keep stale early entries behind an unclaimed one.
+        // Sweep on a worker, only after enough promotions to pay for this scan.
+        let early_slots = self.early.len() + self.slow.len();
+        if self.promotions_since_sweep != 0 && self.promotions_since_sweep >= early_slots.div_ceil(2) {
+            let early = |p: &Arc<Pending>| p.queue_state.load(Ordering::Relaxed) == EARLY;
+            self.early.retain(early);
+            self.slow.retain(early);
+            self.promotions_since_sweep = 0;
+        }
         // An early entry can have been promoted and claimed already.
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
@@ -1061,6 +1203,20 @@ mod tests {
         worker.join().unwrap();
     }
 
+    /// The title's description of an early-list pipeline made ready before it
+    /// gets the same pending pipeline; one not on the list gets its own.
+    #[test]
+    fn a_pipeline_made_ready_is_the_one_the_title_gets() {
+        let graphics = || None;
+        let first = adopt(Pending::new(Vec::new(), graphics()));
+        let again = adopt(Pending::new(Vec::new(), graphics()));
+        assert!(!Arc::ptr_eq(&first, &again), "not on the early list: each its own");
+        super::super::library::note_used(&first.key);
+        let ready = adopt(Pending::new(Vec::new(), graphics()));
+        let title = adopt(Pending::new(Vec::new(), graphics()));
+        assert!(Arc::ptr_eq(&ready, &title), "on the early list: one for its key");
+    }
+
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
         assert_eq!(worker_count(None, 1), 2);
@@ -1196,6 +1352,28 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &promoted));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &earlier));
+        assert!(queue.pop(false, 1).is_none());
+    }
+
+    #[test]
+    fn promoted_work_releases_its_early_references_while_requests_continue() {
+        let mut queue = Queue::new();
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let (regular, slow) = (new(), new());
+        queue.push_as(&regular, EARLY, false);
+        queue.push_as(&slow, EARLY, true);
+        let mut completed = Vec::new();
+        for i in 0..128 {
+            let p = new();
+            completed.push(Arc::downgrade(&p));
+            assert_eq!(queue.push_as(&p, EARLY, i % 2 == 0), Some(true));
+            assert_eq!(queue.push_as(&p, REQUESTED, false), Some(false));
+            assert!(Arc::ptr_eq(&p, &queue.pop(false, 1).unwrap()));
+        }
+        let held = completed.iter().filter(|p| p.strong_count() != 0).count();
+        assert!(held <= 2, "{held} completed jobs still held by early queues");
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &regular));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &slow));
         assert!(queue.pop(false, 1).is_none());
     }
 

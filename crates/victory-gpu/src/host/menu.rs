@@ -8,7 +8,9 @@
 //! (`VICTORY_CLEAR_SHADERS=1`, `victory clear-shaders`). Both ask for a second
 //! Enter first. While it is
 //! shown the title sees no keyboard (`crate::SETTINGS_MENU_OPEN`, read by the
-//! input module); a pad still works.
+//! input module). By default a pad still works. With `VICTORY_MENU_PAD=1`,
+//! press both stick buttons on the physical pad in slot 0 to toggle F1. Use the D-pad to
+//! navigate, A to select, and B to go back.
 //!
 //! The settings are read once at start, so a change is saved at once (as well as by the save
 //! lines) to the file
@@ -24,7 +26,7 @@
 //! that panel is: white text on a black box, copied onto the swap chain's
 //! buffer, in the middle of the picture.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -121,7 +123,7 @@ const ABOUT_FORCE_MFG: [&str; 3] = [
 ];
 const ABOUT_MFG: [&str; 3] = [
     "A MOD, NOT OURS: DLSS FRAME GEN ON RTX 20 AND 30 CARDS.",
-    "ON: DOWNLOADED FROM ITS GITHUB AT THE NEXT START, THEN RUN.",
+    "ON: DOWNLOADED FROM ITS GITHUB, RUN WITH DLSS FRAME GEN.",
     "NVIDIA DOES NOT SUPPORT IT. IF THE GAME FAILS, TURN IT OFF.",
 ];
 /// The DLSS setting, and what is said while it is picked on in a start without NVIDIA's files.
@@ -184,7 +186,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
     Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
     // DLSS Frame Generation where it runs (RTX 40 and later), else AMD's FSR 3 (2X only).
-    Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (OLDER CARDS)")], live: false },
+    Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (OLDER CARDS)"), ("fsr4", "FSR 4 (EXPERIMENTAL)")], live: false },
     // Someone else's mod (apps\victory\src\play.rs): downloaded at the next start, then loaded.
     Item { var: MFG, label: "MFG UNLOCKER (MOD, RTX 20/30)", values: UNSET_ON, live: false },
     Item { var: FORCE_MFG, label: "FORCE 3X ON RTX 40 (MOD)", values: UNSET_ON, live: false },
@@ -203,7 +205,10 @@ const ITEMS: &[Item] = &[
     // In place of SERIES X PICTURE when CONSOLE is Series S.
     Item { var: S_RES, label: "SERIES S PICTURE", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
     // The layer's switches.
-    Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
+    // AUTO = what NVIDIA's own override recommends per the mode the picture
+    // is actually upscaled at (M for performance, L for ultra performance,
+    // K for the rest); DEFAULT is the model the game ships with.
+    Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("auto", "AUTO (BY MODE)"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
     Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
     Item { var: "VICTORY_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
@@ -423,32 +428,79 @@ fn shown_value(item: &Item, value: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MenuKey {
+    Keyboard(u16),
+    Pad(u16),
+}
+
+static MENU_KEYS: Mutex<Vec<MenuKey>> = Mutex::new(Vec::new());
+
+// A toggle stays pending until the frame has applied it or focus loss cancels it.
+// The input sampler can run many times before a single presented frame.
+static PAD_TOGGLES: AtomicUsize = AtomicUsize::new(0);
+// Invalidate pad events even if a frame has already taken them out of the queue.
+static PAD_GENERATION: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether F1 is open, and whether a controller toggle is queued or being processed.
+pub fn settings_pad_capture() -> (bool, bool) {
+    let pending = PAD_TOGGLES.load(Ordering::Acquire) != 0;
+    (crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed), pending)
+}
+
+/// Queue a controller action from GameInput's pad sampler. When the pad loses
+/// focus or disconnects, cancel its unconsumed actions. Keyboard events retain
+/// their original order in both cases.
+pub fn settings_pad_key(key: Option<u16>) {
+    let mut keys = MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    match key {
+        Some(vk) => {
+            if vk == VK_F1 {
+                PAD_TOGGLES.fetch_add(1, Ordering::Relaxed);
+            }
+            keys.push(MenuKey::Pad(vk));
+        }
+        None => {
+            PAD_GENERATION.fetch_add(1, Ordering::Release);
+            keys.retain(|key| {
+                if matches!(key, MenuKey::Pad(VK_F1)) {
+                    PAD_TOGGLES.fetch_sub(1, Ordering::Release);
+                }
+                matches!(key, MenuKey::Keyboard(_))
+            });
+        }
+    }
+}
+
+fn focused() -> bool {
+    let mut process = 0;
+    // SAFETY: plain queries; room for the answer.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+    process == std::process::id()
+}
+
 /// Keys pressed, gathered on a thread of their own every 10 ms: a frame
 /// lasts 50 ms and more, and a short press would fall between two frames.
-fn keys() -> &'static Mutex<Vec<u16>> {
-    static KEYS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
-    KEYS.get_or_init(|| {
+fn watch_keys() {
+    static WATCH: std::sync::Once = std::sync::Once::new();
+    WATCH.call_once(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
             const WATCHED: [u16; 7] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE];
             let mut was = [false; WATCHED.len()];
             loop {
                 std::thread::sleep(Duration::from_millis(10));
-                let mut process = 0;
-                // SAFETY: plain queries; room for the answer.
-                unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
-                let ours = process == std::process::id();
+                let ours = focused();
                 for (i, &vk) in WATCHED.iter().enumerate() {
                     // SAFETY: a plain query.
                     let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
                     if down && !was[i] {
-                        keys().lock().unwrap_or_else(|e| e.into_inner()).push(vk);
+                        MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner()).push(MenuKey::Keyboard(vk));
                     }
                     was[i] = down;
                 }
             }
         });
-        Mutex::new(Vec::new())
-    })
+    });
 }
 
 /// The box's size in pixels.
@@ -570,7 +622,7 @@ pub(super) struct Menu {
 impl Menu {
     pub(super) fn new() -> Menu {
         // Start the key thread now: F1 must be seen while the menu is closed.
-        let _ = keys();
+        watch_keys();
         // `VICTORY_MENU_OPEN=1`: shown from the start (to look at it in a run nobody presses keys in).
         if std::env::var_os("VICTORY_MENU_OPEN").is_some_and(|v| v == "1") {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
@@ -624,11 +676,13 @@ impl Menu {
         let total = rows.len();
         let at = rows.iter().position(|r| *r == self.at).unwrap_or(0);
         let first = at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
-        let mut out = vec![
-            "SETTINGS                       F1 OR ESC CLOSES".to_owned(),
-            "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT".to_owned(),
-            String::new(),
-        ];
+        let pad_help = "D-PAD/ARROWS PICK OR CHANGE   A/CROSS OR ENTER SELECTS";
+        let (title, help) = match crate::settings_pad_mode() {
+            crate::SettingsPadMode::StickShortcut => ("SETTINGS       F1/ESC OR L3+R3 OR B/CIRCLE CLOSES", pad_help),
+            crate::SettingsPadMode::MenuOnly => ("SETTINGS       F1/ESC OR B/CIRCLE CLOSES", pad_help),
+            crate::SettingsPadMode::Off => ("SETTINGS                       F1 OR ESC CLOSES", "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT"),
+        };
+        let mut out = vec![title.to_owned(), help.to_owned(), String::new()];
         for &row in &rows[first..(first + ROWS).min(total)] {
             let cursor = if row == self.at { '>' } else { ' ' };
             let line = if let Some(item) = ITEMS.get(row) {
@@ -716,7 +770,12 @@ impl Menu {
 
     /// The list IMPORT SAVE opens, in the box's lines.
     fn pick_lines(&self) -> Vec<String> {
-        let mut out = vec![PICK_TITLE.to_owned(), PICK_HELP.to_owned(), String::new()];
+        let (title, help) = if crate::settings_pad_mode() != crate::SettingsPadMode::Off {
+            ("IMPORT SAVE                 ESC OR B/CIRCLE GOES BACK", "UP/DOWN PICK   ENTER OR A/CROSS TWICE TO IMPORT")
+        } else {
+            (PICK_TITLE, PICK_HELP)
+        };
+        let mut out = vec![title.to_owned(), help.to_owned(), String::new()];
         if self.imports.is_empty() {
             out.push(PICK_NONE.to_owned());
         }
@@ -1033,12 +1092,21 @@ impl Menu {
     /// A frame was presented: the keys pressed since the last one.
     pub(super) fn frame(&mut self) {
         self.warmup();
-        let pressed = std::mem::take(&mut *keys().lock().unwrap_or_else(|e| e.into_inner()));
+        let (pressed, generation) = {
+            let mut keys = MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+            (std::mem::take(&mut *keys), PAD_GENERATION.load(Ordering::Relaxed))
+        };
         if pressed.is_empty() {
             self.hear_binding();
             return;
         }
-        for vk in pressed {
+        let toggles = pressed.iter().filter(|key| matches!(key, MenuKey::Pad(VK_F1))).count();
+        for event in pressed {
+            let vk = match event {
+                MenuKey::Keyboard(vk) => vk,
+                MenuKey::Pad(vk) if focused() && generation == PAD_GENERATION.load(Ordering::Acquire) => vk,
+                MenuKey::Pad(_) => continue,
+            };
             let open = Self::open();
             // Esc in the key bindings: a wait for a key ends, else back to the settings.
             if open && vk == VK_ESCAPE && let Some(b) = self.binds.as_mut() {
@@ -1160,6 +1228,9 @@ impl Menu {
                 _ => {}
             }
             self.changed = true;
+        }
+        if toggles != 0 {
+            PAD_TOGGLES.fetch_sub(toggles, Ordering::Release);
         }
         self.hear_binding();
     }

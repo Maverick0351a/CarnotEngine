@@ -50,6 +50,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::This;
+use crate::host::gaps::{self, Change, Lane as Reason};
 
 /// One thing in the line: what it stands at, if it does, and what it does.
 pub(super) trait Work: Send {
@@ -57,6 +58,7 @@ pub(super) trait Work: Send {
     type Ask;
     fn ask(&self) -> Option<Self::Ask>;
     fn met(ask: &Self::Ask) -> bool;
+    fn reason(_: &Self::Ask) -> Reason { Reason::Unknown }
     /// Whether it is a present: everything before it goes first, met or not.
     fn shows(&self) -> bool;
     /// Whether it is a submission.
@@ -198,6 +200,7 @@ impl<W: Work> Lane<W> {
             Self::put(&mut state, queue, what, mark);
         }
         state.asked += 1;
+        gaps::change(Change::Notify);
         drop(state);
         self.work.notify_one();
     }
@@ -213,6 +216,7 @@ impl<W: Work> Lane<W> {
             now();
         }
         state.asked += 1;
+        gaps::change(Change::Notify);
         drop(state);
         self.work.notify_one();
     }
@@ -224,6 +228,7 @@ impl<W: Work> Lane<W> {
             return;
         }
         state.asked += 1;
+        gaps::change(Change::Notify);
         drop(state);
         self.work.notify_one();
     }
@@ -239,6 +244,7 @@ impl<W: Work> Lane<W> {
             return;
         }
         state.asked += 1;
+        gaps::change(Change::Notify);
         let ticket = state.asked;
         self.work.notify_one();
         while state.served < ticket {
@@ -265,10 +271,12 @@ impl<W: Work> Lane<W> {
 
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
+        let mut blocked = Reason::Unknown;
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {
+                    gaps::change(Change::Park(if state.items.is_empty() { Reason::NoEntries } else { blocked }));
                     if state.items.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
                     } else {
@@ -282,9 +290,10 @@ impl<W: Work> Lane<W> {
                         }
                     }
                 }
+                gaps::change(Change::Resume);
                 (state.asked, state.next)
             };
-            self.look(limit);
+            blocked = self.look(limit);
             let mut state = self.lock();
             state.served = state.served.max(asked);
             drop(state);
@@ -293,8 +302,10 @@ impl<W: Work> Lane<W> {
     }
 
     /// Does what is free to run of the entries before number `limit`.
-    pub(super) fn look(&self, limit: u64) {
-        while self.step(limit) {}
+    fn look(&self, limit: u64) -> Reason {
+        loop {
+            if let Err(blocked) = self.step(limit) { return blocked; }
+        }
     }
 
     /// The parts of `entry`, which stands for them, in place `at`.
@@ -312,7 +323,7 @@ impl<W: Work> Lane<W> {
 
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this.
-    fn step(&self, limit: u64) -> bool {
+    fn step(&self, limit: u64) -> Result<(), Reason> {
         // Each queue's first entry, oldest first.
         let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
         // Whether one of them stands for others not known yet.
@@ -327,7 +338,7 @@ impl<W: Work> Lane<W> {
             }
         }
         let Some(&(first, ..)) = heads.first() else {
-            return false;
+            return Err(Reason::Unknown);
         };
         let ready = heads.iter().find(|(number, _, ask, shows)| match ask {
             Some(ask) => W::met(ask),
@@ -341,12 +352,23 @@ impl<W: Work> Lane<W> {
                 // oldest goes on regardless: a wait is not kept across
                 // frames (`super::present`). (Not while there is work whose
                 // parts are not known: it may be what is waited for.)
+                let blocked = || {
+                    #[cfg(feature = "diagnostics")]
+                    let tracing = crate::timeline::on();
+                    #[cfg(not(feature = "diagnostics"))]
+                    let tracing = false;
+                    if cfg!(test) || gaps::enabled() || tracing {
+                        Reason::heads(heads.iter().map(|h| h.2.as_ref().map_or(Reason::Unknown, W::reason)))
+                    } else {
+                        Reason::Unknown
+                    }
+                };
                 if folded {
-                    return false;
+                    return Err(blocked());
                 }
                 let state = self.lock();
                 if !super::forces() || !state.items.iter().any(|e| e.number < limit && e.what.shows()) {
-                    return false;
+                    return Err(blocked());
                 }
                 (first, true)
             }
@@ -354,10 +376,10 @@ impl<W: Work> Lane<W> {
         let mut entry = {
             let mut state = self.lock();
             let Some(at) = state.items.iter().position(|e| e.number == number) else {
-                return false;
+                return Err(Reason::Unknown);
             };
             let Some(entry) = state.items.remove(at) else {
-                return false;
+                return Err(Reason::Unknown);
             };
             state.running = Some(entry.queue);
             entry
@@ -381,7 +403,7 @@ impl<W: Work> Lane<W> {
             Self::unfold(&mut state, at, entry);
             drop(state);
             self.moved.notify_all();
-            return true;
+            return Ok(());
         }
         // What follows it in its queue, if that can go with it. (Nobody else
         // takes anything out, and what comes in goes to the end.)
@@ -434,7 +456,7 @@ impl<W: Work> Lane<W> {
             state.runs -= runs;
         }
         self.moved.notify_all();
-        true
+        Ok(())
     }
 }
 
@@ -536,6 +558,23 @@ impl Work for Job {
 
     fn marked(&mut self, mark: u64) {
         crate::heap_marks::set_mark(mark);
+    }
+
+    fn reason(ask: &Ask) -> Reason {
+        match ask {
+            Ask::Lists(recordings) => {
+                #[cfg(feature = "diagnostics")]
+                if crate::timeline::on() {
+                    for r in recordings.iter().filter(|r| !r.done()) {
+                        crate::timeline::point("lane awaiting recording", std::sync::Arc::as_ptr(r) as u64);
+                    }
+                }
+                let _ = recordings;
+                Reason::Recording
+            }
+            Ask::Wait(..) => Reason::Fence,
+            Ask::Value(..) => Reason::Value,
+        }
     }
 
     fn met(ask: &Ask) -> bool {
@@ -994,6 +1033,7 @@ mod tests {
                 _ => None,
             }
         }
+        fn reason(_: &Self::Ask) -> Reason { Reason::Fence }
         fn met(ask: &(usize, u64)) -> bool {
             crate::fence::completed(ask.0 as This) >= ask.1
         }
@@ -1129,6 +1169,20 @@ mod tests {
     fn look(lane: &Lane<T>) {
         let limit = lane.lock().next;
         lane.look(limit);
+    }
+
+    #[test]
+    fn a_delayed_fence_reports_its_head_until_the_producer_finishes() {
+        let lane = Lane::new();
+        let f = fence();
+        let log: Log = Default::default();
+        lane.push(1, [T::Wait(f, 2), T::Run("after", log.clone())]);
+        assert_eq!(lane.look(u64::MAX), Reason::Fence);
+        assert!(log.lock().unwrap().is_empty());
+        lane.push(2, [T::Signal(f, 2, log.clone())]);
+        lane.look(u64::MAX);
+        assert!(lane.lock().items.is_empty());
+        assert_eq!(*log.lock().unwrap(), ["signal 2", "after"]);
     }
 
     /// A queue's order is kept, a wait for another queue's signal holds only

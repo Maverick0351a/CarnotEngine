@@ -7097,36 +7097,207 @@ mod tests {
         assert!(raw.is_none());
     }
 
-    /// What a slot is made as is made beside the heap and copied in whole: the
-    /// slot's descriptor is the one the view has, and each thread makes its
-    /// own.
+    /// Descriptor handles name opaque, driver-defined objects. Check the
+    /// copied view by executing a shader rather than reading private bytes.
     #[test]
     fn views_are_made_beside_the_heap_and_copied_in() {
         let Some(host) = host() else {
-            return; // no host GPU here
+            eprintln!("no D3D12 host; skipped");
+            return;
         };
+
         let Some(heap) = HostHeap::new(false, 4) else {
+            eprintln!("no descriptor heap; skipped");
             return;
         };
-        let (Some(a), Some(b)) = (staged(false, 0), staged(false, 1)) else {
-            return;
+
+        let copy_enabled =
+            std::env::var_os("VICTORY_VIEW_COPY")
+                .is_none_or(|v| v != "0");
+
+        if copy_enabled {
+            let (Some(a), Some(b)) =
+                (staged(false, 0), staged(false, 1))
+            else {
+                eprintln!("no staging descriptors; skipped");
+                return;
+            };
+
+            assert_ne!(a.ptr, b.ptr);
+
+            let other = std::thread::spawn(|| {
+                staged(false, 0).map(|h| h.ptr)
+            })
+            .join()
+            .unwrap()
+            .expect("another thread's staging slot");
+
+            assert_ne!(a.ptr, other);
+        } else {
+            assert!(staged(false, 0).is_none());
+        }
+
+        // Synthetic test data only. The CPU fills mapped system memory,
+        // the GPU reads the SRV and writes four result dwords, and the CPU
+        // examines those results after synchronous completion.
+        const CS: &str = r#"
+#define RS "DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), UAV(u0)"
+
+ByteAddressBuffer source : register(t0);
+RWByteAddressBuffer output : register(u0);
+
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    uint size;
+    source.GetDimensions(size);
+
+    uint last = size >= 4 ? size - 4 : 0;
+
+    output.Store(0, source.Load(0));
+    output.Store(4, source.Load(last));
+    output.Store(8, source.Load(size));
+    output.Store(12, size);
+}
+"#;
+
+        let code = crate::host::compile(
+            CS,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .expect("descriptor test shader");
+
+        // SAFETY: compiled bytecode and a live device.
+        let root: ID3D12RootSignature = unsafe {
+            host.device.CreateRootSignature(0, &code)
+        }
+        .expect("descriptor test root signature");
+
+        // SAFETY: the root signature and bytecode outlive the call.
+        let pso: ID3D12PipelineState = unsafe {
+            host.device.CreateComputePipelineState(
+                &D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                }
+            )
+        }
+        .expect("descriptor test pipeline");
+
+        let (buffer, source_ptr) = host
+            .shared_buffer(1 << 16)
+            .expect("source buffer");
+
+        let (output, output_ptr) = host
+            .shared_buffer(256)
+            .expect("output buffer");
+
+        let index = heap.dynamic(1).expect("dynamic slot");
+
+        // SAFETY: the source mapping contains 65536 writable bytes.
+        unsafe {
+            for i in 0..16384usize {
+                source_ptr
+                    .cast::<u32>()
+                    .add(i)
+                    .write_volatile(0xA500_0000u32 | i as u32);
+            }
+        }
+
+        let read_descriptor = || -> [u32; 4] {
+            let list = host.new_list().expect("descriptor test list");
+
+            // SAFETY: live resources, mapped output and a valid slot.
+            // Each earlier dispatch has completed before the next write.
+            unsafe {
+                for i in 0..4 {
+                    output_ptr
+                        .cast::<u32>()
+                        .add(i)
+                        .write_volatile(0xDEAD_BEEF);
+                }
+
+                list.list.SetDescriptorHeaps(
+                    &[Some(heap.heap.clone())]
+                );
+
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+
+                list.list.SetComputeRootDescriptorTable(
+                    0,
+                    heap.gpu_handle(index),
+                );
+
+                list.list.SetComputeRootUnorderedAccessView(
+                    1,
+                    output.GetGPUVirtualAddress(),
+                );
+
+                list.list.Dispatch(1, 1, 1);
+            }
+
+            list.close();
+            host.execute(&[&list]);
+
+            // SAFETY: synchronous execution has completed, and the
+            // mapping contains at least four readable dwords.
+            unsafe {
+                std::array::from_fn(|i| {
+                    output_ptr
+                        .cast::<u32>()
+                        .add(i)
+                        .read_volatile()
+                })
+            }
         };
-        assert_ne!(a.ptr, b.ptr);
-        assert_ne!(Some(a.ptr), std::thread::spawn(|| staged(false, 0).map(|h| h.ptr)).join().unwrap());
-        let (buffer, _) = host.shared_buffer(1 << 16).unwrap();
-        let index = heap.dynamic(1).unwrap();
-        let bytes = |at: D3D12_CPU_DESCRIPTOR_HANDLE| {
-            let mut bytes = [0u8; 32];
-            crate::host::read_into(at.ptr as *const u8, &mut bytes).then_some(bytes)
-        };
+
+        // 256 dwords starting at dword 16.
         heap.raw_at(index, &buffer, 64, 1024);
-        let (slot, beside) = (bytes(heap.cpu(index)), bytes(staged(false, 0).unwrap()));
-        assert_eq!(slot, beside, "copied as it was made");
+
+        let first = read_descriptor();
+
+        assert_eq!(
+            first,
+            [0xA500_0010, 0xA500_010F, 0, 1024],
+            "initial view must preserve address, size and bounds"
+        );
+
+        // Rewrite the same slot with a different offset and length.
+        // 128 dwords starting at dword 32.
+        heap.raw_at(index, &buffer, 128, 512);
+
+        let second = read_descriptor();
+
+        assert_eq!(
+            second,
+            [0xA500_0020, 0xA500_009F, 0, 512],
+            "rewritten view must not retain its old address or size"
+        );
+
+        // The null view must no longer expose the previous resource.
+        // Do not require a particular reported null-view dimension.
         heap.null_raw_at(index);
-        assert_ne!(bytes(heap.cpu(index)), slot, "another view since");
-        // SAFETY: a plain query.
-        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+
+        let null = read_descriptor();
+
+        assert_eq!(
+            &null[..3],
+            &[0, 0, 0],
+            "null descriptor must read zeros"
+        );
+
+        // SAFETY: a plain query on a live device.
+        assert!(unsafe {
+            host.device.GetDeviceRemovedReason()
+        }.is_ok());
     }
+
 
     /// A raw view moved on by some dwords says so in its descriptor, on a
     /// card whose descriptors are what we take them for; on another nothing

@@ -11,6 +11,8 @@ use std::sync::{Mutex, OnceLock};
 pub(super) enum Kind {
     /// A span of ours.
     Span,
+    /// An instantaneous dependency observation; a is the correlation id.
+    Point,
     /// A run of list calls: `a` calls, `b` ticks inside them.
     Calls,
     /// A wait on the object `a` (an address, or a handle's value); `b`: the
