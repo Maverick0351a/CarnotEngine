@@ -1035,7 +1035,11 @@ fn first_upload_window_cap(memory: Option<[u64; 4]>, reserve: u64) -> u64 {
 /// prove that small faces do not use a 64 MiB room-check floor as their cost.
 fn first_upload_spend(window: &mut (u64, u64), now: u64, bytes: u64, cap: u64) -> bool {
     if window.0 != now || now.wrapping_sub(window.0) > 1 {
-        *window = (now, bytes.min(cap));
+        // A request past the cap is refused and spends nothing: the window
+        // starts empty, so the smaller faces of the same window still go.
+        // It was set to the cap whole here, and the rest of the window was
+        // starved (a defect named on issue #1496).
+        *window = (now, if bytes <= cap { bytes } else { 0 });
         return bytes <= cap;
     }
     let spent = window.1.saturating_add(bytes);
@@ -1078,6 +1082,18 @@ mod first_upload_window_tests {
         let spent = window.1;
         assert_eq!(spent, 4000 * each);
         assert!(!first_upload_spend(&mut window, 7, cap - spent + 1, cap));
+    }
+
+    #[test]
+    fn a_refused_window_opener_starves_no_smaller_face() {
+        let cap = 128 << 20;
+        let mut window = (7, 0);
+        // The window's first request is past the cap: refused, nothing spent.
+        assert!(!first_upload_spend(&mut window, 7, 256 << 20, cap));
+        assert_eq!(window, (7, 0));
+        // The smaller faces of the same window still go.
+        assert!(first_upload_spend(&mut window, 7, 12 << 10, cap));
+        assert_eq!(window.1, 12 << 10);
     }
 }
 

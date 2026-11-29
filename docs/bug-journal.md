@@ -1,5 +1,14 @@
 # GPU residency bug journal
 
+## 2026-11-29, local time
+
+- **#1496, a refused first upload does not spend the window.** The first-upload window set
+  itself to the cap whole when its first request came in past the cap: the request was
+  refused, but the smaller faces of the same window were starved for the window's rest. A
+  refused request spends nothing now, and those faces still go. The past-budget guard that
+  shares this reproduction — first uploads fit a free range that exists now — is on main
+  already (`pool::texture_widest_free`).
+
 ## 2026-11-25, Pacific time
 
 - **15:38, source verification.** The default `Play-VIctory.cmd` and its `fast` selector use the same local release. Its SHA-256 matches the build from `pareto-rtx-fast` at `fabb872`. The live window showed 81.4 ms/frame for an interval with 4,463 draws/frame. This observation has no controlled scene match.
