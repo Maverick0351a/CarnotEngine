@@ -2051,3 +2051,183 @@ fn threads_past_a_dispatch_x_count_do_nothing() {
         }
     }
 }
+
+/// Synthetic fixed-lane broadcast into one UAV dword per thread.
+/// Every source is a nonzero base plus the thread index, not a uniform value.
+fn nv05d1_lane_read_program(
+    wave64: bool,
+    threads: u32,
+    lane: u32,
+    whole_wave: bool,
+) -> NativeProgram {
+    let mov = |dst: u32, src: u32| {
+        0x7E00_0200 | dst << 17 | src
+    };
+
+    let mut body = vec![
+        0x4A0E_00FF, 0x1234_0000, // v_add_nc_u32 v7, 0x12340000, v0
+    ];
+
+    if whole_wave {
+        body.push(if wave64 {
+            0xBE8C_25C1 // s_or_saveexec_b64 s[12:13], -1
+        } else {
+            0xBE8C_3DC1 // s_or_saveexec_b32 s12, -1
+        });
+    }
+
+    body.extend([
+        0xD760_0006,
+        263 | ((128 + lane) << 9),
+        // v_readlane_b32 s6, v7, lane
+    ]);
+
+    if whole_wave {
+        body.push(if wave64 {
+            0xBEFE_040C // s_mov_b64 exec, s[12:13]
+        } else {
+            0xBEFE_030C // s_mov_b32 exec_lo, s12
+        });
+    }
+
+    body.extend([
+        mov(8, 6),   // v_mov_b32 v8, s6
+        mov(10, 263), // ordinary vector use of v7
+        0x3412_0082, // v_lshlrev_b32 v9, 2, v0
+    ]);
+
+    body.extend(buffer_store_uav(8, 9));
+
+    native_of(&body, wave64, threads)
+}
+
+#[test]
+fn nv05d1_native_readlane_gpu_reference() {
+    for (wave64, threads, lane) in [
+        (false, 32, 0),
+        (false, 32, 15),
+        (false, 32, 31),
+        (true, 64, 0),
+        (true, 64, 31),
+        (true, 64, 32),
+        (true, 64, 63),
+    ] {
+        let native = nv05d1_lane_read_program(
+            wave64, threads, lane, false
+        );
+
+        let p = ir::build(
+            &native.code,
+            native.wave64,
+            native.vgprs,
+        ).expect("IR");
+
+        assert!(
+            p.blocks.iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| i.name() == "v_readlane_b32"),
+            "fixed-lane read must survive IR unspill"
+        );
+
+        let shader = lowered_on(
+            &native,
+            &p,
+            &HashSet::new(),
+            32,
+        ).expect("ordinary lane-read lowering");
+
+        if let Ok(mut validator) = validator::Validator::load(
+            validator::Validator::default_path().as_deref()
+        ) {
+            let mut copy = shader.dxil.clone();
+            validator.validate(&mut copy)
+                .expect("DXIL validation");
+        }
+
+        let got = dispatched_words(
+            &shader,
+            &[0; 4],
+            threads,
+        ).expect("NV05D1 requires hardware GPU readback");
+
+        assert_eq!(
+            got,
+            vec![0x1234_0000 + lane; threads as usize],
+            "wave64={wave64}, selected lane={lane}"
+        );
+
+        eprintln!(
+            "NV05D1_REFERENCE_PASS wave64={wave64} lane={lane}"
+        );
+    }
+}
+
+#[test]
+fn nv05d1_whole_wave_readlane_refusal() {
+    let mut refused = 0;
+
+    for (wave64, threads, lane) in [
+        (false, 32, 0),
+        (false, 32, 15),
+        (false, 32, 31),
+        (true, 64, 0),
+        (true, 64, 31),
+        (true, 64, 32),
+        (true, 64, 63),
+    ] {
+        let native = nv05d1_lane_read_program(
+            wave64, threads, lane, true
+        );
+
+        let p = ir::build(
+            &native.code,
+            native.wave64,
+            native.vgprs,
+        ).expect("IR");
+
+        let count: usize = (0..p.blocks.len())
+            .map(|b| super::wave::sections(&p, b).len())
+            .sum();
+
+        assert_eq!(count, 1, "whole-wave section");
+
+        assert!(
+            p.blocks.iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| i.name() == "v_readlane_b32"),
+            "fixed-lane read must survive IR unspill"
+        );
+
+        match lowered_on(
+            &native,
+            &p,
+            &HashSet::new(),
+            32,
+        ) {
+            Err(error) => {
+                assert!(
+                    matches!(&error, ShaderError::Unsupported { what, .. }
+                        if *what == "a whole-wave section step the simulation does not follow"),
+                    "unexpected refusal: {error:?}"
+                );
+                eprintln!(
+                    "NV05D1_REFUSAL wave64={wave64} lane={lane}: {error:?}"
+                );
+                refused += 1;
+            }
+            Ok(shader) => {
+                let got = dispatched_words(
+                    &shader,
+                    &[0; 4],
+                    threads,
+                ).expect("unexpected accepted shader must run");
+
+                panic!(
+                    "NV05D1_UNEXPECTED_ACCEPTANCE wave64={wave64} lane={lane}: {got:?}"
+                );
+            }
+        }
+    }
+
+    assert_eq!(refused, 7);
+}
