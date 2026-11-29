@@ -703,7 +703,12 @@ impl HostPipeline {
                 use crate::shader_cache::{linked_shader, MeshLink};
                 linked_ps = stages
                     .get(1)
-                    .map(|(pixel, _)| linked_shader(&pixel.container, MeshLink::Pixel))
+                    .map(|(pixel, _)| {
+                        linked_shader(
+                            &pixel.container,
+                            MeshLink::Pixel { masked: pixel.masked },
+                        )
+                    })
                     .transpose()
                     .inspect_err(|error| tracing::warn!(%error, ?shaders, "pixel signature link failed"))
                     .ok()?;

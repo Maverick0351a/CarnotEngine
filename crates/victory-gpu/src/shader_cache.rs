@@ -170,7 +170,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 }
 
 pub(crate) enum MeshLink<'a> {
-    Pixel,
+    Pixel { masked: bool },
     Mesh(Option<&'a [u8]>),
 }
 
@@ -190,25 +190,22 @@ fn shader_variant(container: &[u8], link: Option<MeshLink<'_>>) -> Result<HostSh
     shader_variant_as(container, link, false)
 }
 
-fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<HostShader, String> {
-    use victory_shader::emit;
-    // (The container's name as run logs give it, for the settings that name programs.)
-    let translate = |c: &[u8]| {
-        let hash = blake3::hash(c).to_hex();
-        let run = || match &link {
-            None => emit::translate(c),
-            Some(MeshLink::Pixel) => emit::link_pixel(c),
-            Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
-        };
-        emit::with_program(&hash[..16], || if masked { emit::with_pixel_mask(run) } else { run() })
-        .map_err(|e| e.to_string())
-    };
-    let mut key = build();
-    if let Some(link) = &link {
+fn variant_masked(link: Option<&MeshLink<'_>>, masked: bool) -> bool {
+    masked || matches!(link, Some(MeshLink::Pixel { masked: true }))
+}
+
+fn variant_key(
+    base: [u8; 32],
+    link: Option<&MeshLink<'_>>,
+    masked: bool,
+) -> [u8; 32] {
+    let masked = variant_masked(link, masked);
+    let mut key = base;
+    if let Some(link) = link {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&key);
         match link {
-            MeshLink::Pixel => {
+            MeshLink::Pixel { .. } => {
                 hasher.update(b"linked pixel");
             }
             MeshLink::Mesh(pixel) => {
@@ -226,6 +223,24 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
         hasher.update(b"pixel-mask");
         key = *hasher.finalize().as_bytes();
     }
+    key
+}
+
+fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<HostShader, String> {
+    let masked = variant_masked(link.as_ref(), masked);
+    use victory_shader::emit;
+    // (The container's name as run logs give it, for the settings that name programs.)
+    let translate = |c: &[u8]| {
+        let hash = blake3::hash(c).to_hex();
+        let run = || match &link {
+            None => emit::translate(c),
+            Some(MeshLink::Pixel { .. }) => emit::link_pixel(c),
+            Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
+        };
+        emit::with_program(&hash[..16], || if masked { emit::with_pixel_mask(run) } else { run() })
+        .map_err(|e| e.to_string())
+    };
+    let key = variant_key(build(), link.as_ref(), masked);
     let shader = match CACHE.get() {
         Some(cache) => cached(cache, &key, container, translate),
         None => translate(container),
@@ -494,6 +509,56 @@ mod tests {
                 shift: 5,
             }],
         }
+    }
+
+    #[test]
+    fn nv06_linked_pixel_mask_cache_identity() {
+        let base = [7u8; 32];
+
+        let linked = MeshLink::Pixel { masked: false };
+        let linked_masked = MeshLink::Pixel { masked: true };
+        let depth_only = MeshLink::Mesh(None);
+        let paired_a = MeshLink::Mesh(Some(b"synthetic pixel A"));
+        let paired_b = MeshLink::Mesh(Some(b"synthetic pixel B"));
+
+        assert!(!variant_masked(None, false));
+        assert!(variant_masked(None, true));
+        assert!(!variant_masked(Some(&linked), false));
+        assert!(variant_masked(Some(&linked_masked), false));
+        assert!(!variant_masked(Some(&depth_only), false));
+
+        let keys = [
+            variant_key(base, None, false),
+            variant_key(base, None, true),
+            variant_key(base, Some(&linked), false),
+            variant_key(base, Some(&linked_masked), false),
+            variant_key(base, Some(&depth_only), false),
+            variant_key(base, Some(&paired_a), false),
+            variant_key(base, Some(&paired_b), false),
+        ];
+
+        let distinct: std::collections::HashSet<_> =
+            keys.iter().collect();
+
+        assert_eq!(distinct.len(), keys.len());
+        assert_eq!(keys[0], base);
+
+        // Existing linked-pixel cache keys remain unchanged.
+        let mut hash = blake3::Hasher::new();
+        hash.update(&base);
+        hash.update(b"linked pixel");
+        assert_eq!(keys[2], *hash.finalize().as_bytes());
+
+        // The linked and masked modes compose into a distinct key.
+        let mut hash = blake3::Hasher::new();
+        hash.update(&keys[2]);
+        hash.update(b"pixel-mask");
+        assert_eq!(keys[3], *hash.finalize().as_bytes());
+
+        assert_eq!(
+            keys[3],
+            variant_key(base, Some(&linked_masked), true)
+        );
     }
 
     #[test]
