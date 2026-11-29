@@ -1141,3 +1141,75 @@ fn divergent_broadcast_quad_read_is_guarded() {
     l.quad_read(x, [0, 1, 2, 3]);
     assert_eq!(l.s.m.call_args(ballot).count(), 1, "the identity path added a guard");
 }
+
+#[test]
+fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
+    use super::Lower;
+    use crate::emit::bitcode::pred;
+
+    let words = [0x7E02_0281, S_ENDPGM];
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code,
+    };
+    let p = ir::build(&native.code, false, 8).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let parts = Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    };
+    let bad = std::collections::HashMap::new();
+    let mut l = Lower::new(&parts, &bad);
+
+    let sample = l.s.m.f32(1.5f32.to_bits());
+    let zero = l.s.m.f32(0);
+    let max = l.s.m.f32(super::HDR_MAX.to_bits());
+
+    let preds_before = l.s.m.cmp_preds().len();
+    let scrubbed = l.scrub_nan_value(sample);
+    let scrub_preds = &l.s.m.cmp_preds()[preds_before..];
+    assert!(
+        !scrub_preds.contains(&pred::UGE),
+        "scrub_nan must not rely on FP fcmp uge (fast-math foldable)"
+    );
+    assert!(
+        scrub_preds.contains(&pred::IUGE),
+        "scrub_nan must compare masked exponent bits via integer IUGE"
+    );
+    assert!(
+        matches!(l.s.m.select_operands(scrubbed), Some((_, t, f)) if t == zero && f == sample),
+        "scrub_nan must select 0.0 on NaN/Inf"
+    );
+
+    let preds_before_clamp = l.s.m.cmp_preds().len();
+    let clamped = l.clamp_hdr_value(sample);
+    let clamp_preds = &l.s.m.cmp_preds()[preds_before_clamp..];
+    assert!(
+        clamp_preds.contains(&pred::IUGT),
+        "clamp_hdr must detect NaN via bitwise IUGT"
+    );
+    assert!(
+        matches!(l.s.m.select_operands(clamped), Some((_, t, _)) if t == zero && t != max),
+        "clamp_hdr must replace NaN with 0.0, not +65024.0"
+    );
+}

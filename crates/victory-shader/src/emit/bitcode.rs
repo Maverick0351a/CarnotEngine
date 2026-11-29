@@ -890,6 +890,17 @@ impl Module {
             .count()
     }
 
+    #[cfg(test)]
+    pub(crate) fn select_operands(&self, v: V) -> Option<(V, V, V)> {
+        let V::Inst(i) = v else {
+            return None;
+        };
+        match self.insts.get(i as usize)?.op {
+            Op::Select(c, t, f) => Some((c, t, f)),
+            _ => None,
+        }
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
