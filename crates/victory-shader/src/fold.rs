@@ -51,6 +51,11 @@ const EXEC_HI: u8 = 127;
 const SCC: u8 = 253;
 /// VGPRs past the twins the rewrite uses itself.
 const TEMP_VGPRS: u16 = 2;
+const HOST_MAX_REGS: u16 = 255;
+
+pub(crate) fn fits_host_regs(console_vgprs: u16) -> bool {
+    2 * u32::from(console_vgprs) + u32::from(TEMP_VGPRS) <= u32::from(HOST_MAX_REGS)
+}
 
 /// Whether console wave64 compute programs that a 32-lane host cannot run in
 /// another exact form are folded: only with `VICTORY_WAVE_FOLDED=1`. Off by
