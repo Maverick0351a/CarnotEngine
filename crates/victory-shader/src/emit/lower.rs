@@ -304,6 +304,37 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
+/// Stable identity of a texture heap-index expression, used to avoid emitting
+/// duplicate [`Lower::mark_sampled`] blocks along dominated IR paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum MarkKey {
+    /// Scalar descriptor load with SSA base, folded constant byte offset, and
+    /// optional SSA scalar offset.
+    LoadedExpr {
+        base: Value,
+        byte_off: u32,
+        soff: Option<Value>,
+    },
+    /// Fallback for a scalar descriptor load with a non-trivial offset operand.
+    LoadedSite(Site, u8),
+    /// Per-lane descriptor load (`global_load_*`).
+    FetchedSite(Site, u8),
+    /// Uniform SCC select between two scalar descriptor loads.
+    Select(Value, Site, u8, Site, u8),
+}
+
+fn ir_dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
+    loop {
+        if b == a {
+            return true;
+        }
+        if idom[b] == b || idom[b] == usize::MAX {
+            return false;
+        }
+        b = idom[b];
+    }
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -357,9 +388,12 @@ struct Lower<'a> {
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
-    /// The title's heap index of each texture handle made from the heap,
-    /// for [`Lower::mark_sampled`].
-    heap_indices: HashMap<V, (V, bool)>,
+    /// The title's heap index and dedup key of each texture handle made from
+    /// the heap, for [`Lower::mark_sampled`].
+    heap_indices: HashMap<V, (V, bool, Option<MarkKey>)>,
+    /// IR blocks in which [`Lower::mark_sampled`] already emitted a mark for
+    /// `(key, per_lane)`.
+    marked_slots: HashMap<(MarkKey, bool), Vec<usize>>,
     /// Texture handles the image instruction being lowered read, marked
     /// after it.
     pending_marks: Vec<V>,
@@ -1562,6 +1596,7 @@ impl<'a> Lower<'a> {
             },
             handles: HashMap::new(),
             heap_indices: HashMap::new(),
+            marked_slots: HashMap::new(),
             pending_marks: Vec::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
@@ -8128,14 +8163,91 @@ impl<'a> Lower<'a> {
     /// [`super::shader::Shader::heap_handle_at`] in the current block; with
     /// [`sampled_marks_on`], a texture's heap index is kept for
     /// [`Lower::mark_sampled`].
-    fn heap_handle_noted(&mut self, index: V, sampler: bool, per_lane: bool, props: (u32, u32), bounded: bool) -> V {
+    fn heap_handle_noted(
+        &mut self,
+        index: V,
+        sampler: bool,
+        per_lane: bool,
+        props: (u32, u32),
+        bounded: bool,
+        mark_key: Option<MarkKey>,
+    ) -> V {
         let h = self.s.heap_handle_at(self.cur, index, sampler, per_lane, props, bounded);
         // A texture (kinds 1 to 9) that is read, not written (no UAV bit).
         let texture = matches!(props.0 & 0xff, 1..=9) && props.0 & 0x1000 == 0;
         if !sampler && !bounded && texture && sampled_marks_on() {
-            self.heap_indices.insert(h, (index, per_lane));
+            self.heap_indices.insert(h, (index, per_lane, mark_key));
         }
         h
+    }
+
+    /// Canonical [`MarkKey`] for a scalar descriptor load (`Source::Loaded`).
+    fn loaded_mark_key(&self, load: Site, first: u8) -> MarkKey {
+        let li = &self.x.p.blocks[load.0].insts[load.1];
+        let Fields::Smem { base, offset, soffset, .. } = &li.fields else {
+            return MarkKey::LoadedSite(load, first);
+        };
+        let Operand::Scalar { code, .. } = *base else {
+            return MarkKey::LoadedSite(load, first);
+        };
+        let Some(base) = li.read(Reg::S(code)) else {
+            return MarkKey::LoadedSite(load, first);
+        };
+        let k = (*offset as u32).wrapping_add(4 * u32::from(first));
+        match *soffset {
+            Operand::Scalar { code: NULL, .. } => MarkKey::LoadedExpr {
+                base,
+                byte_off: k,
+                soff: None,
+            },
+            Operand::Scalar { code, .. } => match li.read(Reg::S(code)) {
+                Some(v) => MarkKey::LoadedExpr {
+                    base,
+                    byte_off: k,
+                    soff: Some(v),
+                },
+                None => MarkKey::LoadedSite(load, first),
+            },
+            Operand::Literal(x) => MarkKey::LoadedExpr {
+                base,
+                byte_off: k.wrapping_add(x),
+                soff: None,
+            },
+            Operand::Const(c)
+                if c != 253 && !(c == POPS_EXITING && !self.ordered.is_empty()) =>
+            {
+                match crate::resource::inline(c) {
+                    Some(x) => MarkKey::LoadedExpr {
+                        base,
+                        byte_off: k.wrapping_add(x),
+                        soff: None,
+                    },
+                    None => MarkKey::LoadedSite(load, first),
+                }
+            }
+            _ => MarkKey::LoadedSite(load, first),
+        }
+    }
+
+    /// Whether every SSA definition feeding `key` dominates `prev_b`, so `key`
+    /// cannot be redefined between `prev_b` and any block `prev_b` dominates
+    /// without re-executing `prev_b`.
+    fn mark_key_dominates(&self, idom: &[usize], key: MarkKey, prev_b: usize) -> bool {
+        let def_b = |v: Value| self.def_block.get(&v).copied().unwrap_or(0);
+        match key {
+            MarkKey::LoadedExpr { base, soff, .. } => {
+                ir_dominates(idom, def_b(base), prev_b)
+                    && soff.is_none_or(|v| ir_dominates(idom, def_b(v), prev_b))
+            }
+            MarkKey::LoadedSite(load, _) | MarkKey::FetchedSite(load, _) => {
+                ir_dominates(idom, load.0, prev_b)
+            }
+            MarkKey::Select(scc, a, _, b, _) => {
+                ir_dominates(idom, def_b(scc), prev_b)
+                    && ir_dominates(idom, a.0, prev_b)
+                    && ir_dominates(idom, b.0, prev_b)
+            }
+        }
     }
 
     /// With [`sampled_marks_on`]: sets the bit of the heap slot that texture
@@ -8143,12 +8255,37 @@ impl<'a> Lower<'a> {
     /// wave-uniform handles (`!per_lane`, the vast majority of texture
     /// samples), only the first active lane in the wave runs (`WaveIsFirstLane`),
     /// cutting shader ALU and L1/L2 traffic by 32x. The dword is read first,
-    /// and the atomic OR runs only for a bit not set yet.
+    /// and the atomic OR runs only for a bit not set yet. Skips emitting a
+    /// duplicate mark when a dominating IR block already marked the same slot.
     fn mark_sampled(&mut self, h: V) {
         use super::shader::{SAMPLED_MARKS, SLOT_SAMPLED};
-        let Some(&(index, per_lane)) = self.heap_indices.get(&h) else {
+        let Some(&(index, per_lane, key)) = self.heap_indices.get(&h) else {
             return;
         };
+        if let Some(key) = key {
+            let cur_ir = self.cur_ir;
+            if let Some(blocks) = self.marked_slots.get(&(key, per_lane)) {
+                if blocks.contains(&cur_ir) {
+                    return;
+                }
+                if self.idom.is_none() {
+                    let p = self.x.p;
+                    let order = crate::ir::reverse_postorder(&p.blocks);
+                    self.idom = Some(crate::ir::idoms(&p.blocks, &order, &self.rpo));
+                }
+                let idom = self.idom.as_ref().expect("made above");
+                if blocks.iter().any(|&prev_b| {
+                    ir_dominates(idom, prev_b, cur_ir)
+                        && self.mark_key_dominates(idom, key, prev_b)
+                }) {
+                    return;
+                }
+            }
+            self.marked_slots
+                .entry((key, per_lane))
+                .or_default()
+                .push(cur_ir);
+        }
         let wave_at = if !per_lane {
             let first = self.s.op(self.cur, "waveIsFirstLane", Attr::NoUnwind, self.s.t.i1, 110, &[]);
             self.s.flags |= flags::WAVE_OPS;
@@ -8204,7 +8341,8 @@ impl<'a> Lower<'a> {
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
-                let h = self.heap_handle_noted(index, sampler, per_lane, props, bounded);
+                let mark_key = (!sampler && !bounded).then(|| self.loaded_mark_key(*load, *first));
+                let h = self.heap_handle_noted(index, sampler, per_lane, props, bounded, mark_key);
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -8252,7 +8390,7 @@ impl<'a> Lower<'a> {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
                 let (index, bounded) = self.raw_twin(src, phi, sampler, props);
-                Ok(self.heap_handle_noted(index, sampler, false, props, bounded))
+                Ok(self.heap_handle_noted(index, sampler, false, props, bounded, None))
             }
             Source::Select { scc, args } => {
                 // The heap index of each choice, picked by SCC (uniform).
@@ -8271,7 +8409,8 @@ impl<'a> Lower<'a> {
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.heap_handle_noted(index, sampler, false, props, bounded))
+                let mark_key = (!sampler && !bounded).then_some(MarkKey::Select(*scc, a, fa, b, fb));
+                Ok(self.heap_handle_noted(index, sampler, false, props, bounded, mark_key))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
@@ -8279,7 +8418,13 @@ impl<'a> Lower<'a> {
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.heap_handle_noted(index, sampler, true, props, bounded))
+                let mark_key = match src {
+                    Source::Fetched { load, first } if !sampler && !bounded => {
+                        Some(MarkKey::FetchedSite(*load, *first))
+                    }
+                    _ => None,
+                };
+                Ok(self.heap_handle_noted(index, sampler, true, props, bounded, mark_key))
             }
         }
     }
