@@ -3569,6 +3569,43 @@ mod tests {
         assert_eq!(out, bc4_blocks());
     }
 
+    /// One synthetic BC2 block: zero predictor/residuals, explicit alpha 8,
+    /// black endpoints and rank-zero colour indices (code 2 for every pixel).
+    /// Encoded with uniform test models, independently of the built-in tables.
+    #[test]
+    fn bc2_requests_support_file_memory_and_zlib_sources() {
+        with_test_tables();
+        let packed = [
+            0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4, 4, 4, 4,
+            1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+            2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1,
+            2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 4,
+            4, 4, 4, 4, 5, 5, 1, 1, 4, 16, 4, 1, 1, 0, 0, 1,
+            8, 1, 2, 2, 2, 2, 0, 0, 0, 0, 0, 1, 1, 2, 9, 2,
+            3, 3, 2, 2, 5, 17, 5, 2, 2, 0, 0,
+        ];
+        let expected = [0x88u8, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88,
+                        0, 0, 0, 0, 0xaa, 0xaa, 0xaa, 0xaa];
+        for memory in [false, true] {
+            for zlib in [false, true] {
+                let source = if zlib { compress_zlib(&packed) } else { packed.to_vec() };
+                let (_dir, file) = file_with(&source);
+                let (queue, array) = (new_queue(u64::from(memory)), status_array(1));
+                let mut out = [0xa5u8; 16];
+                let options = (2 << 1) | if memory { MEMORY_SOURCE } else { 0 }
+                    | if zlib { ZLIB } else { 0 };
+                let origin = if memory { source.as_ptr().cast() } else { file };
+                let mut r = request(options, out.as_mut_ptr().cast(), out.len(), origin, 0, source.len());
+                r.intermediate_size = packed.len() as u32;
+                enqueue(queue, &r);
+                enqueue_status(queue, array, 0);
+                void(queue, 0x30);
+                assert_eq!(wait(array, 0), S_OK, "memory={memory} zlib={zlib}");
+                assert_eq!(out, expected, "memory={memory} zlib={zlib}");
+            }
+        }
+    }
+
     #[test]
     fn a_closed_queue_completes_nothing() {
         let (_dir, file) = file_with(&pattern(64));
