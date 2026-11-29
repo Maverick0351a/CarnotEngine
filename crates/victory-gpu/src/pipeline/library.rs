@@ -67,6 +67,31 @@ pub(super) fn folder() -> Option<PathBuf> {
     DIR.get().cloned()
 }
 
+/// The shared library folder configured by `VICTORY_LIBRARY_DIR`, if set
+/// and non-empty.
+fn shared_library_dir() -> Option<&'static std::path::Path> {
+    static SHARED: OnceLock<Option<PathBuf>> = OnceLock::new();
+    SHARED
+        .get_or_init(|| std::env::var_os("VICTORY_LIBRARY_DIR").filter(|v| !v.is_empty()).map(PathBuf::from))
+        .as_deref()
+}
+
+/// Resolves the directory that holds [`LIBRARY_FILE`] and [`LOCK_FILE`]:
+/// `override_dir` (`VICTORY_LIBRARY_DIR`) when configured and non-empty,
+/// otherwise the per-cache `dir`.
+fn resolve_library_dir(override_dir: Option<&std::ffi::OsStr>, dir: &std::path::Path) -> PathBuf {
+    override_dir
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.to_path_buf())
+}
+
+/// The directory that holds [`LIBRARY_FILE`] and [`LOCK_FILE`] for a cache
+/// folder `dir`: `VICTORY_LIBRARY_DIR` when configured, otherwise `dir`.
+fn target_library_dir(dir: &std::path::Path) -> PathBuf {
+    resolve_library_dir(shared_library_dir().map(std::path::Path::as_os_str), dir)
+}
+
 /// The folder of the library's file itself: `VICTORY_LIBRARY_DIR`, so that
 /// runs with different cache folders share one library and pay for each
 /// driver compile once (each folder made the same 1,300 slow pipelines
@@ -74,9 +99,7 @@ pub(super) fn folder() -> Option<PathBuf> {
 /// Two runs that both save keep the last one's library: the host cannot
 /// list or merge another library's pipelines.
 fn library_dir() -> Option<PathBuf> {
-    static SHARED: OnceLock<Option<PathBuf>> = OnceLock::new();
-    let shared = SHARED.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_DIR").filter(|v| !v.is_empty()).map(PathBuf::from));
-    shared.clone().or_else(folder)
+    shared_library_dir().map(PathBuf::from).or_else(folder)
 }
 
 /// The lock a run holds on [`LOCK_FILE`] in `dir` while it writes the
@@ -1058,7 +1081,7 @@ pub(crate) fn save(now: bool) {
         }
         *last = Some(std::time::Instant::now());
     }
-    let shared = library_dir().unwrap_or_else(|| dir.clone());
+    let shared = target_library_dir(dir);
     if let Err(e) = std::fs::create_dir_all(dir).and_then(|()| std::fs::create_dir_all(&shared)) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
@@ -1144,15 +1167,59 @@ pub(crate) fn save(now: bool) {
     }
 }
 
+/// Deduplicated set of live pipelines keyed by library name.
+///
+/// Keeping at most one entry per unique name bounds memory and COM reference
+/// counts to the number of unique pipelines used in the run, avoids duplicate
+/// work during [`compact`], and makes [`compacts`] count unique pipelines
+/// rather than repeated loads of the same ones.
+struct LivePipelines<T> {
+    by_name: std::collections::BTreeMap<HSTRING, T>,
+    again: usize,
+}
+
+impl<T> LivePipelines<T> {
+    const fn new() -> Self {
+        Self { by_name: std::collections::BTreeMap::new(), again: 0 }
+    }
+
+    /// Records `make()` under `name` if `name` has not been recorded yet.
+    /// Returns `true` when inserted and `false` when `name` was already seen.
+    fn record(&mut self, name: &HSTRING, make: impl FnOnce() -> T) -> bool {
+        if self.by_name.contains_key(name) {
+            self.again += 1;
+            return false;
+        }
+        self.by_name.insert(name.clone(), make());
+        true
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.by_name.len()
+    }
+
+    #[cfg(test)]
+    fn again(&self) -> usize {
+        self.again
+    }
+
+    fn take(&mut self) -> (Vec<(HSTRING, T)>, usize) {
+        let entries = std::mem::take(&mut self.by_name).into_iter().collect();
+        let again = std::mem::take(&mut self.again);
+        (entries, again)
+    }
+}
+
 /// The pipelines this run loaded from the library or stored in it, by
 /// name ([`compact`] keeps those).
-static LIVE: Mutex<Vec<(HSTRING, Later)>> = Mutex::new(Vec::new());
+static LIVE: Mutex<LivePipelines<Later>> = Mutex::new(LivePipelines::new());
 /// The library was rebuilt at the end of the run ([`compact`]).
 static COMPACTED: AtomicBool = AtomicBool::new(false);
 
 fn note_live(name: &HSTRING, pso: &ID3D12PipelineState) {
     if keep_bytes() != 0 {
-        LIVE.lock().unwrap_or_else(|e| e.into_inner()).push((name.clone(), Later(pso.clone())));
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).record(name, || Later(pso.clone()));
     }
 }
 
@@ -1214,6 +1281,46 @@ fn rebuild(
     Ok((fresh, rebuilt))
 }
 
+/// Outcome of trying to write a rebuilt library under a directory's [`writer`]
+/// lock.
+#[derive(Debug, PartialEq, Eq)]
+enum CompactWrite<T> {
+    /// Rebuilt library written and installed under the lock.
+    Written(T),
+    /// Another run held [`LOCK_FILE`] past the wait window; nothing was written.
+    Locked,
+}
+
+/// Ensures `target` exists, acquires [`writer`] for up to `wait`, populates
+/// `host-pipelines.tmp` via `write_tmp`, and installs it with
+/// [`replace_library`] while holding the lock. Marks `compacted` true only
+/// when the replacement succeeds.
+fn compact_to_dir<T>(
+    target: &std::path::Path,
+    wait: std::time::Duration,
+    compacted: &AtomicBool,
+    write_tmp: impl FnOnce(&std::path::Path) -> std::io::Result<T>,
+) -> std::io::Result<CompactWrite<T>> {
+    std::fs::create_dir_all(target)?;
+    let Some(_lock) = writer(target, wait) else {
+        return Ok(CompactWrite::Locked);
+    };
+    let tmp = target.join(LIBRARY_FILE).with_extension("tmp");
+    let value = match write_tmp(&tmp) {
+        Ok(value) => value,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
+    if let Err(e) = replace_library(target, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    compacted.store(true, Ordering::Relaxed);
+    Ok(CompactWrite::Written(value))
+}
+
 /// At the end of a title's run: a library grown past [`keep_bytes`] is
 /// written anew with the pipelines this run used alone, in place of the
 /// whole. The early list still names the title's other pipelines, so the
@@ -1225,7 +1332,7 @@ fn compact() {
         return;
     };
     let Ok(device) = host.device.cast::<ID3D12Device1>() else { return };
-    let live = std::mem::take(&mut *LIVE.lock().unwrap_or_else(|e| e.into_inner()));
+    let (live, skipped_again) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).take();
     let _all = one_call();
     let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
     // SAFETY: a plain query.
@@ -1240,31 +1347,35 @@ fn compact() {
         }
         return;
     }
-    let _call = call("rebuild", "the whole library");
-    let written = rebuild(&device, &live).map_err(|e| std::io::Error::other(e.to_string())).and_then(|(fresh, rebuilt)| {
+    let shared = target_library_dir(dir);
+    let wait = std::time::Duration::from_secs(30);
+    let written = compact_to_dir(&shared, wait, &COMPACTED, |tmp| {
+        let _call = call("rebuild", "the whole library");
+        let (fresh, rebuilt) = rebuild(&device, &live).map_err(|e| std::io::Error::other(e.to_string()))?;
         // SAFETY: a plain query.
         let size = unsafe { fresh.GetSerializedSize() };
-        let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
-        if let Err(e) = serialise(&fresh, &tmp, size) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        replace_library(dir, &tmp)?;
+        serialise(&fresh, tmp, size)?;
         Ok((rebuilt, size))
     });
     match written {
-        Ok((Rebuilt { kept, again, refused }, size)) => {
-            COMPACTED.store(true, Ordering::Relaxed);
+        Ok(CompactWrite::Written((Rebuilt { kept, again, refused }, size))) => {
             library.added.store(0, Ordering::Relaxed);
             SAVED.store(size as u64, Ordering::Relaxed);
+            if !shared.join(NEXT_FILE).exists() && VIEW[0].load(Ordering::Relaxed) != 0 {
+                REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
+                REPLACED[0].fetch_add(1, Ordering::Relaxed);
+            }
             tracing::info!(
                 before,
                 after = size,
                 kept,
-                again,
+                again = again + skipped_again,
                 refused,
                 "host pipeline library rebuilt with the pipelines this run used (VICTORY_LIBRARY_KEEP_MB=0: never)"
             );
+        }
+        Ok(CompactWrite::Locked) => {
+            tracing::warn!("host pipeline library not rebuilt: another run is saving it");
         }
         Err(e) => tracing::warn!(error = %e, "host pipeline library not rebuilt; saved whole"),
     }
@@ -1759,5 +1870,135 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    #[test]
+    fn live_pipelines_deduplicates_by_name_without_pinning_duplicates() {
+        use std::sync::Arc;
+
+        let mut live: LivePipelines<Arc<u32>> = LivePipelines::new();
+        let name_a = HSTRING::from("pipeline-a");
+        let name_b = HSTRING::from("pipeline-b");
+        let name_c = HSTRING::from("pipeline-c");
+
+        let pso_a1 = Arc::new(1);
+        let pso_a2 = Arc::new(2);
+        let pso_b = Arc::new(3);
+        let pso_c = Arc::new(4);
+
+        assert!(live.record(&name_a, || Arc::clone(&pso_a1)));
+        // Repeated recordings of the same name must not add entries or clone/pin
+        // additional handles.
+        assert!(!live.record(&name_a, || Arc::clone(&pso_a2)));
+        assert!(!live.record(&name_a, || Arc::clone(&pso_a1)));
+        assert_eq!(live.len(), 1);
+        assert_eq!(live.again(), 2);
+        assert_eq!(Arc::strong_count(&pso_a1), 2, "only one ref pinned in LIVE");
+        assert_eq!(Arc::strong_count(&pso_a2), 1, "duplicate handle must not be retained");
+
+        // Distinct names are stored separately.
+        assert!(live.record(&name_b, || Arc::clone(&pso_b)));
+        assert!(live.record(&name_c, || Arc::clone(&pso_c)));
+        assert_eq!(live.len(), 3);
+        assert_eq!(live.again(), 2);
+
+        let (entries, skipped_again) = live.take();
+        assert_eq!(skipped_again, 2);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(live.len(), 0);
+        assert_eq!(live.again(), 0);
+        drop(entries);
+        assert_eq!(Arc::strong_count(&pso_a1), 1);
+        assert_eq!(Arc::strong_count(&pso_b), 1);
+        assert_eq!(Arc::strong_count(&pso_c), 1);
+    }
+
+    #[test]
+    fn compact_target_dir_honors_override_and_writes_shared_directory() {
+        use std::ffi::OsStr;
+
+        let cache = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
+
+        assert_eq!(resolve_library_dir(None, cache.path()), cache.path());
+        assert_eq!(resolve_library_dir(Some(OsStr::new("")), cache.path()), cache.path());
+        assert_eq!(resolve_library_dir(Some(shared.path().as_os_str()), cache.path()), shared.path());
+
+        // Seed the shared library; leave the per-cache folder without one.
+        std::fs::write(shared.path().join(LIBRARY_FILE), b"bloated-shared-library").unwrap();
+
+        let target = resolve_library_dir(Some(shared.path().as_os_str()), cache.path());
+        let compacted = AtomicBool::new(false);
+        let outcome = compact_to_dir(&target, std::time::Duration::ZERO, &compacted, |tmp| {
+            std::fs::write(tmp, b"compacted-shared-library")?;
+            Ok(24usize)
+        })
+        .unwrap();
+
+        assert_eq!(outcome, CompactWrite::Written(24));
+        assert!(compacted.load(Ordering::Relaxed));
+        assert_eq!(
+            std::fs::read(shared.path().join(LIBRARY_FILE)).unwrap(),
+            b"compacted-shared-library"
+        );
+        assert!(!shared.path().join(LIBRARY_FILE).with_extension("tmp").exists());
+        assert!(
+            !cache.path().join(LIBRARY_FILE).exists(),
+            "per-cache directory must not be written when VICTORY_LIBRARY_DIR is set"
+        );
+    }
+
+    #[test]
+    fn compact_skips_cleanly_when_writer_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let library_path = dir.path().join(LIBRARY_FILE);
+        std::fs::write(&library_path, b"original-library").unwrap();
+
+        // Simulate another process holding the shared directory's writer lock.
+        let held_lock = writer(dir.path(), std::time::Duration::ZERO).expect("acquire writer lock");
+        let compacted = AtomicBool::new(false);
+        let write_invoked = AtomicBool::new(false);
+
+        let outcome = compact_to_dir(dir.path(), std::time::Duration::ZERO, &compacted, |tmp| {
+            write_invoked.store(true, Ordering::Relaxed);
+            std::fs::write(tmp, b"clobbered")
+        })
+        .unwrap();
+
+        assert_eq!(outcome, CompactWrite::Locked);
+        assert!(!write_invoked.load(Ordering::Relaxed), "must not rebuild or write while locked");
+        assert!(!compacted.load(Ordering::Relaxed), "COMPACTED must remain false when locked");
+        assert_eq!(std::fs::read(&library_path).unwrap(), b"original-library");
+        assert!(!library_path.with_extension("tmp").exists());
+
+        // Once the other writer releases the lock, compaction succeeds.
+        drop(held_lock);
+        let outcome = compact_to_dir(dir.path(), std::time::Duration::ZERO, &compacted, |tmp| {
+            std::fs::write(tmp, b"rebuilt-after-unlock")
+        })
+        .unwrap();
+
+        assert_eq!(outcome, CompactWrite::Written(()));
+        assert!(compacted.load(Ordering::Relaxed));
+        assert_eq!(std::fs::read(&library_path).unwrap(), b"rebuilt-after-unlock");
+    }
+
+    #[test]
+    fn compact_cleans_up_temp_and_keeps_uncompacted_on_write_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let library_path = dir.path().join(LIBRARY_FILE);
+        std::fs::write(&library_path, b"original-library").unwrap();
+
+        let compacted = AtomicBool::new(false);
+        let res: std::io::Result<CompactWrite<()>> =
+            compact_to_dir(dir.path(), std::time::Duration::ZERO, &compacted, |tmp| {
+                std::fs::write(tmp, b"partial-data")?;
+                Err(std::io::Error::other("simulated serialise failure"))
+            });
+
+        assert!(res.is_err());
+        assert!(!compacted.load(Ordering::Relaxed));
+        assert_eq!(std::fs::read(&library_path).unwrap(), b"original-library");
+        assert!(!library_path.with_extension("tmp").exists());
     }
 }
