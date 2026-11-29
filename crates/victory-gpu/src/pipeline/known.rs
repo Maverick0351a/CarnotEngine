@@ -18,9 +18,9 @@
 //! hashes, and the graphics state). They hold the title's own code: they stay
 //! in the cache folder.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -43,6 +43,18 @@ fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_BOOK").is_some_and(|v| v == "1"))
 }
 
+/// The bytes a pipeline still owes to the shader and pipeline files.
+struct Pending {
+    shaders: Vec<u8>,
+    pipeline: Vec<u8>,
+}
+
+struct Noted {
+    id: [u8; 16],
+    shaders: Vec<Arc<Shader>>,
+    state: Option<Vec<u8>>,
+}
+
 struct Book {
     dir: PathBuf,
     /// The files are read on the book's own thread; until they are, what the
@@ -51,15 +63,19 @@ struct Book {
     waiting: Vec<Noted>,
     keys: HashSet<[u8; 16]>,
     shaders: HashSet<[u8; 32]>,
-    /// Not yet written: shaders, then pipelines.
-    new: [Vec<u8>; 2],
-    added: usize,
-}
-
-struct Noted {
-    id: [u8; 16],
-    shaders: Vec<Arc<Shader>>,
-    state: Option<Vec<u8>>,
+    /// Unwritten records, oldest first. The writer takes a batch out
+    /// while doing I/O and puts any unwritten records back at the front.
+    pending: VecDeque<Pending>,
+    /// Encoded bytes in the queue and in the writer's current batch.
+    /// During startup this counts waiting pipeline records, which borrow
+    /// their shader containers from the process-wide shader cache.
+    pending_bytes: usize,
+    /// Set once a rollback could not undo a partial write to that file
+    /// (`[shaders, pipelines]`): its append-only stream may have a torn
+    /// tail this process cannot repair, so further appends to it are
+    /// skipped until the next run, whose own startup scan below truncates
+    /// any torn tail before resuming.
+    jammed: [bool; 2],
 }
 
 impl Book {
@@ -70,39 +86,68 @@ impl Book {
             waiting: Vec::new(),
             keys: HashSet::new(),
             shaders: HashSet::new(),
-            new: Default::default(),
-            added: 0,
+            pending: VecDeque::new(),
+            pending_bytes: 0,
+            jammed: [false; 2],
         }
     }
 
     fn note(&mut self, id: [u8; 16], shaders: &[Arc<Shader>], state: Option<&[u8]>) {
+        if shaders.is_empty() || self.keys.contains(&id) {
+            return;
+        }
+        // Length prefix, key, stage count, stage/hash pairs, state flag and state.
+        let pipeline_bytes = 22usize.saturating_add(shaders.len().saturating_mul(33))
+            .saturating_add(state.map_or(0, <[u8]>::len));
+        if !accepts_more(self, pipeline_bytes) {
+            return;
+        }
         if !self.loaded {
             self.waiting.push(Noted { id, shaders: shaders.to_vec(), state: state.map(<[u8]>::to_vec) });
+            self.pending_bytes += pipeline_bytes;
             return;
         }
-        if shaders.is_empty() || !self.keys.insert(id) {
-            return;
+
+        let mut shader_bytes = 0usize;
+        let mut prepared = Vec::with_capacity(shaders.len());
+        for shader in shaders {
+            let hash = *blake3::hash(&shader.container).as_bytes();
+            let stage = STAGES.iter().position(|&x| x == shader.stage).unwrap_or(0) as u8;
+            let new = !self.shaders.contains(&hash) && !prepared.iter().any(|&(seen, _, _)| seen == hash);
+            if new {
+                shader_bytes = shader_bytes.saturating_add(37).saturating_add(shader.container.len());
+                if !accepts_more(self, pipeline_bytes.saturating_add(shader_bytes)) {
+                    return;
+                }
+            }
+            prepared.push((hash, stage, new));
         }
-        let mut entry = id.to_vec();
-        entry.push(shaders.len() as u8);
-        for s in shaders {
-            let hash = *blake3::hash(&s.container).as_bytes();
-            let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u8;
-            entry.push(stage);
-            entry.extend(hash);
-            if self.shaders.insert(hash) {
-                let new = &mut self.new[0];
-                new.push(stage);
-                new.extend(hash);
-                new.extend((s.container.len() as u32).to_le_bytes());
-                new.extend(&s.container);
+
+        // Budget rejection leaves both deduplication sets untouched so
+        // the same pipeline can be noted again after the queue drains.
+        self.keys.insert(id);
+        let mut pending = Pending {
+            shaders: Vec::with_capacity(shader_bytes),
+            pipeline: Vec::with_capacity(pipeline_bytes),
+        };
+        pending.pipeline.extend(((pipeline_bytes - 4) as u32).to_le_bytes());
+        pending.pipeline.extend(id);
+        pending.pipeline.push(shaders.len() as u8);
+        for (shader, (hash, stage, new)) in shaders.iter().zip(prepared) {
+            pending.pipeline.push(stage);
+            pending.pipeline.extend(hash);
+            if new {
+                self.shaders.insert(hash);
+                pending.shaders.push(stage);
+                pending.shaders.extend(hash);
+                pending.shaders.extend((shader.container.len() as u32).to_le_bytes());
+                pending.shaders.extend(&shader.container);
             }
         }
-        entry.push(u8::from(state.is_some()));
-        entry.extend(state.unwrap_or_default());
-        self.new[1].extend((entry.len() as u32).to_le_bytes());
-        self.new[1].extend(entry);
-        self.added += 1;
+        pending.pipeline.push(u8::from(state.is_some()));
+        pending.pipeline.extend(state.unwrap_or_default());
+        self.pending_bytes += shader_bytes + pipeline_bytes;
+        self.pending.push_back(pending);
     }
 
     /// The files were read: what waited is noted against them.
@@ -110,15 +155,18 @@ impl Book {
         self.keys.extend(keys);
         self.shaders.extend(shaders);
         self.loaded = true;
+        self.pending_bytes = 0;
         for w in std::mem::take(&mut self.waiting) {
             self.note(w.id, &w.shaders, w.state.as_deref());
         }
     }
+}
 
-    /// What is to be written, and where.
-    fn take(&mut self) -> Option<(PathBuf, [Vec<u8>; 2], usize)> {
-        (self.added > 0).then(|| (self.dir.clone(), std::mem::take(&mut self.new), std::mem::take(&mut self.added)))
-    }
+/// Maximum encoded payload held for pending writes, including in-flight writes.
+const MAX_PENDING_BYTES: usize = 64 << 20;
+
+fn accepts_more(book: &Book, more: usize) -> bool {
+    more <= MAX_PENDING_BYTES - book.pending_bytes
 }
 
 static BOOK: OnceLock<Option<&'static Mutex<Book>>> = OnceLock::new();
@@ -186,21 +234,123 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     book.lock().unwrap_or_else(|e| e.into_inner()).note(id, shaders, state.as_deref());
 }
 
-/// Writes what was noted.
+/// A write target whose length can be restored after a partial write.
+trait Append: Write {
+    fn set_len(&mut self, len: u64) -> io::Result<()>;
+}
+
+impl Append for std::fs::File {
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        std::fs::File::set_len(self, len)
+    }
+}
+
+#[derive(Debug)]
+struct AppendFailure {
+    write_error: io::Error,
+    rollback_error: Option<io::Error>,
+}
+
+const WRITE_BUFFER_BYTES: usize = 64 << 10;
+
+/// Write one file's batch with bounded buffering. A failed write needs
+/// to discard the buffer before truncating, including any unwritten bytes.
+fn append_durably<'a>(
+    target: &mut impl Append,
+    pre_len: u64,
+    mut records: impl Iterator<Item = &'a [u8]>,
+) -> Result<(), AppendFailure> {
+    let mut writer = BufWriter::with_capacity(WRITE_BUFFER_BYTES, &mut *target);
+    let result = records.try_for_each(|bytes| writer.write_all(bytes)).and_then(|()| writer.flush());
+    let (target, _) = writer.into_parts();
+    if let Err(write_error) = result {
+        return Err(AppendFailure { write_error, rollback_error: target.set_len(pre_len).err() });
+    }
+    Ok(())
+}
+
+/// The book thread is the sole writer. Seek once for the append position
+/// and rollback length. Windows append mode omits write access needed
+/// by File::set_len.
+fn open_append(path: &Path) -> io::Result<(std::fs::File, u64)> {
+    let mut file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(path)?;
+    let len = file.seek(SeekFrom::End(0))?;
+    Ok((file, len))
+}
+
+fn append_file(path: &Path, records: &mut dyn Iterator<Item = &[u8]>) -> Result<(), AppendFailure> {
+    let mut records = records.filter(|bytes| !bytes.is_empty()).peekable();
+    if records.peek().is_none() {
+        return Ok(());
+    }
+    let (mut file, len) = open_append(path).map_err(|write_error| AppendFailure { write_error, rollback_error: None })?;
+    append_durably(&mut file, len, records)
+}
+
+/// Each flush handles the records queued when it began. Write the shader
+/// batch first, then the ordered pipeline batch. A failed file keeps its
+/// bytes for retry, ahead of anything noted while I/O was in progress.
 fn flush(book: &Mutex<Book>) {
-    let Some((dir, new, added)) = book.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-    for (file, bytes) in [SHADERS, PIPELINES].iter().zip(&new) {
-        let written = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join(file))
-            .and_then(|mut f| f.write_all(bytes));
-        if let Err(e) = written {
-            tracing::warn!(error = %e, file, "title pipelines not written down");
+    flush_with(book, append_file);
+}
+
+fn flush_with(
+    book: &Mutex<Book>,
+    mut append: impl FnMut(&Path, &mut dyn Iterator<Item = &[u8]>) -> Result<(), AppendFailure>,
+) {
+    let (dir, mut batch) = {
+        let mut locked = book.lock().unwrap_or_else(|e| e.into_inner());
+        if locked.pending.is_empty() || locked.jammed[1] {
+            return;
+        }
+        let batch = if locked.jammed[0] {
+            // An already written shader batch may still owe pipelines.
+            let count = locked.pending.iter().take_while(|entry| entry.shaders.is_empty()).count();
+            if count == 0 {
+                return;
+            }
+            locked.pending.drain(..count).collect()
+        } else {
+            std::mem::take(&mut locked.pending)
+        };
+        (locked.dir.clone(), batch)
+    };
+
+    let mut commit = |which: usize, records: &mut dyn Iterator<Item = &[u8]>| {
+        let file = [SHADERS, PIPELINES][which];
+        match append(&dir.join(file), records) {
+            Ok(()) => true,
+            Err(failure) => {
+                tracing::warn!(error = %failure.write_error, file, "title pipelines not written down, will retry");
+                if let Some(rollback_error) = failure.rollback_error {
+                    tracing::error!(
+                        error = %rollback_error,
+                        file,
+                        "could not undo a partial write to a title pipeline cache file; pausing it until the next run"
+                    );
+                    book.lock().unwrap_or_else(|e| e.into_inner()).jammed[which] = true;
+                }
+                false
+            }
+        }
+    };
+
+    if commit(0, &mut batch.iter().map(|entry| entry.shaders.as_slice())) {
+        let freed: usize = batch.iter_mut().map(|entry| std::mem::take(&mut entry.shaders).len()).sum();
+        book.lock().unwrap_or_else(|e| e.into_inner()).pending_bytes -= freed;
+        if commit(1, &mut batch.iter().map(|entry| entry.pipeline.as_slice())) {
+            let done = batch.len();
+            let freed: usize = batch.iter().map(|entry| entry.pipeline.len()).sum();
+            drop(batch);
+            book.lock().unwrap_or_else(|e| e.into_inner()).pending_bytes -= freed;
+            tracing::info!(pipelines = done, "title pipelines written down");
             return;
         }
     }
-    tracing::info!(pipelines = added, "title pipelines written down");
+
+    let mut locked = book.lock().unwrap_or_else(|e| e.into_inner());
+    batch.append(&mut locked.pending);
+    locked.pending = batch;
 }
 
 /// Calls `f` with each container's stage, hash, place and length; where the
@@ -646,7 +796,7 @@ mod tests {
         book.note([2; 16], &[a.clone(), b.clone()], Some(&[7, 8]));
         book.note([2; 16], &[a.clone(), b.clone()], Some(&[7, 8]));
         book.note([3; 16], &[], None);
-        assert!(book.take().is_none());
+        assert!(book.pending.is_empty(), "nothing is loaded yet: all of this is still in `waiting`");
         let mut shader = vec![1u8];
         shader.extend(blake3::hash(&a.container).as_bytes());
         shader.extend((a.container.len() as u32).to_le_bytes());
@@ -659,12 +809,12 @@ mod tests {
         let (keys, shaders) = read(&dir);
         book.read(keys, shaders);
         assert!(book.waiting.is_empty());
-        let (_, new, added) = book.take().expect("one new pipeline");
-        assert_eq!(added, 1);
-        assert_eq!(new[0].len(), 37 + b.container.len());
-        assert_eq!(&new[0][1..33], blake3::hash(&b.container).as_bytes());
-        assert_eq!(&new[1][4..20], &[2; 16]);
-        assert_eq!(&new[1][new[1].len() - 3..], &[1, 7, 8]);
+        assert_eq!(book.pending.len(), 1, "id 1 was already on disk, the duplicate id 2 is ignored, id 3 had no shaders");
+        let pending = book.pending.front().expect("one new pipeline");
+        assert_eq!(pending.shaders.len(), 37 + b.container.len());
+        assert_eq!(&pending.shaders[1..33], blake3::hash(&b.container).as_bytes());
+        assert_eq!(&pending.pipeline[4..20], &[2; 16]);
+        assert_eq!(&pending.pipeline[pending.pipeline.len() - 3..], &[1, 7, 8]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -686,6 +836,289 @@ mod tests {
         assert_eq!(count(&dir), 2);
         assert_eq!(keys(&dir)[1], "09".repeat(16));
         assert_eq!(walk_shaders(&dir, |_, _, _, _| ()), 37 + 12);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Book::flush recovery ---
+    //
+    // These construct a `Book` directly, never through the process-wide
+    // `book()`/`BOOK` singleton (which depends on `VICTORY_PIPELINE_BOOK`
+    // and a configured library folder, and can only ever be initialised
+    // once per process). `Pending` entries below hold synthetic byte
+    // patterns, not real shader containers or graphics state: the bug and
+    // the fix are both about *when* bytes already handed to `note` reach
+    // disk, never about what those bytes mean.
+
+    fn flush_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("victory-known-flush-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn pending_entry(shader_tag: u8, pipeline_tag: u8) -> Pending {
+        Pending { shaders: vec![shader_tag; 20], pipeline: vec![pipeline_tag; 24] }
+    }
+
+    fn book_with(dir: PathBuf, entries: impl IntoIterator<Item = Pending>) -> Arc<Mutex<Book>> {
+        let pending: VecDeque<Pending> = entries.into_iter().collect();
+        let pending_bytes = pending.iter().map(|p| p.shaders.len() + p.pipeline.len()).sum();
+        Arc::new(Mutex::new(Book {
+            dir,
+            loaded: true,
+            waiting: Vec::new(),
+            keys: HashSet::new(),
+            shaders: HashSet::new(),
+            pending,
+            pending_bytes,
+            jammed: [false; 2],
+        }))
+    }
+
+    /// Replaces the file at `path` with a directory, so `OpenOptions::open`
+    /// fails for it deterministically and portably — no quota or
+    /// permissions juggling needed to reproduce "the file could not be
+    /// opened".
+    fn block_with_directory(path: &Path) {
+        std::fs::create_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn the_pending_budget_is_bytes_not_entries() {
+        // One entry whose own two buffers already fill the budget must be
+        // enough to stop `accepts_more`, regardless of how few entries that
+        // is: a count cap would let this through.
+        let dir = flush_test_dir("budget-bytes");
+        let huge = Pending { shaders: vec![0; MAX_PENDING_BYTES], pipeline: Vec::new() };
+        let book = book_with(dir.clone(), [huge]);
+        {
+            let locked = book.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(locked.pending.len(), 1, "a single entry");
+            assert!(!accepts_more(&locked, 1), "but it already fills the whole budget");
+        }
+        {
+            let mut locked = book.lock().unwrap_or_else(|e| e.into_inner());
+            locked.pending.pop_front();
+            locked.pending_bytes = 0; // removed the only entry: nothing left to account for
+        }
+        assert!(accepts_more(&book.lock().unwrap_or_else(|e| e.into_inner()), MAX_PENDING_BYTES), "room again once it's gone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_record_rejected_for_being_over_the_pending_budget_is_not_marked_seen() {
+        let dir = flush_test_dir("over-budget");
+        let shader = super::super::shader("pixel", b"known test over budget");
+        let mut book = Book::new(dir.clone());
+        book.loaded = true;
+        let shaders = [shader.clone(), shader.clone()];
+        let pipeline_bytes = 22 + 2 * 33;
+        let shader_bytes = 37 + shader.container.len();
+        let record_bytes = pipeline_bytes + shader_bytes;
+        book.pending_bytes = MAX_PENDING_BYTES - record_bytes + 1;
+        let hash = blake3::hash(&shader.container);
+
+        book.note([1; 16], &shaders, None);
+        assert!(book.pending.is_empty(), "one byte over the budget");
+        assert!(!book.keys.contains(&[1; 16]));
+        assert!(!book.shaders.contains(hash.as_bytes()));
+
+        book.pending_bytes -= 1;
+        book.note([1; 16], &shaders, None);
+        assert_eq!(book.pending_bytes, MAX_PENDING_BYTES);
+        assert_eq!(book.pending.len(), 1);
+        assert_eq!(book.pending[0].shaders.len(), shader_bytes, "a repeated container is charged once");
+        assert_eq!(book.pending[0].pipeline.len(), pipeline_bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn waiting_records_are_checked_before_copying_state() {
+        let shader = super::super::shader("pixel", b"known startup budget");
+        let mut book = Book::new(PathBuf::new());
+        book.pending_bytes = MAX_PENDING_BYTES - 55;
+
+        book.note([1; 16], std::slice::from_ref(&shader), Some(&[0]));
+        assert!(book.waiting.is_empty());
+        book.note([1; 16], &[shader], None);
+        assert_eq!(book.waiting.len(), 1);
+        assert_eq!(book.pending_bytes, MAX_PENDING_BYTES);
+        assert!(book.keys.is_empty() && book.shaders.is_empty());
+
+        book.read(HashSet::new(), HashSet::new());
+        assert!(book.waiting.is_empty());
+        assert_eq!(book.pending_bytes, book.pending[0].shaders.len() + book.pending[0].pipeline.len());
+    }
+
+    #[test]
+    fn a_failure_opening_the_first_file_leaves_the_entry_fully_pending() {
+        let dir = flush_test_dir("open-first");
+        block_with_directory(&dir.join(SHADERS));
+        let book = book_with(dir.clone(), [pending_entry(1, 2)]);
+
+        flush(&book);
+
+        let locked = book.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(locked.pending.len(), 1, "the entry must still be queued");
+        assert_eq!(locked.pending[0].shaders, vec![1; 20], "nothing was written, nothing is marked done");
+        assert_eq!(locked.pending[0].pipeline, vec![2; 24]);
+        assert_eq!(locked.jammed, [false, false], "an open failure is not a rollback failure");
+        drop(locked);
+        assert!(!dir.join(PIPELINES).exists(), "the second file must never be touched before the first succeeds");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failure_opening_the_second_file_keeps_the_first_durable_without_duplicating_it() {
+        let dir = flush_test_dir("open-second");
+        block_with_directory(&dir.join(PIPELINES));
+        let book = book_with(dir.clone(), [pending_entry(3, 4), pending_entry(5, 6)]);
+        let shaders = [vec![3; 20], vec![5; 20]].concat();
+
+        flush(&book);
+        assert_eq!(std::fs::read(dir.join(SHADERS)).unwrap(), shaders);
+        {
+            let locked = book.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(locked.pending.len(), 2);
+            assert!(locked.pending.iter().all(|entry| entry.shaders.capacity() == 0));
+            assert_eq!(locked.pending_bytes, 48);
+        }
+
+        flush(&book);
+        assert_eq!(std::fs::read(dir.join(SHADERS)).unwrap(), shaders, "no duplicate on retry");
+
+        std::fs::remove_dir(dir.join(PIPELINES)).unwrap();
+        flush(&book);
+        assert_eq!(std::fs::read(dir.join(PIPELINES)).unwrap(), [vec![4; 24], vec![6; 24]].concat());
+        let locked = book.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(locked.pending.is_empty());
+        assert_eq!(locked.pending_bytes, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_append_handle_can_restore_the_length_of_a_real_file() {
+        let dir = flush_test_dir("real-rollback");
+        let path = dir.join(PIPELINES);
+        std::fs::write(&path, b"existing").unwrap();
+        let (mut file, len) = open_append(&path).unwrap();
+        file.write_all(b"partial").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"existingpartial");
+        file.set_len(len).unwrap();
+        drop(file);
+        append_file(&path, &mut [b"retry".as_slice()].into_iter()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"existingretry");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An in-memory stand-in for an append-only file, used only to drive
+    /// `append_durably` with a write that fails after some bytes, which a
+    /// real temp file cannot be made to do deterministically on demand.
+    struct FakeFile {
+        bytes: Vec<u8>,
+        fail_after: Option<usize>,
+        unrollable: bool,
+    }
+
+    impl Write for FakeFile {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let count = match &mut self.fail_after {
+                Some(0) => return Err(io::Error::other("synthetic mid-write failure")),
+                Some(remaining) => {
+                    let count = bytes.len().min(*remaining);
+                    *remaining -= count;
+                    count
+                }
+                None => bytes.len(),
+            };
+            self.bytes.extend_from_slice(&bytes[..count]);
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Append for FakeFile {
+        fn set_len(&mut self, len: u64) -> io::Result<()> {
+            if self.unrollable {
+                return Err(io::Error::other("synthetic rollback failure"));
+            }
+            self.bytes.truncate(len as usize);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_partial_write_is_rolled_back_so_a_retry_does_not_duplicate_a_torn_record() {
+        let mut f = FakeFile { bytes: vec![0xAA; 5], fail_after: Some(3), unrollable: false };
+        let failure = append_durably(&mut f, 5, [&[1, 2][..], &[3, 4, 5, 6, 7, 8]].into_iter()).unwrap_err();
+        assert!(failure.rollback_error.is_none(), "a working set_len must roll back cleanly");
+        assert_eq!(f.bytes, vec![0xAA; 5], "rolled back to the length from before this call, not to zero");
+
+        // The fault is gone; retrying with the same bytes must land exactly once.
+        f.fail_after = None;
+        assert!(append_durably(&mut f, 5, [&[1, 2][..], &[3, 4, 5, 6, 7, 8]].into_iter()).is_ok());
+        assert_eq!(f.bytes, [vec![0xAA; 5], vec![1, 2, 3, 4, 5, 6, 7, 8]].concat(), "exactly one copy");
+    }
+
+    #[test]
+    fn a_failed_rollback_is_reported_separately_from_the_write_failure() {
+        let mut f = FakeFile { bytes: Vec::new(), fail_after: Some(2), unrollable: true };
+        let failure = append_durably(&mut f, 0, [&[9, 9, 9, 9][..]].into_iter()).unwrap_err();
+        assert!(failure.rollback_error.is_some(), "commit() uses this to jam the file instead of risking more appends");
+    }
+
+    #[test]
+    fn a_note_during_a_pipeline_write_is_flushed_after_the_active_batch() {
+        let dir = flush_test_dir("concurrent");
+        // A record as large as the writer buffer goes straight to the file.
+        let first = Pending { shaders: vec![1; 20], pipeline: vec![1; WRITE_BUFFER_BYTES] };
+        let book = book_with(dir.clone(), [first, pending_entry(2, 2)]);
+        let (writing, started) = std::sync::mpsc::channel();
+        let (resume, noted) = std::sync::mpsc::channel();
+        let timeout = std::time::Duration::from_secs(5);
+        let writer = {
+            let book = book.clone();
+            std::thread::spawn(move || {
+                flush_with(&book, |path, records| {
+                    if path.ends_with(PIPELINES) {
+                        let mut records = records.enumerate().map(|(index, bytes)| {
+                            if index == 1 {
+                                writing.send(()).unwrap();
+                                noted.recv_timeout(timeout).unwrap();
+                            }
+                            bytes
+                        });
+                        append_file(path, &mut records)
+                    } else {
+                        append_file(path, records)
+                    }
+                });
+            })
+        };
+
+        started.recv_timeout(timeout).unwrap();
+        assert_eq!(std::fs::read(dir.join(PIPELINES)).unwrap(), vec![1; WRITE_BUFFER_BYTES]);
+        let shader = super::super::shader("pixel", b"known concurrent note");
+        let later_pipeline = {
+            let mut locked = book.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(locked.pending_bytes, WRITE_BUFFER_BYTES + 24);
+            locked.note([3; 16], &[shader], None);
+            locked.pending[0].pipeline.clone()
+        };
+        resume.send(()).unwrap();
+        writer.join().unwrap();
+
+        let first_batch = [vec![1; WRITE_BUFFER_BYTES], vec![2; 24]].concat();
+        assert_eq!(std::fs::read(dir.join(PIPELINES)).unwrap(), first_batch);
+        assert_eq!(book.lock().unwrap_or_else(|e| e.into_inner()).pending.len(), 1);
+        flush(&book);
+        assert_eq!(std::fs::read(dir.join(PIPELINES)).unwrap(), [first_batch, later_pipeline].concat());
+        let locked = book.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(locked.pending.is_empty());
+        assert_eq!(locked.pending_bytes, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
