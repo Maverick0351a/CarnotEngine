@@ -28,6 +28,14 @@
 //! has 28 in all (the driver's table holds 2,032).
 //!
 //! `VICTORY_SAMPLER_ORDER=0`: in the order each process makes them, as before.
+//!
+//! The samplers made by [`prime`] hold the same places in every process: the
+//! first ones the driver is given, in the list's order. A pipeline whose
+//! samplers are all among them has the same places wherever it is made or
+//! loaded, so the pipeline library may keep it ([`primed_places`]). Those met
+//! later in a run may come after other static samplers of the layer's own
+//! (the composite's, the tiles') and are made in every run until a start
+//! primes them.
 
 use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -64,6 +72,10 @@ unsafe impl Send for Made {}
 
 static MADE: Mutex<Option<Made>> = Mutex::new(None);
 
+/// The samplers [`prime`] made and their places in the driver's table (the
+/// order they were made in), set once.
+static PRIMED: OnceLock<std::collections::HashMap<Words, u32>> = OnceLock::new();
+
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLER_ORDER").is_none_or(|v| v != "0"))
@@ -93,9 +105,23 @@ pub(crate) fn order() -> Vec<u8> {
 /// made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
     if on() {
-        let made = sync(device, &[]);
+        let (made, new) = sync(device, &[]);
+        let places = new.into_iter().zip(0u32..).collect();
+        let _ = PRIMED.set(places);
         tracing::info!(samplers = made, "static samplers made in the order of the cache's list");
     }
+}
+
+/// The places of `samplers` in the driver's table where [`prime`] made them
+/// all, else `None` (the order off, not primed, or one met only in this run).
+pub(crate) fn primed_places(samplers: &[StaticSampler]) -> Option<Vec<u32>> {
+    if !on() {
+        return None;
+    }
+    let primed = PRIMED.get()?;
+    let host = crate::host::host_made()?;
+    let supported = crate::sampler::aniso_point_mip(&host.device);
+    samplers.iter().map(|s| primed.get(&words(s, supported)).copied()).collect()
 }
 
 /// A shader with these static samplers is about to get a pipeline, or was
@@ -115,6 +141,56 @@ pub(crate) fn know(samplers: &[StaticSampler]) {
         }
     }
     sync(&host.device, &words);
+}
+
+/// A root signature of the host's own (`blob`, compiled from a
+/// `[RootSignature]`) is about to be made: its static samplers take their
+/// places in the list like the title's. Left out, such a sampler is made
+/// where a process first asks for it (the composer's at the first present
+/// with two planes), and the title's samplers met after it take other places
+/// than in a process that asked for it later.
+pub(crate) fn know_own(device: &ID3D12Device, blob: &[u8]) {
+    if !on() {
+        return;
+    }
+    // SAFETY: the blob lives through the calls; the deserializer owns the
+    // description it hands back until it is dropped, after its last use.
+    let words: Vec<Words> = unsafe {
+        let mut d: Option<ID3D12VersionedRootSignatureDeserializer> = None;
+        let made = D3D12CreateVersionedRootSignatureDeserializer(
+            blob.as_ptr().cast(),
+            blob.len(),
+            &<ID3D12VersionedRootSignatureDeserializer as windows::core::Interface>::IID,
+            std::ptr::from_mut(&mut d).cast(),
+        );
+        let Some(d) = d.filter(|_| made.is_ok()) else {
+            tracing::warn!(error = ?made, "a root signature of the host's own was not read: its static samplers are not in the list");
+            return;
+        };
+        let Ok(desc) = d.GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1) else { return };
+        let desc = &(*desc).Anonymous.Desc_1_1;
+        if desc.NumStaticSamplers == 0 {
+            return;
+        }
+        std::slice::from_raw_parts(desc.pStaticSamplers, desc.NumStaticSamplers as usize)
+            .iter()
+            .map(|s| {
+                [
+                    s.Filter.0 as u32,
+                    s.AddressU.0 as u32,
+                    s.AddressV.0 as u32,
+                    s.AddressW.0 as u32,
+                    s.MipLODBias.to_bits(),
+                    s.MaxAnisotropy,
+                    s.ComparisonFunc.0 as u32,
+                    s.BorderColor.0 as u32,
+                    s.MinLOD.to_bits(),
+                    s.MaxLOD.to_bits(),
+                ]
+            })
+            .collect()
+    };
+    sync(device, &words);
 }
 
 fn words(s: &StaticSampler, aniso_point_mip_supported: bool) -> Words {
@@ -171,8 +247,8 @@ fn open_alone() -> Option<std::fs::File> {
 
 /// Makes what the list holds and this process has not made yet, in the
 /// list's order, then `mine` where new (added to the list). How many this
-/// process has made in all.
-fn sync(device: &ID3D12Device, mine: &[Words]) -> usize {
+/// process has made in all, and those of this call the driver took, in order.
+fn sync(device: &ID3D12Device, mine: &[Words]) -> (usize, Vec<Words>) {
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     let made = made.get_or_insert_with(|| Made { known: HashSet::new(), kept: Vec::new() });
     let mut file = open_alone();
@@ -194,9 +270,13 @@ fn sync(device: &ID3D12Device, mine: &[Words]) -> usize {
             added.push('\n');
         }
     }
+    let mut taken = Vec::with_capacity(new.len());
     for w in &new {
         match root_with(device, w) {
-            Ok(root) => made.kept.push(root),
+            Ok(root) => {
+                made.kept.push(root);
+                taken.push(*w);
+            }
             Err(e) => tracing::warn!(error = %e, sampler = line(w), "a static sampler of the list was refused"),
         }
     }
@@ -213,7 +293,7 @@ fn sync(device: &ID3D12Device, mine: &[Words]) -> usize {
     drop(file);
     let mut seen = SEEN.write().unwrap_or_else(|e| e.into_inner());
     seen.get_or_insert_default().extend(new);
-    made.known.len()
+    (made.known.len(), taken)
 }
 
 /// A root signature with the one static sampler `w`.

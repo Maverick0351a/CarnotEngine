@@ -34,6 +34,8 @@ pub type HRESULT = i32;
 pub const S_OK: HRESULT = 0;
 /// `HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)`.
 pub const NOT_SUPPORTED: HRESULT = 0x8007_0032_u32 as i32;
+/// A null out pointer, as `IUnknown::QueryInterface` reports it.
+pub const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +75,9 @@ pub struct Object {
     vtable: *const *const (),
     /// Named in the log when a title calls a method we lack.
     area: &'static str,
+    /// Slots in the method table; a call past them would jump through
+    /// whatever follows it.
+    slots: usize,
 }
 
 // SAFETY: the table is a static array of function addresses.
@@ -83,6 +88,7 @@ impl Object {
         Object {
             vtable: methods.0.as_ptr(),
             area,
+            slots: N,
         }
     }
 }
@@ -93,6 +99,30 @@ pub struct Methods<const N: usize>(pub [*const (); N]);
 
 // SAFETY: function addresses only.
 unsafe impl<const N: usize> Sync for Methods<N> {}
+
+macro_rules! spare {
+    ($($slot:literal)*) => { [$(missing::<$slot> as *const ()),*] };
+}
+
+/// A table of `N` entries: `known`, then [`missing`] ones. Tables are made
+/// longer than the methods we know, so that a method a newer title adds
+/// logs instead of jumping into whatever follows the table.
+pub const fn with_spare<const K: usize, const N: usize>(known: [*const (); K]) -> Methods<N> {
+    let spare = spare!(
+        0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23
+        24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47
+        48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71
+        72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95
+    );
+    assert!(K <= N && N <= spare.len());
+    let mut table = [std::ptr::null(); N];
+    let mut i = 0;
+    while i < N {
+        table[i] = if i < K { known[i] } else { spare[i] };
+        i += 1;
+    }
+    Methods(table)
+}
 
 /// A (provider, interface id) pair a title may ask for, and our object.
 pub type Interface = (Guid, Guid, &'static Object);
@@ -110,6 +140,7 @@ const AREAS: &[&[Interface]] = &[
     xstore::INTERFACES,
     xgameui::INTERFACES,
     speech::INTERFACES,
+    ERROR_INTERFACES,
 ];
 
 /// `AddRef` and `Release`.
@@ -180,6 +211,27 @@ pub(crate) fn method<F: Copy>(object: &Object, slot: usize) -> F {
     unsafe { std::mem::transmute_copy(&*object.vtable.add(slot / 8)) }
 }
 
+/// The eight entries after the table's first `old_len` (what it had before
+/// they were added) are there, are all different, log their slot and answer
+/// `E_NOTIMPL`, like the table's other unwritten entries.
+#[cfg(test)]
+pub(crate) fn assert_room<const N: usize>(methods: &'static Methods<N>, old_len: usize) {
+    assert!(N >= old_len + 8, "{N} entries, {old_len} before");
+    let object = Object::new("test", methods);
+    let spare = &methods.0[old_len..old_len + 8];
+    for (i, &entry) in spare.iter().enumerate() {
+        assert!(!entry.is_null(), "entry {}", old_len + i);
+        assert!(!spare[..i].contains(&entry), "entry {i} repeats");
+        type Spare = extern "system" fn(*const Object) -> HRESULT;
+        assert_eq!(
+            method::<Spare>(&object, (old_len + i) * 8)(&object),
+            xasync::E_NOTIMPL,
+            "entry {}",
+            old_len + i
+        );
+    }
+}
+
 pub extern "system" fn XGameRuntimeInitialize() -> HRESULT {
     tracing::info!("XGameRuntimeInitialize");
     S_OK
@@ -189,14 +241,33 @@ pub extern "system" fn XGameRuntimeUninitialize() {
     tracing::info!("XGameRuntimeUninitialize");
 }
 
+/// The build of the runtime stub the title was linked with (major in the
+/// high 32 bits, minor in the low), from the first initialisation; 0
+/// before it. The stub passes the same `version` across GDKs and its own
+/// build as `build` (26100.9661 for the 2610 GDK).
+static RUNTIME_BUILD: AtomicU64 = AtomicU64::new(0);
+
+pub fn runtime_build() -> u64 {
+    RUNTIME_BUILD.load(Ordering::Relaxed)
+}
+
+/// Keeps the first stub build seen: the title's own image initialises
+/// first; DLLs it loads may come from other GDKs.
+fn note_build(build: u64) {
+    let _ = RUNTIME_BUILD.compare_exchange(0, build, Ordering::Relaxed, Ordering::Relaxed);
+    victory_gpu::device::note_runtime_build(build);
+}
+
 /// The arguments identify the title's build of the stub; not checked.
 pub extern "system" fn InitializeApiImpl(version: u64, build: u64) -> HRESULT {
     tracing::info!(version, build, "InitializeApiImpl");
+    note_build(build);
     S_OK
 }
 
 pub extern "system" fn InitializeApiImplEx(version: u64, build: u64, flags: u64) -> HRESULT {
     tracing::info!(version, build, flags, "InitializeApiImplEx");
+    note_build(build);
     S_OK
 }
 
@@ -210,6 +281,7 @@ pub extern "system" fn InitializeApiImplEx2(
     options: *const c_void,
 ) -> HRESULT {
     tracing::info!(version, build, flags, ?options, "InitializeApiImplEx2");
+    note_build(build);
     S_OK
 }
 
@@ -218,13 +290,20 @@ pub extern "system" fn UninitializeApiImpl() {
 }
 
 /// The object for an implemented (provider, interface id); others fail,
-/// each pair logged once.
+/// each pair logged once. A null `out` fails with `E_POINTER`, as
+/// `QueryInterface` does (the runtime's own answer is not documented; the
+/// title stubs always pass room for the object), and is not logged as an
+/// area we lack.
 pub extern "system" fn QueryApiImpl(
     provider: *const Guid,
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    static QUERIED: Mutex<Vec<(Guid, Guid)>> = Mutex::new(Vec::new());
+    // Each area asked for, with how often.
+    static QUERIED: Mutex<Vec<(Guid, Guid, u64)>> = Mutex::new(Vec::new());
+    if out.is_null() {
+        return E_POINTER;
+    }
     // SAFETY: the title passes pointers to GUIDs (null is tolerated).
     let (Some(&provider), Some(&iid)) = (unsafe { provider.as_ref() }, unsafe { iid.as_ref() })
     else {
@@ -245,30 +324,95 @@ pub extern "system" fn QueryApiImpl(
         .iter()
         .flat_map(|area| area.iter())
         .find(|(p, i, _)| (*p, *i) == (provider, iid));
-    if let Some(&(_, _, object)) = found
-        && !out.is_null()
-    {
+    if let Some(&(_, _, object)) = found {
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write((object as *const Object).cast_mut().cast()) };
         return S_OK;
     }
     let mut queried = QUERIED.lock().unwrap_or_else(|e| e.into_inner());
-    if !queried.contains(&(provider, iid)) {
-        queried.push((provider, iid));
-        tracing::warn!(%provider, %iid, "runtime API area not implemented");
+    match queried.iter_mut().find(|(p, i, _)| (*p, *i) == (provider, iid)) {
+        None => {
+            queried.push((provider, iid, 1));
+            tracing::warn!(%provider, %iid, "runtime API area not implemented");
+        }
+        // At 2, 4, 8, ... asks, to see one rise with each line of dialogue.
+        Some((_, _, calls)) => {
+            *calls += 1;
+            #[cfg(feature = "diagnostics")]
+            if calls.is_power_of_two() {
+                tracing::info!(%provider, %iid, calls = *calls, "runtime API area not implemented, asked again");
+            }
+        }
     }
     NOT_SUPPORTED
 }
 
 pub extern "system" fn XErrorReport(hr: HRESULT, message: *const c_char) {
-    let message = if message.is_null() {
+    let text = if message.is_null() {
         "".into()
     } else {
         // SAFETY: a non-null message is a NUL-terminated string.
         unsafe { CStr::from_ptr(message) }.to_string_lossy()
     };
-    tracing::warn!(hr = format_args!("{:#010x}", hr as u32), %message, "XErrorReport");
+    tracing::warn!(hr = format_args!("{:#010x}", hr as u32), message = %text, "XErrorReport");
+    let callback = *ERROR_CALLBACK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((callback, context)) = callback {
+        // SAFETY: the title's callback, as it set it.
+        let callback: ErrorCallback = unsafe { std::mem::transmute(callback) };
+        let message = if message.is_null() {
+            c"".as_ptr()
+        } else {
+            message
+        };
+        callback(hr, message, context as *mut c_void);
+    }
 }
+
+/// `XErrorCallback`: the error and its message, with the title's context.
+type ErrorCallback = extern "system" fn(HRESULT, *const c_char, *mut c_void) -> bool;
+
+/// The title's error callback and its context, from `XErrorSetCallback`.
+static ERROR_CALLBACK: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+/// The error area: xgameruntime.lib's `XErrorReport`, `XErrorSetCallback`
+/// and `XErrorSetOptions` ask for it (its interface id is the provider's)
+/// rather than calling the export.
+pub const ERROR_AREA: Guid = Guid::new(
+    0x8ca4_67f7,
+    0x22e8,
+    0x4096,
+    [0x84, 0x56, 0xbb, 0x8a, 0xa1, 0x3f, 0x79, 0xd8],
+);
+static ERROR_OBJECT: Object = Object::new("errors", &ERROR_METHODS);
+const ERROR_INTERFACES: &[Interface] = &[(ERROR_AREA, ERROR_AREA, &ERROR_OBJECT)];
+
+extern "system" fn error_report(_: *const Object, hr: HRESULT, message: *const c_char) {
+    XErrorReport(hr, message);
+}
+/// Each report is passed to `callback` (none: no longer).
+extern "system" fn error_set_callback(
+    _: *const Object,
+    callback: Option<ErrorCallback>,
+    context: *mut c_void,
+) {
+    *ERROR_CALLBACK.lock().unwrap_or_else(|e| e.into_inner()) =
+        callback.map(|c| (c as usize, context as usize));
+}
+/// What to do on an error with and without a debugger (debug output, a
+/// break, failing fast).
+/// shortcut: logged, not acted on; our own reports are not all ones the
+/// console would make, and failing fast on them would end the title.
+extern "system" fn error_set_options(_: *const Object, debugger: u32, no_debugger: u32) {
+    tracing::info!(debugger, no_debugger, "XErrorSetOptions: logged only");
+}
+static ERROR_METHODS: Methods<6> = Methods([
+    missing::<0> as *const (),
+    add_ref as *const (),
+    add_ref as *const (),
+    error_report as *const (),       // 0x18 XErrorReport
+    error_set_callback as *const (), // 0x20 XErrorSetCallback
+    error_set_options as *const (),  // 0x28 XErrorSetOptions
+]);
 
 pub(crate) fn module() -> HleModule {
     HleModule {
@@ -291,6 +435,137 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
     use crate::modules::kernel::{FreeLibrary, GetProcAddress, LoadLibraryExA};
+
+    /// Every (provider, interface) pair we answer for that the GDK (2610)
+    /// title stubs in xgameruntime.lib call, with the last slot they use.
+    /// A method table shorter than that sends the title through whatever
+    /// memory follows it.
+    #[test]
+    fn method_tables_cover_every_gdk_slot() {
+        const GDK_LAST_SLOT: &[(u32, u32, usize)] = &[
+            (0x073b_7dcb, 0x073b_7dcb, 0xf0),
+            (0x01ac_d177, 0x01ac_d177, 0x120),
+            (0x01ac_d177, 0xeb9b_f948, 0x130),
+            (0x01ac_d177, 0xcef4_fac0, 0x18),
+            (0x7d82_4997, 0x0cc6_a956, 0x50),
+            (0xe349_bd1a, 0x1861_cf2e, 0x40),
+            (0xb884_675d, 0xb884_675d, 0x18),
+            (0x973a_344e, 0x2549_f142, 0x28),
+            (0x8836_fe87, 0x8836_fe87, 0x18),
+            (0x0651_aae2, 0x0651_aae2, 0x20),
+            (0xbbfb_dcc7, 0xbbfb_dcc7, 0x18),
+            (0xf4fa_f4d4, 0x41a4_e10c, 0x40),
+            (0x37e5_6907, 0xbf23_46b2, 0xa0),
+            (0xaf40_6016, 0x0b9d_556e, 0x148),
+            (0x03f0_fe74, 0x35f0_7670, 0x20),
+            (0x1b33_9674, 0x1b33_9674, 0x28),
+            (0xa4f1_aee2, 0x22e6_72d7, 0x88),
+            (0x704c_3f58, 0x1bff_f3af, 0x100),
+            (0x0dd1_12ac, 0xb09d_803c, 0x298),
+            (0x0dd1_12ac, 0x2d42_fea5, 0x240),
+            (0xdfcd_4649, 0xeaf6_69df, 0x190),
+            (0x3e24_1977, 0xd722_b373, 0xa8),
+            (0x0651_aae2, 0x014d_1cc3, 0x38),
+            (0x7f0f_e8b8, 0x2e4f_76fe, 0x28),
+            (0x95fd_18d2, 0x026b_010c, 0x20),
+            (0x8ca4_67f7, 0x8ca4_67f7, 0x28),
+        ];
+        let interfaces: Vec<_> = AREAS.iter().flat_map(|area| area.iter()).collect();
+        for &(provider, iid, last) in GDK_LAST_SLOT {
+            let Some((_, _, object)) = interfaces
+                .iter()
+                .find(|(p, i, _)| (p.data1, i.data1) == (provider, iid))
+            else {
+                panic!("{provider:08x}/{iid:08x} is no longer served");
+            };
+            assert!(
+                object.slots * 8 > last,
+                "{} ({provider:08x}/{iid:08x}): table ends at {:#x}, the GDK calls {last:#x}",
+                object.area,
+                object.slots * 8 - 8,
+            );
+        }
+    }
+
+    /// The 2610 stubs' error area: a report reaches the title's callback
+    /// with its context until the callback is cleared; options are taken.
+    #[test]
+    fn reported_errors_reach_the_titles_callback() {
+        use std::sync::atomic::{AtomicI32, AtomicUsize};
+        static SEEN: AtomicI32 = AtomicI32::new(0);
+        static CONTEXT: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn seen(hr: HRESULT, message: *const c_char, context: *mut c_void) -> bool {
+            // SAFETY: the report passes a NUL-terminated message.
+            assert_eq!(unsafe { CStr::from_ptr(message) }, c"broken");
+            SEEN.store(hr, Ordering::SeqCst);
+            CONTEXT.store(context as usize, Ordering::SeqCst);
+            true
+        }
+        let mut object = std::ptr::null_mut();
+        assert_eq!(QueryApiImpl(&ERROR_AREA, &ERROR_AREA, &mut object), S_OK);
+        let errors = &ERROR_OBJECT;
+        type Set = extern "system" fn(*const Object, Option<ErrorCallback>, *mut c_void);
+        type Report = extern "system" fn(*const Object, HRESULT, *const c_char);
+        type Options = extern "system" fn(*const Object, u32, u32);
+        method::<Set>(errors, 0x20)(errors, Some(seen), 0x5a as *mut c_void);
+        method::<Report>(errors, 0x18)(errors, 0x8000_4005_u32 as i32, c"broken".as_ptr());
+        assert_eq!(SEEN.load(Ordering::SeqCst), 0x8000_4005_u32 as i32);
+        assert_eq!(CONTEXT.load(Ordering::SeqCst), 0x5a);
+        method::<Set>(errors, 0x20)(errors, None, std::ptr::null_mut());
+        method::<Report>(errors, 0x18)(errors, 1, c"broken".as_ptr());
+        assert_eq!(SEEN.load(Ordering::SeqCst), 0x8000_4005_u32 as i32);
+        method::<Options>(errors, 0x28)(errors, 1, 4);
+    }
+
+    /// Activation and protocol activation take registrations that never
+    /// fire; no pending invite can be accepted offline.
+    #[test]
+    fn activation_areas_register_and_refuse_invites() {
+        type Register = extern "system" fn(
+            *const Object,
+            *const c_void,
+            *mut c_void,
+            *const c_void,
+            *mut u64,
+        ) -> HRESULT;
+        type Unregister = extern "system" fn(*const Object, u64, bool) -> bool;
+        type Accept = extern "system" fn(*const Object, *const c_char) -> HRESULT;
+        let null = std::ptr::null();
+        for (object, accept) in [
+            (&xgame::ACTIVATION_OBJECT, Some(0x28)),
+            (&xgame::PROTOCOL_OBJECT, None),
+            (&xgame::INVITES_OBJECT, Some(0x38)),
+        ] {
+            let mut token = 0;
+            let register = method::<Register>(object, 0x18);
+            assert_eq!(
+                register(object, null, null.cast_mut(), null, &mut token),
+                S_OK
+            );
+            assert_ne!(token, 0);
+            assert!(method::<Unregister>(object, 0x20)(object, token, true));
+            if let Some(at) = accept {
+                let refused = method::<Accept>(object, at)(object, c"ms-xbl-invite://x".as_ptr());
+                assert_eq!(refused, xasync::E_INVALIDARG);
+            }
+        }
+    }
+
+    /// A null out pointer fails with `E_POINTER`, even for an area we
+    /// answer; with room for the object the same query hands it out.
+    #[test]
+    fn a_query_without_room_for_the_object_fails_with_e_pointer() {
+        let (provider, iid) = (&xuser::PROVIDER, &xuser::IID);
+        assert_eq!(QueryApiImpl(provider, iid, std::ptr::null_mut()), E_POINTER);
+        let unknown = Guid::new(1, 2, 3, [4; 8]);
+        assert_eq!(
+            QueryApiImpl(&unknown, &unknown, std::ptr::null_mut()),
+            E_POINTER
+        );
+        let mut out = std::ptr::null_mut();
+        assert_eq!(QueryApiImpl(provider, iid, &mut out), S_OK);
+        assert_eq!(out.cast_const(), (&xuser::OBJECT as *const Object).cast());
+    }
 
     #[test]
     fn title_stub_loads_the_runtime_dynamically() {

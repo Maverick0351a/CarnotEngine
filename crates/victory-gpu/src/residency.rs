@@ -1,4 +1,4 @@
-﻿//! Host-memory admission for speculative texture work and reusable upload storage.
+//! Host-memory admission for speculative texture work and reusable upload storage.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -8,11 +8,158 @@ const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
-fn memory_status() -> Option<MEMORYSTATUSEX> {
+pub(crate) fn memory_status() -> Option<MEMORYSTATUSEX> {
     // SAFETY: the API initializes the fields of a correctly sized structure.
     let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
+}
+
+/// What is left to commit, as the layer's decisions count it: what is left
+/// under the system's commit limit now, plus what its pagefiles may still
+/// grow by ([`commit_growth`]).
+fn available_commit(status: &MEMORYSTATUSEX) -> u64 {
+    status.ullAvailPageFile.saturating_add(commit_growth(status))
+}
+
+/// How much more the system's commit limit can grow: Windows grows a
+/// system-managed pagefile (the default) when commit reaches the limit, up to
+/// three times the RAM (at least 4 GB) and an eighth of its volume, and a
+/// custom one up to its maximum. Counting only the limit of the moment, the
+/// layer declared "host memory pressure" with 0.9 GB left to commit while 23
+/// GB of RAM was free (RTX 5070 Ti PC, 61.6 GB RAM, a 7.9 GB system-managed
+/// pagefile that Windows grew to 13 GB in the same run), and then held
+/// texture uploads to 16 MB a frame (textures late) and swept
+/// every 1.5 s (stutter). What a pagefile can still grow by is also held to
+/// the free space of its volume, less 8 GB. Read from `HKLM\SYSTEM\
+/// CurrentControlSet\Control\Session Manager\Memory Management\PagingFiles`;
+/// the free space is looked at again every 5 s.
+/// `VICTORY_COMMIT_GROWTH=0`: the limit of the moment alone, as before.
+fn commit_growth(status: &MEMORYSTATUSEX) -> u64 {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var_os("VICTORY_COMMIT_GROWTH").is_some_and(|v| v == "0")) {
+        return 0;
+    }
+    static FILES: OnceLock<Vec<Pagefile>> = OnceLock::new();
+    let files = FILES.get_or_init(|| {
+        let files = pagefiles();
+        let said: Vec<String> = files
+            .iter()
+            .map(|f| match f.max_mb {
+                Some(mb) => format!("{} up to {mb} MB", f.root),
+                None => format!("{} system-managed", f.root),
+            })
+            .collect();
+        tracing::info!(
+            pagefiles = ?said,
+            commit_limit_mib = status.ullTotalPageFile >> 20,
+            "pagefiles: commit can grow beyond the limit of the moment (VICTORY_COMMIT_GROWTH=0: not counted)"
+        );
+        files
+    });
+    if files.is_empty() {
+        return 0;
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static GROWTH: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::coarse_ms();
+    let next = NEXT.load(Ordering::Relaxed);
+    if now >= next && NEXT.compare_exchange(next, now.saturating_add(5000), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        // The pagefiles' size now: the commit limit less the RAM (near enough).
+        let size_now = status.ullTotalPageFile.saturating_sub(status.ullTotalPhys);
+        let mut most = 0u64;
+        let mut room = 0u64;
+        let mut roots: Vec<&str> = Vec::new();
+        for file in files {
+            let Some((total, free)) = volume_space(&file.root) else { continue };
+            most += match file.max_mb {
+                Some(mb) => mb * MIB,
+                None => (3 * status.ullTotalPhys).max(4 * GIB).min(total / 8),
+            };
+            if !roots.contains(&file.root.as_str()) {
+                roots.push(&file.root);
+                room += free.saturating_sub(8 * GIB);
+            }
+        }
+        GROWTH.store(most.saturating_sub(size_now).min(room), Ordering::Relaxed);
+    }
+    GROWTH.load(Ordering::Relaxed)
+}
+
+/// A pagefile of the system's: its volume (`C:\`) and its largest size in MB
+/// (`None`: system-managed).
+struct Pagefile {
+    root: String,
+    max_mb: Option<u64>,
+}
+
+/// The system's pagefiles, from the registry (empty if it cannot be read).
+fn pagefiles() -> Vec<Pagefile> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RegGetValueW};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let key = wide(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management");
+    let value = wide("PagingFiles");
+    let mut bytes = 0u32;
+    // SAFETY: a size query, then the read into a buffer of that size.
+    let sized = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_MULTI_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut bytes,
+        )
+    };
+    if sized != 0 || bytes == 0 {
+        return Vec::new();
+    }
+    let mut buffer = vec![0u16; (bytes as usize).div_ceil(2)];
+    // SAFETY: as above; the buffer holds `bytes` bytes.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_MULTI_SZ,
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if read != 0 {
+        return Vec::new();
+    }
+    let system_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    let len = (bytes as usize / 2).min(buffer.len());
+    String::from_utf16_lossy(&buffer[..len]).split('\0').filter_map(|entry| parse_pagefile(entry, &system_drive)).collect()
+}
+
+/// One `PagingFiles` entry: `<path> [<initial MB> <max MB>]`. No sizes, or a
+/// maximum of 0: system-managed; `?:\pagefile.sys`: managed automatically,
+/// on the system drive.
+fn parse_pagefile(entry: &str, system_drive: &str) -> Option<Pagefile> {
+    let mut parts = entry.split_whitespace();
+    let path = parts.next()?;
+    let drive = path.get(..2).filter(|d| d.ends_with(':'))?;
+    let drive = if drive.starts_with('?') { system_drive.get(..2)? } else { drive };
+    let sizes: Vec<u64> = parts.filter_map(|p| p.parse().ok()).collect();
+    let max_mb = match sizes.as_slice() {
+        [_, max] if *max > 0 => Some(*max),
+        _ => None,
+    };
+    Some(Pagefile { root: format!(r"{}\", drive.to_ascii_uppercase()), max_mb })
+}
+
+/// A volume's size and its free space, in bytes.
+fn volume_space(root: &str) -> Option<(u64, u64)> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = root.encode_utf16().chain([0]).collect();
+    let (mut free, mut total, mut total_free) = (0u64, 0u64, 0u64);
+    // SAFETY: a path and three out-values of ours.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, &mut total_free) } != 0;
+    ok.then_some((total, free))
 }
 
 // The texture sweep may run for seconds inside a single submitted frame.
@@ -50,9 +197,28 @@ fn sample_commit(now: u64) -> u64 {
             .is_ok()
         && let Some(status) = memory_status()
     {
-        AVAILABLE_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
+        AVAILABLE_COMMIT.store(available_commit(&status), Ordering::Relaxed);
     }
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
+}
+
+/// Whether the shared GPU memory budget is under 10 GiB (7.2 GB on a
+/// 16 GB PC) and card memory can be mapped by the CPU. Then windows and sends
+/// default to card memory (`VICTORY_WINDOWS_BAR_MB=4096`, `VICTORY_SEND_BAR=1`).
+pub(crate) fn shared_is_small() -> bool {
+    static SMALL: OnceLock<bool> = OnceLock::new();
+    *SMALL.get_or_init(|| {
+        let Some(host) = crate::host::host() else { return false };
+        let small = host.video_memory().is_some_and(|[_, _, budget, _]| small_budget(budget)) && host.mapped_card_memory();
+        if small {
+            tracing::info!("small shared GPU memory budget: windows and sends go to card memory (VICTORY_WINDOWS_BAR_MB=0, VICTORY_SEND_BAR=0 to opt out)");
+        }
+        small
+    })
+}
+
+fn small_budget(budget: u64) -> bool {
+    budget != 0 && budget < 10 * GIB
 }
 
 fn has_upload_reserve(commit: u64, bake: bool) -> bool {
@@ -95,6 +261,31 @@ pub(crate) fn limited_host_ram() -> bool {
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
 }
 
+/// PCs with under 24 GiB of RAM. Windows lets a card share at most half the
+/// RAM, and the L0 caches of ours — the pools of upload and shared buffers,
+/// the submission send spares, the buffers made ahead — add up past what is
+/// left over for the game there: a 16 GB PC reached the 8 GiB shared cap in
+/// ~95 s of world load and died on a host command list (`0x8007000E`,
+/// issue #1520; the launcher's auto cap for them, 85a529b, was lost when the
+/// script became a shim). Every default sized by this keeps its switch, and
+/// an explicit switch decides as before. RAM that cannot be read is not
+/// small: nothing is scaled then, as the launcher did before.
+pub(crate) fn small_host_ram() -> bool {
+    static SMALL: OnceLock<bool> = OnceLock::new();
+    *SMALL.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys < 24 * GIB))
+}
+
+/// The default of a switch whose size follows [`small_host_ram`]: the value
+/// read decides when given, else the small host's value or the large one's.
+pub(crate) fn scaled_default(found: Option<u64>, small: u64, large: u64) -> u64 {
+    scaled_default_with(small_host_ram(), found, small, large)
+}
+
+/// [`scaled_default`] with the host size a parameter, so a test can replay it.
+fn scaled_default_with(small_ram: bool, found: Option<u64>, small: u64, large: u64) -> u64 {
+    found.unwrap_or(if small_ram { small } else { large })
+}
+
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     if was {
         physical < 5 * GIB || commit < 6 * GIB
@@ -106,7 +297,7 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
-    let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
+    let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
     let pressure = next_pressure(was, physical, commit);
@@ -209,6 +400,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pagefile_entries_say_their_volume_and_largest_size() {
+        let f = parse_pagefile(r"?:\pagefile.sys", "C:").unwrap();
+        assert_eq!((f.root.as_str(), f.max_mb), (r"C:\", None));
+        let f = parse_pagefile(r"d:\pagefile.sys 0 0", "C:").unwrap();
+        assert_eq!((f.root.as_str(), f.max_mb), (r"D:\", None));
+        let f = parse_pagefile(r"C:\pagefile.sys 16384 49152", "C:").unwrap();
+        assert_eq!((f.root.as_str(), f.max_mb), (r"C:\", Some(49152)));
+        assert!(parse_pagefile("", "C:").is_none());
+    }
+
+    #[test]
     fn bake_and_lookahead_leave_room_for_live_game_allocations() {
         for (commit, bake, lookahead, growth) in [
             (128 * MIB, false, false, false),
@@ -221,6 +423,13 @@ mod tests {
             assert_eq!(has_upload_reserve(commit, false), lookahead);
             assert_eq!(has_growth_reserve(commit, false), growth);
         }
+    }
+
+    #[test]
+    fn a_budget_of_a_16_gb_pc_is_small_and_one_of_32_is_not() {
+        assert!(small_budget(7224 * MIB));
+        assert!(!small_budget(16 * GIB));
+        assert!(!small_budget(0), "no answer is not a small budget");
     }
 
     #[test]
@@ -254,6 +463,17 @@ mod tests {
         assert_eq!(host_texture_idle_for(7 * GIB, 64 * GIB), Some(1_000));
         assert_eq!(host_texture_idle_for(9 * GIB, 32 * GIB), None);
         assert_eq!(host_texture_idle_for(7 * GIB, 32 * GIB), Some(1_000));
-        assert_eq!(host_texture_idle_for(1 * GIB, 0), None);
+        assert_eq!(host_texture_idle_for(GIB, 0), None);
+    }
+
+    #[test]
+    fn a_scaled_default_takes_the_switch_and_falls_back_by_host_size() {
+        // An explicit value decides on any host, 0 included.
+        assert_eq!(scaled_default_with(true, Some(0), 128, 1024), 0);
+        assert_eq!(scaled_default_with(false, Some(7), 128, 1024), 7);
+        // Unset: the small host's value under 24 GiB of RAM, the large one's on
+        // bigger machines.
+        assert_eq!(scaled_default_with(true, None, 128, 1024), 128);
+        assert_eq!(scaled_default_with(false, None, 128, 1024), 1024);
     }
 }

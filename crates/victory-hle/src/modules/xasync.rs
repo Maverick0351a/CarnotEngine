@@ -10,13 +10,16 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak};
+use std::time::{Duration, Instant};
 
-use super::xgameruntime::{Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing};
+use super::xgameruntime::{
+    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, with_spare,
+};
 
 /// The task-queue provider; it is also the interface id titles ask for.
 pub const PROVIDER: Guid = Guid {
@@ -64,11 +67,18 @@ impl Mode {
     }
 }
 
+thread_local! {
+    /// The queues whose callbacks this thread is running, innermost last.
+    static RUNNING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
 /// A title callback and its context (addresses, so tasks can cross threads).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Task {
     context: usize,
     callback: usize,
+    /// The queue it was submitted to, which counts it until it has run.
+    queue: Weak<Queue>,
 }
 
 impl Task {
@@ -76,13 +86,24 @@ impl Task {
         Task {
             context: context as usize,
             callback: callback as usize,
+            queue: Weak::new(),
         }
     }
 
     fn run(self, canceled: bool) {
         // SAFETY: built from a `Callback` in `new`.
         let callback: Callback = unsafe { std::mem::transmute(self.callback) };
+        // A stack: an immediate port runs a callback inside another.
+        RUNNING.with_borrow_mut(|r| r.push(self.queue.as_ptr() as usize));
         callback(self.context as *mut c_void, canceled);
+        RUNNING.with_borrow_mut(|r| r.pop());
+        if let Some(queue) = self.queue.upgrade() {
+            queue.ran();
+        }
+    }
+
+    fn of(&self, queue: &Arc<Queue>) -> bool {
+        std::ptr::eq(self.queue.as_ptr(), Arc::as_ptr(queue))
     }
 }
 
@@ -119,7 +140,7 @@ impl Port {
     fn submit(&self, task: Task) {
         match self.mode {
             Mode::Immediate => task.run(false),
-            Mode::ThreadPool => POOL.submit(task),
+            Mode::ThreadPool => POOL.submit(Pooled::Task(task)),
             Mode::Manual | Mode::Serialized => {
                 lock(&self.tasks).push_back(task);
                 self.ready.notify_one();
@@ -147,45 +168,222 @@ impl Port {
     }
 }
 
-/// The thread pool behind thread-pool ports: idle workers are reused, and a
-/// new one starts whenever more tasks wait than workers idle, so a callback
-/// that blocks on another never starves it. Workers stay for reuse.
-struct Pool {
-    /// Queued tasks and the number of idle workers.
-    state: Mutex<(VecDeque<Task>, usize)>,
-    ready: Condvar,
+/// Work the timer runs, or the pool besides titles' callbacks.
+type Job = Box<dyn FnOnce() + Send>;
+
+/// What waits in the pool: a title's callback (termination takes its
+/// queue's back out) or our own job.
+enum Pooled {
+    Task(Task),
+    Job(Job),
 }
 
-static POOL: Pool = Pool {
-    state: Mutex::new((VecDeque::new(), 0)),
-    ready: Condvar::new(),
+impl Pooled {
+    fn run(self) {
+        match self {
+            Pooled::Task(task) => task.run(false),
+            Pooled::Job(job) => job(),
+        }
+    }
+}
+
+/// How long a pool worker waits for a task before it ends.
+const IDLE_EXIT: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(30)
 };
 
+/// How long tasks may wait with no worker taking one before the pool starts
+/// a worker past its cap.
+const STALL: Duration = Duration::from_millis(50);
+
+/// The thread pool behind thread-pool ports. Idle workers are reused, and a
+/// new one starts whenever more tasks wait than workers idle, up to a cap.
+/// Past the cap, tasks wait for a worker, unless none has taken a task for
+/// [`STALL`]: then the workers may all be blocked on callbacks still queued,
+/// so one more starts. A callback that blocks on another never starves it.
+/// A worker idle for [`IDLE_EXIT`] ends.
+struct Pool {
+    state: Mutex<PoolState>,
+    ready: Condvar,
+    /// Workers started without a stall; 0 means twice the cores.
+    cap: usize,
+}
+
+struct PoolState {
+    tasks: VecDeque<Pooled>,
+    idle: usize,
+    workers: usize,
+    /// Tasks taken so far, to tell a stall from slow progress.
+    taken: u64,
+    /// A stall check is waiting on the timer.
+    watching: bool,
+}
+
+static POOL: Pool = Pool::new(0);
+
 impl Pool {
-    fn submit(&'static self, task: Task) {
-        let mut state = lock(&self.state);
-        state.0.push_back(task);
-        if state.0.len() > state.1 {
-            std::thread::spawn(move || self.work());
-        } else {
-            self.ready.notify_one();
+    const fn new(cap: usize) -> Pool {
+        Pool {
+            state: Mutex::new(PoolState {
+                tasks: VecDeque::new(),
+                idle: 0,
+                workers: 0,
+                taken: 0,
+                watching: false,
+            }),
+            ready: Condvar::new(),
+            cap,
         }
+    }
+
+    fn cap(&self) -> usize {
+        static CORES: LazyLock<usize> =
+            LazyLock::new(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+        if self.cap > 0 {
+            self.cap
+        } else {
+            (*CORES * 2).max(4)
+        }
+    }
+
+    fn submit(&'static self, work: Pooled) {
+        let mut state = lock(&self.state);
+        state.tasks.push_back(work);
+        if state.tasks.len() <= state.idle {
+            self.ready.notify_one();
+        } else if state.workers < self.cap() {
+            self.start(&mut state);
+        } else {
+            self.watch(&mut state);
+        }
+    }
+
+    fn start(&'static self, state: &mut PoolState) {
+        state.workers += 1;
+        std::thread::spawn(move || self.work());
+    }
+
+    /// Asks the timer to check for a stall, unless a check is already due.
+    fn watch(&'static self, state: &mut PoolState) {
+        if !state.watching {
+            state.watching = true;
+            let seen = state.taken;
+            TIMER.after(STALL, Box::new(move || self.check(seen)));
+        }
+    }
+
+    /// Run by the timer [`STALL`] after `watch` saw `seen` tasks taken.
+    fn check(&'static self, seen: u64) {
+        let mut state = lock(&self.state);
+        state.watching = false;
+        if state.tasks.len() <= state.idle {
+            return;
+        }
+        if state.taken == seen {
+            self.start(&mut state);
+        }
+        self.watch(&mut state);
     }
 
     fn work(&self) {
         let mut state = lock(&self.state);
         loop {
-            while state.0.is_empty() {
-                state.1 += 1;
-                state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
-                state.1 -= 1;
+            while state.tasks.is_empty() {
+                state.idle += 1;
+                let (guard, wait) = self
+                    .ready
+                    .wait_timeout(state, IDLE_EXIT)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = guard;
+                state.idle -= 1;
+                if wait.timed_out() && state.tasks.is_empty() {
+                    state.workers -= 1;
+                    return;
+                }
             }
-            let task = state.0.pop_front();
+            let work = state.tasks.pop_front();
+            state.taken += 1;
             drop(state);
-            if let Some(task) = task {
-                task.run(false);
+            if let Some(work) = work {
+                work.run();
             }
             state = lock(&self.state);
+        }
+    }
+
+    /// Takes `queue`'s callbacks out, to be canceled.
+    fn take_tasks(&self, queue: &Arc<Queue>) -> VecDeque<Task> {
+        let mut state = lock(&self.state);
+        let (ours, others) = std::mem::take(&mut state.tasks)
+            .into_iter()
+            .partition::<VecDeque<_>, _>(|w| matches!(w, Pooled::Task(t) if t.of(queue)));
+        state.tasks = others;
+        ours.into_iter()
+            .filter_map(|w| match w {
+                Pooled::Task(task) => Some(task),
+                Pooled::Job(_) => None,
+            })
+            .collect()
+    }
+}
+
+type Due = BTreeMap<(Instant, u64), Job>;
+
+/// One thread waits out every delay (delayed callbacks, the pool's stall
+/// check) and runs each job when it is due. Jobs must not block: a delayed
+/// callback is handed to the pool. Started on first use; it stays.
+struct Timer {
+    /// Jobs by due time, then by order of arrival; and whether the thread
+    /// has started.
+    state: Mutex<(Due, bool)>,
+    ready: Condvar,
+}
+
+static TIMER: Timer = Timer {
+    state: Mutex::new((BTreeMap::new(), false)),
+    ready: Condvar::new(),
+};
+
+impl Timer {
+    fn after(&'static self, delay: Duration, job: Job) {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let now = Instant::now();
+        // About 49 days at most (a u32 of milliseconds); kept finite anyway.
+        let due = now.checked_add(delay).unwrap_or(now);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut state = lock(&self.state);
+        state.0.insert((due, id), job);
+        if state.1 {
+            self.ready.notify_one();
+        } else {
+            state.1 = true;
+            std::thread::spawn(move || self.run());
+        }
+    }
+
+    fn run(&self) {
+        let mut state = lock(&self.state);
+        loop {
+            let now = Instant::now();
+            state = match state.0.first_key_value().map(|(&(due, _), _)| due) {
+                None => self.ready.wait(state).unwrap_or_else(|e| e.into_inner()),
+                Some(due) if due > now => {
+                    self.ready
+                        .wait_timeout(state, due - now)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+                Some(_) => {
+                    let job = state.0.pop_first().map(|(_, job)| job);
+                    drop(state);
+                    if let Some(job) = job {
+                        job();
+                    }
+                    lock(&self.state)
+                }
+            };
         }
     }
 }
@@ -199,6 +397,10 @@ pub struct Queue {
     /// Delayed callbacks still waiting out their delay, in submission
     /// order: terminating the queue cancels them with the queued ones.
     delayed: Mutex<BTreeMap<u64, Task>>,
+    /// Callbacks submitted and not yet run (live or canceled), and the
+    /// termination callback (context, callback) waiting for them.
+    running: Mutex<(usize, Option<(usize, usize)>)>,
+    idle: Condvar,
 }
 
 impl Queue {
@@ -208,10 +410,12 @@ impl Queue {
             monitors: Mutex::default(),
             terminated: AtomicBool::new(false),
             delayed: Mutex::default(),
+            running: Mutex::default(),
+            idle: Condvar::new(),
         })
     }
 
-    fn submit(self: &Arc<Self>, port: u32, delay_ms: u32, task: Task) -> HRESULT {
+    fn submit(self: &Arc<Self>, port: u32, delay_ms: u32, mut task: Task) -> HRESULT {
         static NEXT_DELAYED: AtomicU64 = AtomicU64::new(0);
         if port > COMPLETION {
             return E_INVALIDARG;
@@ -219,40 +423,98 @@ impl Queue {
         if self.terminated.load(Ordering::Acquire) {
             return E_ABORT;
         }
+        task.queue = Arc::downgrade(self);
         if delay_ms == 0 {
-            self.deliver(port, task);
-            return S_OK;
+            return self.deliver(port, task, false);
         }
         let id = NEXT_DELAYED.fetch_add(1, Ordering::Relaxed);
         {
             // Checked again under the lock termination drains: the callback
-            // is either canceled with the others or refused.
+            // is either canceled with the others or refused. Counted from
+            // here, so termination also waits for one whose delay ran out
+            // just before it and that is on its way to the port.
             let mut delayed = lock(&self.delayed);
             if self.terminated.load(Ordering::Acquire) {
                 return E_ABORT;
             }
+            lock(&self.running).0 += 1;
             delayed.insert(id, task);
         }
         let queue = self.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(delay_ms.into()));
-            // Gone if the queue was terminated meanwhile, which canceled it.
-            let task = lock(&queue.delayed).remove(&id);
-            if let Some(task) = task {
-                queue.deliver(port, task);
-            }
-        });
+        let delay = Duration::from_millis(delay_ms.into());
+        TIMER.after(
+            delay,
+            Box::new(move || {
+                // Delivered on the pool: an immediate port runs the callback
+                // on the delivering thread, and monitors run there too.
+                POOL.submit(Pooled::Job(Box::new(move || {
+                    // Gone if the queue was terminated meanwhile, which
+                    // canceled it.
+                    let task = lock(&queue.delayed).remove(&id);
+                    if let Some(task) = task {
+                        queue.deliver(port, task, true);
+                    }
+                })));
+            }),
+        );
         S_OK
     }
 
-    fn deliver(self: &Arc<Self>, port: u32, task: Task) {
-        self.ports[port as usize].submit(task);
+    /// Hands `task` to its port, unless the queue was terminated: a new one
+    /// is then refused, and one `counted` already (delayed) is canceled.
+    fn deliver(self: &Arc<Self>, port: u32, task: Task, counted: bool) -> HRESULT {
+        let target = &self.ports[port as usize];
+        let inline = {
+            // Termination sets its flag under this lock and drains the ports
+            // after: a task either reaches its port first, and is drained,
+            // or sees the flag. Counted before, so termination waits for it.
+            let mut running = lock(&self.running);
+            if self.terminated.load(Ordering::Acquire) {
+                drop(running);
+                if counted {
+                    task.run(true);
+                }
+                return E_ABORT;
+            }
+            running.0 += usize::from(!counted);
+            if target.mode == Mode::Immediate {
+                Some(task)
+            } else {
+                target.submit(task);
+                None
+            }
+        };
+        if let Some(task) = inline {
+            target.submit(task);
+        }
         // Copied out: a monitor may unregister itself.
         let monitors = lock(&self.monitors).clone();
         for (_, context, callback) in monitors {
             // SAFETY: stored from a `MonitorCallback` in `register_monitor`.
             let callback: MonitorCallback = unsafe { std::mem::transmute(callback) };
             callback(context as *mut c_void, Arc::as_ptr(self), port);
+        }
+        S_OK
+    }
+
+    /// One of its callbacks has run: the last one to end after termination
+    /// completes it.
+    fn ran(&self) {
+        let terminated = {
+            let mut running = lock(&self.running);
+            running.0 -= 1;
+            // Every end: a terminate waiting inside one of the queue's callbacks waits for
+            // all but its own (see `XTaskQueueTerminate`).
+            self.idle.notify_all();
+            if running.0 > 0 {
+                return;
+            }
+            running.1.take()
+        };
+        if let Some((context, callback)) = terminated {
+            // SAFETY: stored from a `TerminatedCallback` in `XTaskQueueTerminate`.
+            let callback: TerminatedCallback = unsafe { std::mem::transmute(callback) };
+            callback(context as *mut c_void);
         }
     }
 }
@@ -388,39 +650,180 @@ pub fn XTaskQueueSubmitDelayedCallback(
     }
 }
 
+/// Takes the queued tasks of `queue` out of `tasks`, leaving those of other
+/// queues that share the port (composite queues) in order.
+fn take_tasks(tasks: &mut VecDeque<Task>, queue: &Arc<Queue>) -> VecDeque<Task> {
+    let (ours, others) = std::mem::take(tasks).into_iter().partition(|t| t.of(queue));
+    *tasks = others;
+    ours
+}
+
 /// Cancels what is still queued or waiting out a delay (callbacks see
-/// `canceled`), refuses new work, then calls `callback`.
+/// `canceled`) and refuses new work. Termination is complete, and `callback`
+/// runs, once the callbacks already running have returned too: here when
+/// `wait`, otherwise on the thread of the last.
 pub fn XTaskQueueTerminate(
     handle: *const Queue,
-    _wait: bool,
+    wait: bool,
     context: *mut c_void,
     callback: Option<TerminatedCallback>,
 ) -> HRESULT {
     let Some(queue) = queue(handle) else {
         return E_INVALIDARG;
     };
-    queue.terminated.store(true, Ordering::Release);
+    // Under the lock deliveries check it under; see `Queue::deliver`.
+    {
+        let _running = lock(&queue.running);
+        queue.terminated.store(true, Ordering::Release);
+    }
+    let mut pending = Vec::new();
     for port in &queue.ports {
-        let pending: Vec<Task> = lock(&port.tasks).drain(..).collect();
+        pending.extend(take_tasks(&mut lock(&port.tasks), &queue));
         // Dispatches waiting on this queue end: nothing more will come.
         // (Those of other queues on the port see theirs is open and wait
         // on.) After the lock above, so none misses both flag and wake.
         port.ready.notify_all();
-        for task in pending {
-            task.run(true);
-        }
     }
-    let delayed = std::mem::take(&mut *lock(&queue.delayed));
-    for task in delayed.into_values() {
+    // A thread-pool port's tasks wait in the shared pool.
+    pending.extend(POOL.take_tasks(&queue));
+    pending.extend(std::mem::take(&mut *lock(&queue.delayed)).into_values());
+    for task in pending {
         task.run(true);
     }
-    if let Some(callback) = callback {
+    // With `wait` it returns after the termination callback (XTaskQueue.h). Called from
+    // the queue's own callbacks it waits for all of them but those it is inside of, then
+    // calls it: as 84570e1a did (`a_callback_may_terminate_its_own_queue_and_wait`).
+    let me = Arc::as_ptr(&queue) as usize;
+    let own = RUNNING.with_borrow(|r| r.iter().filter(|&&q| q == me).count());
+    let mut running = lock(&queue.running);
+    if wait {
+        running = queue.idle.wait_while(running, |r| r.0 > own).unwrap_or_else(|e| e.into_inner());
+        drop(running);
+        if let Some(callback) = callback {
+            callback(context);
+        }
+        return S_OK;
+    }
+    if running.0 > 0 {
+        running.1 = callback.map(|callback| (context as usize, callback as usize));
+    } else if let Some(callback) = callback {
+        drop(running);
         callback(context);
     }
     S_OK
 }
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// A callback waiting on a handle: what to submit, and to which queue.
+#[cfg(windows)]
+struct Waiter {
+    queue: Arc<Queue>,
+    port: u32,
+    context: usize,
+    callback: Callback,
+}
+
+/// Waiters by token: the system's wait and the boxed [`Waiter`] it calls
+/// back with, kept until the waiter is unregistered.
+#[cfg(windows)]
+static WAITERS: LazyLock<Mutex<HashMap<u64, (usize, usize)>>> = LazyLock::new(Default::default);
+
+/// Submits a waiter's callback to its port once its handle is signaled.
+#[cfg(windows)]
+unsafe extern "system" fn waiter_signaled(waiter: *mut c_void, _timed_out: bool) {
+    // SAFETY: the boxed waiter, alive until unregistering has waited for us.
+    let w = unsafe { &*waiter.cast::<Waiter>() };
+    let hr = w
+        .queue
+        .submit(w.port, 0, Task::new(w.context as *mut c_void, w.callback));
+    if hr < 0 {
+        tracing::warn!(
+            hr = format_args!("{:#010x}", hr as u32),
+            "a signaled waiter's callback was refused"
+        );
+    }
+}
+
+/// `XTaskQueueRegisterWaiter(queue, port, handle, context, callback,
+/// token)`: once `handle` is signaled, `callback` is submitted to the port,
+/// as `XTaskQueueSubmitCallback` would. The header says the queue invokes it
+/// when the handle is satisfied; it says nothing of it again, so it is
+/// submitted once per registration.
+pub fn XTaskQueueRegisterWaiter(
+    handle: *const Queue,
+    port: u32,
+    wait_on: *mut c_void,
+    context: *mut c_void,
+    callback: Option<Callback>,
+    token: *mut u64,
+) -> HRESULT {
+    let (Some(queue), Some(callback)) = (queue(handle), callback) else {
+        return E_INVALIDARG;
+    };
+    if token.is_null() || wait_on.is_null() || port > COMPLETION {
+        return E_INVALIDARG;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            INFINITE, RegisterWaitForSingleObject, WT_EXECUTEONLYONCE,
+        };
+        let waiter = Box::into_raw(Box::new(Waiter {
+            queue,
+            port,
+            context: context as usize,
+            callback,
+        }));
+        let mut wait = std::ptr::null_mut();
+        // SAFETY: the title's handle; the waiter outlives the wait.
+        let ok = unsafe {
+            RegisterWaitForSingleObject(
+                &mut wait,
+                wait_on,
+                Some(waiter_signaled),
+                waiter.cast(),
+                INFINITE,
+                WT_EXECUTEONLYONCE,
+            )
+        };
+        if ok == 0 {
+            // SAFETY: never handed to the system.
+            drop(unsafe { Box::from_raw(waiter) });
+            return E_INVALIDARG;
+        }
+        let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        lock(&WAITERS).insert(id, (wait as usize, waiter as usize));
+        // SAFETY: checked non-null.
+        unsafe { token.write(id) };
+        S_OK
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (queue, context, callback);
+        E_NOTIMPL
+    }
+}
+
+/// Ends a waiter, after its callback's submission if that is under way.
+pub fn XTaskQueueUnregisterWaiter(_handle: *const Queue, token: u64) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Threading::UnregisterWaitEx;
+        let Some((wait, waiter)) = lock(&WAITERS).remove(&token) else {
+            return;
+        };
+        // SAFETY: our wait; INVALID_HANDLE_VALUE waits out a running
+        // callback, after which the waiter is ours alone.
+        unsafe {
+            UnregisterWaitEx(wait as *mut c_void, INVALID_HANDLE_VALUE);
+            drop(Box::from_raw(waiter as *mut Waiter));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = token;
+}
 
 pub fn XTaskQueueRegisterMonitor(
     handle: *const Queue,
@@ -495,11 +898,61 @@ struct Call {
     provider: Provider,
     context: usize,
     identity: usize,
-    done: Mutex<bool>,
+    /// The published status of this call, even if the block is later reused.
+    done: Mutex<Option<HRESULT>>,
     finished: Condvar,
+    /// Provider operations under way, and whether the call was released:
+    /// its cleanup then waits for the last of them to return.
+    busy: Mutex<(usize, bool)>,
+    /// Its number in the async log ([`log`]), 0 with the log off.
+    logged: u64,
 }
 
 impl Call {
+    /// Runs provider operation `op`, unless the call was released (`None`).
+    /// A provider frees its context in cleanup, and a cancel or complete on
+    /// another thread may release the call while `DoWork` or `Cancel` runs:
+    /// cleanup is put off until they return, and none starts after it. (The
+    /// call is over by then, so the title may have reused the block.)
+    fn run(
+        &self,
+        op: u32,
+        block: *mut AsyncBlock,
+        size: usize,
+        buffer: *mut c_void,
+    ) -> Option<HRESULT> {
+        {
+            let mut busy = lock(&self.busy);
+            if busy.1 {
+                return None;
+            }
+            busy.0 += 1;
+        }
+        let hr = self.provider(op, block, size, buffer);
+        let last = {
+            let mut busy = lock(&self.busy);
+            busy.0 -= 1;
+            busy.0 == 0 && busy.1
+        };
+        if last {
+            self.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
+        }
+        Some(hr)
+    }
+
+    /// The provider's cleanup, now or when the operation under way returns.
+    /// Once only: `release` takes the call out of `CALLS` first.
+    fn cleanup(&self, block: *mut AsyncBlock) {
+        let now = {
+            let mut busy = lock(&self.busy);
+            busy.1 = true;
+            busy.0 == 0
+        };
+        if now {
+            self.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
+        }
+    }
+
     fn provider(
         &self,
         op: u32,
@@ -524,12 +977,9 @@ fn call(block: *mut AsyncBlock) -> Option<Arc<Call>> {
     lock(&CALLS).get(&(block as usize)).cloned()
 }
 
-/// Whether `call` is still the call in flight on `block`: once it is over,
-/// the title may begin another call on the same block.
-fn is_current(call: &Arc<Call>, block: *mut AsyncBlock) -> bool {
-    lock(&CALLS)
-        .get(&(block as usize))
-        .is_some_and(|current| Arc::ptr_eq(current, call))
+/// Cleanup keeps the call visible to waiters, but its provider can no longer do work.
+fn pending_call(block: *mut AsyncBlock) -> Option<Arc<Call>> {
+    call(block).filter(|call| lock(&call.done).is_none())
 }
 
 /// The block's status and result-size words.
@@ -555,7 +1005,7 @@ fn release(block: *mut AsyncBlock) {
     // Unlocked before the provider runs: it may call back into us.
     let removed = lock(&CALLS).remove(&(block as usize));
     if let Some(call) = removed {
-        call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
+        call.cleanup(block);
     }
 }
 
@@ -563,7 +1013,7 @@ pub fn XAsyncBegin(
     block: *mut AsyncBlock,
     context: *mut c_void,
     identity: *const c_void,
-    _identity_name: *const u8,
+    identity_name: *const u8,
     provider: Option<Provider>,
 ) -> HRESULT {
     let Some(provider) = provider else {
@@ -580,7 +1030,7 @@ pub fn XAsyncBegin(
         // behind never reads zero (it holds the result's size). So this is
         // a new block, and the call left behind ends here. A call in flight
         // keeps its address, and a block still holding a result is in use.
-        let over = *lock(&left.done);
+        let over = lock(&left.done).is_some();
         if !(over && zeroed(block)) {
             return E_INVALIDARG;
         }
@@ -593,13 +1043,15 @@ pub fn XAsyncBegin(
         provider,
         context: context as usize,
         identity: identity as usize,
-        done: Mutex::new(false),
+        done: Mutex::new(None),
         finished: Condvar::new(),
+        busy: Mutex::default(),
+        logged: log::begun(block, identity, identity_name, provider),
     });
     lock(&CALLS).insert(block as usize, call.clone());
     // A failed begin fails the call, so the completion routine still runs.
-    let hr = call.provider(OP_BEGIN, block, 0, std::ptr::null_mut());
-    if hr < 0 {
+    let hr = call.run(OP_BEGIN, block, 0, std::ptr::null_mut());
+    if let Some(hr) = hr.filter(|hr| *hr < 0) {
         complete_call(&call, block, hr, 0);
     }
     S_OK
@@ -616,20 +1068,23 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
     extern "system" fn work(context: *mut c_void, canceled: bool) {
         // SAFETY: boxed in `XAsyncSchedule`; a task runs once.
         let Work { call, block } = *unsafe { Box::from_raw(context.cast::<Work>()) };
-        if !is_current(&call, block) {
+        if !pending_call(block).is_some_and(|current| Arc::ptr_eq(&call, &current)) {
             return;
         }
         let hr = if canceled {
             E_ABORT
         } else {
-            call.provider(OP_DO_WORK, block, 0, std::ptr::null_mut())
+            match call.run(OP_DO_WORK, block, 0, std::ptr::null_mut()) {
+                Some(hr) => hr,
+                None => return,
+            }
         };
         complete_call(&call, block, hr, 0);
     }
     if block.is_null() {
         return E_INVALIDARG;
     }
-    let Some(call) = call(block) else {
+    let Some(call) = pending_call(block) else {
         return E_INVALIDARG;
     };
     // SAFETY: a block in flight is valid.
@@ -662,35 +1117,56 @@ pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: us
 fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
     extern "system" fn complete(block: *mut c_void, _canceled: bool) {
         let block = block.cast::<AsyncBlock>();
+        let logged = log::routine_runs(block);
         // SAFETY: read before the status was published; see below.
         if let Some(routine) = unsafe { (*block).callback } {
             routine(block);
         }
+        log::routine_ran(logged);
     }
     if result == E_PENDING {
-        return;
-    }
-    let mut done = lock(&call.done);
-    if *done {
         return;
     }
     // Read before publishing: once the status is set, the title may free
     // the block.
     // SAFETY: a block in flight is valid.
     let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
-    let (status, size) = words(block);
-    if result < 0 || required_size == 0 {
-        release(block);
+    let publish = || {
+        let (status, size) = words(block);
+        size.store(required_size, Ordering::Release);
+        status.store(result as u32 as usize, Ordering::Release);
+    };
+    // The first completion wins. Upstream guards this with the `done` lock
+    // rather than a claimed flag, so the guard below reads `is_some()`.
+    let mut done = lock(&call.done);
+    if done.is_some() {
+        return;
     }
-    size.store(required_size, Ordering::Release);
-    status.store(result as u32 as usize, Ordering::Release);
-    *done = true;
+    if result < 0 || required_size == 0 {
+        // Record the result before cleanup, so a second completion is
+        // refused and waiters get the result while cleanup still runs.
+        // Cleanup may reenter or join another completing thread: keep the
+        // call registered throughout cleanup and hold no lock while the
+        // provider runs, then publish and remove it under the registry lock.
+        *done = Some(result);
+        drop(done);
+        // Now, or when a `DoWork` or `Cancel` under way returns (44dfab53).
+        call.cleanup(block);
+        let mut calls = lock(&CALLS);
+        publish();
+        calls.remove(&(block as usize));
+    } else {
+        publish();
+        *done = Some(result);
+        drop(done);
+    }
     call.finished.notify_all();
-    drop(done);
+    log::completed(call.logged, block, handle, result, routine.is_some());
     if routine.is_some() {
         let task = Task::new(block.cast(), complete);
+        // A refused task was never counted: the copy run here has no owner.
         match queue(handle) {
-            Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
+            Some(queue) if queue.submit(COMPLETION, 0, task.clone()) == S_OK => {}
             _ => task.run(true),
         }
     }
@@ -701,8 +1177,15 @@ pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
         return E_INVALIDARG;
     }
     if wait && let Some(call) = call(block) {
-        let done = lock(&call.done);
-        drop(call.finished.wait_while(done, |d| !*d));
+        let mut done = lock(&call.done);
+        #[cfg(test)]
+        tests::resume_cleanup_if_waiting();
+        loop {
+            if let Some(result) = *done {
+                return result;
+            }
+            done = call.finished.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
     }
     status(block)
 }
@@ -725,10 +1208,10 @@ pub fn XAsyncGetResultSize(block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
 /// provider completed it first. A completed call is left alone.
 pub fn XAsyncCancel(block: *mut AsyncBlock) {
     if let Some(call) = call(block) {
-        if *lock(&call.done) {
+        if lock(&call.done).is_some() {
             return;
         }
-        call.provider(OP_CANCEL, block, 0, std::ptr::null_mut());
+        call.run(OP_CANCEL, block, 0, std::ptr::null_mut());
         complete_call(&call, block, E_ABORT, 0);
     }
 }
@@ -762,7 +1245,9 @@ pub fn XAsyncGetResult(
     if buffer_size < size || buffer.is_null() {
         return E_NOT_SUFFICIENT_BUFFER;
     }
-    let hr = call.provider(OP_GET_RESULT, block, buffer_size, buffer);
+    let Some(hr) = call.run(OP_GET_RESULT, block, buffer_size, buffer) else {
+        return E_ILLEGAL_METHOD_CALL;
+    };
     if !used.is_null() {
         // SAFETY: checked non-null.
         unsafe { used.write(size) };
@@ -954,6 +1439,184 @@ pub fn XAsyncRun(block: *mut AsyncBlock, work: Option<Work>) -> HRESULT {
     )
 }
 
+/// `VICTORY_ASYNC_LOG=1`: a line for each async call when it begins, when it
+/// completes and when its completion routine runs, with the queue it uses (the
+/// block's own, or the process queue for none) and that queue's port modes. A
+/// completion on a manual port runs only when the title dispatches that port.
+/// A call still pending, or a routine still waiting to run, gets a line once
+/// it has waited `VICTORY_ASYNC_LOG_MS` (default 5000).
+mod log {
+    use std::collections::HashMap;
+    use std::ffi::{CStr, c_void};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, LazyLock, Mutex, Once};
+    use std::time::{Duration, Instant};
+
+    use super::{AsyncBlock, HRESULT, Provider, Queue, lock, queue};
+
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VICTORY_ASYNC_LOG").is_some_and(|v| v == "1"));
+    static LATE_MS: LazyLock<u64> = LazyLock::new(|| {
+        std::env::var("VICTORY_ASYNC_LOG_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(5000)
+    });
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+
+    struct Watched {
+        what: String,
+        queue: String,
+        begun: Instant,
+        /// When it completed, with its routine still to run.
+        completed: Option<Instant>,
+        late: bool,
+    }
+
+    /// Calls not over yet: pending, or with a routine still to run.
+    static WATCHED: LazyLock<Mutex<HashMap<u64, Watched>>> = LazyLock::new(Default::default);
+    /// The call whose routine is queued, by block.
+    static ROUTINES: LazyLock<Mutex<HashMap<usize, u64>>> = LazyLock::new(Default::default);
+
+    fn title(address: usize) -> String {
+        match crate::runtime::main_image() {
+            Some(base) if address >= base => format!("{address:#x} (title+{:#x})", address - base),
+            _ => format!("{address:#x}"),
+        }
+    }
+
+    fn describe(handle: *const Queue) -> String {
+        let whose = if handle.is_null() { "process" } else { "own" };
+        match queue(handle) {
+            Some(q) => format!(
+                "{whose} queue {:#x}, work {:?} {:#x}, completion {:?} {:#x}",
+                Arc::as_ptr(&q) as usize,
+                q.ports[0].mode,
+                Arc::as_ptr(&q.ports[0]) as usize,
+                q.ports[1].mode,
+                Arc::as_ptr(&q.ports[1]) as usize,
+            ),
+            None => format!("{whose} queue none"),
+        }
+    }
+
+    pub(super) fn begun(
+        block: *mut AsyncBlock,
+        identity: *const c_void,
+        name: *const u8,
+        provider: Provider,
+    ) -> u64 {
+        if !*ON {
+            return 0;
+        }
+        static WATCHER: Once = Once::new();
+        WATCHER.call_once(|| {
+            std::thread::spawn(watch);
+        });
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut what = format!(
+            "block {:#x} identity {} provider {}",
+            block as usize,
+            title(identity as usize),
+            title(provider as usize)
+        );
+        if !name.is_null() {
+            // SAFETY: the title's name for the call, a C string.
+            let name = unsafe { CStr::from_ptr(name.cast()) };
+            what += &format!(" {}", name.to_string_lossy());
+        }
+        // SAFETY: the block being begun is valid.
+        let queue = describe(unsafe { (*block).queue });
+        tracing::info!("async {id} begins: {what} on {queue}");
+        lock(&WATCHED).insert(
+            id,
+            Watched {
+                what,
+                queue,
+                begun: Instant::now(),
+                completed: None,
+                late: false,
+            },
+        );
+        id
+    }
+
+    pub(super) fn completed(
+        id: u64,
+        block: *mut AsyncBlock,
+        handle: *const Queue,
+        result: HRESULT,
+        routine: bool,
+    ) {
+        if id == 0 {
+            return;
+        }
+        let mut watched = lock(&WATCHED);
+        let Some(w) = watched.get_mut(&id) else {
+            return;
+        };
+        let ms = w.begun.elapsed().as_millis();
+        if routine {
+            w.completed = Some(Instant::now());
+            w.late = false;
+            lock(&ROUTINES).insert(block as usize, id);
+            tracing::info!(
+                "async {id} completes {:#010x} after {ms} ms, routine to {}",
+                result as u32,
+                describe(handle)
+            );
+        } else {
+            watched.remove(&id);
+            tracing::info!("async {id} completes {:#010x} after {ms} ms, no routine", result as u32);
+        }
+    }
+
+    pub(super) fn routine_runs(block: *mut AsyncBlock) -> u64 {
+        if !*ON {
+            return 0;
+        }
+        lock(&ROUTINES).remove(&(block as usize)).unwrap_or(0)
+    }
+
+    pub(super) fn routine_ran(id: u64) {
+        if id == 0 {
+            return;
+        }
+        let Some(w) = lock(&WATCHED).remove(&id) else {
+            return;
+        };
+        let waited = w.completed.map_or(0, |c| c.elapsed().as_millis());
+        tracing::info!(
+            "async {id} routine done {waited} ms after completing, {} ms after begin",
+            w.begun.elapsed().as_millis()
+        );
+    }
+
+    fn watch() {
+        let late = Duration::from_millis(*LATE_MS);
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let mut watched = lock(&WATCHED);
+            let waiting = watched.values().filter(|w| w.completed.is_some()).count();
+            let pending = watched.len() - waiting;
+            for (id, w) in watched.iter_mut().filter(|(_, w)| !w.late) {
+                let since = w.completed.unwrap_or(w.begun).elapsed();
+                if since < late {
+                    continue;
+                }
+                w.late = true;
+                let state = if w.completed.is_some() { "routine not run" } else { "still pending" };
+                tracing::warn!(
+                    "async {id} {state} after {} ms: {} on {} ({pending} pending, {waiting} routines waiting)",
+                    since.as_millis(),
+                    w.what,
+                    w.queue
+                );
+            }
+        }
+    }
+}
+
 // The object `QueryApiImpl` returns. Each method takes the object first,
 // then the API's arguments; slot offsets as titles call them.
 
@@ -1071,6 +1734,20 @@ extern "system" fn m_register_monitor(
 ) -> HRESULT {
     XTaskQueueRegisterMonitor(q, context, callback, token)
 }
+extern "system" fn m_register_waiter(
+    _: This,
+    q: *const Queue,
+    port: u32,
+    wait_on: *mut c_void,
+    context: *mut c_void,
+    callback: Option<Callback>,
+    token: *mut u64,
+) -> HRESULT {
+    XTaskQueueRegisterWaiter(q, port, wait_on, context, callback, token)
+}
+extern "system" fn m_unregister_waiter(_: This, q: *const Queue, token: u64) {
+    XTaskQueueUnregisterWaiter(q, token)
+}
 extern "system" fn m_unregister_monitor(_: This, q: *const Queue, token: u64) {
     XTaskQueueUnregisterMonitor(q, token)
 }
@@ -1084,7 +1761,24 @@ extern "system" fn m_set_process_queue(_: This, q: *const Queue) {
 /// which every runtime call in a title makes first.
 extern "system" fn m_check_thread(_: This) {}
 
-static VTABLE: Methods<31> = Methods([
+thread_local! {
+    /// `XThreadSetTimeSensitive` of this thread.
+    static TIME_SENSITIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `XThreadSetTimeSensitive`: only remembered; nothing is refused on such
+/// a thread (the console's checks are debug asserts).
+extern "system" fn m_set_time_sensitive(_: This, sensitive: bool) -> HRESULT {
+    TIME_SENSITIVE.with(|s| s.set(sensitive));
+    S_OK
+}
+
+/// `XThreadIsTimeSensitive`.
+extern "system" fn m_is_time_sensitive(_: This) -> bool {
+    TIME_SENSITIVE.with(std::cell::Cell::get)
+}
+
+static VTABLE: Methods<39> = with_spare([
     missing::<0> as *const (),         // 0x00 QueryInterface
     add_ref as *const (),              // 0x08 AddRef
     add_ref as *const (),              // 0x10 Release: the object is static
@@ -1105,17 +1799,17 @@ static VTABLE: Methods<31> = Methods([
     m_close as *const (),              // 0x88
     m_submit as *const (),             // 0x90
     m_submit_delayed as *const (),     // 0x98
-    missing::<20> as *const (),        // 0xa0 register a wait handle
-    missing::<21> as *const (),        // 0xa8 unregister it
+    m_register_waiter as *const (),    // 0xa0 register a wait handle
+    m_unregister_waiter as *const (),  // 0xa8 unregister it
     m_terminate as *const (),          // 0xb0
     m_register_monitor as *const (),   // 0xb8
     m_unregister_monitor as *const (), // 0xc0
     m_get_process_queue as *const (),  // 0xc8
     m_set_process_queue as *const (),  // 0xd0
-    missing::<27> as *const (),        // 0xd8 thread time-sensitivity
+    m_set_time_sensitive as *const (), // 0xd8 XThreadSetTimeSensitive
     missing::<28> as *const (),        // 0xe0
     m_check_thread as *const (),       // 0xe8
-    missing::<30> as *const (),        // 0xf0
+    m_is_time_sensitive as *const (),  // 0xf0 XThreadIsTimeSensitive
 ]);
 
 #[cfg(test)]
@@ -1123,8 +1817,26 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
 
+    #[test]
+    fn the_task_queue_table_has_room_after_its_last_method() {
+        crate::modules::xgameruntime::assert_room(&super::VTABLE, 31);
+    }
+
     fn slot<F: Copy>(offset: usize) -> F {
         crate::modules::xgameruntime::method(&OBJECT, offset)
+    }
+
+    #[test]
+    fn time_sensitivity_is_per_thread() {
+        type Set = extern "system" fn(This, bool) -> HRESULT;
+        type Is = extern "system" fn(This) -> bool;
+        let (set, is) = (slot::<Set>(0xd8), slot::<Is>(0xf0));
+        assert!(!is(&OBJECT), "off until set");
+        assert_eq!(set(&OBJECT, true), S_OK);
+        assert!(is(&OBJECT));
+        assert!(!std::thread::spawn(move || is(&OBJECT)).join().unwrap(), "another thread");
+        set(&OBJECT, false);
+        assert!(!is(&OBJECT));
     }
 
     static RAN: AtomicU32 = AtomicU32::new(0);
@@ -1371,6 +2083,74 @@ mod tests {
         XTaskQueueCloseHandle(q);
     }
 
+    /// A waiter's callback is submitted to its port when its handle is
+    /// signaled, once; an unregistered waiter submits nothing.
+    #[cfg(windows)]
+    #[test]
+    fn a_signaled_waiter_submits_its_callback() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+        static RAN: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn ran(context: *mut c_void, canceled: bool) {
+            assert!(!canceled);
+            RAN.fetch_add(context as usize, Ordering::SeqCst);
+        }
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+        // SAFETY: plain auto-reset events, closed below.
+        let (event, other) = unsafe {
+            (
+                CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()),
+                CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()),
+            )
+        };
+        let (mut token, mut gone) = (0, 0);
+        let (one, hundred) = (
+            std::ptr::without_provenance_mut(1),
+            std::ptr::without_provenance_mut(100),
+        );
+        assert_eq!(
+            XTaskQueueRegisterWaiter(q, WORK, event, one, Some(ran), &mut token),
+            S_OK
+        );
+        assert_eq!(
+            XTaskQueueRegisterWaiter(q, WORK, other, hundred, Some(ran), &mut gone),
+            S_OK
+        );
+        assert_ne!(token, gone);
+        XTaskQueueUnregisterWaiter(q, gone);
+        // SAFETY: our events.
+        unsafe {
+            SetEvent(event);
+            SetEvent(other);
+        }
+        assert!(XTaskQueueDispatch(q, WORK, 5000));
+        assert_eq!(RAN.load(Ordering::SeqCst), 1);
+        // SAFETY: as above.
+        unsafe { SetEvent(event) };
+        assert!(!XTaskQueueDispatch(q, WORK, 50));
+        assert_eq!(RAN.load(Ordering::SeqCst), 1);
+        XTaskQueueUnregisterWaiter(q, token);
+        let mut none = 0;
+        assert_eq!(
+            XTaskQueueRegisterWaiter(
+                q,
+                WORK,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                Some(ran),
+                &mut none
+            ),
+            E_INVALIDARG
+        );
+        // SAFETY: our events, no longer waited on.
+        unsafe {
+            CloseHandle(event);
+            CloseHandle(other);
+        }
+        XTaskQueueCloseHandle(q);
+    }
+
     #[test]
     fn a_canceled_call_leaves_the_next_call_alone() {
         let mut q = std::ptr::null();
@@ -1585,6 +2365,57 @@ mod tests {
         assert_eq!(out, [7, 8, 9]);
     }
 
+    // Only the regression test's waiter has a paused cleanup to release.
+    thread_local! {
+        static RESUME_CLEANUP: std::cell::Cell<Option<Arc<std::sync::Barrier>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn resume_cleanup_if_waiting() {
+        if let Some(resume) = RESUME_CLEANUP.take() {
+            resume.wait();
+        }
+    }
+
+    #[test]
+    fn status_waits_for_cleanup_to_publish_the_result() {
+        use std::sync::Barrier;
+
+        extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+            if op == OP_CLEANUP {
+                // SAFETY: the test keeps the barrier alive until this thread joins.
+                let gate = unsafe { &*(*data).context.cast::<Barrier>() };
+                gate.wait(); // Tell the waiter cleanup has started.
+                gate.wait(); // Wait for permission to finish cleanup.
+            }
+            S_OK
+        }
+
+        let gate = Arc::new(Barrier::new(2));
+        let context = Arc::as_ptr(&gate).cast_mut().cast();
+        let mut block = AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        assert_eq!(begin(&raw mut block, context, provider), S_OK);
+        let address = (&raw mut block) as usize;
+        let (poll, waited) = std::thread::scope(|scope| {
+            scope.spawn(move || XAsyncComplete(address as *mut AsyncBlock, E_ABORT, 0));
+            gate.wait();
+            let poll = XAsyncGetStatus(address as *mut AsyncBlock, false);
+            // Release cleanup once this thread has found the call to wait on.
+            // If it misses, hold cleanup until after it reads the block's status.
+            RESUME_CLEANUP.set(Some(gate.clone()));
+            let result = XAsyncGetStatus(address as *mut AsyncBlock, true);
+            resume_cleanup_if_waiting();
+            (poll, result)
+        });
+        assert_eq!(poll, E_PENDING);
+        assert_eq!(waited, E_ABORT);
+    }
+
     #[test]
     fn run_returns_the_work_result() {
         extern "system" fn work(_: *mut AsyncBlock) -> HRESULT {
@@ -1637,6 +2468,113 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(FIRST.load(Ordering::SeqCst));
+        XTaskQueueCloseHandle(q);
+    }
+
+    /// Waits up to 10 s for `done`.
+    fn eventually(done: impl Fn() -> bool) -> bool {
+        let start = std::time::Instant::now();
+        while !done() && start.elapsed().as_secs() < 10 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        done()
+    }
+
+    /// Workers started for a burst end once they have sat idle, and the
+    /// pool starts a new one for the next task.
+    #[test]
+    fn idle_pool_workers_end() {
+        static PAUSE: Pool = Pool::new(4);
+        static RAN: AtomicU32 = AtomicU32::new(0);
+        let pause = || {
+            Pooled::Job(Box::new(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                RAN.fetch_add(1, Ordering::SeqCst);
+            }))
+        };
+        for _ in 0..3 {
+            PAUSE.submit(pause());
+        }
+        assert_eq!(lock(&PAUSE.state).workers, 3);
+        assert!(eventually(|| RAN.load(Ordering::SeqCst) == 3));
+        assert!(eventually(|| lock(&PAUSE.state).workers == 0));
+        PAUSE.submit(pause());
+        assert!(eventually(|| RAN.load(Ordering::SeqCst) == 4));
+    }
+
+    /// A burst that keeps the workers busy (and making progress) starts no
+    /// more of them than the cap.
+    #[test]
+    fn a_burst_starts_no_more_workers_than_the_cap() {
+        static CAPPED: Pool = Pool::new(2);
+        static NOW: AtomicU32 = AtomicU32::new(0);
+        static MOST: AtomicU32 = AtomicU32::new(0);
+        static RAN: AtomicU32 = AtomicU32::new(0);
+        for _ in 0..40 {
+            CAPPED.submit(Pooled::Job(Box::new(|| {
+                let now = NOW.fetch_add(1, Ordering::SeqCst) + 1;
+                MOST.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(2));
+                NOW.fetch_sub(1, Ordering::SeqCst);
+                RAN.fetch_add(1, Ordering::SeqCst);
+            })));
+        }
+        assert!(eventually(|| RAN.load(Ordering::SeqCst) == 40));
+        assert_eq!(MOST.load(Ordering::SeqCst), 2);
+    }
+
+    /// Past the cap, workers that all wait for a task still queued are a
+    /// stall: the pool starts one more, so the task runs.
+    #[test]
+    fn a_stalled_pool_grows_past_its_cap() {
+        static CAPPED: Pool = Pool::new(2);
+        static RELEASED: AtomicBool = AtomicBool::new(false);
+        static WAITED: AtomicU32 = AtomicU32::new(0);
+        for _ in 0..2 {
+            CAPPED.submit(Pooled::Job(Box::new(|| {
+                let start = std::time::Instant::now();
+                while !RELEASED.load(Ordering::SeqCst) && start.elapsed().as_secs() < 10 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if RELEASED.load(Ordering::SeqCst) {
+                    WAITED.fetch_add(1, Ordering::SeqCst);
+                }
+            })));
+        }
+        CAPPED.submit(Pooled::Job(Box::new(|| {
+            RELEASED.store(true, Ordering::SeqCst)
+        })));
+        assert!(eventually(|| WAITED.load(Ordering::SeqCst) == 2));
+        assert!(lock(&CAPPED.state).workers > 2, "started past the cap");
+    }
+
+    /// Delayed callbacks wait on the one timer thread and are delivered on
+    /// the pool, not on a thread each: on an immediate port each runs on
+    /// the thread that delivers it.
+    #[test]
+    fn delayed_callbacks_do_not_start_a_thread_each() {
+        static THREADS: LazyLock<Mutex<std::collections::HashSet<std::thread::ThreadId>>> =
+            LazyLock::new(Default::default);
+        static RAN: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn note(_: *mut c_void, canceled: bool) {
+            assert!(!canceled);
+            lock(&THREADS).insert(std::thread::current().id());
+            RAN.fetch_add(1, Ordering::SeqCst);
+        }
+        let mut q = std::ptr::null();
+        // Immediate work and completion ports.
+        assert_eq!(XTaskQueueCreate(3, 3, &mut q), S_OK);
+        let none = std::ptr::null_mut();
+        for _ in 0..200 {
+            let hr = XTaskQueueSubmitDelayedCallback(q, WORK, 20, none, Some(note));
+            assert_eq!(hr, S_OK);
+        }
+        assert!(eventually(|| RAN.load(Ordering::SeqCst) == 200));
+        let threads = lock(&THREADS).len();
+        assert!(
+            threads <= POOL.cap() + 4,
+            "{threads} threads for 200 callbacks"
+        );
         XTaskQueueCloseHandle(q);
     }
 
@@ -1757,5 +2695,361 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(*lock(&EVENTS), ["canceled", "terminated"]);
         XTaskQueueCloseHandle(q);
+    }
+
+    const LONG: Duration = Duration::from_secs(10);
+
+    /// A cancel on another thread while the provider's `DoWork` runs: the
+    /// call ends at once, but its cleanup (which frees the provider's
+    /// context) waits for `DoWork` to return.
+    #[test]
+    fn cleanup_waits_for_work_under_way() {
+        use std::sync::mpsc::{Receiver, Sender, channel};
+        struct Gate {
+            entered: Sender<()>,
+            go: Mutex<Receiver<()>>,
+            cleaned: Sender<bool>,
+            worked: AtomicBool,
+        }
+        extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+            // SAFETY: the runtime passes valid provider data; its context
+            // is the test's leaked `Gate`.
+            let (data, gate) = unsafe { (&*data, &*(*data).context.cast::<Gate>()) };
+            match op {
+                OP_BEGIN => return XAsyncSchedule(data.block, 0),
+                OP_DO_WORK => {
+                    gate.entered.send(()).unwrap();
+                    let _ = lock(&gate.go).recv();
+                    gate.worked.store(true, Ordering::SeqCst);
+                }
+                OP_CLEANUP => gate.cleaned.send(gate.worked.load(Ordering::SeqCst)).unwrap(),
+                _ => {}
+            }
+            S_OK
+        }
+        let (entered, entered_rx) = channel();
+        let (go, go_rx) = channel();
+        let (cleaned, cleaned_rx) = channel();
+        let gate: &'static Gate = Box::leak(Box::new(Gate {
+            entered,
+            go: Mutex::new(go_rx),
+            cleaned,
+            worked: AtomicBool::new(false),
+        }));
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(1, 1, &mut q), S_OK);
+        let mut block = AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        let context = std::ptr::from_ref(gate).cast_mut().cast();
+        assert_eq!(begin(&mut block, context, provider), S_OK);
+        entered_rx.recv_timeout(LONG).unwrap();
+        XAsyncCancel(&mut block);
+        assert_eq!(XAsyncGetStatus(&mut block, false), E_ABORT);
+        assert!(cleaned_rx.try_recv().is_err(), "cleaned up under DoWork");
+        go.send(()).unwrap();
+        assert!(cleaned_rx.recv_timeout(LONG).unwrap(), "cleaned up before DoWork returned");
+        XTaskQueueCloseHandle(q);
+    }
+
+    /// Termination is complete, and its callback runs, only once callbacks
+    /// already running have returned, whether `XTaskQueueTerminate` waits
+    /// for that or returns first.
+    #[test]
+    fn terminate_completes_once_running_callbacks_return() {
+        use std::sync::mpsc::{Receiver, Sender, channel};
+        struct Hold {
+            entered: Sender<()>,
+            go: Mutex<Receiver<()>>,
+            release: Sender<()>,
+            events: Mutex<Vec<&'static str>>,
+            done: Sender<()>,
+        }
+        fn hold(context: *mut c_void) -> &'static Hold {
+            // SAFETY: the test's leaked `Hold`.
+            unsafe { &*context.cast::<Hold>() }
+        }
+        /// Runs on the pool until let go.
+        extern "system" fn holds(context: *mut c_void, _: bool) {
+            let hold = hold(context);
+            hold.entered.send(()).unwrap();
+            let _ = lock(&hold.go).recv();
+            lock(&hold.events).push("ran");
+        }
+        /// Queued on the manual port: terminating cancels it, which lets
+        /// the held callback go while termination is under way.
+        extern "system" fn releases(context: *mut c_void, canceled: bool) {
+            let hold = hold(context);
+            lock(&hold.events).push(if canceled { "canceled" } else { "released" });
+            hold.release.send(()).unwrap();
+        }
+        extern "system" fn terminated(context: *mut c_void) {
+            let hold = hold(context);
+            lock(&hold.events).push("terminated");
+            hold.done.send(()).unwrap();
+        }
+        for wait in [true, false] {
+            let (entered, entered_rx) = channel();
+            let (release, go) = channel();
+            let (done, done_rx) = channel();
+            let hold: &'static Hold = Box::leak(Box::new(Hold {
+                entered,
+                go: Mutex::new(go),
+                release,
+                events: Mutex::default(),
+                done,
+            }));
+            let context = std::ptr::from_ref(hold).cast_mut().cast();
+            let mut q = std::ptr::null();
+            // Work on the pool, completion dispatched by hand.
+            assert_eq!(XTaskQueueCreate(1, 0, &mut q), S_OK);
+            let submit = |port, callback: Callback| {
+                XTaskQueueSubmitDelayedCallback(q, port, 0, context, Some(callback))
+            };
+            assert_eq!(submit(WORK, holds), S_OK);
+            entered_rx.recv_timeout(LONG).unwrap();
+            assert_eq!(submit(COMPLETION, releases), S_OK);
+            assert_eq!(XTaskQueueTerminate(q, wait, context, Some(terminated)), S_OK);
+            if !wait {
+                done_rx.recv_timeout(LONG).unwrap();
+            }
+            assert_eq!(*lock(&hold.events), ["canceled", "ran", "terminated"], "wait: {wait}");
+            XTaskQueueCloseHandle(q);
+        }
+    }
+
+    /// Composite queues share ports: terminating one cancels its own queued
+    /// callbacks, not the other's.
+    #[test]
+    fn terminate_leaves_other_queues_on_the_port_alone() {
+        extern "system" fn note(context: *mut c_void, canceled: bool) {
+            // SAFETY: the test passes a pointer to its counter.
+            unsafe { *context.cast::<u32>() = if canceled { 2 } else { 1 } };
+        }
+        let (mut a, mut b) = (std::ptr::null(), std::ptr::null());
+        assert_eq!(XTaskQueueCreate(0, 0, &mut a), S_OK);
+        let (mut work, mut completion) = (std::ptr::null(), std::ptr::null());
+        assert_eq!(XTaskQueueGetPort(a, WORK, &mut work), S_OK);
+        assert_eq!(XTaskQueueGetPort(a, COMPLETION, &mut completion), S_OK);
+        assert_eq!(XTaskQueueCreateComposite(work, completion, &mut b), S_OK);
+        let (mut of_a, mut of_b) = (0u32, 0u32);
+        let (to_a, to_b) = ((&raw mut of_a).cast(), (&raw mut of_b).cast());
+        assert_eq!(XTaskQueueSubmitDelayedCallback(a, WORK, 0, to_a, Some(note)), S_OK);
+        assert_eq!(XTaskQueueSubmitDelayedCallback(b, WORK, 0, to_b, Some(note)), S_OK);
+        assert_eq!(XTaskQueueTerminate(b, false, std::ptr::null_mut(), None), S_OK);
+        assert_eq!((of_a, of_b), (0, 2));
+        assert!(XTaskQueueDispatch(a, WORK, 0));
+        assert_eq!(of_a, 1);
+        XTaskQueueCloseHandle(a);
+        XTaskQueueCloseHandle(b);
+    }
+
+    /// A callback that terminates its own queue and asks to wait: it waits for
+    /// the queue's other callbacks, not itself, and returns after the
+    /// termination callback, as a waiting terminate does (libHttpClient's
+    /// TaskQueue.cpp would hang there instead).
+    #[test]
+    fn terminate_waiting_from_its_own_callback_returns() {
+        struct Own {
+            queue: usize,
+            events: Mutex<Vec<&'static str>>,
+            done: std::sync::mpsc::Sender<()>,
+        }
+        fn own(context: *mut c_void) -> &'static Own {
+            // SAFETY: the test's leaked `Own`.
+            unsafe { &*context.cast::<Own>() }
+        }
+        extern "system" fn terminates(context: *mut c_void, _: bool) {
+            let own = own(context);
+            let queue = own.queue as *const Queue;
+            assert_eq!(XTaskQueueTerminate(queue, true, context, Some(terminated)), S_OK);
+            lock(&own.events).push("returned");
+        }
+        extern "system" fn terminated(context: *mut c_void) {
+            let own = own(context);
+            lock(&own.events).push("terminated");
+            own.done.send(()).unwrap();
+        }
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(1, 1, &mut q), S_OK);
+        let (done, done_rx) = std::sync::mpsc::channel();
+        let own: &'static Own = Box::leak(Box::new(Own {
+            queue: q as usize,
+            events: Mutex::default(),
+            done,
+        }));
+        let context = std::ptr::from_ref(own).cast_mut().cast();
+        assert_eq!(XTaskQueueSubmitDelayedCallback(q, WORK, 0, context, Some(terminates)), S_OK);
+        done_rx.recv_timeout(LONG).expect("the termination never completed");
+        assert_eq!(*lock(&own.events), ["terminated", "returned"]);
+        XTaskQueueCloseHandle(q);
+    }
+
+    /// Waits up to five seconds for `done`.
+    fn until(done: impl Fn() -> bool) -> bool {
+        (0..5000).any(|_| {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            false
+        })
+    }
+
+    /// A composite queue shares its ports with the queue it was made from,
+    /// but ending it ends only its own work: its callback is canceled, and
+    /// the other queue's, waiting on the same manual port, runs when
+    /// dispatched.
+    #[test]
+    fn terminating_a_composite_queue_leaves_its_ports_other_queues_alone() {
+        static EVENTS: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+        extern "system" fn first(_: *mut c_void, canceled: bool) {
+            lock(&EVENTS).push(if canceled {
+                "first canceled"
+            } else {
+                "first ran"
+            });
+        }
+        extern "system" fn composite(_: *mut c_void, canceled: bool) {
+            lock(&EVENTS).push(if canceled {
+                "composite canceled"
+            } else {
+                "composite ran"
+            });
+        }
+        let none = std::ptr::null_mut();
+        let mut a = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut a), S_OK);
+        let (mut work, mut done) = (std::ptr::null(), std::ptr::null());
+        assert_eq!(XTaskQueueGetPort(a, WORK, &mut work), S_OK);
+        assert_eq!(XTaskQueueGetPort(a, COMPLETION, &mut done), S_OK);
+        let mut b = std::ptr::null();
+        assert_eq!(XTaskQueueCreateComposite(work, done, &mut b), S_OK);
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(a, WORK, 0, none, Some(first)),
+            S_OK
+        );
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(b, WORK, 0, none, Some(composite)),
+            S_OK
+        );
+
+        assert_eq!(XTaskQueueTerminate(b, true, none, None), S_OK);
+        assert_eq!(*lock(&EVENTS), ["composite canceled"]);
+        assert!(
+            XTaskQueueDispatch(a, WORK, 0),
+            "the other queue's callback is still queued"
+        );
+        assert_eq!(*lock(&EVENTS), ["composite canceled", "first ran"]);
+        XTaskQueueCloseHandle(b);
+        XTaskQueueCloseHandle(a);
+    }
+
+    /// Without `wait`, termination returns at once and its callback comes
+    /// later, after a callback still running on a pool thread has finished.
+    #[test]
+    fn the_termination_callback_waits_for_a_running_callback() {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+        static EVENTS: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+        extern "system" fn work(_: *mut c_void, _: bool) {
+            STARTED.store(true, Ordering::SeqCst);
+            // (No assert here: a panic cannot leave a callback.)
+            until(|| RELEASE.load(Ordering::SeqCst));
+            lock(&EVENTS).push("work done");
+        }
+        extern "system" fn terminated(_: *mut c_void) {
+            lock(&EVENTS).push("terminated");
+        }
+        let none = std::ptr::null_mut();
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(1, 1, &mut q), S_OK);
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(q, WORK, 0, none, Some(work)),
+            S_OK
+        );
+        assert!(until(|| STARTED.load(Ordering::SeqCst)));
+
+        assert_eq!(XTaskQueueTerminate(q, false, none, Some(terminated)), S_OK);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            lock(&EVENTS).is_empty(),
+            "ended before its running callback"
+        );
+        RELEASE.store(true, Ordering::SeqCst);
+        assert!(until(|| lock(&EVENTS).len() == 2));
+        assert_eq!(*lock(&EVENTS), ["work done", "terminated"]);
+        XTaskQueueCloseHandle(q);
+    }
+
+    /// With `wait`, termination returns only after its callback has run,
+    /// and that callback runs after the one still running.
+    #[test]
+    fn terminate_with_wait_returns_after_its_running_callback_and_its_end() {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        static EVENTS: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+        extern "system" fn work(_: *mut c_void, _: bool) {
+            STARTED.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(100));
+            lock(&EVENTS).push("work done");
+        }
+        extern "system" fn terminated(_: *mut c_void) {
+            lock(&EVENTS).push("terminated");
+        }
+        let none = std::ptr::null_mut();
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(1, 1, &mut q), S_OK);
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(q, WORK, 0, none, Some(work)),
+            S_OK
+        );
+        assert!(until(|| STARTED.load(Ordering::SeqCst)));
+
+        assert_eq!(XTaskQueueTerminate(q, true, none, Some(terminated)), S_OK);
+        assert_eq!(*lock(&EVENTS), ["work done", "terminated"]);
+        XTaskQueueCloseHandle(q);
+    }
+
+    /// A callback that terminates its own queue and waits is not left
+    /// waiting for itself (the header says nothing of this case; it
+    /// returned before, and still does), and the end still comes.
+    #[test]
+    fn a_callback_may_terminate_its_own_queue_and_wait() {
+        static EVENTS: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+        extern "system" fn terminated(_: *mut c_void) {
+            lock(&EVENTS).push("terminated");
+        }
+        extern "system" fn work(queue: *mut c_void, _: bool) {
+            let queue = queue.cast_const().cast::<Queue>();
+            let hr = XTaskQueueTerminate(queue, true, std::ptr::null_mut(), Some(terminated));
+            assert_eq!(hr, S_OK);
+            lock(&EVENTS).push("returned");
+        }
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+        let context = q.cast_mut().cast();
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(q, WORK, 0, context, Some(work)),
+            S_OK
+        );
+        assert!(XTaskQueueDispatch(q, WORK, 0));
+        assert_eq!(*lock(&EVENTS), ["terminated", "returned"]);
+        XTaskQueueCloseHandle(q);
+    }
+}
+
+/// Sizes and offsets as the GDK 2610 headers lay them out (a C++ probe
+/// compiled against them).
+#[cfg(test)]
+mod abi {
+    use super::*;
+
+    #[test]
+    fn layouts_match_the_gdk() {
+        assert_layout!(AsyncBlock, 56, { queue: 0, context: 8, callback: 16, internal: 24 });
+        assert_layout!(ProviderData, 32, { block: 0, buffer_size: 8, buffer: 16, context: 24 });
     }
 }

@@ -72,6 +72,7 @@
 //! [`SWEEP`] frames.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
@@ -235,6 +236,10 @@ struct Stats {
     /// view, a structure named in upload memory.
     came: [u64; 4],
     micros: u64,
+    /// Looks put off while another asking held the range (VICTORY_MEMORY_NO_WAIT).
+    put_off: u64,
+    /// Of `micros`, in the write watch's answer.
+    asked: u64,
 }
 
 /// Pages taken from faults and still held. The order is only a hint: a page
@@ -289,6 +294,93 @@ impl Faults {
 unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
+
+/// Nanoseconds threads waited for [`MEMORY`] and held it, summed, since the
+/// last report.
+static WAITED: AtomicU64 = AtomicU64::new(0);
+static HELD: AtomicU64 = AtomicU64::new(0);
+
+/// [`MEMORY`] taken, timed.
+struct Taken(std::sync::MutexGuard<'static, Option<Memory>>, std::time::Instant);
+
+fn take() -> Taken {
+    let asked = std::time::Instant::now();
+    let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    WAITED.fetch_add(asked.elapsed().as_nanos() as u64, Relaxed);
+    Taken(guard, std::time::Instant::now())
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        HELD.fetch_add(self.1.elapsed().as_nanos() as u64, Relaxed);
+    }
+}
+
+impl std::ops::Deref for Taken {
+    type Target = Option<Memory>;
+    fn deref(&self) -> &Option<Memory> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Taken {
+    fn deref_mut(&mut self) -> &mut Option<Memory> {
+        &mut self.0
+    }
+}
+
+/// Timings for the "title memory by address" line, taken (swapped to 0) when
+/// it is written: calls of [`ready`] and the nanoseconds in them; the calls
+/// that found [`MEMORY`] locked and the nanoseconds they waited for it (the
+/// clock is read for the wait only when the lock is not free at once); the
+/// arenas tried ([`Memory::another`] past its once-a-frame refusal) and their
+/// nanoseconds; the deferred [`Memory::land`] calls at submissions, with
+/// their own wait for the lock, and their nanoseconds; the
+/// [`Memory::bring_up`] calls (refreshes of every copy recorded into a list)
+/// and their nanoseconds.
+mod timing {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub(super) static READY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    pub(super) static WAIT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    pub(super) static ANOTHER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    pub(super) static LAND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    pub(super) static BRING_UP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    /// Counts a call into `what` and its nanoseconds when it is dropped.
+    pub(super) struct Timed(&'static [AtomicU64; 2], std::time::Instant);
+
+    impl Timed {
+        pub(super) fn new(what: &'static [AtomicU64; 2]) -> Timed {
+            Timed(what, std::time::Instant::now())
+        }
+    }
+
+    impl Drop for Timed {
+        fn drop(&mut self) {
+            self.0[0].fetch_add(1, Relaxed);
+            self.0[1].fetch_add(self.1.elapsed().as_nanos() as u64, Relaxed);
+        }
+    }
+
+    /// `(calls, nanoseconds)` of `what` since it was last taken.
+    pub(super) fn take(what: &[AtomicU64; 2]) -> (u64, u64) {
+        (what[0].swap(0, Relaxed), what[1].swap(0, Relaxed))
+    }
+}
+
+/// [`MEMORY`], locked; the wait counted in [`timing::WAIT`] when it was not
+/// free at once.
+fn lock_memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
+    match MEMORY.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let _waited = timing::Timed::new(&timing::WAIT);
+            MEMORY.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    }
+}
 
 /// What a draw binds.
 pub(crate) struct Ready {
@@ -487,6 +579,7 @@ impl Memory {
         if FAILED.load(Relaxed) == frame {
             return false;
         }
+        let _timed = timing::Timed::new(&timing::ANOTHER);
         let arenas = self.arenas.len();
         let failed = |why: usize| {
             FAILED.store(frame, Relaxed);
@@ -573,6 +666,30 @@ impl Memory {
         }
     }
 
+    /// The packed structure at `address` gave way to another one at the same
+    /// address ([`Memory::land`]): as [`Memory::gone`], but its pages stay
+    /// where they are, and the new structure takes them as they are.
+    ///
+    /// Given back and placed again, they would go to other places in the
+    /// arenas (the free list hands them out last-in first), while the
+    /// submission that lands the new structure has asked the write watch
+    /// already: the card's directory would still name the old places when
+    /// the builder unpacks the new structure there, and its packed bytes
+    /// would go up to the new places, where nothing unpacks them again. Rays
+    /// then walk packed bytes as nodes until their iteration limit: frames
+    /// of seconds, for as long as such a structure stays in the scene (seen
+    /// when streaming in fast, where new structures often reuse the
+    /// addresses of ones streamed out).
+    fn replaced(&mut self, address: u64) {
+        let Some(packed) = self.packed.remove(&address) else { return };
+        for page in address / PAGE..=(address + packed.len - 1) / PAGE {
+            if let Some(held) = self.pages.get_mut(&page) {
+                held.owners = held.owners.saturating_sub(1);
+            }
+        }
+        self.stats.gone += 1;
+    }
+
     /// Whether the packed structure at `address` is still in title memory.
     fn there(&self, address: u64) -> bool {
         let mut header = [0u8; 8];
@@ -654,8 +771,18 @@ impl Memory {
         if !(first..end).any(|page| self.pages.get(&page).is_some_and(|h| h.looked != frame)) {
             return;
         }
+        // Not while a submission asks the write watch (seconds a frame in
+        // longer play runs): every recording thread waits on the mutex. The
+        // pages keep what they last took and a later draw looks again. A page
+        // never taken waits.
+        let never = (first..end).any(|page| self.pages.get(&page).is_some_and(|h| h.looked != frame && h.taken == 0));
+        if !never && no_wait() && crate::watch::would_wait((first * PAGE) as usize, (end * PAGE) as usize, true) {
+            self.stats.put_off += 1;
+            return;
+        }
         let started = std::time::Instant::now();
         let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
+        self.stats.asked += started.elapsed().as_micros() as u64;
         for page in first..end {
             let Some(held) = self.pages.get_mut(&page) else {
                 continue;
@@ -739,7 +866,7 @@ impl Memory {
                 return;
             }
             if known.header != header {
-                self.gone(address);
+                self.replaced(address);
             }
         }
         let last = (address + len - 1) / PAGE;
@@ -903,7 +1030,7 @@ impl Memory {
                 && !self.pages.contains_key(&page)
             {
                 self.copies[k].refresh(list, at, n);
-                self.copies[k].gpu_writes(list, at, n);
+                self.copies[k].shader_writes(list, at, n, 1);
                 self.stats.back += 1;
             }
             at += n;
@@ -913,6 +1040,7 @@ impl Memory {
     /// Every copy is brought up to date when `list` is submitted, after what
     /// it deferred so far (once until a copy of the title's intervenes).
     fn bring_up(&self, list: &HostList) {
+        let _timed = timing::Timed::new(&timing::BRING_UP);
         let (start, len) = self.directory.1.span();
         self.directory.1.refresh(list, start, len);
         for shadow in &self.copies {
@@ -931,11 +1059,22 @@ impl Memory {
         let frames = self.frame.wrapping_sub(frame).max(1) as f64;
         let s = std::mem::take(&mut self.stats);
         let (on_card, spilled, most) = crate::shadow::arena_bytes();
+        let ms = |(_, nanos): (u64, u64)| nanos as f64 / 1e6 / frames;
+        let calls = |(calls, _): (u64, u64)| calls as f64 / frames;
+        let (ready, wait, another, land, bring_up) = (
+            timing::take(&timing::READY),
+            timing::take(&timing::WAIT),
+            timing::take(&timing::ANOTHER),
+            timing::take(&timing::LAND),
+            timing::take(&timing::BRING_UP),
+        );
         tracing::info!(
             "title memory by address: {} pages ({} MB) in {} arenas ({} MB on the card of at most {}, {} MB in shared memory), {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
-             {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
-             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}",
+             {:.1} packed structures ({} there), {:.2} ms ({:.2} ms asking the write watch), {:.1} looks put off; the mutex held {:.2} ms and waited for {:.2} ms over all threads; {} windows; since the last line {} KB of packed structures came and {} of them went, \
+             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; \
+             timings per frame: {:.3} ms in ready over {:.0} calls, of it {:.3} ms waiting for the lock ({:.1} waits), \
+             {:.3} ms making arenas ({:.2} tried), {:.3} ms in bring-ups ({:.1}), {:.3} ms landing at submissions ({:.0})",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
             self.arenas.len(),
@@ -953,6 +1092,10 @@ impl Memory {
             s.packed as f64 / frames,
             self.packed.len(),
             s.micros as f64 / 1000.0 / frames,
+            s.asked as f64 / 1000.0 / frames,
+            s.put_off as f64 / frames,
+            HELD.swap(0, Relaxed) as f64 / 1e6 / frames,
+            WAITED.swap(0, Relaxed) as f64 / 1e6 / frames,
             self.windows,
             s.packed_bytes >> 10,
             s.gone,
@@ -960,7 +1103,17 @@ impl Memory {
             s.came[1],
             s.came[2],
             s.came[3],
-            self.fault_held.len()
+            self.fault_held.len(),
+            ms(ready),
+            calls(ready),
+            ms(wait),
+            calls(wait),
+            ms(another),
+            calls(another),
+            ms(bring_up),
+            calls(bring_up),
+            ms(land),
+            calls(land)
         );
         self.stats.from = Some((now, self.frame));
     }
@@ -987,6 +1140,11 @@ const SIZES: usize = usize::MAX - (9 << 33);
 /// wrote over its neighbours: of 230 such copies of run light-11, 99 were
 /// asked for two frames earlier and landed in that frame, none of those with
 /// the right size.
+fn no_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_NO_WAIT").is_some_and(|v| v == "1"))
+}
+
 fn sizes_wait() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_SIZES_WAIT").is_some_and(|v| v == "1"))
@@ -1092,7 +1250,8 @@ pub(crate) fn ready(
     use_: Use,
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
-    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let _timed = timing::Timed::new(&timing::READY);
+    let mut guard = take();
     if guard.is_none() {
         *guard = Memory::new();
     }
@@ -1172,7 +1331,8 @@ pub(crate) fn ready(
                 m.bring(at / PAGE, (at + len - 1) / PAGE + 1);
             }
             list.defer_host(move || {
-                if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                let _timed = timing::Timed::new(&timing::LAND);
+                if let Some(m) = take().as_mut() {
                     m.land(at);
                 }
             });
@@ -1260,6 +1420,20 @@ pub(crate) fn ready(
         faults: m.faults.2,
         base,
     })
+}
+
+/// Drops the per-heap slot record when its host view heap is released.
+pub(crate) fn release_heap(key: usize) {
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = guard.as_mut() {
+        m.heaps.remove(&key);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn has_heap(key: usize) -> bool {
+    let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().is_some_and(|m| m.heaps.contains_key(&key))
 }
 
 /// `VICTORY_BVH_TRACE=1`: the sizes the builder is asked for (its program of
@@ -1532,9 +1706,9 @@ mod dump {
                 // SAFETY: an open list; live buffers of those sizes. The list
                 // has not used the arena yet.
                 unsafe {
-                    list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    crate::barstat::rb(&list.list, &[turn(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                     list.list.CopyBufferRegion(&to, 0, buffer, 0, ARENA);
-                    list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                    crate::barstat::rb(&list.list, &[turn(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
                 }
                 list.keep(&to);
                 copies.push((to, data as usize));
@@ -1546,7 +1720,37 @@ mod dump {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn size_pages_are_recorded_and_found_by_the_page() {
+        // (Addresses of their own: the pages are kept for the process.)
+        assert!(!super::in_size_pages(0x7777_1000, 8));
+        super::size_page(0x7777_1234);
+        assert!(super::in_size_pages(0x7777_1230, 8));
+        assert!(super::in_size_pages(0x7777_1000, 4096));
+        assert!(!super::in_size_pages(0x7777_1ffc, 8));
+        assert!(!super::in_size_pages(0x7777_1230, 0));
+        super::size_page(0x7777_2000);
+        assert!(super::in_size_pages(0x7777_1ffc, 8));
+        assert!(!super::in_size_pages(0x7777_2ffc, 8));
+    }
+
     use super::*;
+
+    /// A timed call is counted once with its time, and taking the numbers
+    /// leaves them at zero for the next line.
+    #[test]
+    fn timings_are_taken_once() {
+        use std::sync::atomic::AtomicU64;
+        static WHAT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        drop(timing::Timed::new(&WHAT));
+        {
+            let _timed = timing::Timed::new(&WHAT);
+            std::hint::black_box(0);
+        }
+        let (calls, _nanos) = timing::take(&WHAT);
+        assert_eq!(calls, 2);
+        assert_eq!(timing::take(&WHAT), (0, 0));
+    }
 
     #[test]
     fn a_piece_takes_what_changed() {

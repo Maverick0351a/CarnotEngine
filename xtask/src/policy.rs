@@ -10,8 +10,10 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-// (The translator's one file is 570 KiB of source.)
-const MAX_FILE_SIZE: usize = 640 * 1024;
+// (The two largest files of source are the translator's lowering, `crates/victory-shader/src/emit/lower.rs`,
+// 688 KiB, and `crates/victory-gpu/src/host.rs`, 593 KiB, on 2026-11-29; the first grew from 570 to
+// 688 KiB in four days.)
+const MAX_FILE_SIZE: usize = 1024 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
@@ -148,6 +150,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    // The launcher ships the root bindings.ini as its default key bindings.
     let allowed = path == "bindings.ini"
         || ALLOWED_NAMES.contains(&name)
         || ext
@@ -237,6 +240,7 @@ mod tests {
         assert!(check("crates/x/src/lib.rs", b"fn main() {}\n").is_empty());
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
+        assert!(check("bindings.ini", b"MoveUp = W\n").is_empty());
     }
 
     #[test]
@@ -248,6 +252,8 @@ mod tests {
 
     #[test]
     fn rejects_game_like_files() {
+        assert!(!check("bindings.ini", b"MZ\x90\0").is_empty());
+        assert!(!check("assets/bindings.ini", b"MoveUp = W\n").is_empty());
         assert!(!check("assets/tex.dds", b"DDS \x7c\0\0\0").is_empty());
         assert!(
             !check("notes.txt", b"MZ\x90\0").is_empty(),

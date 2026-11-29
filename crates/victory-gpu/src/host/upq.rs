@@ -40,6 +40,13 @@ fn gate(threshold: Option<u64>, total: u64) -> bool {
     }
 }
 
+const RETAINED_BYTES: u64 = 256 << 20;
+
+fn bounce_size(total: u64) -> u64 {
+    // Only leave slack when the slot can enter the free pool after DIRECT.
+    if total > RETAINED_BYTES { total } else { total.next_power_of_two().max(4 << 20) }
+}
+
 pub(super) struct Slot {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
@@ -129,7 +136,7 @@ pub(super) unsafe fn send(
             };
             if slot.bounce.as_ref().is_none_or(|b| b.1 < total) {
                 slot.bounce = None;
-                let size = total.next_power_of_two().max(4 << 20);
+                let size = bounce_size(total);
                 let buffer = host.uav_buffer(size).ok_or_else(windows::core::Error::empty)?;
                 slot.bounce = Some((buffer, size));
             }
@@ -167,10 +174,13 @@ pub(super) unsafe fn send(
 
 /// Called only after the plan's DIRECT fence, which follows the COPY fence.
 pub(super) fn give_back(slot: Slot) {
+    if slot.bounce.as_ref().is_some_and(|b| b.1 > RETAINED_BYTES) {
+        return; // Never pooled; release without holding the shared queue lock.
+    }
     let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(Some(q)) = guard.as_mut() {
         q.free.push(slot);
-        while q.free.iter().map(|s| s.bounce.as_ref().map_or(0, |b| b.1)).sum::<u64>() > 256 << 20 {
+        while q.free.iter().map(|s| s.bounce.as_ref().map_or(0, |b| b.1)).sum::<u64>() > RETAINED_BYTES {
             q.free.pop();
         }
     }
@@ -235,6 +245,52 @@ mod tests {
     }
 
     #[test]
+    fn rounding_keeps_reusable_classes() {
+        assert_eq!(bounce_size(1), 4 << 20);
+        assert_eq!(bounce_size(129 << 20), RETAINED_BYTES);
+        assert_eq!(bounce_size(RETAINED_BYTES), RETAINED_BYTES);
+        assert_eq!(bounce_size(RETAINED_BYTES + 1), RETAINED_BYTES + 1);
+    }
+
+    #[test]
+    #[ignore = "native D3D12 transfer of 257 MiB; run in an isolated process"]
+    fn unretainable_bounce_has_no_rounding_slack() {
+        let host = host().expect("D3D12 required");
+        const SIZE: usize = 257 << 20;
+        // SAFETY: initialize the entire immutable source before COPY, retain both
+        // resources through DIRECT completion, and only then read or retire.
+        unsafe {
+            let (source, data) = host.upload_buffer(SIZE as u64).unwrap();
+            std::ptr::write_bytes(data, 0x31, SIZE);
+            std::ptr::write_bytes(data.add(SIZE - 16), 0xb7, 16);
+            let slot = send(host, host.queue(), &source, SIZE as u64).unwrap();
+            let bounce = slot.bounce().unwrap();
+            let width = bounce.GetDesc().Width;
+            let back = host.read_back_buffer(32).unwrap();
+            let (alloc, list) = host.make_prelude().unwrap();
+            alloc.Reset().unwrap();
+            list.Reset(&alloc, None).unwrap();
+            list.CopyBufferRegion(&back, 0, bounce, 0, 16);
+            list.CopyBufferRegion(&back, 16, bounce, (SIZE - 16) as u64, 16);
+            list.Close().unwrap();
+            host.queue().ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            host.queue().Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, HANDLE::default()).unwrap();
+            assert_eq!(fence.GetCompletedValue(), 1);
+            let mut ptr = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut ptr)).unwrap();
+            let got = std::slice::from_raw_parts(ptr.cast::<u8>(),32);
+            assert_eq!(&got[..16], &[0x31;16]);
+            assert_eq!(&got[16..], &[0xb7;16]);
+            back.Unmap(0, None);
+            give_back(slot);
+            assert!(QUEUE.lock().unwrap().as_ref().unwrap().as_ref().unwrap().free.is_empty());
+            assert_eq!(width, SIZE as u64);
+        }
+    }
+
+    #[test]
     fn uploads_preserve_bytes_and_reuse_only_after_drawing() {
         let host = host().expect("D3D12 device required for upload queue test");
         // SAFETY: test-owned buffers; all commands finish before resources are reused.
@@ -257,7 +313,7 @@ mod tests {
                 for (dst, src, len) in [(0, 3, 13), (300, 311, 257), (600, 3, 13)] {
                     list.CopyBufferRegion(&card, dst, bounce, src, len);
                 }
-                list.ResourceBarrier(&[transition(&card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                crate::barstat::rb(&list, &[transition(&card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 list.CopyBufferRegion(&readback, 0, &card, 0, 1024);
                 list.Close().unwrap();
                 host.queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
