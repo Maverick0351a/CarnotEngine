@@ -257,7 +257,7 @@ pub(crate) static SPANS_QUICK: [std::sync::atomic::AtomicU64; 2] = [const { std:
 /// 113). What is done is the same: forgetting a slot that is not there does
 /// nothing.
 fn spans_quick() -> bool {
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(on) = crate::ab::pick("VICTORY_SPANS_QUICK") {
         return on;
     }
@@ -359,7 +359,7 @@ pub(crate) fn show_after() -> bool {
 /// it showed (or the neutral texture) and flips it when every submission
 /// begun before the texture was made has finished.
 pub(crate) fn show_new_later() -> bool {
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(on) = crate::ab::pick("VICTORY_SHOW_NEW_LATER") {
         return on;
     }
@@ -5859,7 +5859,7 @@ fn kin(old: &View, new: &View) -> Kin {
 /// description placed elsewhere ([`Kin::Moved`]) is kept only when both
 /// memories begin and end with the same 4 KiB.
 fn keep_shown() -> u8 {
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(on) = crate::ab::pick("VICTORY_KEEP_SHOWN") {
         return if on { 2 } else { 0 };
     }
