@@ -139,6 +139,57 @@ fn read_memory(at: usize, to: &mut [u8]) -> bool {
     at != 0 && at.checked_add(to.len()).is_some() && crate::host::read_into(at as *const u8, to)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MetadataId([u8; 16]);
+
+impl std::fmt::Debug for MetadataId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+fn dxbc_hash(bytes: &[u8]) -> Option<MetadataId> {
+    let container = victory_shader::Container::parse(bytes).ok()?;
+    let part = container.part(victory_shader::FourCC::HASH)?;
+    let hash: &[u8; 20] = part.data.try_into().ok()?;
+    Some(MetadataId(hash[4..].try_into().ok()?))
+}
+
+/// The leading 16 payload bytes of a terminal shader hash record.
+/// The graphics (PS/VS) and compute headers have different layouts.
+fn record43_hash(
+    part: Part,
+    graphics: bool,
+    read: impl Fn(usize, &mut [u8]) -> bool,
+) -> Option<MetadataId> {
+    let (header_size, tag, size_adjust) = if graphics {
+        (0x10, 2, 0xc)
+    } else {
+        (0x18, 0x403, 0x14)
+    };
+    const RECORD: usize = 32;
+    if !part.valid(header_size + RECORD, MAX_METADATA_BYTES)
+        || !(part.size - header_size).is_multiple_of(RECORD)
+    {
+        return None;
+    }
+    let mut header = [0; 8];
+    if !read(part.address, &mut header)
+        || dword(&header, 0) != tag
+        || dword(&header, 4) as usize + size_adjust != part.size
+    {
+        return None;
+    }
+    let mut record = [0; 20];
+    if !read(part.address + part.size - RECORD, &mut record) || dword(&record, 0) != 0x43 {
+        return None;
+    }
+    Some(MetadataId(record[4..].try_into().ok()?))
+}
+
 /// The declared code length, rather than a search for a plausible instruction
 /// prefix, defines the body. Graphics parts have a 32-byte header and
 /// a 64-byte-aligned allocation size. Bytes outside the body are ignored.
@@ -228,15 +279,18 @@ pub(crate) fn rejected(slot: usize, desc: *const u8) -> bool {
     if graphics {
         let pixel = native_part(part(2), part(3), true, read_memory);
         let vertex = native_part(part(4), part(5), true, read_memory);
+        let pixel_hash = record43_hash(part(3), true, read_memory);
+        let vertex_hash = record43_hash(part(5), true, read_memory);
         tracing::info!(
             slot = op.slot(), seq = event.seq, ordinal = event.ordinal, thread = ?std::thread::current().id(),
-            root = format_args!("{root:#x}"), ?sizes, ?vertex, ?pixel, "loose PSO rejected"
+            root = format_args!("{root:#x}"), ?sizes, ?vertex, ?pixel, ?vertex_hash, ?pixel_hash, "loose PSO rejected"
         );
     } else {
         let compute = native_part(part(2), part(3), false, read_memory);
+        let compute_record43_hash = record43_hash(part(3), false, read_memory);
         tracing::info!(
             slot = op.slot(), seq = event.seq, ordinal = event.ordinal, thread = ?std::thread::current().id(),
-            root = format_args!("{root:#x}"), ?sizes, ?compute, "loose PSO rejected"
+            root = format_args!("{root:#x}"), ?sizes, ?compute, ?compute_record43_hash, "loose PSO rejected"
         );
     }
     true
@@ -244,13 +298,14 @@ pub(crate) fn rejected(slot: usize, desc: *const u8) -> bool {
 
 /// Cache by Shader identity. The shader table owns every Arc for the process,
 /// so the key cannot be reused for another container.
-fn programs(shader: &Shader) -> Arc<str> {
-    static PROGRAMS: OnceLock<Mutex<HashMap<usize, Arc<str>>>> = OnceLock::new();
+fn programs(shader: &Shader) -> ProgramTrace {
+    static PROGRAMS: OnceLock<Mutex<HashMap<usize, ProgramTrace>>> = OnceLock::new();
     let cache = PROGRAMS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
     cache.entry(std::ptr::from_ref(shader) as usize).or_insert_with(|| {
+        let dxbc = dxbc_hash(&shader.container);
         let Some(programs) = shader.programs().filter(|v| !v.is_empty()) else {
-            return Arc::from("unavailable");
+            return ProgramTrace { native: Arc::from("unavailable"), dxbc };
         };
         let identities: Vec<_> = programs.iter().map(|program| {
             let hash = blake3::hash(&program.code);
@@ -264,16 +319,39 @@ fn programs(shader: &Shader) -> Arc<str> {
             }
             identity
         }).collect();
-        Arc::from(identities.join(","))
+        ProgramTrace { native: Arc::from(identities.join(",")), dxbc }
     }).clone()
 }
 
-fn stages(shaders: &[Arc<Shader>]) -> Vec<String> {
-    shaders
-        .iter()
-        .take(MAX_STAGES)
-        .map(|s| format!("{}:{}:{}", s.stage, s.hash, programs(s)))
-        .collect()
+#[derive(Clone)]
+struct ProgramTrace {
+    native: Arc<str>,
+    dxbc: Option<MetadataId>,
+}
+
+#[derive(Default)]
+struct ShaderSetTrace {
+    native: Vec<String>,
+    dxbc: Vec<String>,
+    compute_dxbc_hash: Option<MetadataId>,
+}
+
+fn stages(shaders: &[Arc<Shader>]) -> ShaderSetTrace {
+    let mut trace = ShaderSetTrace::default();
+    for shader in shaders.iter().take(MAX_STAGES) {
+        let program = programs(shader);
+        trace.native.push(format!(
+            "{}:{}:{}",
+            shader.stage, shader.hash, program.native
+        ));
+        if let Some(hash) = program.dxbc {
+            trace.dxbc.push(format!("{}:{hash:?}", shader.stage));
+            if shader.stage == "compute" {
+                trace.compute_dxbc_hash = Some(hash);
+            }
+        }
+    }
+    trace
 }
 
 pub(super) fn stream_root(stream: *const u8, offset: usize) -> usize {
@@ -289,7 +367,7 @@ pub(super) struct Created {
     event: Event,
     root: usize,
     stage_count: usize,
-    native: Vec<String>,
+    shaders: ShaderSetTrace,
 }
 
 impl Created {
@@ -298,7 +376,7 @@ impl Created {
             event,
             root,
             stage_count: shaders.len(),
-            native: stages(shaders),
+            shaders: stages(shaders),
         }
     }
 
@@ -311,12 +389,13 @@ impl Created {
             event,
             root,
             stage_count,
-            native,
+            shaders,
         } = self;
         tracing::info!(
             slot = event.op.slot(), seq = event.seq, ordinal = event.ordinal, thread = ?std::thread::current().id(),
             root = format_args!("{root:#x}"), pipeline = format_args!("{pipeline:#x}"),
-            result = format_args!("0x{:08x}", result as u32), stage_count, ?native, "container PSO creation"
+            result = format_args!("0x{:08x}", result as u32), stage_count, native = ?shaders.native,
+            dxbc = ?shaders.dxbc, compute_dxbc_hash = ?shaders.compute_dxbc_hash, "container PSO creation"
         );
     }
 }
@@ -325,11 +404,11 @@ pub(super) fn first_bind(this: This, creation_seq: u64, shaders: &[Arc<Shader>])
     let Some(event) = begin(Operation::FirstBind) else {
         return;
     };
-    let native = stages(shaders);
+    let trace = stages(shaders);
     tracing::info!(
         slot = event.op.slot(), seq = event.seq, ordinal = event.ordinal, thread = ?std::thread::current().id(),
         frame = crate::frame::current(), pipeline = ?this, creation_seq, stage_count = shaders.len(),
-        ?native, "container PSO first bind"
+        native = ?trace.native, dxbc = ?trace.dxbc, "container PSO first bind"
     );
 }
 
@@ -417,5 +496,49 @@ mod tests {
             native_part(code, zero, true, read),
             Err("part pointer or size is invalid")
         );
+    }
+
+    #[test]
+    fn shader_metadata_hash_requires_matching_layout_and_terminal_record() {
+        let mut memory = [0u8; 112];
+        let compute = Part {
+            address: 8,
+            size: 56,
+        };
+        let pixel = Part {
+            address: 64,
+            size: 48,
+        };
+        memory[8..12].copy_from_slice(&0x403u32.to_le_bytes());
+        memory[12..16].copy_from_slice(&36u32.to_le_bytes());
+        memory[32..36].copy_from_slice(&0x43u32.to_le_bytes());
+        memory[36..52].fill(0xa1);
+        memory[64..68].copy_from_slice(&2u32.to_le_bytes());
+        memory[68..72].copy_from_slice(&36u32.to_le_bytes());
+        memory[80..84].copy_from_slice(&0x43u32.to_le_bytes());
+        memory[84..100].fill(0xb2);
+        let read = |at: usize, to: &mut [u8]| {
+            to.copy_from_slice(&memory[at..at + to.len()]);
+            true
+        };
+        assert_eq!(
+            record43_hash(compute, false, read),
+            Some(MetadataId([0xa1; 16]))
+        );
+        assert_eq!(
+            record43_hash(pixel, true, read),
+            Some(MetadataId([0xb2; 16]))
+        );
+        assert_eq!(record43_hash(compute, true, read), None);
+        assert_eq!(record43_hash(pixel, false, read), None);
+        assert_eq!(record43_hash(Part { size: 47, ..pixel }, true, read), None);
+        let bad_tag = |at: usize, to: &mut [u8]| {
+            read(at, to);
+            if at == 80 {
+                to[0] = 0x42;
+            }
+            true
+        };
+        assert_eq!(record43_hash(pixel, true, bad_tag), None);
     }
 }
