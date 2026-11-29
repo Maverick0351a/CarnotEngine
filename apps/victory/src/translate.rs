@@ -284,6 +284,12 @@ pub fn run(
     if pipelines {
         Host::new(false).map_err(anyhow::Error::msg)?;
     }
+    // Translated as the runtime does on an NVIDIA host when asked
+    // (`VICTORY_ATOMIC_SUB_LOOP=1`): this tool has no GPU crate to ask the
+    // adapter's vendor (Marvisak/VIctory#3619).
+    if std::env::var_os("VICTORY_ATOMIC_SUB_LOOP").is_some_and(|v| v == "1") {
+        emit::set_atomic_sub_loops(true);
+    }
     let pairs: Vec<(String, String)> = std::env::var("VICTORY_PAIRS")
         .unwrap_or_default()
         .split(',')

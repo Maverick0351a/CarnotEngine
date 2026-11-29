@@ -620,6 +620,11 @@ impl Shader {
         }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        // Before the flags are read from the module: no feature comes or
+        // goes with the loops (Marvisak/VIctory#3619).
+        if super::atomic_sub_loops() {
+            self.m.atomic_subtracts();
+        }
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
