@@ -2588,11 +2588,12 @@ pub(crate) fn drop_spare_chunks() {
 
 /// Drops spare scratch chunks kept idle when host memory is pressured (down
 /// to [`SPARE_MOST`] with [`keeps_under_pressure`]).
-fn trim_spare_chunks() {
+/// Returns the bytes freed; zero if the pool was already empty.
+pub fn trim_spare_chunks() -> u64 {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.kept.is_empty() {
-            return;
+            return 0;
         }
         if !keeps_under_pressure() {
             spare.bytes = 0;
@@ -2617,6 +2618,7 @@ fn trim_spare_chunks() {
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
     drop(freed);
+    bytes
 }
 
 /// What the host keeps for copies in the card's own memory
