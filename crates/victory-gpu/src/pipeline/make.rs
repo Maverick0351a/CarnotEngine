@@ -83,6 +83,64 @@ pub(crate) struct Pending {
     dropped_draws: AtomicU64,
     /// A pass over the screen whose wait ran out ([`screen_wait_once`]).
     ran_out: AtomicBool,
+    /// Its build went past the library to the driver's compiler
+    /// ([`compile_begins`]): a draw waits no more ([`waits_compiles`]).
+    compiling: AtomicBool,
+}
+
+/// Whether a draw keeps waiting for a pipeline the driver is compiling
+/// (`VICTORY_PIPELINE_WAIT_COMPILES=1`; off by default). A load from the
+/// pipeline library takes about 11 ms; a driver compile took 580 to 720 ms
+/// on average (an RTX 4090): the frame's half second of waiting rarely
+/// got it, and its draws were dropped all the same after a frame of about
+/// 500 ms, often two in a row. Those were the hard stutters while driving
+/// into streets not met before. Off, a draw waits through the translation
+/// and the library's load as before and stops waiting when the compile
+/// begins; its draws are dropped until a worker has made it, as they were
+/// past the budget. Passes over the screen keep their own wait, and compute
+/// pipelines made on the asking thread are not affected.
+fn waits_compiles() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_COMPILES").is_some_and(|v| v == "1"))
+}
+
+thread_local! {
+    /// The pending pipeline this thread is building ([`Pending::make_with`]).
+    static BUILDING: std::cell::Cell<*const Pending> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// Clears [`BUILDING`] when a build ends, a panicking one too.
+struct Building;
+
+impl Building {
+    fn begin(p: &Pending) -> Building {
+        BUILDING.with(|b| b.set(p));
+        Building
+    }
+}
+
+impl Drop for Building {
+    fn drop(&mut self) {
+        BUILDING.with(|b| b.set(std::ptr::null()));
+    }
+}
+
+/// The library did not have the pipeline this thread is building, and the
+/// driver compiles it now: draws waiting for it are woken
+/// ([`waits_compiles`]).
+pub(super) fn compile_begins() {
+    let p = BUILDING.with(|b| b.get());
+    if p.is_null() {
+        return;
+    }
+    // SAFETY: set by `make_with` on this thread for the time of its build,
+    // which is under way: the pending pipeline it borrows is alive.
+    let p = unsafe { &*p };
+    if !p.compiling.swap(true, Ordering::SeqCst) && p.waiters.load(Ordering::SeqCst) > 0 {
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -368,6 +426,7 @@ impl Pending {
             screen_dropped: AtomicU64::new(u64::MAX),
             dropped_draws: AtomicU64::new(0),
             ran_out: AtomicBool::new(false),
+            compiling: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -402,6 +461,7 @@ impl Pending {
             let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
             if self.made.get().is_none() {
                 crate::memguard::take_deferred();
+                let _building = Building::begin(self);
                 // A failed translation must complete this queue entry and wake its waiters:
                 // a panic left `made` empty for ever and the worker thread gone with it.
                 let (built, deferred) = match catch_unwind(AssertUnwindSafe(build)) {
@@ -997,6 +1057,11 @@ fn wait(p: &Pending, frame: u64) {
     if screen && p.ran_out.load(Ordering::Relaxed) {
         return;
     }
+    // A draw does not wait for the driver's compile ([`waits_compiles`]).
+    let until_compile = !screen && !waits_compiles();
+    if until_compile && p.compiling.load(Ordering::SeqCst) {
+        return;
+    }
     let budget = if screen { screen_budget() } else { wait_budget() };
     let room = held_room();
     if budget.is_zero() || room.is_some_and(|r| r.is_zero()) {
@@ -1039,6 +1104,11 @@ fn wait(p: &Pending, frame: u64) {
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
+        // (`compile_begins` sets it, then looks for waiters: SeqCst on both
+        // sides, so either this sees it or that sees this waiter and wakes it.)
+        if until_compile && p.compiling.load(Ordering::SeqCst) {
+            break;
+        }
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -1938,6 +2008,57 @@ mod tests {
         });
         assert!(matches!(p.made.get(), Some(None)));
         assert!(!p.retry_waits());
+    }
+
+    /// A draw waits while its pipeline is translated or loaded and stops
+    /// waiting when the driver's compile begins; a later draw does not wait
+    /// for it at all. The compile still completes the pipeline.
+    #[test]
+    fn a_draw_stops_waiting_when_the_compile_begins() {
+        if waits_compiles() {
+            return;
+        }
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        assert!(!p.waits_as_screen());
+        let (go, compile) = std::sync::mpsc::channel::<()>();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let builder = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                p.make_with(|| {
+                    compile.recv().unwrap();
+                    compile_begins();
+                    finished.recv().unwrap();
+                    None
+                });
+                BUILDING.with(|b| b.get()).is_null()
+            })
+        };
+        // Frames of their own: the budget is per frame, for all threads.
+        let frame = u64::MAX - 7;
+        let waiter = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                let began = Instant::now();
+                wait(&p, frame);
+                began.elapsed()
+            })
+        };
+        let began = Instant::now();
+        while p.waiters.load(Ordering::SeqCst) == 0 && began.elapsed() < Duration::from_secs(5) {
+            std::thread::yield_now();
+        }
+        assert_eq!(p.waiters.load(Ordering::SeqCst), 1, "the draw waits while the pipeline is not compiling");
+        go.send(()).unwrap();
+        let waited = waiter.join().unwrap();
+        assert!(waited < wait_budget(), "woken by the compile, not by the end of the budget ({waited:?})");
+        assert!(p.made.get().is_none(), "the compile is still running");
+        let again = Instant::now();
+        wait(&p, frame - 1);
+        assert!(again.elapsed() < Duration::from_millis(100), "a later draw does not wait for the compile");
+        finish.send(()).unwrap();
+        assert!(builder.join().unwrap(), "the build's thread forgot it");
+        assert!(matches!(p.made.get(), Some(None)), "made all the same");
     }
 
     /// A first use queues the pipeline and, within the budget, gets the

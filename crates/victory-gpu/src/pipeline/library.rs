@@ -827,6 +827,7 @@ pub(crate) fn pipeline(
         // it finds no memory it ends the process: not started while the PC is
         // short (`crate::compilemem`); the maker is told, and makes the
         // pipeline again later.
+        super::make::compile_begins();
         let Some(_permit) = crate::compilemem::begin(name) else {
             return Err(crate::memguard::refusal());
         };
@@ -887,7 +888,9 @@ pub(crate) fn pipeline(
         }
         Err(e) => e,
     };
-    // Compiled outside any lock: compiles take up to seconds.
+    // Compiled outside any lock: compiles take up to seconds. Draws waiting
+    // for it wait no more (`make::compile_begins`).
+    super::make::compile_begins();
     let pso = {
         let Some(_permit) = crate::compilemem::begin(name) else {
             return Err(crate::memguard::refusal());
