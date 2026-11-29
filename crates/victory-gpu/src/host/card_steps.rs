@@ -1670,7 +1670,7 @@ impl Host {
         };
         for level in 0..levels {
             // One copy for each span of places of this level.
-            let reads: Vec<(&ID3D12Resource, u64, u64, u64)> = read_spans
+            let mut reads: Vec<(&ID3D12Resource, u64, u64, u64)> = read_spans
                 .iter()
                 .filter(|s| s.level == level)
                 .map(|s| {
