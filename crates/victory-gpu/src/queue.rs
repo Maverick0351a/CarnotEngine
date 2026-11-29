@@ -1275,6 +1275,8 @@ extern "system" fn present(
         release_at_present(this);
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(windows)]
+    crate::texture::ahead::presented();
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::capture::poll_request(frame);
     #[cfg(windows)]
