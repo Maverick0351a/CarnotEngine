@@ -129,17 +129,26 @@ fn config() -> Option<Arc<Bindings>> {
     static CONFIG: Mutex<(u32, Option<Option<Arc<Bindings>>>)> = Mutex::new((0, None));
     let changed = victory_gpu::MNK_BINDINGS_CHANGED.load(Relaxed);
     let mut c = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
-    match &c.1 {
-        None => *c = (changed, Some(load().map(Arc::new))),
-        Some(Some(_)) if c.0 != changed => {
-            c.0 = changed;
+    refresh(&mut c, changed, load)
+}
+
+/// [`config`]'s rule: `state` is the write count last read at and what was read (`None`: not
+/// yet). The file is read the first time, then again whenever the count moved since, also
+/// after a file that did not read: a typo in `bindings.ini` turned mouse and keyboard off at
+/// the start, and KEY BINDINGS, which writes the line picked over it ("USED AT ONCE"), was
+/// never read again until a restart. A file that no longer reads keeps the last bindings.
+fn refresh<B>(state: &mut (u32, Option<Option<Arc<B>>>), changed: u32, load: impl FnOnce() -> Option<B>) -> Option<Arc<B>> {
+    match &state.1 {
+        None => *state = (changed, Some(load().map(Arc::new))),
+        Some(_) if state.0 != changed => {
+            state.0 = changed;
             if let Some(b) = load() {
-                c.1 = Some(Some(Arc::new(b)));
+                state.1 = Some(Some(Arc::new(b)));
             }
         }
         _ => {}
     }
-    c.1.clone().flatten()
+    state.1.clone().flatten()
 }
 
 pub(crate) fn enabled() -> bool {
@@ -304,5 +313,22 @@ mod tests {
         assert_eq!(b.axes[0], [2]);
         assert!(b.buttons.contains(&(b'F', Y)));
         assert!(parse("RT=NotAKey").is_err());
+    }
+
+    /// A file that did not read at the start is read again once KEY BINDINGS wrote it, not
+    /// only one that did; without a write it is not read again, and a write that no longer
+    /// reads keeps the last bindings.
+    #[test]
+    fn bindings_are_read_again_after_a_write_even_after_a_file_that_did_not_read() {
+        let mut state = (0, None);
+        assert!(refresh(&mut state, 0, || parse("RT = LeftClick").ok()).is_none(), "a typo: off");
+        assert!(refresh(&mut state, 0, || -> Option<Bindings> { panic!("read again with no write") }).is_none());
+        // KEY BINDINGS set the line: read again, and in use at once
+        let fixed = refresh(&mut state, 1, || parse("RT = Mouse1").ok()).expect("read again after the write");
+        assert_eq!(fixed.axes[1], [1]);
+        // a later write that does not read keeps them
+        let kept = refresh(&mut state, 2, || parse("RT = LeftClick").ok()).expect("the last bindings kept");
+        assert_eq!(kept.axes[1], [1]);
+        assert!(refresh(&mut state, 2, || -> Option<Bindings> { panic!("read again with no write") }).is_some());
     }
 }
