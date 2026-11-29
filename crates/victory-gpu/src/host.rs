@@ -2528,18 +2528,26 @@ fn scratch_wb() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_WB").is_some_and(|v| v == "1"))
 }
 
-/// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
-/// `wb` requests CPU write-back (`L0`) memory for hot pooled scratch chunks;
-/// streaming callers (`plane_upload`) pass `false` so they stay write-combined
-/// and never swap with write-back scratch chunks.
-fn take_chunk(host: &Host, size: u64, wb: bool) -> Option<Chunk> {
-    if scratch_pool()
-        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take_if(size, |c| c.wb == wb)
-    {
-        ALIVE[3].fetch_sub(1, Ordering::Relaxed);
-        ALIVE[4].fetch_sub(size, Ordering::Relaxed);
-        ALIVE[5].fetch_add(1, Ordering::Relaxed);
-        return Some(chunk);
+/// A scratch chunk of `size` bytes or more: one kept ([`SPARE`]) or a new
+/// one; and its size. `wb` requests CPU write-back (`L0`) memory for hot
+/// pooled scratch chunks; streaming callers (`plane_upload`) pass `false` so
+/// they stay write-combined and never swap with write-back scratch chunks.
+///
+/// A small first chunk ([`SCRATCH_FIRST`]) asked for while none of them is
+/// kept is a kept 4 MiB one of the same memory. Without that, on an RTX 5080
+/// (Jason's balcony, Series S) the spares sat at their bound the whole time,
+/// all of them 4 MiB ones, while some 35 small first chunks a frame were made
+/// new and as many came back past the bound and were freed (about 1 ms each,
+/// a committed upload buffer).
+fn take_chunk(host: &Host, size: u64, wb: bool) -> Option<(Chunk, u64)> {
+    if scratch_pool() {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((chunk, size)) = take_kept(&mut spare, size, scratch_any_size(), |c| c.wb == wb) {
+            ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+            ALIVE[5].fetch_add(1, Ordering::Relaxed);
+            return Some((chunk, size));
+        }
     }
     let (buffer, data, actual_wb) = host.upload_buffer_maybe_wb(size, wb)?;
     name(&buffer, || "list scratch".into());
@@ -2547,12 +2555,31 @@ fn take_chunk(host: &Host, size: u64, wb: bool) -> Option<Chunk> {
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
-    Some(Chunk {
+    let chunk = Chunk {
         buffer,
         data: data as usize,
         gpu,
         wb: actual_wb,
+    };
+    Some((chunk, size))
+}
+
+/// A kept chunk matching `fits` for a list that asks for `size` bytes, and
+/// its size: one of that size, else, for a small first chunk with `any`, a
+/// kept 4 MiB one.
+fn take_kept<T>(spare: &mut Spare<T>, size: u64, any: bool, fits: impl Fn(&T) -> bool) -> Option<(T, u64)> {
+    spare.take_if(size, &fits).map(|c| (c, size)).or_else(|| {
+        (any && size == SCRATCH_FIRST)
+            .then(|| spare.take_if(SCRATCH_CHUNK, &fits).map(|c| (c, SCRATCH_CHUNK)))
+            .flatten()
     })
+}
+
+/// Whether a list's small first chunk may be a kept 4 MiB one
+/// (`VICTORY_SCRATCH_ANY_SIZE`, on; `=0`: only one of its own size).
+fn scratch_any_size() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_ANY_SIZE").is_none_or(|v| v != "0"))
 }
 
 /// A list is done with `chunks` (it was reset after its submissions ran,
@@ -8629,7 +8656,7 @@ impl HostList {
             } else {
                 SCRATCH_CHUNK
             };
-            let chunk = take_chunk(host, size, scratch_wb())?;
+            let (chunk, size) = take_chunk(host, size, scratch_wb())?;
             s.chunks.push((chunk, size));
             s.used = 0;
         }
@@ -8989,7 +9016,7 @@ impl HostList {
         read: (usize, usize),
         fill: impl Fn(usize) + Send + 'static,
     ) -> Option<ID3D12Resource> {
-        let chunk = take_chunk(host()?, size, false)?;
+        let (chunk, size) = take_chunk(host()?, size, false)?;
         // Hold frame generation off for the presents that show this movie
         // plane; generated frames interpolate the still letterbox edges.
         // Ordinary one-byte UI textures can match Bink's exact `R8_UNORM`
@@ -12768,6 +12795,29 @@ mod spare {
         assert_eq!(gone.iter().map(|g| g.0).collect::<Vec<_>>(), vec![1, 2], "the oldest go");
         assert_eq!(spare.bytes, 4);
         assert_eq!(spare.take(4), Some(3));
+    }
+
+    /// A list's small first chunk takes a kept 4 MiB one of the same memory
+    /// when none of its own size is kept (`VICTORY_SCRATCH_ANY_SIZE`), and
+    /// says so by its size; a kept small one comes first, other sizes take
+    /// only their own, and a chunk of the other memory is never taken.
+    #[test]
+    fn a_small_first_chunk_takes_a_kept_4_mib_one() {
+        use super::{SCRATCH_CHUNK, SCRATCH_FIRST, take_kept};
+        let any = |_: &u32| true;
+        let mut spare: Spare<u32> = Spare::new();
+        assert_eq!(spare.give(1, SCRATCH_CHUNK, u64::MAX), None);
+        assert_eq!(take_kept(&mut spare, SCRATCH_FIRST, false, any), None, "switched off: its own size only");
+        assert_eq!(take_kept(&mut spare, 8 << 20, true, any), None, "only the small first chunk");
+        assert_eq!(take_kept(&mut spare, SCRATCH_FIRST, true, |&c| c != 1), None, "not a chunk of the other memory");
+        assert_eq!(take_kept(&mut spare, SCRATCH_FIRST, true, any), Some((1, SCRATCH_CHUNK)));
+        assert_eq!(spare.bytes, 0);
+        // A kept small one is taken before a 4 MiB one.
+        assert_eq!(spare.give(2, SCRATCH_CHUNK, u64::MAX), None);
+        assert_eq!(spare.give(3, SCRATCH_FIRST, u64::MAX), None);
+        assert_eq!(take_kept(&mut spare, SCRATCH_FIRST, true, any), Some((3, SCRATCH_FIRST)));
+        assert_eq!(take_kept(&mut spare, SCRATCH_CHUNK, true, any), Some((2, SCRATCH_CHUNK)));
+        assert_eq!(take_kept(&mut spare, SCRATCH_FIRST, true, any), None);
     }
 }
 
