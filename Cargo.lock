@@ -701,6 +701,7 @@ dependencies = [
  "opus-pure",
  "tempfile",
  "tracing",
+ "tracing-subscriber",
  "victory-core",
  "victory-formats",
  "victory-gpu",
