@@ -465,6 +465,7 @@ impl Module {
                     changed |= self.merge(passes);
                 }
                 if passes & FOLD != 0 {
+                    changed |= self.simplify_guarded_uses();
                     changed |= self.prune();
                 }
                 if passes & LICM != 0 {
@@ -1321,17 +1322,16 @@ impl Module {
                         {
                             return Some(z);
                         }
-                        let V::Const(c) = x else { return None };
-                        let to_float = matches!(self.types[ty.0 as usize], TypeDef::Float);
-                        match self.consts[c as usize].1 {
-                            Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
-                                Some(self.f32(bits as u32))
-                            }
-                            Const::Float(bits) if self.int_bits(ty) == Some(32) => {
-                                Some(self.int_const(ty, i64::from(bits as i32)))
-                            }
-                            _ => None,
+                        if let V::Inst(s) = x
+                            && let Op::Select(c, a, b) = self.insts[s as usize].op
+                            && let Some(a2) = self.free_bitcast(a, from, ty)
+                            && let Some(b2) = self.free_bitcast(b, from, ty)
+                        {
+                            self.insts[i as usize].op = Op::Select(c, a2, b2);
+                            *changed = true;
+                            return None;
                         }
+                        self.const_bitcast(x, from, ty)
                     }
                     Cast::ZExt | Cast::SExt | Cast::Trunc => {
                         let to = self.int_bits(ty)?;
@@ -1357,6 +1357,34 @@ impl Module {
             }
             _ => None,
         }
+    }
+
+    /// Constant bitcast `from -> to` without emitting an instruction.
+    fn const_bitcast(&mut self, v: V, from: Ty, to: Ty) -> Option<V> {
+        let V::Const(c) = v else { return None };
+        let to_float = matches!(self.types[to.0 as usize], TypeDef::Float);
+        match self.consts[c as usize].1 {
+            Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
+                Some(self.f32(bits as u32))
+            }
+            Const::Float(bits) if self.int_bits(to) == Some(32) => {
+                Some(self.int_const(to, i64::from(bits as i32)))
+            }
+            Const::Undef => Some(self.undef(to)),
+            _ => None,
+        }
+    }
+
+    /// Reinterprets `v` (`from -> to`) for free when `v` is an inverse bitcast
+    /// from `to` or a bitcastable constant.
+    fn free_bitcast(&mut self, v: V, from: Ty, to: Ty) -> Option<V> {
+        if let V::Inst(j) = v
+            && let Op::Cast(Cast::Bitcast, z) = self.insts[j as usize].op
+            && self.type_of(z) == to
+        {
+            return Some(z);
+        }
+        self.const_bitcast(v, from, to)
     }
 
     /// Whether `ty` is an indivisible scalar leaf (never a struct/array aggregate).
@@ -1760,6 +1788,49 @@ impl Module {
                     repl[i as usize] = Some(v);
                     changed = true;
                     continue;
+                }
+                if passes & FOLD != 0 && passes & REUSE != 0 {
+                    let mut folded_sel = false;
+                    while let Op::Select(c1, t, f) = self.insts[i as usize].op {
+                        if let V::Inst(x) = t
+                            && let Op::Select(c2, t2, f2) = self.insts[x as usize].op
+                            && c1 != c2
+                            && f2 == f
+                            && let Some(&both) = known.get(&Key::Bin(
+                                Bin::And as u8,
+                                c1.min(c2),
+                                c1.max(c2),
+                            ))
+                        {
+                            self.insts[i as usize].op = Op::Select(both, t2, f);
+                            changed = true;
+                            folded_sel = true;
+                            continue;
+                        }
+                        if let V::Inst(x) = f
+                            && let Op::Select(c2, t2, f2) = self.insts[x as usize].op
+                            && c1 != c2
+                            && t2 == t
+                            && let Some(&either) = known.get(&Key::Bin(
+                                Bin::Or as u8,
+                                c1.min(c2),
+                                c1.max(c2),
+                            ))
+                        {
+                            self.insts[i as usize].op = Op::Select(either, t, f2);
+                            changed = true;
+                            folded_sel = true;
+                            continue;
+                        }
+                        break;
+                    }
+                    if folded_sel
+                        && let Some(v) = self.simplify(i, &mut changed)
+                    {
+                        repl[i as usize] = Some(v);
+                        changed = true;
+                        continue;
+                    }
                 }
                 if passes & FACTS != 0
                     && let Op::Cmp(p, x, y) = self.insts[i as usize].op
@@ -2550,6 +2621,605 @@ impl Module {
             }
         }
         any_changed
+    }
+
+    /// [`FOLD`]: backward guarded-demand simplification.
+    ///
+    /// When an instruction's result is only observed under a conjunction of `i1`
+    /// guards (or a single negated guard), any pure, non-trapping, per-lane
+    /// instruction feeding it may unwrap matching or logically implied
+    /// `select(c, t, f)` operands directly to `t` (or `f`) and fold implied `i1`
+    /// operands to constants. This breaks long `bitcast -> op -> bitcast ->
+    /// select(g, _, old)` chains—including across narrowed nested guards
+    /// `and(g, inner)`—so `simplify` cancels paired bitcasts and `DEAD` drops
+    /// intermediate guarded selects.
+    fn simplify_guarded_uses(&mut self) -> bool {
+        const MAX_CONJ: usize = 8;
+
+        /// Small sorted, deduplicated set of `i1` `V::Inst` atoms known to be `true`.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        struct Conj {
+            items: [u32; MAX_CONJ],
+            len: u8,
+        }
+
+        impl Conj {
+            const EMPTY: Self = Self {
+                items: [0; MAX_CONJ],
+                len: 0,
+            };
+
+            fn contains(&self, id: u32) -> bool {
+                self.items[..self.len as usize].binary_search(&id).is_ok()
+            }
+
+            fn insert(&mut self, id: u32) {
+                let slice = &self.items[..self.len as usize];
+                if let Err(pos) = slice.binary_search(&id)
+                    && (self.len as usize) < MAX_CONJ
+                {
+                    let len = self.len as usize;
+                    self.items.copy_within(pos..len, pos + 1);
+                    self.items[pos] = id;
+                    self.len += 1;
+                }
+            }
+
+            fn from_value(insts: &[super::Inst], v: V) -> Self {
+                let mut out = Self::EMPTY;
+                let mut stack = [(v, 8u8); 16];
+                let mut sp = 1usize;
+                while sp > 0 {
+                    sp -= 1;
+                    let (cur, depth) = stack[sp];
+                    let V::Inst(id) = cur else { continue };
+                    if depth > 0
+                        && let Op::Bin(Bin::And, a, b) = insts[id as usize].op
+                        && sp + 2 <= stack.len()
+                    {
+                        stack[sp] = (b, depth - 1);
+                        stack[sp + 1] = (a, depth - 1);
+                        sp += 2;
+                    } else {
+                        out.insert(id);
+                    }
+                }
+                out
+            }
+
+            fn intersect(self, other: Self) -> Self {
+                let mut out = Self::EMPTY;
+                let (mut i, mut j) = (0usize, 0usize);
+                let (a, b) = (
+                    &self.items[..self.len as usize],
+                    &other.items[..other.len as usize],
+                );
+                while i < a.len() && j < b.len() {
+                    match a[i].cmp(&b[j]) {
+                        std::cmp::Ordering::Less => i += 1,
+                        std::cmp::Ordering::Greater => j += 1,
+                        std::cmp::Ordering::Equal => {
+                            out.items[out.len as usize] = a[i];
+                            out.len += 1;
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+                out
+            }
+
+            fn union(mut self, other: Self) -> Self {
+                for &id in &other.items[..other.len as usize] {
+                    self.insert(id);
+                }
+                self
+            }
+
+            fn filter_dom(self, def_block: &[usize], idom: &[usize], b: usize) -> Self {
+                let mut out = Self::EMPTY;
+                for &id in &self.items[..self.len as usize] {
+                    let gb = def_block[id as usize];
+                    if gb != usize::MAX && gb != b && dominates(idom, gb, b) {
+                        out.items[out.len as usize] = id;
+                        out.len += 1;
+                    }
+                }
+                out
+            }
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Demand {
+            Unused,
+            UnderTrue(Conj),
+            UnderFalse(u32),
+            Any,
+        }
+
+        impl Demand {
+            fn join(self, other: Self) -> Self {
+                match (self, other) {
+                    (Self::Unused, x) | (x, Self::Unused) => x,
+                    (Self::UnderTrue(a), Self::UnderTrue(b)) => {
+                        let inter = a.intersect(b);
+                        if inter.len > 0 {
+                            Self::UnderTrue(inter)
+                        } else {
+                            Self::Any
+                        }
+                    }
+                    (Self::UnderFalse(a), Self::UnderFalse(b)) if a == b => Self::UnderFalse(a),
+                    _ => Self::Any,
+                }
+            }
+        }
+
+        fn implied_true(insts: &[super::Inst], v: V, s: &Conj, depth: u8) -> bool {
+            let V::Inst(id) = v else { return false };
+            if s.contains(id) {
+                return true;
+            }
+            if depth == 0 {
+                return false;
+            }
+            match insts[id as usize].op {
+                Op::Bin(Bin::And, a, b) => {
+                    implied_true(insts, a, s, depth - 1) && implied_true(insts, b, s, depth - 1)
+                }
+                Op::Bin(Bin::Or, a, b) => {
+                    implied_true(insts, a, s, depth - 1) || implied_true(insts, b, s, depth - 1)
+                }
+                _ => false,
+            }
+        }
+
+        fn implied_false_from_true(
+            insts: &[super::Inst],
+            types: &[TypeDef],
+            consts: &[(Ty, Const)],
+            v: V,
+            s: &Conj,
+            depth: u8,
+        ) -> bool {
+            let V::Inst(id) = v else { return false };
+            if depth == 0 {
+                return false;
+            }
+            match insts[id as usize].op {
+                Op::Bin(Bin::Xor, a, b)
+                    if matches!(types[insts[id as usize].ty.0 as usize], TypeDef::Int(1)) =>
+                {
+                    let is_true = |x: V| match x {
+                        V::Const(c) => matches!(
+                            consts.get(c as usize),
+                            Some((t, Const::Int(k)))
+                                if matches!(types[t.0 as usize], TypeDef::Int(1)) && (*k & 1) != 0
+                        ),
+                        _ => false,
+                    };
+                    (is_true(b) && implied_true(insts, a, s, depth - 1))
+                        || (is_true(a) && implied_true(insts, b, s, depth - 1))
+                }
+                Op::Bin(Bin::And, a, b) => {
+                    implied_false_from_true(insts, types, consts, a, s, depth - 1)
+                        || implied_false_from_true(insts, types, consts, b, s, depth - 1)
+                }
+                _ => false,
+            }
+        }
+
+        fn implied_false_from_false(insts: &[super::Inst], v: V, g_false: u32, depth: u8) -> bool {
+            let V::Inst(id) = v else { return false };
+            if id == g_false {
+                return true;
+            }
+            if depth == 0 {
+                return false;
+            }
+            if let Op::Bin(Bin::And, a, b) = insts[id as usize].op {
+                return implied_false_from_false(insts, a, g_false, depth - 1)
+                    || implied_false_from_false(insts, b, g_false, depth - 1);
+            }
+            false
+        }
+
+        fn implied_cond(
+            insts: &[super::Inst],
+            types: &[TypeDef],
+            consts: &[(Ty, Const)],
+            c: V,
+            d: Demand,
+        ) -> Option<bool> {
+            match d {
+                Demand::UnderTrue(ref s) if implied_true(insts, c, s, 8) => Some(true),
+                Demand::UnderTrue(ref s)
+                    if implied_false_from_true(insts, types, consts, c, s, 8) =>
+                {
+                    Some(false)
+                }
+                Demand::UnderFalse(gf) if implied_false_from_false(insts, c, gf, 8) => Some(false),
+                _ => None,
+            }
+        }
+
+        fn unwrap_select(
+            insts: &[super::Inst],
+            types: &[TypeDef],
+            consts: &[(Ty, Const)],
+            mut v: V,
+            d: Demand,
+        ) -> V {
+            while let V::Inst(s) = v
+                && let Op::Select(c, t, f) = insts[s as usize].op
+                && let Some(want) = implied_cond(insts, types, consts, c, d)
+            {
+                v = if want { t } else { f };
+            }
+            v
+        }
+
+        fn can_propagate(
+            insts: &[super::Inst],
+            types: &[TypeDef],
+            funcs: &[Func],
+            effects: &[Effect],
+            i: u32,
+        ) -> bool {
+            let inst = &insts[i as usize];
+            match &inst.op {
+                Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, _, _)
+                    if matches!(types[inst.ty.0 as usize], TypeDef::Int(_)) =>
+                {
+                    false
+                }
+                Op::Bin(..) | Op::Cmp(..) | Op::Cast(..) | Op::Extract(..) | Op::Select(..) => true,
+                Op::Call(f, _) => {
+                    if effects[*f as usize] != Effect::Pure {
+                        return false;
+                    }
+                    let name = funcs[*f as usize].name.as_str();
+                    let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                    Module::is_speculatable_pure_call(name)
+                }
+                _ => false,
+            }
+        }
+
+        if self.blocks.is_empty() || self.insts.is_empty() {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let effects = self.effects();
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                def_block[i as usize] = b;
+            }
+        }
+
+        let mut demand = vec![Demand::Unused; self.insts.len()];
+        let mut in_work = vec![false; self.insts.len()];
+        let mut work: Vec<u32> = Vec::new();
+        let push = |demand: &mut [Demand],
+                    in_work: &mut [bool],
+                    work: &mut Vec<u32>,
+                    v: V,
+                    d: Demand| {
+            if let V::Inst(idx) = v {
+                let u = idx as usize;
+                if def_block[u] != usize::MAX {
+                    let merged = demand[u].join(d);
+                    if merged != demand[u] {
+                        demand[u] = merged;
+                        if !in_work[u] {
+                            in_work[u] = true;
+                            work.push(idx);
+                        }
+                    }
+                }
+            }
+        };
+
+        for &b in &tree.order {
+            for &i in &self.blocks[b].body {
+                if self.has_effect(&effects, i) {
+                    push(&mut demand, &mut in_work, &mut work, V::Inst(i), Demand::Any);
+                }
+            }
+            if let Some(Term::CondBr(c, ..)) = self.blocks[b].term {
+                push(&mut demand, &mut in_work, &mut work, c, Demand::Any);
+            }
+        }
+
+        while let Some(i) = work.pop() {
+            in_work[i as usize] = false;
+            let d = demand[i as usize];
+            match &self.insts[i as usize].op {
+                Op::Select(c, t, f) => {
+                    if let Some(want) =
+                        implied_cond(&self.insts, &self.types, &self.consts, *c, d)
+                    {
+                        push(&mut demand, &mut in_work, &mut work, *c, Demand::Any);
+                        let active = if want { *t } else { *f };
+                        push(&mut demand, &mut in_work, &mut work, active, d);
+                    } else {
+                        match d {
+                            Demand::UnderTrue(s) => {
+                                push(&mut demand, &mut in_work, &mut work, *c, d);
+                                let c_conj = Conj::from_value(&self.insts, *c);
+                                let td = Demand::UnderTrue(s.union(c_conj));
+                                push(&mut demand, &mut in_work, &mut work, *t, td);
+                                push(&mut demand, &mut in_work, &mut work, *f, d);
+                            }
+                            Demand::UnderFalse(_) => {
+                                push(&mut demand, &mut in_work, &mut work, *c, d);
+                                push(&mut demand, &mut in_work, &mut work, *t, d);
+                                push(&mut demand, &mut in_work, &mut work, *f, d);
+                            }
+                            Demand::Any => {
+                                push(&mut demand, &mut in_work, &mut work, *c, Demand::Any);
+                                let c_conj = Conj::from_value(&self.insts, *c);
+                                let td = if c_conj.len > 0 {
+                                    Demand::UnderTrue(c_conj)
+                                } else {
+                                    Demand::Any
+                                };
+                                let fd = match *c {
+                                    V::Inst(cid) => Demand::UnderFalse(cid),
+                                    _ => Demand::Any,
+                                };
+                                push(&mut demand, &mut in_work, &mut work, *t, td);
+                                push(&mut demand, &mut in_work, &mut work, *f, fd);
+                            }
+                            Demand::Unused => {}
+                        }
+                    }
+                }
+                Op::Bin(Bin::And, a, b)
+                    if matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Int(1)) =>
+                {
+                    let (first, second) = if *a <= *b { (*a, *b) } else { (*b, *a) };
+                    push(&mut demand, &mut in_work, &mut work, first, d);
+                    let f_conj = Conj::from_value(&self.insts, first);
+                    let second_d = match d {
+                        Demand::UnderTrue(s) => Demand::UnderTrue(s.union(f_conj)),
+                        Demand::Any if f_conj.len > 0 => Demand::UnderTrue(f_conj),
+                        _ => d,
+                    };
+                    push(&mut demand, &mut in_work, &mut work, second, second_d);
+                }
+                Op::Phi(inc) => {
+                    let pb = def_block[i as usize];
+                    let prop = match d {
+                        Demand::UnderTrue(s) => {
+                            let dom = s.filter_dom(&def_block, &tree.idom, pb);
+                            if dom.len > 0 {
+                                Demand::UnderTrue(dom)
+                            } else {
+                                Demand::Any
+                            }
+                        }
+                        Demand::UnderFalse(gf) => {
+                            let gb = def_block[gf as usize];
+                            if gb != usize::MAX && gb != pb && dominates(&tree.idom, gb, pb) {
+                                Demand::UnderFalse(gf)
+                            } else {
+                                Demand::Any
+                            }
+                        }
+                        _ => Demand::Any,
+                    };
+                    for &(v, _) in inc {
+                        push(&mut demand, &mut in_work, &mut work, v, prop);
+                    }
+                }
+                op => {
+                    let prop = if can_propagate(&self.insts, &self.types, &self.funcs, &effects, i) {
+                        d
+                    } else {
+                        Demand::Any
+                    };
+                    for_each_operand(op, |v| {
+                        push(&mut demand, &mut in_work, &mut work, v, prop);
+                    });
+                }
+            }
+        }
+
+        if !demand
+            .iter()
+            .any(|d| matches!(d, Demand::UnderTrue(_) | Demand::UnderFalse(_)))
+        {
+            return false;
+        }
+        let (true_k, false_k) = (self.bool(true), self.bool(false));
+        let subst_val = |insts: &[super::Inst],
+                         types: &[TypeDef],
+                         consts: &[(Ty, Const)],
+                         v: V,
+                         d: Demand|
+         -> V {
+            let nv = unwrap_select(insts, types, consts, v, d);
+            match implied_cond(insts, types, consts, nv, d) {
+                Some(true) => true_k,
+                Some(false) => false_k,
+                None => nv,
+            }
+        };
+        let mut changed = false;
+
+        // Rewrite phis first (they only mutate `Op::Phi`), then walk bodies in
+        // reverse RPO and reverse instruction order so every consumer inspects
+        // `Select`/`Bin` definitions before those definitions are mutated.
+        for &b in &tree.order {
+            for n in 0..self.blocks[b].phis.len() {
+                let p = self.blocks[b].phis[n];
+                let pd = match demand[p as usize] {
+                    Demand::UnderTrue(s) => {
+                        let dom = s.filter_dom(&def_block, &tree.idom, b);
+                        if dom.len > 0 {
+                            Demand::UnderTrue(dom)
+                        } else {
+                            continue;
+                        }
+                    }
+                    Demand::UnderFalse(gf) => {
+                        let gb = def_block[gf as usize];
+                        if gb != usize::MAX && gb != b && dominates(&tree.idom, gb, b) {
+                            Demand::UnderFalse(gf)
+                        } else {
+                            continue;
+                        }
+                    }
+                    _ => continue,
+                };
+                let Op::Phi(ref inc) = self.insts[p as usize].op else {
+                    continue;
+                };
+                let mut updated: Option<Vec<(V, usize)>> = None;
+                for (idx, &(v, _)) in inc.iter().enumerate() {
+                    let nv = subst_val(&self.insts, &self.types, &self.consts, v, pd);
+                    if nv != v {
+                        let buf = updated.get_or_insert_with(|| inc.clone());
+                        buf[idx].0 = nv;
+                    }
+                }
+                if let Some(buf) = updated {
+                    self.insts[p as usize].op = Op::Phi(buf);
+                    changed = true;
+                }
+            }
+        }
+
+        for &b in tree.order.iter().rev() {
+            for n in (0..self.blocks[b].body.len()).rev() {
+                let i = self.blocks[b].body[n];
+                let d = demand[i as usize];
+                if d == Demand::Unused {
+                    continue;
+                }
+                match self.insts[i as usize].op {
+                    Op::Select(c, t, f) => {
+                        if implied_cond(&self.insts, &self.types, &self.consts, c, d).is_some() {
+                            // Every live consumer unwraps `i` directly.
+                            continue;
+                        }
+                        match d {
+                            Demand::UnderTrue(s) => {
+                                let c_conj = Conj::from_value(&self.insts, c);
+                                let td = Demand::UnderTrue(s.union(c_conj));
+                                let nc = subst_val(&self.insts, &self.types, &self.consts, c, d);
+                                let nt = subst_val(&self.insts, &self.types, &self.consts, t, td);
+                                let nf = subst_val(&self.insts, &self.types, &self.consts, f, d);
+                                if (nc, nt, nf) != (c, t, f) {
+                                    self.insts[i as usize].op = Op::Select(nc, nt, nf);
+                                    changed = true;
+                                }
+                            }
+                            Demand::UnderFalse(_) => {
+                                let nc = subst_val(&self.insts, &self.types, &self.consts, c, d);
+                                let nt = subst_val(&self.insts, &self.types, &self.consts, t, d);
+                                let nf = subst_val(&self.insts, &self.types, &self.consts, f, d);
+                                if (nc, nt, nf) != (c, t, f) {
+                                    self.insts[i as usize].op = Op::Select(nc, nt, nf);
+                                    changed = true;
+                                }
+                            }
+                            Demand::Any => {
+                                let c_conj = Conj::from_value(&self.insts, c);
+                                let nt = if c_conj.len > 0 {
+                                    subst_val(
+                                        &self.insts,
+                                        &self.types,
+                                        &self.consts,
+                                        t,
+                                        Demand::UnderTrue(c_conj),
+                                    )
+                                } else {
+                                    t
+                                };
+                                let nf = match c {
+                                    V::Inst(cid) => subst_val(
+                                        &self.insts,
+                                        &self.types,
+                                        &self.consts,
+                                        f,
+                                        Demand::UnderFalse(cid),
+                                    ),
+                                    _ => f,
+                                };
+                                if (nt, nf) != (t, f) {
+                                    self.insts[i as usize].op = Op::Select(c, nt, nf);
+                                    changed = true;
+                                }
+                            }
+                            Demand::Unused => {}
+                        }
+                    }
+                    Op::Bin(Bin::And, a, b)
+                        if matches!(
+                            self.types[self.insts[i as usize].ty.0 as usize],
+                            TypeDef::Int(1)
+                        ) =>
+                    {
+                        let (a_is_first, first, second) = if a <= b {
+                            (true, a, b)
+                        } else {
+                            (false, b, a)
+                        };
+                        let f_conj = Conj::from_value(&self.insts, first);
+                        let second_d = match d {
+                            Demand::UnderTrue(s) => Demand::UnderTrue(s.union(f_conj)),
+                            Demand::Any if f_conj.len > 0 => Demand::UnderTrue(f_conj),
+                            _ => d,
+                        };
+                        let nfirst = match d {
+                            Demand::UnderTrue(_) | Demand::UnderFalse(_) => {
+                                subst_val(&self.insts, &self.types, &self.consts, first, d)
+                            }
+                            _ => first,
+                        };
+                        let nsecond = match second_d {
+                            Demand::UnderTrue(_) | Demand::UnderFalse(_) => {
+                                subst_val(&self.insts, &self.types, &self.consts, second, second_d)
+                            }
+                            _ => second,
+                        };
+                        let (na, nb) = if a_is_first {
+                            (nfirst, nsecond)
+                        } else {
+                            (nsecond, nfirst)
+                        };
+                        if (na, nb) != (a, b) {
+                            self.insts[i as usize].op = Op::Bin(Bin::And, na, nb);
+                            changed = true;
+                        }
+                    }
+                    _ => {
+                        if !matches!(d, Demand::UnderTrue(_) | Demand::UnderFalse(_))
+                            || !can_propagate(&self.insts, &self.types, &self.funcs, &effects, i)
+                        {
+                            continue;
+                        }
+                        let mut op = self.insts[i as usize].op.clone();
+                        let mut inst_changed = false;
+                        map_operands(&mut op, |v| {
+                            let nv = subst_val(&self.insts, &self.types, &self.consts, v, d);
+                            if nv != v {
+                                inst_changed = true;
+                            }
+                            nv
+                        });
+                        if inst_changed {
+                            self.insts[i as usize].op = op;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        changed
     }
 
     /// [`FOLD`]: a branch on a constant goes one way. The side not taken
@@ -6825,6 +7495,195 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn guarded_demand_unwraps_chains_conjunctions_and_bitcast_selects() {
+        // 1. Guarded float chain with narrowed conjunction guard + bitcast-through-select:
+        //    g1 = (r0 != 0) & (r1 != 0)
+        //    s1 = select(g1, bitcast(f1), old1)
+        //    g2 = (r0 != 0) & ((r1 != 0) & (r2 != 0))
+        //    cnd = select(vcc, bitcast(fadd(bitcast(s1), f2)), 0x3f800000)
+        //    out = select(g2, bitcast(fmul(bitcast(cnd), f3)), old2)
+        //    -> s1 unwraps through narrowed g2, paired bitcasts cancel, and
+        //       bitcast(cnd) folds into a float select.
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+            ..
+        } = kit();
+        let (i32t, f32t) = (m.int(32), m.float());
+        let (z, k1, k2, k3, k4, k5, k6, k7) = (
+            m.i32(0),
+            m.i32(1),
+            m.i32(2),
+            m.i32(3),
+            m.i32(4),
+            m.i32(5),
+            m.i32(6),
+            m.i32(7),
+        );
+        let r0 = m.call(b, reads, vec![z, k1]);
+        let r1 = m.call(b, reads, vec![z, k2]);
+        let r2 = m.call(b, reads, vec![z, k3]);
+        let old1 = m.call(b, reads, vec![z, k4]);
+        let old2 = m.call(b, reads, vec![z, k5]);
+        let x1 = m.call(b, reads, vec![z, k6]);
+        let x2 = m.call(b, reads, vec![z, k7]);
+
+        let c0 = m.cmp(b, pred::NE, r0, z);
+        let c1 = m.cmp(b, pred::NE, r1, z);
+        let c2 = m.cmp(b, pred::NE, r2, z);
+        let vcc = m.cmp(b, pred::IUGT, x1, x2);
+        let g1 = m.bin(b, Bin::And, c0, c1);
+        let g2_tail = m.bin(b, Bin::And, c1, c2);
+        let g2 = m.bin(b, Bin::And, c0, g2_tail);
+
+        let f1 = m.cast(b, Cast::Bitcast, x1, f32t);
+        let f2 = m.cast(b, Cast::Bitcast, x2, f32t);
+        let f1_i = m.cast(b, Cast::Bitcast, f1, i32t);
+        let s1 = m.select(b, g1, f1_i, old1);
+
+        let s1_f = m.cast(b, Cast::Bitcast, s1, f32t);
+        let sum = m.bin(b, Bin::Add, s1_f, f2);
+        let sum_i = m.cast(b, Cast::Bitcast, sum, i32t);
+        let one_f_bits = m.i32(1.0f32.to_bits());
+        let cnd = m.select(b, vcc, sum_i, one_f_bits);
+        let cnd_f = m.cast(b, Cast::Bitcast, cnd, f32t);
+        let prod = m.bin(b, Bin::Mul, cnd_f, f2);
+        let prod_i = m.cast(b, Cast::Bitcast, prod, i32t);
+        let out = m.select(b, g2, prod_i, old2);
+
+        m.call(b, writes, vec![out, z]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(FOLD | REUSE | DEAD);
+        let selects: Vec<_> = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..)))
+            .copied()
+            .collect();
+        let bitcasts = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Cast(Cast::Bitcast, _)))
+            .count();
+        // Only the float `vcc` select and final `g2` select remain (`s1` is dead).
+        assert_eq!(selects.len(), 2, "expected 2 selects, got {}", selects.len());
+        assert!(
+            selects.iter().any(|&i| m.insts[i as usize].ty == f32t),
+            "bitcast(select(vcc, bitcast(sum), 0x3f800000)) should fold to f32 select"
+        );
+        // Only x1->f32, x2->f32, and final prod->i32 remain (no intermediate bitcasts).
+        assert_eq!(bitcasts, 3, "expected 3 bitcasts, got {bitcasts}");
+        m.write();
+    }
+
+    #[test]
+    fn known_and_or_collapses_nested_selects() {
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+            ..
+        } = kit();
+        let (z, k1, k2, k3, k4) = (m.i32(0), m.i32(1), m.i32(2), m.i32(3), m.i32(4));
+        let r0 = m.call(b, reads, vec![z, k1]);
+        let r1 = m.call(b, reads, vec![z, k2]);
+        let a = m.call(b, reads, vec![z, k3]);
+        let d = m.call(b, reads, vec![z, k4]);
+        let c1 = m.cmp(b, pred::NE, r0, z);
+        let c2 = m.cmp(b, pred::NE, r1, z);
+        let both = m.bin(b, Bin::And, c1, c2);
+        let either = m.bin(b, Bin::Or, c1, c2);
+
+        let s_and_in = m.select(b, c2, a, d);
+        let s_and = m.select(b, c1, s_and_in, d);
+        let s_or_in = m.select(b, c2, a, d);
+        let s_or = m.select(b, c1, a, s_or_in);
+        // Keep `both` and `either` live before/around the selects as real shaders do.
+        let i32t = m.int(32);
+        let both_i = m.cast(b, Cast::ZExt, both, i32t);
+        let either_i = m.cast(b, Cast::ZExt, either, i32t);
+        let acc1 = m.bin(b, Bin::Add, s_and, both_i);
+        let acc2 = m.bin(b, Bin::Add, s_or, either_i);
+        let sum = m.bin(b, Bin::Add, acc1, acc2);
+        m.call(b, writes, vec![sum, z]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(FOLD | REUSE | DEAD);
+        let selects: Vec<_> = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..)))
+            .copied()
+            .collect();
+        assert_eq!(selects.len(), 2, "nested selects should collapse via known And/Or");
+        m.write();
+    }
+
+    #[test]
+    fn guarded_demand_negative_controls_preserve_traps_lanes_reads_and_narrowed_false_arm() {
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+            ..
+        } = kit();
+        let i32t = m.int(32);
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(fty);
+        let wave_sum = m.function("dx.op.waveActiveAllOp.i32", fty, Some(Attr::NoUnwind), false);
+
+        let (z, k1, k2, k3, k4) = (m.i32(0), m.i32(1), m.i32(2), m.i32(3), m.i32(4));
+        let r0 = m.call(b, reads, vec![z, k1]);
+        let r1 = m.call(b, reads, vec![z, k2]);
+        let d = m.call(b, reads, vec![z, k3]);
+        let old = m.call(b, reads, vec![z, k4]);
+        let g1 = m.cmp(b, pred::NE, r0, z);
+        let c2 = m.cmp(b, pred::NE, r1, z);
+        let g2 = m.bin(b, Bin::And, g1, c2);
+
+        // 1. Trapping integer UDiv: must NOT unwrap guarded divisor `select(g1, d, 1)`.
+        let safe_div = m.select(b, g1, d, k1);
+        let q = m.bin(b, Bin::UDiv, r1, safe_div);
+        let out_div = m.select(b, g1, q, old);
+
+        // 2. Cross-lane wave op: must NOT unwrap operand under `g1`.
+        let lane_in = m.select(b, g1, d, z);
+        let wsum = m.call(b, wave_sum, vec![k1, lane_in]);
+        let out_wave = m.select(b, g1, wsum, old);
+
+        // 3. Memory read (`Effect::Reads`): must NOT unwrap address/index under `g1`.
+        let safe_idx = m.select(b, g1, d, k2);
+        let loaded = m.call(b, reads, vec![safe_idx, k1]);
+        let out_load = m.select(b, g1, loaded, old);
+
+        // 4. False arm of narrowed guard `g2 = g1 & c2`: `g2 == false` does NOT
+        //    imply `g1 == false`, so `select(g1, d, old)` in false arm MUST stay.
+        let outer_g1 = m.select(b, g1, d, old);
+        let out_narrow_f = m.select(b, g2, r1, outer_g1);
+
+        let s1 = m.bin(b, Bin::Add, out_div, out_wave);
+        let s2 = m.bin(b, Bin::Add, out_load, out_narrow_f);
+        let total = m.bin(b, Bin::Add, s1, s2);
+        m.call(b, writes, vec![total, z]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(FOLD | REUSE | DEAD);
+        let selects = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..)))
+            .count();
+        // All 4 inner selects + all 4 outer selects = 8 selects must survive intact.
+        assert_eq!(selects, 8, "all 8 negative-control selects must remain intact");
+        m.write();
     }
 
     #[test]
