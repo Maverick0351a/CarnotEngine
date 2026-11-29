@@ -819,8 +819,8 @@ fn log_console_private(regions: &[(usize, usize, usize, bool, u32, u32)], whole:
     let biggest: Vec<String> = biggest
         .iter()
         .take(8)
-        .map(|(base, &(bytes, protect, size))| {
-            format!("{:#x}: {} of {} MB, protection {protect:#x}", **base, mb(bytes), mb(size as u64))
+        .map(|&(base, &(bytes, protect, size))| {
+            format!("{:#x}: {} of {} MB, protection {protect:#x}", *base, mb(bytes), mb(size as u64))
         })
         .collect();
     tracing::info!(
