@@ -284,6 +284,14 @@ impl GraphicsState {
         }
     }
 
+    /// A stream with neither a depth-stencil subobject nor a depth format
+    /// defaults to disabled depth testing.
+    pub(super) fn apply_stream_defaults(&mut self, has_depth_stencil: bool) {
+        if !has_depth_stencil && self.depth_format == DXGI_FORMAT_UNKNOWN {
+            self.depth.DepthEnable = false.into();
+        }
+    }
+
     /// Everything the state holds, as text: part of a pipeline's name in
     /// the library and of the key a title pipeline is started early by.
     pub(crate) fn describe(&self) -> String {
@@ -3044,5 +3052,126 @@ mod tests {
             LAYOUTS,
             "warm cache must hold exactly {LAYOUTS} unique layouts across {PSOS} PSOs"
         );
+    }
+
+    fn read_graphics(words: &[u32]) -> GraphicsState {
+        let stream: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        super::super::read_stream_graphics(&stream)
+    }
+
+    #[test]
+    fn omitted_stream_depth_defaults_to_dsv_format() {
+        let state = read_graphics(&[]);
+        assert_eq!(state.depth_format, DXGI_FORMAT_UNKNOWN);
+        assert!(!state.depth.DepthEnable.as_bool());
+
+        for (format, enabled) in [(DXGI_FORMAT_UNKNOWN, false), (DXGI_FORMAT_D32_FLOAT, true)] {
+            let state = read_graphics(&[16, format.0 as u32]);
+            assert_eq!(state.depth_format, format);
+            assert_eq!(state.depth.DepthEnable.as_bool(), enabled, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn explicit_stream_depth_overrides_dsv_default() {
+        for (format, enabled) in [(DXGI_FORMAT_UNKNOWN, true), (DXGI_FORMAT_D32_FLOAT, false)] {
+            for (kind, words, bounds) in [(11, 14, false), (21, 16, true)] {
+                let mut depth = [0; 16];
+                depth[..6].copy_from_slice(&[
+                    kind,
+                    u32::from(enabled),
+                    D3D12_DEPTH_WRITE_MASK_ZERO.0 as u32,
+                    D3D12_COMPARISON_FUNC_GREATER.0 as u32,
+                    1,                                      // StencilEnable
+                    u32::from_le_bytes([0x12, 0x34, 0, 0]), // Stencil masks and padding
+                ]);
+                depth[14] = u32::from(bounds); // DepthBoundsTestEnable in DESC1
+                let dsv = [16, format.0 as u32];
+                let state = read_graphics(&[&depth[..words], &dsv].concat());
+                assert_eq!(state.depth_format, format);
+                assert_eq!(
+                    state.depth.DepthEnable.as_bool(),
+                    enabled,
+                    "{format:?}, kind {kind}"
+                );
+                assert_eq!(state.depth.DepthWriteMask, D3D12_DEPTH_WRITE_MASK_ZERO);
+                assert_eq!(state.depth.DepthFunc, D3D12_COMPARISON_FUNC_GREATER);
+                assert!(state.depth.StencilEnable.as_bool());
+                assert_eq!(state.depth.StencilReadMask, 0x12);
+                assert_eq!(state.depth.StencilWriteMask, 0x34);
+                assert_eq!(state.depth_bounds, bounds);
+            }
+        }
+    }
+
+    #[test]
+    fn omitted_stream_depth_builds_forced_sample_count_pipeline() {
+        let Some(host) = host() else {
+            return;
+        };
+        let Some(dxc) = dxc() else {
+            eprintln!("no PC dxc.exe; skipped");
+            return;
+        };
+        let Some((root, _)) = empty_root(&host.device) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let vs = compile(&dxc, dir.path(), VS, "vs_6_5");
+        let ps = compile(&dxc, dir.path(), PS, "ps_6_5");
+
+        #[repr(C)]
+        struct Stream {
+            raster_kind: u32,
+            raster: D3D12_RASTERIZER_DESC,
+            topology: [u32; 2],
+            rtv_kind: u32,
+            rtvs: D3D12_RT_FORMAT_ARRAY,
+        }
+        let stream = Stream {
+            raster_kind: 10,
+            raster: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_NONE,
+                ForcedSampleCount: 1,
+                ..Default::default()
+            },
+            topology: [14, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0 as u32],
+            rtv_kind: 15,
+            rtvs: targets(&[DXGI_FORMAT_R8G8B8A8_UNORM]),
+        };
+        // SAFETY: `stream` is a packed sequence of initialized subobjects.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                std::ptr::from_ref(&stream).cast::<u8>(),
+                size_of_val(&stream),
+            )
+        };
+        let state = super::super::read_stream_graphics(bytes);
+        assert_eq!(state.rasterizer.ForcedSampleCount, 1);
+        assert_eq!(state.topology, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+        assert_eq!(state.targets.NumRenderTargets, 1);
+        assert!(!state.depth.DepthEnable.as_bool());
+
+        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            // SAFETY: borrowed pointer, never released by the descriptor.
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            VS: code(&vs),
+            PS: code(&ps),
+            BlendState: host_blend(&state.blend, &state.targets),
+            SampleMask: state.sample_mask,
+            RasterizerState: state.rasterizer,
+            DepthStencilState: state.depth,
+            IBStripCutValue: state.strip_cut,
+            PrimitiveTopologyType: state.topology,
+            NumRenderTargets: state.targets.NumRenderTargets,
+            RTVFormats: state.targets.RTFormats,
+            DSVFormat: state.depth_format,
+            SampleDesc: state.samples,
+            ..Default::default()
+        };
+        // SAFETY: valid graphics PSO desc.
+        unsafe { host.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc) }
+            .expect("color-only stream with ForcedSampleCount=1 must build PSO");
     }
 }

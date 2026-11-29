@@ -1135,6 +1135,8 @@ pub(crate) extern "system" fn create_stream(
     #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
     #[cfg(windows)]
+    let mut has_depth_stencil = false;
+    #[cfg(windows)]
     let event = loose_trace::begin(loose_trace::Operation::Stream);
     #[cfg(windows)]
     let mut root = 0;
@@ -1170,12 +1172,17 @@ pub(crate) extern "system" fn create_stream(
             root = loose_trace::stream_root(desc.stream, at + 8);
         }
         #[cfg(windows)]
-        // SAFETY: a whole subobject of this kind lies at `at`.
-        unsafe {
-            graphics.read(kind, desc.stream.add(at))
-        };
+        {
+            // SAFETY: a whole subobject of this kind lies at `at`.
+            unsafe {
+                graphics.read(kind, desc.stream.add(at))
+            };
+            has_depth_stencil |= matches!(kind, 11 | 21);
+        }
         at += size;
     }
+    #[cfg(windows)]
+    graphics.apply_stream_defaults(has_depth_stencil);
     #[cfg(windows)]
     let trace = event.map(|event| loose_trace::Created::new(event, root, &shaders));
     hand_out(
@@ -1187,6 +1194,25 @@ pub(crate) extern "system" fn create_stream(
         iid,
         out,
     )
+}
+
+#[cfg(all(test, windows))]
+pub(super) fn read_stream_graphics(stream: &[u8]) -> host::GraphicsState {
+    let desc = StreamDesc {
+        size: stream.len(),
+        stream: stream.as_ptr(),
+    };
+    let mut out = std::ptr::null();
+    assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut out), object::S_OK);
+    // SAFETY: `create_stream` returned one of our `Pipeline` objects.
+    let g = unsafe { &*out.cast::<Pipeline>() }
+        .host
+        .graphics
+        .as_deref()
+        .expect("stream pipeline has graphics state")
+        .clone();
+    assert_eq!(release(out), 0);
+    g
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
