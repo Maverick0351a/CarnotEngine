@@ -19,7 +19,11 @@
 mod ahead;
 #[cfg(windows)]
 mod alias_rt;
+#[cfg(windows)]
+mod barstat;
 mod ambient;
+#[cfg(windows)]
+mod mirror;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]

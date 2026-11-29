@@ -16,6 +16,10 @@ use super::slots::DynamicSlots;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+/// The stride words occupy the start of the upload buffer. The aligned tail
+/// is bound as its own root SRV when a shader reads guest view addresses.
+pub(crate) const VIEW_ADDRESSES_OFFSET: u64 = victory_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
+
 /// Bound dynamic raw views to their host buffer. Set VICTORY_RAW_VIEW_CLAMP=0
 /// to use the requested range without querying the host width. From
 /// fxceless/victory-fork pull request 1266 by lichenlang89 (dd5e8c9e), as
@@ -41,6 +45,12 @@ impl Slots {
         if let Some(bits) = self.0.get(slot as usize / 64) {
             bits.fetch_or(1 << (slot % 64), std::sync::atomic::Ordering::AcqRel);
         }
+    }
+
+    fn contains(&self, slot: u32) -> bool {
+        self.0.get(slot as usize / 64).is_some_and(|bits| {
+            bits.load(Ordering::Acquire) & (1 << (slot % 64)) != 0
+        })
     }
 
     /// Whether it was there.
@@ -185,8 +195,12 @@ pub(crate) struct HostHeap {
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
-    /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
+    /// `SLOT_STRIDES_COUNT` dwords followed by the guest view addresses,
+    /// its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
+    /// Title slots with a nonzero guest address, including views whose
+    /// physical host descriptor is deferred. Used to clear overwritten slots.
+    addressed: Slots,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -470,6 +484,7 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                 list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
                 list.Close().ok()?;
                 let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+                crate::host::before_send(&queue);
                 queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).ok()?)]);
                 queue.Signal(&fence, 1).ok()?;
                 // (Without an event: this waits.)
@@ -1440,7 +1455,10 @@ impl TextureQueue {
             } else if e.looks > 0 {
                 c[2] += 1;
             }
-            if e.due <= frame {
+            let sampled_wake = e.due > frame
+                && self.held.get(&e.index) == Some(&e.write)
+                && crate::sampled::sampled_lately(e.index, 24) == Some(true);
+            if e.due <= frame || sampled_wake {
                 c[1] += 1;
                 if !again {
                     c[4] = c[4].max(frame.saturating_sub(e.written));
@@ -1579,6 +1597,23 @@ impl Due {
         }
         let need = max - order.len();
         if need > 0 && !fresh.is_empty() {
+            let mut hot = Vec::new();
+            fresh.retain(|&(index, write)| {
+                if crate::sampled::sampled_lately(index, 60) == Some(true) {
+                    hot.push((index, write));
+                    false
+                } else {
+                    true
+                }
+            });
+            if !hot.is_empty() {
+                hot.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+                for item in hot.into_iter().take(max - order.len()) {
+                    order.push(item);
+                }
+            }
+            let need = max - order.len();
+            if need > 0 && !fresh.is_empty() {
             if fresh.len() > need {
                 // Only select the `top_n` newest and `bot_n` oldest entries
                 // instead of sorting the entire fresh backlog.
@@ -1610,6 +1645,7 @@ impl Due {
                         order.push(fresh[old]);
                     }
                 }
+            }
             }
         }
         known.resize(order.len(), None);
@@ -1954,6 +1990,17 @@ impl<'a> QueueFlusher<'a> {
 
     pub(crate) fn mirror(&mut self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
         self.host.mirror_batched(index, handle, for_draw, &mut self.batch)
+    }
+
+    /// [`HostHeap::mirror_for_pass`], batched as [`QueueFlusher::mirror`].
+    pub(crate) fn mirror_for_pass(&mut self, index: u32, handle: u64) -> Option<View> {
+        if !crate::asked_for!("VICTORY_HEAP_LOOK_QUIET") {
+            return self.mirror(index, handle, true);
+        }
+        FOR_PASS.set(true);
+        let view = self.mirror(index, handle, true);
+        FOR_PASS.set(false);
+        view
     }
 }
 
@@ -2617,14 +2664,16 @@ impl HostHeap {
         ));
         let strides = (!sampler)
             .then(|| {
-                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
+                // Header, one address per fitted title slot, and a null sentinel.
+                let bytes = VIEW_ADDRESSES_OFFSET + (u64::from(count) + 2) * 8;
                 let (buffer, data) = host.upload_buffer(bytes)?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
                     std::ptr::write_bytes(data, 0, bytes as usize);
+                    data.add(VIEW_ADDRESSES_OFFSET as usize).cast::<u64>().write(u64::from(count));
                     buffer.GetGPUVirtualAddress()
                 };
-                crate::host::name(&buffer, || "element strides by view heap slot".to_owned());
+                crate::host::name(&buffer, || "view strides and guest addresses by heap slot".to_owned());
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
@@ -2655,6 +2704,7 @@ impl HostHeap {
             next: Mutex::new(DynamicSlots::new(extra)),
             free: std::sync::atomic::AtomicU32::new(extra),
             strides,
+            addressed: Slots::new(if sampler { 0 } else { count as usize }),
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
             textures: Mutex::new(TextureQueue::with_marks(marks.clone())),
@@ -3746,7 +3796,7 @@ impl HostHeap {
                 raws.contains(&raw).then(|| {
                     let i = i as u32;
                     let title = i < self.count && !self.sampler;
-                    let ok = title && self.tabled_lately(i, frame);
+                    let ok = title && tabled_out() && self.tabled_stamp(i) != 0;
                     // The fifth: a title slot shaders pick by index (no
                     // table showed it lately).
                     (i, raw, ok, seen_since(self.tabled_stamp(i), cutoff, frame), title && !ok)
@@ -4054,6 +4104,21 @@ impl HostHeap {
         self.buffers.all(|slot| slot % parts == part)
     }
 
+    /// [`HostHeap::mirror`] for a draw, asked by the heap's buffer-view
+    /// pass. With `VICTORY_HEAP_LOOK_QUIET=1` what it finds does not put the
+    /// slot back in the written set, which would have the next pass look at
+    /// it again for nothing (a title write leaves a buffer slot for later,
+    /// and the pass's own look makes it).
+    pub(crate) fn mirror_for_pass(&self, index: u32, handle: u64) -> Option<View> {
+        if !crate::asked_for!("VICTORY_HEAP_LOOK_QUIET") {
+            return self.mirror(index, handle, true);
+        }
+        FOR_PASS.set(true);
+        let view = self.mirror(index, handle, true);
+        FOR_PASS.set(false);
+        view
+    }
+
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
@@ -4189,7 +4254,7 @@ impl HostHeap {
         } else {
             self.buffers.remove(index)
         };
-        if was {
+        if was && !FOR_PASS.get() {
             self.changed.put(index);
         }
         stale
@@ -4207,6 +4272,47 @@ impl HostHeap {
             // dynamic slots are exclusively owned until submission finishes).
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
         }
+    }
+
+    /// Publishes the address from the guest record even when its D3D12 view
+    /// has no backing resource (an acceleration structure). Under the slot lock.
+    fn write_view_address(&self, index: u32, address: u64) {
+        let Some((_, _, data)) = &self.strides else { return };
+        if index >= self.count {
+            return;
+        }
+        if address != 0 {
+            self.addressed.put(index);
+        } else if !self.addressed.remove(index) {
+            return;
+        }
+        // SAFETY: mirror callers bound index to the title slots. The header
+        // and entries are aligned u64s. The final null entry is never written.
+        unsafe {
+            let table = (*data as *mut u8).add(VIEW_ADDRESSES_OFFSET as usize).cast::<u64>();
+            table.add(index as usize + 1).write_volatile(address);
+        }
+    }
+
+    /// A raw CPU copy can change the guest address before a draw needs the
+    /// physical descriptor. Re-read the current record under the slot lock.
+    pub(super) fn copied_view_address(&self, index: u32, handle: u64) {
+        let _held = self.made.lock(index);
+        let mut record = [[0; 4]; 3];
+        let (key, address) = if crate::host::read_into(handle as *const u8, record.as_flattened_mut())
+            && let [VIEW_TAG, i, generation] = record.map(u32::from_le_bytes)
+        {
+            let address = super::with_view_at(i, generation, view_address).flatten().unwrap_or(0);
+            (u64::from(generation) << 32 | u64::from(i), address)
+        } else {
+            (0, 0)
+        };
+        if let Some(quick) = self.quick.get(index as usize)
+            && quick.load(Ordering::Acquire) != key
+        {
+            quick.store(0, Ordering::Release);
+        }
+        self.write_view_address(index, address);
     }
 
     /// Identity of this host heap instance (see [`release`]).
@@ -4698,6 +4804,9 @@ impl HostHeap {
     }
 
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        // Lists already sent read the slot as it is: new memory a view
+        // could show is waited for first (`VICTORY_RESIDENT_LATER`).
+        crate::host::settle();
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + index as usize * self.step as usize,
         }
@@ -4812,25 +4921,30 @@ impl HostHeap {
             }
             return None;
         }
-        // SAFETY: the handle is a descriptor slot in title memory.
-        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-        // Generations start at 1, so a made slot's key is never 0.
-        let key = u64::from(generation) << 32 | u64::from(i);
         // Made from this record, and nothing has changed it: most of the
         // asks, from five recording threads, behind one lock while another
         // held it to make a descriptor (15 % of a recording thread's time in
         // the opening, profile cpu-1).
-        if tag == VIEW_TAG
-            && quick_mirror()
-            && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+        if quick_mirror()
+            && let Some([_, i, generation]) = super::record_at(handle)
+            && self.quick.get(index as usize).is_some_and(|k| {
+                k.load(Ordering::Acquire) == (u64::from(generation) << 32 | u64::from(i))
+            })
             && let Some(view) = view_at(i, generation)
         {
             return Some(view);
         }
         let held = self.made.lock(index);
+        // A competing mirror may have published a newer record while we waited.
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let key = u64::from(generation) << 32 | u64::from(i);
         let shown = self.made.get(index).unwrap_or(0);
-        let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
-        let Some(view) = view else {
+        let record = (tag == VIEW_TAG).then(|| super::with_view_at(i, generation, |v| {
+            (v.clone(), view_address(v).unwrap_or(0))
+        })).flatten();
+        self.write_view_address(index, record.as_ref().map_or(0, |r| r.1));
+        let Some((view, _)) = record else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
             if shown != 0 {
@@ -4959,7 +5073,7 @@ impl HostHeap {
     /// Whether slot `index` was made from no record: what [`HostHeap::mirror`]
     /// would find before it did nothing for one that holds no view.
     pub(crate) fn shows_none(&self, index: u32) -> bool {
-        self.made.get(index).unwrap_or(0) == 0
+        self.made.get(index).unwrap_or(0) == 0 && !self.addressed.contains(index)
     }
 
     /// Slot `index` is made from record `key` and stays so (0: not). Under
@@ -5194,30 +5308,23 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { desc.Anonymous.Buffer };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    let address = base.checked_add(buffer.FirstElement.checked_mul(element)?)?;
+    Some((address, u64::from(buffer.NumElements) * element))
 }
 
-/// The address a shader finds in a descriptor of title memory: where a
-/// buffer view starts, or the ray-tracing structure of a structure's view
-/// (no resource: the view's description holds the address in words 4-5, and
-/// the shader walks the structure from there itself).
+/// The guest address where a constant buffer or buffer view starts,
+/// or the location stored in a ray-tracing acceleration-structure SRV.
 pub(crate) fn view_address(view: &View) -> Option<u64> {
     const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
     let words = match view {
-        View::Shader(_, Some(desc)) => Some(&desc[..]),
-        View::Placed(false, _, desc) => Some(&desc[..10]),
-        _ => None,
+        View::Constant(address, _) => return Some(*address),
+        View::Shader(_, Some(desc)) if desc[1] == STRUCTURE => &desc[..],
+        View::Placed(false, _, desc) if desc[1] == STRUCTURE => &desc[..10],
+        View::Shader(_, Some(desc)) | View::Unordered(_, _, Some(desc)) if desc[1] != 1 => return None,
+        _ => return buffer_range(view).map(|range| range.0),
     };
-    if let Some(w) = words
-        && w[1] == STRUCTURE
-    {
-        let at = u64::from(w[4]) | u64::from(w[5]) << 32;
-        return (at != 0).then_some(at);
-    }
-    buffer_range(view).map(|range| range.0)
+    let address = u64::from(words[4]) | u64::from(words[5]) << 32;
+    (address != 0).then_some(address)
 }
 
 /// The title memory the host slot of buffer view `view` is made on
@@ -5297,10 +5404,8 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
     } else {
         crate::resource::element(desc.Format.0 as u32)?.0
     };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    let address = base.checked_add(buffer.FirstElement.checked_mul(element)?)?;
+    Some((address, u64::from(buffer.NumElements) * element))
 }
 
 /// The host resource a slot made by [`make`] views, if any.
@@ -8707,6 +8812,62 @@ void main() {
     }
 
     #[test]
+    fn guest_view_addresses_follow_title_records_and_deferred_copies() {
+        let Some(heap) = HostHeap::new(false, 2) else { return };
+        let (_, _, data) = heap.strides.as_ref().expect("mapped view metadata");
+        let entry = |index: usize| {
+            assert!(index <= heap.count as usize + 1);
+            // SAFETY: header, title slots and sentinel in the mapped upload buffer.
+            unsafe {
+                ((*data as *const u8).add(VIEW_ADDRESSES_OFFSET as usize) as *const u64)
+                    .add(index).read_volatile()
+            }
+        };
+        let record = |view| {
+            let [i, generation] = crate::descriptor::words_for(view);
+            [VIEW_TAG, i, generation]
+        };
+        let acceleration = |address: u64| {
+            let mut desc = [0; 10];
+            desc[1] = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+            desc[4] = address as u32;
+            desc[5] = (address >> 32) as u32;
+            record(View::Shader(0, Some(desc)))
+        };
+        let address = 0x0000_0012_3456_7800;
+        let structure = acceleration(address);
+        let constant = record(View::Constant(0x0000_0010_4321_0000, 256));
+        let empty = [0u32; 3];
+        assert_eq!([entry(0), entry(1), entry(2), entry(3)], [2, 0, 0, 0]);
+        heap.mirror(1, structure.as_ptr() as u64, false);
+        assert_eq!(entry(2), address);
+
+        // Change just the logical record while its physical descriptor is deferred.
+        heap.copied_view_address(1, constant.as_ptr() as u64);
+        assert_eq!(entry(2), 0x0000_0010_4321_0000);
+        heap.mirror(1, structure.as_ptr() as u64, false);
+        assert_eq!(entry(2), address);
+        heap.mirror(1, empty.as_ptr() as u64, false);
+        assert_eq!(entry(2), 0);
+
+        let mut resource = [0; 14];
+        resource[0] = 1;
+        let mut desc = [0; 16];
+        desc[1] = 1; // buffer SRV, first element 3, stride 16
+        desc[4] = 3;
+        desc[7] = 16;
+        desc[10] = address as u32;
+        desc[11] = (address >> 32) as u32;
+        let placed = record(View::Placed(false, resource, desc));
+        heap.copied_view_address(0, placed.as_ptr() as u64);
+        assert_eq!(entry(1), address + 48);
+        assert!(!heap.shows_none(0));
+        heap.mirror(0, empty.as_ptr() as u64, false);
+        assert!(heap.shows_none(0));
+        assert_eq!([entry(1), entry(2), entry(3)], [0, 0, 0]);
+    }
+
+    #[test]
     fn dynamic_slots_populate_and_clear_stride_table() {
         use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
         let Some(heap) = HostHeap::new(false, 4) else {
@@ -9012,7 +9173,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 };
 
                 harness.list.CopyBufferRegion(&src_buf, 0, &upload_src, 0, 100);
-                harness.list.ResourceBarrier(&[transition(
+                crate::barstat::rb(&harness.list, &[transition(
                     &src_buf,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -9149,7 +9310,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     }
 
                     harness.list.CopyBufferRegion(&dst_buf, 0, &upload_dst, 0, 100);
-                    harness.list.ResourceBarrier(&[transition(
+                    crate::barstat::rb(&harness.list, &[transition(
                         &dst_buf,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -9164,7 +9325,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     );
                     harness.list.Dispatch(1, 1, 1);
 
-                    harness.list.ResourceBarrier(&[
+                    crate::barstat::rb(&harness.list, &[
                         transition(
                             &out_buf,
                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -9178,7 +9339,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     ]);
                     harness.list.CopyBufferRegion(&readback, 0, &out_buf, 0, 16);
                     harness.list.CopyBufferRegion(&readback, 16, &dst_buf, 0, 100);
-                    harness.list.ResourceBarrier(&[
+                    crate::barstat::rb(&harness.list, &[
                         transition(
                             &out_buf,
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -9733,4 +9894,9 @@ mod view_limit_tests {
             assert!(bad.is_empty(), "unexpected D3D12 heap validation errors: {bad:?}");
         }
     }
+}
+
+thread_local! {
+    /// Whether this thread is in [`HostHeap::mirror_for_pass`].
+    static FOR_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

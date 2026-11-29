@@ -574,6 +574,7 @@ impl HostPipeline {
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
+                            || slot == victory_shader::emit::SLOT_VIEW_ADDRESSES
                             || slot == victory_shader::emit::SLOT_MEMORY
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
@@ -739,7 +740,12 @@ impl HostPipeline {
                 use crate::shader_cache::{linked_shader, MeshLink};
                 linked_ps = stages
                     .get(1)
-                    .map(|(pixel, _)| linked_shader(&pixel.container, MeshLink::Pixel))
+                    .map(|(pixel, _)| {
+                        linked_shader(
+                            &pixel.container,
+                            MeshLink::Pixel { masked: pixel.masked },
+                        )
+                    })
                     .transpose()
                     .inspect_err(|error| tracing::warn!(%error, ?shaders, "pixel signature link failed"))
                     .ok()?;
@@ -1411,6 +1417,20 @@ mod tests {
         dxc.exists().then_some(dxc)
     }
 
+    /// The empty graphics root signature. Windows 10's own D3D12 refuses its
+    /// directly indexed heap flags (`E_INVALIDARG`) and only victory.exe
+    /// loads the Agility SDK, so there the test is skipped.
+    fn empty_root(device: &ID3D12Device) -> Option<(ID3D12RootSignature, Vec<u8>)> {
+        match root_signature(device, &[], &[], false) {
+            Ok(r) => Some(r),
+            Err(e) if e.code() == windows::Win32::Foundation::E_INVALIDARG => {
+                eprintln!("this D3D12 refuses directly indexed heaps (no Agility SDK); skipped");
+                None
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+
     fn compile(dxc: &Path, dir: &Path, src: &str, profile: &str) -> Vec<u8> {
         let (hlsl, out) = (
             dir.join(format!("{profile}.hlsl")),
@@ -1452,7 +1472,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ms = compile(&dxc, dir.path(), MS, "ms_6_5");
         let ps = compile(&dxc, dir.path(), PS, "ps_6_5");
-        let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
+        let Some((root, root_blob)) = empty_root(&host.device) else { return };
         let mut g = GraphicsState::default();
         // This pipeline has only a color target, with no depth buffer.
         g.depth.DepthEnable = false.into();
@@ -1548,12 +1568,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vs = compile(&dxc, dir.path(), VS, "vs_6_5");
         let ps = compile(&dxc, dir.path(), PS, "ps_6_5");
-        // Heap-indexed root signatures need shader model 6.6; the test binary
-        // runs on the in-box D3D12 runtime, which refuses them without it.
-        let Ok((root, root_blob)) = root_signature(&host.device, &[], &[], false) else {
-            eprintln!("no heap-indexed root signatures on this runtime; skipped");
-            return;
-        };
+        let Some((root, root_blob)) = empty_root(&host.device) else { return };
 
         let mut g = GraphicsState::default();
         // Subobject 21 (`DEPTH_STENCIL1`) enables depth bounds.
@@ -1738,7 +1753,7 @@ mod tests {
                 list.list
                     .IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 list.list.DrawInstanced(3, 1, 0, 0);
-                list.list.ResourceBarrier(&[crate::host::transition(
+                crate::barstat::rb(&list.list, &[crate::host::transition(
                     &color,
                     D3D12_RESOURCE_STATE_RENDER_TARGET,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -1765,7 +1780,7 @@ mod tests {
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
                 };
                 list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
-                list.list.ResourceBarrier(&[crate::host::transition(
+                crate::barstat::rb(&list.list, &[crate::host::transition(
                     &color,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                     D3D12_RESOURCE_STATE_RENDER_TARGET,

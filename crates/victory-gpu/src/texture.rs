@@ -171,11 +171,97 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// Linear planes the CPU writes ([`Staging::movie_plane`]): the digest of
+    /// the memory at the last asking ([`Staging::plane_unchanged`]), the frame
+    /// of that asking and what it found, how many askings in a row found it
+    /// changed, and the frame until which it is taken as changing unasked.
+    plane: Option<Digest>,
+    plane_frame: u64,
+    plane_same: bool,
+    plane_changes: u32,
+    plane_trust_until: u64,
 }
+
+impl Last {
+    /// Tracks whether a linear plane's memory changed since the last check.
+    ///
+    /// If the plane already changed earlier in `frame`, subsequent checks in the
+    /// same frame reuse `false` so every list uploads it. If the earlier check
+    /// in `frame` found it unchanged, re-sampling catches any mid-frame write
+    /// immediately rather than skipping a list on stale bytes. Four consecutive
+    /// changing checks enter a 30-frame video trust window.
+    ///
+    /// Ported from `readmet3xt-lab/foxhound` commit `4349ab56` (GPL-3.0-or-later).
+    fn plane_step(&mut self, frame: u64, sample: impl FnOnce() -> Digest) -> bool {
+        const VIDEO: u32 = 4;
+        const TRUST: u64 = 30;
+        if frame < self.plane_trust_until {
+            return false;
+        }
+        if self.plane.is_some() && self.plane_frame == frame && !self.plane_same {
+            return false;
+        }
+        let now = sample();
+        let same = self.plane == Some(now);
+        self.plane = Some(now);
+        self.plane_frame = frame;
+        self.plane_same = same;
+        if same {
+            self.plane_changes = 0;
+        } else {
+            self.plane_changes += 1;
+            if self.plane_changes >= VIDEO {
+                self.plane_changes = 0;
+                self.plane_trust_until = frame + TRUST;
+            }
+        }
+        same
+    }
+}
+
+/// Whether a linear plane the CPU writes is uploaded again only when its
+/// memory changed (`VICTORY_PLANE_SAME=0`: by every list that uses it, every
+/// frame, as before).
+///
+/// Ported from `readmet3xt-lab/foxhound` commit `4349ab56` (GPL-3.0-or-later).
+/// Every single-level linear R8 texture counts as such a plane, and each list
+/// that used one filled an upload buffer with all of it when submitted,
+/// changed or not (`readmet3xt-lab/foxhound` opt3-prof2: `fill_plane` took
+/// ~20% of submitting-thread samples and 19 ms / 25 MB per frame in a world
+/// cutscene with no video).
+fn plane_same() -> bool {
+    crate::toggled!("VICTORY_PLANE_SAME")
+}
+
+/// Since the start: uploads of linear CPU-written planes recorded, uploads
+/// skipped because memory had not changed, and skipped bytes.
+static PLANES: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Frames a guarded texture is hashed at every check from its first check,
 /// and after the hash found a change the guard did not see.
 const HOT_FRAMES: u64 = 64;
+
+/// Every how many frames a partly mapped texture is read while the guards
+/// see no write to it (reading around unmapped pages is slow).
+const PARTIAL_EVERY: u64 = 30;
+
+/// Whether a partly mapped texture last read in frame `at` is read again in
+/// `frame`: once a frame while the guards see writes to it, else every
+/// [`PARTIAL_EVERY`]th frame. A texture streamed into pages mapped with
+/// another's bytes was read with those, and kept them for up to 30 frames
+/// after its own texels landed: blocks of noise on the shirt of a close-up.
+fn partial_due(at: Option<u64>, frame: u64, written: bool) -> bool {
+    at.is_none_or(|at| if written { frame != at } else { frame >= at + PARTIAL_EVERY })
+}
+
+/// Whether a write the guards see makes a partly mapped texture read again
+/// the next frame (`VICTORY_PARTIAL_WRITTEN=1`; off by default: every 30th
+/// frame only, as before).
+fn partial_written() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PARTIAL_WRITTEN").is_some_and(|v| v == "1"))
+}
 
 /// Whether a guarded texture whose memory the hash found changed although
 /// the guard saw no write is hashed at every check for a while
@@ -390,7 +476,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             D3D12_RESOURCE_STATES(state as i32),
         );
         // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        unsafe { crate::barstat::rb(&list.list, &[barrier]) };
         before
     });
     if !first && before.is_none() {
@@ -440,20 +526,17 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
     unsafe {
-        list.list
-            .ResourceBarrier(&[crate::host::transition(buffer, common, written)]);
+        crate::barstat::rb(&list.list, &[crate::host::transition(buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(buffer, written, read)]);
+        crate::barstat::rb(&list.list, &[crate::host::transition(buffer, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
         }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(buffer, read, common)]);
+        crate::barstat::rb(&list.list, &[crate::host::transition(buffer, read, common)]);
     }
     list.keep(buffer);
     // A draw that also writes the source (a view of it handled before
@@ -980,6 +1063,22 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         let footprint = staging.footprints[0].Footprint;
         let pitch = footprint.RowPitch as usize;
         let bytes = pitch * staging.rows[0] as usize;
+        // Its memory is what it was when a list last recorded its upload:
+        // the host copy already holds these bytes.
+        if plane_same() && staging.uploaded.load(Relaxed) && staging.plane_unchanged() {
+            let n = PLANES[1].fetch_add(1, Relaxed) + 1;
+            PLANES[2].fetch_add(bytes as u64, Relaxed);
+            if n == 1 || n.is_multiple_of(20_000) {
+                tracing::info!(
+                    left_out = n,
+                    mb = PLANES[2].load(Relaxed) >> 20,
+                    uploaded = PLANES[0].load(Relaxed),
+                    "linear planes the CPU writes: uploads left out as their memory had not changed (VICTORY_PLANE_SAME=0: all made)"
+                );
+            }
+            return;
+        }
+        PLANES[0].fetch_add(1, Relaxed);
         let plane = staging.clone();
         let Some(source) = list.plane_upload(bytes as u64, (at, len), move |dst| {
             fill_plane(&plane.layout, at, len, dst, bytes, pitch);
@@ -1263,7 +1362,7 @@ fn record_upload(
             },
         };
         // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[aliasing]) };
+        unsafe { crate::barstat::rb(&list.list, &[aliasing]) };
     }
     crate::list::ensure_state(list, resource, COPY_DEST);
     // The staging/plane upload buffer lives until the list is reset.
@@ -1327,15 +1426,33 @@ fn fill_plane(
     bytes: usize,
     pitch: usize,
 ) {
-    let _pin = crate::watch::title_memory_reading();
     // SAFETY: the list owns this full upload allocation until its GPU work completes.
     let out = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, bytes) };
     let mip = &layout.mips[0];
-    if mip.offset == 0
+    let straight = mip.offset == 0
         && mip.pitch as usize * layout.desc.element_bytes as usize == pitch
-        && bytes <= len
-        && crate::host::read_into(at as *const _, out)
-    {
+        && bytes <= len;
+    // First without the runtime's lock on its mappings: a read that has every
+    // page reads the plane's bytes safely, and one that misses a page fails and
+    // retries below with the mapping lock held. Avoids submitting-thread waits
+    // behind XMemMapPhysicalPages (`readmet3xt-lab/foxhound` commit `4349ab56`,
+    // GPL-3.0-or-later; opt8 tl.70: 19 waits, 4.9 ms/frame).
+    // `VICTORY_PLANE_PIN=1`: always take the lock first, as before.
+    if !crate::asked_for!("VICTORY_PLANE_PIN") {
+        let read = if straight {
+            crate::host::read_into(at as *const _, out)
+        } else {
+            with_read(len, |read| {
+                crate::host::read_into(at as *const _, read)
+                    && layout.detile(read, 0, 0, out, pitch, bytes).is_ok()
+            })
+        };
+        if read {
+            return;
+        }
+    }
+    let _pin = crate::watch::title_memory_reading();
+    if straight && crate::host::read_into(at as *const _, out) {
         return;
     }
     with_read(len, |read| {
@@ -1672,6 +1789,17 @@ impl Staging {
         false
     }
 
+    /// Whether a linear plane's memory ([`Staging::movie_plane`]) matches the
+    /// digest from an earlier frame ([`plane_same`]).
+    fn plane_unchanged(&self) -> bool {
+        let frame = crate::frame::current();
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        last.plane_step(frame, || {
+            let (at, len) = self.memory();
+            with_title(at as *const u8, len, digest)
+        })
+    }
+
     /// Returns the bytes of title memory read.
     fn refresh_now(&self) -> usize {
         let whole = std::time::Instant::now();
@@ -1718,6 +1846,8 @@ impl Staging {
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // The guard saw no write: a change the hash finds came another way.
         let mut blind = false;
+        // The guard saw a write since the last check.
+        let mut seen = false;
         if !alone
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
@@ -1739,6 +1869,7 @@ impl Staging {
                 return 0;
             }
             blind = unwritten;
+            seen = !unwritten && partial_written();
         }
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
@@ -1807,11 +1938,15 @@ impl Staging {
             // there, the usual state while it streams in. Read through the
             // copy, which stands unmapped pages (zeros), and upload what
             // is there; nothing at all mapped changes nothing.
-            // shortcut: read again at most every 30 frames (reading around
-            // unmapped pages is slow, and nothing tells us when pages
-            // arrive): a mip that streams in shows up to 30 frames late.
+            // shortcut: read again at most every 30 frames while the guards
+            // see no write ([`partial_due`]): a change they miss shows up
+            // to 30 frames late.
             let frame = crate::frame::current();
-            if !exact && last.partial.is_some_and(|at| frame < at + 30) {
+            if !exact && !partial_due(last.partial, frame, seen) {
+                if seen {
+                    // Read in the next frame: the write is not forgotten.
+                    last.asked = 0;
+                }
                 return 0;
             }
             last.partial = Some(frame);
@@ -3063,6 +3198,347 @@ mod allocation_costs {
             };
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
+        }
+    }
+
+    #[test]
+    fn plane_step_skips_static_and_trusts_active_video() {
+        let mut last = super::Last::default();
+        let d = |seed: u8| super::digest(&[seed; 16]);
+        let samples = std::cell::Cell::new(0usize);
+        let mut step = |frame: u64, val: u8| {
+            last.plane_step(frame, || {
+                samples.set(samples.get() + 1);
+                d(val)
+            })
+        };
+
+        // First sample seeds baseline and triggers upload.
+        assert!(!step(1, 10));
+        assert_eq!(samples.get(), 1);
+        // Same frame after a change reuses cached false without re-hashing.
+        assert!(!step(1, 10));
+        assert_eq!(samples.get(), 1);
+        // Next frame with identical bytes skips upload; if still unchanged on
+        // a later call in the same frame it still skips, while a mid-frame
+        // write invalidates the skip immediately without a 1-frame delay.
+        assert!(step(2, 10));
+        assert!(step(2, 10));
+        assert_eq!(samples.get(), 3);
+        assert!(!step(2, 99));
+        assert_eq!(samples.get(), 4);
+        // Subsequent call in frame 2 after the mid-frame write reuses false.
+        assert!(!step(2, 99));
+        assert_eq!(samples.get(), 4);
+
+        // Four consecutive changing checks enter the 30-frame video trust window
+        // (1 change already counted on frame 2 above, plus 3 more below).
+        assert!(!step(3, 11)); // change 2
+        assert!(!step(4, 12)); // change 3
+        assert!(!step(5, 13)); // change 4 -> trust_until = 35
+        assert_eq!(samples.get(), 7);
+
+        // Inside the trust window [6..34], returns false without hashing.
+        assert!(!step(6, 13));
+        assert!(!step(34, 13));
+        assert_eq!(samples.get(), 7);
+
+        // At frame 35, trust expires and hashing resumes.
+        assert!(step(35, 13));
+        assert_eq!(samples.get(), 8);
+    }
+}
+
+#[cfg(test)]
+mod partial_tests {
+    use super::partial_due;
+
+    /// A partly mapped texture read with the bytes its pages held before
+    /// its texels landed is read again the frame after the guards see the
+    /// write, not 30 frames later; with no write, every 30th frame.
+    #[test]
+    fn a_partly_mapped_texture_is_read_again_after_a_write() {
+        assert!(partial_due(None, 100, false));
+        assert!(partial_due(None, 100, true));
+        assert!(!partial_due(Some(100), 100, true));
+        assert!(partial_due(Some(100), 101, true));
+        assert!(!partial_due(Some(100), 101, false));
+        assert!(!partial_due(Some(100), 129, false));
+        assert!(partial_due(Some(100), 130, false));
+    }
+}
+
+#[cfg(test)]
+mod alias_copy_tests {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    const WIDTH: u64 = 37;
+    const HEIGHT: u32 = 19;
+    const LEVELS: u16 = 3;
+    const LAYERS: u16 = 2;
+    const PARTS: usize = (LEVELS * LAYERS) as usize;
+
+    fn texture(
+        device: &ID3D12Device,
+        format: DXGI_FORMAT,
+        flags: D3D12_RESOURCE_FLAGS,
+    ) -> ID3D12Resource {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: WIDTH,
+            Height: HEIGHT,
+            DepthOrArraySize: LAYERS,
+            MipLevels: LEVELS,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Flags: flags,
+            ..Default::default()
+        };
+        let mut texture = None;
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut texture,
+                )
+                .unwrap();
+        }
+        texture.unwrap()
+    }
+
+    fn buffer(
+        device: &ID3D12Device,
+        heap: D3D12_HEAP_TYPE,
+        bytes: u64,
+        state: D3D12_RESOURCE_STATES,
+        flags: D3D12_RESOURCE_FLAGS,
+    ) -> ID3D12Resource {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: flags,
+            ..Default::default()
+        };
+        let mut buffer = None;
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: heap,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    state,
+                    None,
+                    &mut buffer,
+                )
+                .unwrap();
+        }
+        buffer.unwrap()
+    }
+
+    fn subresource(texture: &ID3D12Resource, index: usize) -> D3D12_TEXTURE_COPY_LOCATION {
+        D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: index as u32,
+            },
+        }
+    }
+
+    fn placed(
+        buffer: &ID3D12Resource,
+        row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    ) -> D3D12_TEXTURE_COPY_LOCATION {
+        D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: *row,
+            },
+        }
+    }
+
+    /// Every word a different one, the first few the edges of the shared
+    /// exponent format (exponent 0 and 31, all mantissas set, the top bit).
+    fn word(part: usize, texel: usize) -> u32 {
+        const EDGES: [u32; 8] = [
+            0,
+            u32::MAX,
+            0xf800_0000,
+            0x07ff_ffff,
+            0x8000_0000,
+            0x0000_01ff,
+            0x0003_fe00,
+            0x07fc_0000,
+        ];
+        if part == 0 && texel < EDGES.len() {
+            return EDGES[texel];
+        }
+        let mut x = (part as u64) << 32 | texel as u64;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (x ^ (x >> 31)) as u32
+    }
+
+    /// Fills a `written` texture with [`word`]s, copies it into a `read`
+    /// one as [`super::alias`] does, straight across or through a buffer,
+    /// and reads every level and layer of the result back.
+    fn copied(
+        written: (DXGI_FORMAT, D3D12_RESOURCE_FLAGS),
+        read: (DXGI_FORMAT, D3D12_RESOURCE_FLAGS),
+        direct: bool,
+    ) -> Vec<Vec<u32>> {
+        let host = crate::host::host().unwrap();
+        let device = &host.device;
+        let from = texture(device, written.0, written.1);
+        let to = texture(device, read.0, read.1);
+        let mut rows = [[D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); PARTS]; 2];
+        let mut bytes = [0u64; 2];
+        unsafe {
+            for (i, texture) in [&from, &to].into_iter().enumerate() {
+                device.GetCopyableFootprints(
+                    &texture.GetDesc(),
+                    0,
+                    PARTS as u32,
+                    0,
+                    Some(rows[i].as_mut_ptr()),
+                    None,
+                    None,
+                    Some(&mut bytes[i]),
+                );
+            }
+        }
+        assert_eq!(bytes[0], bytes[1]);
+        for (a, b) in rows[0].iter().zip(&rows[1]) {
+            assert_eq!(a.Offset, b.Offset);
+            let (a, b) = (a.Footprint, b.Footprint);
+            assert_eq!((a.Width, a.Height, a.RowPitch), (b.Width, b.Height, b.RowPitch));
+        }
+        let rows = rows[0];
+        let bytes = bytes[0];
+        let upload = buffer(device, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE);
+        let back = buffer(device, D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE);
+        let between = buffer(device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        unsafe {
+            let mut data = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut data)).unwrap();
+            for (part, row) in rows.iter().enumerate() {
+                let f = row.Footprint;
+                for y in 0..f.Height as usize {
+                    let line = data.cast::<u8>().add(row.Offset as usize + y * f.RowPitch as usize).cast::<u32>();
+                    for x in 0..f.Width as usize {
+                        line.add(x).write_unaligned(word(part, y * f.Width as usize + x));
+                    }
+                }
+            }
+            upload.Unmap(0, None);
+        }
+        let list = host.new_list().unwrap();
+        let cmds = &list.list;
+        let (copy_dest, copy_source, common) = (
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        unsafe {
+            for (part, row) in rows.iter().enumerate() {
+                cmds.CopyTextureRegion(&subresource(&from, part), 0, 0, 0, &placed(&upload, row), None);
+            }
+            cmds.ResourceBarrier(&[crate::host::transition(&from, copy_dest, copy_source)]);
+            if direct {
+                for part in 0..PARTS {
+                    cmds.CopyTextureRegion(&subresource(&to, part), 0, 0, 0, &subresource(&from, part), None);
+                }
+            } else {
+                cmds.ResourceBarrier(&[crate::host::transition(&between, common, copy_dest)]);
+                for (part, row) in rows.iter().enumerate() {
+                    cmds.CopyTextureRegion(&placed(&between, row), 0, 0, 0, &subresource(&from, part), None);
+                }
+                cmds.ResourceBarrier(&[crate::host::transition(&between, copy_dest, copy_source)]);
+                for (part, row) in rows.iter().enumerate() {
+                    cmds.CopyTextureRegion(&subresource(&to, part), 0, 0, 0, &placed(&between, row), None);
+                }
+            }
+            cmds.ResourceBarrier(&[crate::host::transition(&to, copy_dest, copy_source)]);
+            for (part, row) in rows.iter().enumerate() {
+                cmds.CopyTextureRegion(&placed(&back, row), 0, 0, 0, &subresource(&to, part), None);
+            }
+        }
+        list.close();
+        host.execute(&[&list]);
+        unsafe { device.GetDeviceRemovedReason().unwrap() };
+        let mut parts = Vec::new();
+        unsafe {
+            let mut data = std::ptr::null_mut();
+            back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: bytes as usize }), Some(&mut data)).unwrap();
+            for row in &rows {
+                let f = row.Footprint;
+                let mut words = Vec::new();
+                for y in 0..f.Height as usize {
+                    let line = data.cast::<u8>().add(row.Offset as usize + y * f.RowPitch as usize).cast::<u32>();
+                    words.extend((0..f.Width as usize).map(|x| line.add(x).read_unaligned()));
+                }
+                parts.push(words);
+            }
+            back.Unmap(0, None);
+        }
+        parts
+    }
+
+    /// A copy straight across between the alias formats must leave the
+    /// same bits as the copy through a buffer, in both directions, from a
+    /// texture the host writes as a render target or with a shader too.
+    #[test]
+    fn a_direct_alias_copy_keeps_every_bit() {
+        if crate::host::host().is_none() {
+            eprintln!("skipping alias copy readback: no D3D12 device");
+            return;
+        }
+        let none = D3D12_RESOURCE_FLAG_NONE;
+        let shared = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+        let cases = [
+            ((DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), (shared, none)),
+            ((DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), (shared, none)),
+            ((DXGI_FORMAT_R32_SINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), (shared, none)),
+            ((shared, none), (DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)),
+            ((shared, none), (DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)),
+            ((shared, none), (DXGI_FORMAT_R32_SINT, none)),
+        ];
+        for (written, read) in cases {
+            let direct = copied(written, read, true);
+            let through = copied(written, read, false);
+            let mut texels = 0;
+            for (part, (direct, through)) in direct.iter().zip(&through).enumerate() {
+                for (texel, (&d, &t)) in direct.iter().zip(through).enumerate() {
+                    let want = word(part, texel);
+                    assert_eq!(t, want, "through a buffer, {written:?} to {read:?}, part {part} texel {texel}");
+                    assert_eq!(d, want, "straight across, {written:?} to {read:?}, part {part} texel {texel}");
+                }
+                texels += direct.len();
+            }
+            assert_eq!(texels, (37 * 19 + 18 * 9 + 9 * 4) * LAYERS as usize);
         }
     }
 }

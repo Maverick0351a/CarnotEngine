@@ -553,6 +553,8 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
         if wm::GetParent(hwnd).is_null() && !offscreen() {
             fullscreen(hwnd, orig_w, orig_h);
             english_input();
+            super::icon::start(hwnd);
+            super::theme::apply(hwnd);
             capture_mouse(hwnd, true);
         }
     }
@@ -578,6 +580,19 @@ extern "system" fn window_proc(
     }
     if message == wm::WM_SETFOCUS {
         english_input();
+    }
+    // The title's own icon is let through; ours arrive the same way.
+    if message == wm::WM_SETICON && !super::icon::is_ours(lparam) {
+        tracing::debug!(big = wparam == wm::ICON_BIG as usize, "icon: the title set its own");
+    }
+    // A live theme switch: the top-level window's caption follows it.
+    // SAFETY: a plain query on our window.
+    if message == wm::WM_SETTINGCHANGE && unsafe { wm::GetParent(hwnd) }.is_null() {
+        super::theme::apply_for_setting(hwnd, lparam);
+    }
+    if message == wm::WM_MOUSEWHEEL {
+        // The wheel as WheelUp / WheelDown in the mouse and keyboard bindings.
+        super::gameinput::mnk::wheel_scroll(hwnd, ((wparam >> 16) as u16 as i16).into());
     }
     match message {
         wm::WM_KILLFOCUS | wm::WM_NCDESTROY => {

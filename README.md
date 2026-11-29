@@ -88,11 +88,14 @@
 - You need Windows 10 or 11, 32 GB of RAM or more, an SSD and an NVIDIA
   GeForce RTX card with a recent driver. This repository and its releases
   contain no game files.
-- **The first start of each new version restarts by itself once.** A new
-  `victory.exe` runs at about 14 fps on its first start, and normally from then
-  on. So the first start plays about 20 seconds, says so at the top of the
-  picture, and starts the game again. It doesn't happen again for that version
-  (a mark is kept in `%LOCALAPPDATA%\victory\warmed`).
+- **The first start of each new version makes every shader first.** A new
+  `victory.exe`, with DLSS frame generation on, runs at about 14 fps on its first
+  start and normally from then on. So the first start translates and builds
+  every shader before the game's first frame, says so on the console, and then
+  plays at the usual frame rate. It takes a while, and it doesn't happen again
+  for that version (a mark is kept in `%LOCALAPPDATA%\victory\warmed`). The
+  older behaviour, play ten seconds and start the game again, is still there:
+  `--set VICTORY_WARMUP_RESTART=10`.
 - <a id="mfg-unlocker"></a>**RTX 20 and 30 cards: DLSS multi frame generation
   (MFG) works through the [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker)
   mod.** The fork supports loading it, but the mod is someone else's: it is not
@@ -296,6 +299,11 @@ speed, in the picture and in simply being able to play it:
   `--set VICTORY_WATER_VOLUME_PORTALS=1` separately enables an experimental
   lowering for the volume-portals compute shader on 32-lane hosts. An explicit
   `VICTORY_WAVE_WIDE` setting takes precedence.
+- **The screen stays on with a pad in hand.** The title's pad input arrives
+  through GameInput's synthetic pad, which the system's activity timer never
+  counts, so Windows turned the picture off mid-session on its display
+  timeout. A display and sleep request is now held for the whole run
+  (`VICTORY_KEEP_AWAKE=0` leaves the power plan alone).
 - **One command to play**: the launcher builds the layer the first time and
   applies what the menu saved.
 - **`Get-NVIDIA-DLSS.cmd`**: the eight NVIDIA files that are loaded, about

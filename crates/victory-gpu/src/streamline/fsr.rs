@@ -1163,6 +1163,7 @@ mod tests {
             no_dlss_fg: if dlss_fg_supported { None } else { Some(super::super::NoDlssFg::Card) },
             dlss_fg_asked: true,
             dlss_fg_supported,
+            mfg_loaded: false,
             fsr_asked: true,
             fsr_loaded,
             fsr_needs_dlss: !dlss,

@@ -173,6 +173,55 @@ fn check_cpu_features() -> Result<()> {
     check_cpu_features_with(has_avx2, skip.as_deref())
 }
 
+#[cfg(any(windows, test))]
+const SKIP_FILE_CHECK_ENV: &str = "VICTORY_SKIP_FILE_CHECK";
+
+/// A known build's required files (`victory_game::RequiredFile`) in the
+/// package folder `dir`. One that is not there stops the run before the
+/// title does, naming it, unless `skip` is `1` or nothing is executed. The
+/// title would stop later, with nothing saying why. One of another size is
+/// only told: there may be packagings that run with it.
+#[cfg(any(windows, test))]
+fn check_package_files(
+    build: &'static victory_game::KnownBuild,
+    dir: &Path,
+    execute: bool,
+    skip: Option<&str>,
+) -> Result<()> {
+    let check = victory_game::check_package(build, dir);
+    let shown = |path: &str| {
+        path.split('/')
+            .fold(dir.to_path_buf(), |p, part| p.join(part))
+            .display()
+            .to_string()
+    };
+    for (file, size) in &check.other_size {
+        println!(
+            "package files  {} is {size} bytes, not {} as in a copy that runs: if the title stops while loading, check this file",
+            shown(file.path),
+            file.size
+        );
+    }
+    if check.missing.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<String> = check
+        .missing
+        .iter()
+        .map(|f| format!("{} is not there: without it {}", shown(f.path), f.without))
+        .collect();
+    let message = format!(
+        "the game's files are incomplete, or from another packaging than this executable: {}. \
+         Verify the game's files, or copy them again",
+        list.join("; ")
+    );
+    println!("missing files  {message}");
+    if execute && skip != Some("1") {
+        anyhow::bail!("{message} ({SKIP_FILE_CHECK_ENV}=1 runs it anyway)");
+    }
+    Ok(())
+}
+
 /// The executable a run was pointed at: the file itself, or, given a folder, the one
 /// executable in it (of several, the one whose name begins with `game`).
 /// What to tell when the executable is not the retail build that the 1440p
@@ -356,6 +405,10 @@ pub fn run(
         }
         None => println!("build          unknown ({hash})"),
     }
+    if let Some(build) = build {
+        let skip = std::env::var(SKIP_FILE_CHECK_ENV).ok();
+        check_package_files(build, exe.parent().unwrap_or(Path::new(".")), execute, skip.as_deref())?;
+    }
     // (Not with the title's FidelityFX path asked for: DLSS, frame
     // generation and `VICTORY_FSR_PATH` take the title's FidelityFX
     // upscaler, which the known build's patches turn off.)
@@ -381,21 +434,21 @@ pub fn run(
         }
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
-                let [rw, rh] = mode.render_size([native_1440p::WIDTH, native_1440p::HEIGHT]);
+                let [rw, rh] = mode.render_size([native_1440p::width(), native_1440p::height()]);
                 println!(
                     "display        {}x{} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
-                    native_1440p::WIDTH,
-                    native_1440p::HEIGHT,
+                    native_1440p::width(),
+                    native_1440p::height(),
                     mode.name()
                 );
-                cfg.cache_subdir(&format!("images/native-1440p-upscaler-{}-sdr", mode.name()))?
+                cfg.cache_subdir(&format!("images/native-{}x{}-upscaler-{}-sdr", native_1440p::width(), native_1440p::height(), mode.name()))?
             }
             other => {
                 if let Some((_, Err(e))) = other {
                     println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
                 }
-                println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::WIDTH, native_1440p::HEIGHT);
-                cfg.cache_subdir(if render_1080p { "images/1080p-to-1440p-sdr" } else { "images/native-1440p-sdr" })?
+                println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::width(), native_1440p::height());
+                cfg.cache_subdir(&format!("images/{}-{}x{}-sdr", if render_1080p { "1080p-to" } else { "native" }, native_1440p::width(), native_1440p::height()))?
             }
         }
     } else if let Some(mode) = upscaler {
@@ -678,6 +731,26 @@ pub fn run(
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // The screen stays on while the title runs: the pad's input reaches the
+    // title through GameInput's synthetic pad, which the system's own activity
+    // timer never counts, so the power plan's display timeout would turn the
+    // picture off with the pad still in hand (`VICTORY_KEEP_AWAKE=0`: leave it
+    // to the power plan). Held until the title's main thread ends.
+    let _awake = if victory_hle::awake::asked() {
+        match victory_hle::awake::hold() {
+            Some(held) => {
+                println!("display        the screen stays on while the title runs");
+                Some(held)
+            }
+            None => {
+                println!("display        the screen could not be held on: the power plan's timeouts apply");
+                None
+            }
+        }
+    } else {
+        println!("display        the power plan's own screen timeout (VICTORY_KEEP_AWAKE=0)");
+        None
+    };
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
@@ -993,6 +1066,24 @@ impl LoaderLock {
 }
 
 #[cfg(test)]
+mod package_tests {
+    use super::check_package_files;
+
+    #[test]
+    fn a_missing_required_file_stops_the_run_unless_skipped() {
+        let build = &victory_game::KNOWN_BUILDS[0];
+        assert!(!build.required_files.is_empty());
+        let dir = std::env::temp_dir().join(format!("victory-package-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = check_package_files(build, &dir, true, None).unwrap_err().to_string();
+        assert!(err.contains("ttdb_graphics.ttpf") && err.contains("VICTORY_SKIP_FILE_CHECK=1"), "{err}");
+        assert!(check_package_files(build, &dir, true, Some("1")).is_ok());
+        assert!(check_package_files(build, &dir, false, None).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod absent_tests {
     use super::absent_title_dlls;
 
@@ -1221,7 +1312,8 @@ fn hex_str(bytes: &[u8]) -> String {
 /// either unless `own_upscaler`: they make the title keep its own upscaler,
 /// and the FidelityFX path of DLSS and frame generation needs the title's
 /// choice left alone), then
-/// any from `VICTORY_TITLE_PATCH=<rva>:<old hex>:<new hex>,...`. The old
+/// any from `VICTORY_TITLE_PATCH=<rva>:<old hex>:<new hex>,...` and
+/// `VICTORY_SKIP_TO_IIS`. The old
 /// bytes must be there (another build of the title is refused), and the
 /// patched copy has a file name of its own.
 #[cfg(windows)]
@@ -1250,6 +1342,12 @@ fn apply_title_patches(
         let rva = u32::from_str_radix(parts[0].trim().trim_start_matches("0x"), 16)?;
         patches.push((rva, from_hex(parts[1])?, from_hex(parts[2])?));
         names.push("VICTORY_TITLE_PATCH".to_owned());
+    }
+    // `VICTORY_SKIP_TO_IIS=1` or `all`: the title's -skipToIIS switch (`victory_loader::scenes`).
+    let skip = std::env::var("VICTORY_SKIP_TO_IIS").unwrap_or_default();
+    for p in victory_loader::scenes::patches(skip.trim()) {
+        patches.push(p);
+        names.push("VICTORY_SKIP_TO_IIS".to_owned());
     }
     if patches.is_empty() {
         return Ok(());

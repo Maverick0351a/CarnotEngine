@@ -205,7 +205,13 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
             };
             for n in 0..2 {
                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
-                std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).ok()?;
+                std::thread::Builder::new()
+                    .name(format!("uploads ahead {n}"))
+                    .spawn(move || {
+                        crate::cores::keep_off_the_frames_cores("uploads ahead");
+                        worker.work()
+                    })
+                    .ok()?;
             }
             Some(Queue(queue))
         })
@@ -273,6 +279,7 @@ impl Worker {
                 job.record(&self.list);
             }
             self.list.Close()?;
+            crate::host::before_send(&self.queue);
             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
             self.queue.Signal(&self.fence, value)?;
             // (Without an event: this waits.)

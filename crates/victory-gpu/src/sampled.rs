@@ -254,6 +254,22 @@ pub(crate) fn sampled_since(index: u32, cutoff: u64) -> Option<bool> {
     Some(seen_since(m.seen.get(index as usize)?.load(Relaxed), cutoff))
 }
 
+/// Whether `VICTORY_SAMPLED_MARKS=1` has completed at least one full sweep
+/// (`PARTS` frames) and a shader marked slot `index` within the last `frames`
+/// frames; `None` when sampled marks are off or still warming up.
+pub(crate) fn sampled_lately(index: u32, frames: u64) -> Option<bool> {
+    let m = MARKS.get()?.as_ref()?;
+    if COUNTS[0].load(Relaxed) < PARTS as u64 {
+        return None;
+    }
+    let last = TAKEN.load(Relaxed);
+    if last == u64::MAX {
+        return None;
+    }
+    let cutoff = last.saturating_sub(frames);
+    Some(seen_since(m.seen.get(index as usize)?.load(Relaxed), cutoff))
+}
+
 /// Whether a `seen` stamp is of frame `cutoff` or later (both by their low
 /// 32 bits; 0: never marked).
 fn seen_since(stamp: u32, cutoff: u64) -> bool {

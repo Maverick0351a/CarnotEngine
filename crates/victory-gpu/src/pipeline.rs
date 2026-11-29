@@ -64,6 +64,9 @@ pub(crate) struct Shader {
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// A pixel program's part in a mirror's view ([`crate::mirror`]).
+    #[cfg(windows)]
+    pub(crate) mirror: Option<crate::mirror::Part>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
     /// A pixel shader translated for draws under the console's sample mask
@@ -123,6 +126,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
+                mirror: (stage == "pixel").then(|| crate::mirror::part(bytes)).flatten(),
+                #[cfg(windows)]
                 translated: OnceLock::new(),
                 #[cfg(windows)]
                 masked: false,
@@ -148,6 +153,9 @@ pub(crate) struct Translated {
     pub(crate) stores: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
+    /// Whether it can store anywhere a later command may read, textures
+    /// included ([`writes`]).
+    pub(crate) writes: bool,
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
@@ -213,6 +221,7 @@ impl Shader {
                     hash: format!("{}-mask", self.hash),
                     container: self.container.clone(),
                     ambient: None,
+                    mirror: self.mirror,
                     translated: OnceLock::new(),
                     masked: true,
                     masked_twin: OnceLock::new(),
@@ -257,6 +266,7 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
         _ => None,
     });
+    let writes = stores || programs.iter().any(writes);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -279,6 +289,7 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         tables,
         stores,
         stores_by_address,
+        writes,
         picks: Default::default(),
     })
 }
@@ -465,6 +476,20 @@ fn classify_stores(program: &victory_shader::NativeProgram) -> (bool, bool) {
         }
     }
     (stores, by_addr)
+}
+
+/// Whether a console program can store to a texture (an image store or
+/// atomic), or code that does not decode: with [`stores`], whether a later
+/// command may read what it wrote.
+#[cfg(windows)]
+fn writes(program: &victory_shader::NativeProgram) -> bool {
+    use victory_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return true;
+    };
+    code.iter().any(|i| {
+        i.encoding == Encoding::Mimg && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
+    })
 }
 
 #[repr(C)]

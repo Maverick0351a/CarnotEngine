@@ -15,6 +15,7 @@ mod translate;
 #[cfg(windows)]
 mod warm;
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -395,9 +396,9 @@ enum Command {
         /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
-        /// Worker threads (default: every logical core).
+        /// Positive worker count (defaults to every logical core).
         #[arg(long)]
-        jobs: Option<usize>,
+        jobs: Option<NonZeroUsize>,
         /// Warm the run's shader cache: a file of shader hashes (the 16
         /// hex digits a run's log names a shader by, anywhere in a line);
         /// the containers with those hashes are translated into the
@@ -411,9 +412,9 @@ enum Command {
     /// of the translator.
     Shaders {
         paths: Vec<PathBuf>,
-        /// Worker threads (default: every logical core).
+        /// Positive worker count (defaults to every logical core).
         #[arg(long)]
-        jobs: Option<usize>,
+        jobs: Option<NonZeroUsize>,
     },
     /// Make the host pipelines of every pipeline the title ever created
     /// (runs with `VICTORY_PIPELINE_BOOK=1` write them down), so that the
@@ -621,7 +622,11 @@ fn main() -> Result<()> {
             if clear && let Err(e) = play::clear_shaders() {
                 println!("The shader cache was not cleared: {e:#}. Starting the game.");
             }
-            if preload {
+            // `preload` is the one asked for by a start that already named it (`--preload`, the F1
+            // menu's restart, `scripts\play-foxhound.ps1`); `ready.preload` is the first start of
+            // this victory.exe, which `prepare` decides and marks. Setting `VICTORY_PRELOAD` for
+            // it there would not work: it is read above, before `prepare` runs.
+            if preload || ready.preload {
                 play::preload(&ready.exe);
             }
             victory_core::logging::init("info");
@@ -672,12 +677,15 @@ fn main() -> Result<()> {
             if let Some(n) = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {
                 victory_shader::emit::set_host_max_wave(n);
             }
+            let jobs = jobs.map(NonZeroUsize::get);
             if let Some(file) = warm {
                 return translate::warm(paths, &file, jobs);
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
-        Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
+        Command::Shaders { paths, jobs } => {
+            translate::precompile(paths, jobs.map(NonZeroUsize::get))
+        }
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
         #[cfg(windows)]
@@ -836,6 +844,72 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 
 #[cfg(test)]
 mod tests {
+    use super::{Cli, Command};
+    use clap::Parser;
+
+    const SHADER_COMMANDS: &[&[&str]] = &[
+        &["translate", "synthetic-input"],
+        &["translate", "synthetic-input", "--warm", "synthetic-hashes"],
+        &["shaders", "synthetic-input"],
+    ];
+
+    fn parse_shader_jobs(args: &[&str], job_args: &[&str]) -> Result<Option<usize>, clap::Error> {
+        let cli = Cli::try_parse_from(
+            std::iter::once("victory")
+                .chain(args.iter().copied())
+                .chain(job_args.iter().copied()),
+        )?;
+        match cli.command {
+            Command::Translate { jobs, .. } | Command::Shaders { jobs, .. } => {
+                Ok(jobs.map(usize::from))
+            }
+            _ => unreachable!("expected a shader command"),
+        }
+    }
+
+    #[test]
+    fn shader_jobs_reject_zero() {
+        let mut accepted = Vec::new();
+        for args in SHADER_COMMANDS {
+            match parse_shader_jobs(args, &["--jobs", "0"]) {
+                Ok(jobs) => accepted.push((args, jobs)),
+                Err(error) => {
+                    assert_eq!(error.exit_code(), 2, "{args:?}: {error}");
+                    assert!(error.to_string().contains("--jobs"), "{error}");
+                }
+            }
+        }
+        assert!(accepted.is_empty(), "accepted --jobs 0: {accepted:?}");
+    }
+
+    #[test]
+    fn shader_jobs_reject_negative_and_overflow() {
+        let overflow = format!("{}0", usize::MAX);
+        for args in SHADER_COMMANDS {
+            for job_args in [&["--jobs=-1"][..], &["--jobs", &overflow]] {
+                let error = parse_shader_jobs(args, job_args).expect_err("invalid worker count");
+                assert_eq!(error.exit_code(), 2, "{args:?} {job_args:?}: {error}");
+                assert!(error.to_string().contains("--jobs"), "{error}");
+            }
+            assert!(parse_shader_jobs(args, &["--jobs", "-1"]).is_err());
+        }
+    }
+
+    #[test]
+    fn shader_jobs_preserve_positive_values_and_defaults() {
+        let maximum = usize::MAX.to_string();
+        for args in SHADER_COMMANDS {
+            assert_eq!(parse_shader_jobs(args, &[]).unwrap(), None, "{args:?}");
+            for (value, expected) in [("1", 1), ("4", 4), (maximum.as_str(), usize::MAX)] {
+                assert_eq!(
+                    parse_shader_jobs(args, &["--jobs", value]).unwrap(),
+                    Some(expected),
+                    "{args:?}"
+                );
+            }
+        }
+    }
+
     /// Real Windows is not Wine, so the Direct3D 12 check still runs here.
     #[test]
     fn windows_is_not_wine() {

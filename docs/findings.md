@@ -412,3 +412,13 @@ run).
 | `planning card_steps` (median) | 4.50 ms | 2.40 ms | -46.7 % |
 | `card_steps` fills/frame (median) | 6,499 | 1,510 | -76.8 % |
 | Card upload ranges/frame (median) | 3,462 | 656 | -81.0 % |
+
+- **Window and taskbar icon** (`VICTORY_ICON`; on by default, `0`: off). At the first top-level
+  window a worker thread reads the logo files the user's own `MicrosoftGame.config` names in
+  `ShellVisuals`, scales them with WIC to the DPI-correct big and small icon sizes and posts
+  `WM_SETICON`. `VICTORY_ICON=<file.ico|file.png>` uses that file instead. Nothing of the
+  title is stored in the repository. Not yet checked in a run (title bar, Alt+Tab, taskbar).
+
+- **Title bar follows the system theme** (`VICTORY_DARK_TITLE`: unset/`auto` follows the apps
+  setting, `1` always dark, `0` off). Sets `DWMWA_USE_IMMERSIVE_DARK_MODE` at the first top-level
+  window and again on a live theme switch. Not yet checked in a run.

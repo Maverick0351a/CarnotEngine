@@ -11,7 +11,7 @@ use crate::host::Host;
 
 /// Display-space lift of dark scene pixels, before the interface is blended.
 /// Zero preserves the title's output; the largest accepted lift is 0.3.
-fn shadow_lift() -> f32 {
+pub(crate) fn shadow_lift() -> f32 {
     std::env::var("VICTORY_SHADOW_LIFT")
         .ok()
         .and_then(|s| s.parse::<f32>().ok())
@@ -56,6 +56,12 @@ float4 ps(V v) : SV_Target {
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
     return float4(clean(o.rgb + s.rgb * (1 - clean1(o.a))), 1);
 }
+// One plane alone, unclamped: what a copy into a swap chain of its family
+// would show (a float swap chain keeps values above one).
+[RootSignature(RS)]
+float4 ps_single(V v) : SV_Target {
+    return float4(scene.SampleLevel(smooth_, v.uv, 0).rgb, 1);
+}
 "#;
 
 /// Whether the composer's clamp keeps a NaN from coming out black
@@ -70,7 +76,6 @@ pub(crate) struct Composer {
     pso: ID3D12PipelineState,
     views: Vec<ID3D12DescriptorHeap>,
     step: u32,
-    shadow_lift: f32,
     format: DXGI_FORMAT,
 }
 // SAFETY: D3D12 objects are free-threaded.
@@ -88,7 +93,19 @@ fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
 
 impl Composer {
     pub(crate) fn new(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
-        Self::for_device(&host.device, format, shadow_lift())
+        Self::for_device(&host.device, format)
+    }
+
+    /// Draws the first plane alone into a swap chain of `format`: for a
+    /// plane no swap chain can be copied from (the packed float formats).
+    /// [`Composer::record`] is given that plane twice; the second is unread.
+    pub(crate) fn single(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
+        Self::with_entry(&host.device, format, s!("ps_single"))
+    }
+
+    /// The back buffer format its pipeline draws into.
+    pub(crate) fn format(&self) -> DXGI_FORMAT {
+        self.format
     }
 
     /// The back buffer format its pipeline draws into.
@@ -99,11 +116,18 @@ impl Composer {
     fn for_device(
         device: &ID3D12Device,
         format: DXGI_FORMAT,
-        shadow_lift: f32,
+    ) -> windows::core::Result<Self> {
+        Self::with_entry(device, format, s!("ps"))
+    }
+
+    fn with_entry(
+        device: &ID3D12Device,
+        format: DXGI_FORMAT,
+        entry: PCSTR,
     ) -> windows::core::Result<Self> {
         let (vs, ps) = (
             compile(s!("vs"), s!("vs_5_1"))?,
-            compile(s!("ps"), s!("ps_5_1"))?,
+            compile(entry, s!("ps_5_1"))?,
         );
         // SAFETY: the blobs' own bytes, alive through the calls.
         unsafe {
@@ -144,7 +168,6 @@ impl Composer {
                 views: Vec::new(),
                 step: device
                     .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
-                shadow_lift,
                 format,
             })
         }
@@ -197,6 +220,7 @@ impl Composer {
                         },
                     },
                 };
+                crate::host::settle();
                 host.device
                     .CreateShaderResourceView(Some(plane.0), Some(&desc), at);
             }
@@ -206,7 +230,8 @@ impl Composer {
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
             list.SetGraphicsRootDescriptorTable(0, gpu);
-            list.SetGraphicsRoot32BitConstant(1, self.shadow_lift.to_bits(), 0);
+            // Read at each composition so F1 changes affect the next recorded frame.
+            list.SetGraphicsRoot32BitConstant(1, shadow_lift().to_bits(), 0);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
@@ -276,10 +301,10 @@ mod tests {
             [0.1, 0.2, 0.3, 1.0],
             [0.0, 0.25, 0.0, 0.5],
         ];
-        for lift in [0.0f32, 0.03] {
+        for lift in [0.0f32, 0.03, 0.12, 0.3] {
             let mut gpu = WarpHarness::new().expect("a D3D12 WARP adapter");
             let format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            let composer = Composer::for_device(&gpu.device, format, lift).unwrap();
+            let composer = Composer::for_device(&gpu.device, format).unwrap();
             let (readback, mapped, _) = gpu.shared_buffer(256);
             // SAFETY: every resource and descriptor remains alive until the
             // harness fence completes; all transitions and view formats agree.
@@ -372,7 +397,7 @@ mod tests {
                         },
                     );
                 }
-                l.ResourceBarrier(&[
+                crate::barstat::rb(&l, &[
                     crate::host::transition(
                         &base,
                         D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -389,7 +414,7 @@ mod tests {
                 l.SetGraphicsRootSignature(&composer.root);
                 l.SetPipelineState(&composer.pso);
                 l.SetGraphicsRootDescriptorTable(0, views.GetGPUDescriptorHandleForHeapStart());
-                l.SetGraphicsRoot32BitConstant(1, composer.shadow_lift.to_bits(), 0);
+                l.SetGraphicsRoot32BitConstant(1, lift.to_bits(), 0);
                 l.IASetPrimitiveTopology(
                     windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
                 );
@@ -406,7 +431,7 @@ mod tests {
                     bottom: 1,
                 }]);
                 l.DrawInstanced(3, 1, 0, 0);
-                l.ResourceBarrier(&[crate::host::transition(
+                crate::barstat::rb(&l, &[crate::host::transition(
                     &output,
                     D3D12_RESOURCE_STATE_RENDER_TARGET,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -563,7 +588,7 @@ mod tests {
                 };
                 cmds.ClearRenderTargetView(overlay_rtv, color, Some(&[rect]));
             }
-            cmds.ResourceBarrier(&[
+            crate::barstat::rb(&cmds, &[
                 crate::host::transition(&base, target, read),
                 crate::host::transition(&overlay, target, read),
             ]);
@@ -580,7 +605,7 @@ mod tests {
                     (3, 1),
                 )
                 .unwrap();
-            cmds.ResourceBarrier(&[crate::host::transition(
+            crate::barstat::rb(&cmds, &[crate::host::transition(
                 &output,
                 target,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,

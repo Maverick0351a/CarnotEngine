@@ -10,7 +10,7 @@
 //! are ignored anyway).
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, Converter};
@@ -47,7 +47,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 36] = [
+const KEYED: [&str; 38] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_SCALAR_SPLITS",
     "VICTORY_WATER_VOLUME_PORTALS",
@@ -77,6 +77,8 @@ const KEYED: [&str; 36] = [
     "VICTORY_LDS_LOOP_ATOMICS",
     "VICTORY_LDS_BOUNDS",
     "VICTORY_LDS_BOUNDS_EXEMPT",
+    "VICTORY_LDS_MESH_FREE",
+    "VICTORY_RAW_HIGH",
     "VICTORY_LOOPS_WAVE",
     "VICTORY_LDS_FIRST_INIT",
     "VICTORY_LDS_INIT_HOIST",
@@ -110,11 +112,7 @@ fn build() -> [u8; 32] {
         // So are the switches that pick the form of a translation ([`KEYED`]).
         for name in KEYED {
             bytes.extend_from_slice(name.as_bytes());
-            bytes.push(b'=');
-            if let Some(value) = std::env::var_os(name) {
-                bytes.extend_from_slice(value.as_encoded_bytes());
-            }
-            bytes.push(0);
+            append_setting_value(&mut bytes, std::env::var_os(name).as_deref());
         }
         // So is whether pixel programs keep the console's early depth test
         // (`VICTORY_EARLY_DEPTH=1`): only while it is on, so that the
@@ -155,6 +153,17 @@ fn build() -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
+/// Unset can select a built-in policy while an explicitly empty value opts out.
+/// Encode presence separately. Environment values cannot contain a NUL.
+fn append_setting_value(bytes: &mut Vec<u8>, value: Option<&std::ffi::OsStr>) {
+    bytes.push(b'=');
+    bytes.push(u8::from(value.is_some()));
+    if let Some(value) = value {
+        bytes.extend_from_slice(value.as_encoded_bytes());
+    }
+    bytes.push(0);
+}
+
 /// What tells one set of translations from another ([`build`]).
 pub(crate) fn translation() -> [u8; 32] {
     build()
@@ -172,6 +181,64 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     Ok(MISSES.load(Ordering::Relaxed) == misses)
 }
 
+/// Translations the pipeline workers run at once, when
+/// `VICTORY_TRANSLATE_JOBS` is set: `n`, or `auto` for the host's
+/// processors less the title's (an Xbox Series title has 7 cores, 14
+/// threads), at least one. Unset, the workers translate as many as they
+/// are. The title's own threads never wait here: a draw that asks for a
+/// shader first translates it at once.
+const TITLE_THREADS: usize = 14;
+
+struct Turns {
+    limit: usize,
+    busy: Mutex<usize>,
+    free: Condvar,
+}
+
+struct Turn<'a>(&'a Turns);
+
+impl Turns {
+    fn new(limit: usize) -> Self {
+        Self { limit: limit.max(1), busy: Mutex::new(0), free: Condvar::new() }
+    }
+
+    fn take(&self) -> Turn<'_> {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        while *busy >= self.limit {
+            busy = self.free.wait(busy).unwrap_or_else(|e| e.into_inner());
+        }
+        *busy += 1;
+        Turn(self)
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        self.0.free.notify_one();
+    }
+}
+
+/// A turn to translate when this is a pipeline worker (`pipeline::make`)
+/// and `VICTORY_TRANSLATE_JOBS` asks for a limit.
+fn worker_turn() -> Option<Turn<'static>> {
+    static TURNS: OnceLock<Option<Turns>> = OnceLock::new();
+    if !std::thread::current().name().is_some_and(|n| n.starts_with("victory-pipelines-")) {
+        return None;
+    }
+    let turns = TURNS.get_or_init(|| {
+        let asked = std::env::var("VICTORY_TRANSLATE_JOBS").ok()?;
+        let processors = std::thread::available_parallelism().map_or(2, |n| n.get());
+        let limit = match asked.trim() {
+            "auto" => processors.saturating_sub(TITLE_THREADS),
+            n => n.parse().ok()?,
+        };
+        tracing::info!(limit = limit.max(1), "translations at once on the pipeline workers");
+        Some(Turns::new(limit))
+    });
+    turns.as_ref().map(Turns::take)
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
@@ -179,7 +246,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 }
 
 pub(crate) enum MeshLink<'a> {
-    Pixel,
+    Pixel { masked: bool },
     Mesh(Option<&'a [u8]>),
 }
 
@@ -199,25 +266,22 @@ fn shader_variant(container: &[u8], link: Option<MeshLink<'_>>) -> Result<HostSh
     shader_variant_as(container, link, false)
 }
 
-fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<HostShader, String> {
-    use victory_shader::emit;
-    // (The container's name as run logs give it, for the settings that name programs.)
-    let translate = |c: &[u8]| {
-        let hash = blake3::hash(c).to_hex();
-        let run = || match &link {
-            None => emit::translate(c),
-            Some(MeshLink::Pixel) => emit::link_pixel(c),
-            Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
-        };
-        emit::with_program(&hash[..16], || if masked { emit::with_pixel_mask(run) } else { run() })
-        .map_err(|e| e.to_string())
-    };
-    let mut key = build();
-    if let Some(link) = &link {
+fn variant_masked(link: Option<&MeshLink<'_>>, masked: bool) -> bool {
+    masked || matches!(link, Some(MeshLink::Pixel { masked: true }))
+}
+
+fn variant_key(
+    base: [u8; 32],
+    link: Option<&MeshLink<'_>>,
+    masked: bool,
+) -> [u8; 32] {
+    let masked = variant_masked(link, masked);
+    let mut key = base;
+    if let Some(link) = link {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&key);
         match link {
-            MeshLink::Pixel => {
+            MeshLink::Pixel { .. } => {
                 hasher.update(b"linked pixel");
             }
             MeshLink::Mesh(pixel) => {
@@ -235,6 +299,39 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
         hasher.update(b"pixel-mask");
         key = *hasher.finalize().as_bytes();
     }
+    key
+}
+
+fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<HostShader, String> {
+    let masked = variant_masked(link.as_ref(), masked);
+    use victory_shader::emit;
+    // (The container's name as run logs give it, for the settings that name programs.)
+    let translate = |c: &[u8]| {
+        let _turn = worker_turn();
+        let hash = blake3::hash(c).to_hex();
+        let run = || match &link {
+            None => emit::translate(c),
+            Some(MeshLink::Pixel { .. }) => emit::link_pixel(c),
+            Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
+        };
+        emit::with_program(&hash[..16], || {
+            let out = if masked { emit::with_pixel_mask(run) } else { run() };
+            // (The programs still held to their header's LDS size, to find the face ones
+            // missing from the exempt list.)
+            #[cfg(feature = "diagnostics")]
+            if emit::lds_clamped() > 0 {
+                tracing::info!(
+                    shader = %&hash[..16],
+                    accesses = emit::lds_clamped(),
+                    mesh = emit::lds_clamped_mesh(),
+                    "LDS bounds kept"
+                );
+            }
+            out
+        })
+        .map_err(|e| e.to_string())
+    };
+    let key = variant_key(build(), link.as_ref(), masked);
     let shader = match CACHE.get() {
         Some(cache) => cached(cache, &key, container, translate),
         None => translate(container),
@@ -527,6 +624,78 @@ mod tests {
     }
 
     #[test]
+    fn unset_and_empty_settings_do_not_reuse_a_cached_translation() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let runs = AtomicU64::new(0);
+        let mut outputs = Vec::new();
+        for setting in [Some(""), None, Some("skip-one"), None, Some("")] {
+            let mut input = b"setting".to_vec();
+            append_setting_value(&mut input, setting.map(std::ffi::OsStr::new));
+            let build = blake3::hash(&input);
+            let result = cached(&cache, build.as_bytes(), b"synthetic", |_| {
+                runs.fetch_add(1, Ordering::Relaxed);
+                let mut value = shader();
+                value.dxil.push(match setting { None => 0, Some("") => 1, _ => 2 });
+                Ok(value)
+            }).unwrap();
+            outputs.push(*result.dxil.last().unwrap());
+        }
+        assert_eq!(outputs, [1, 0, 2, 0, 1]);
+        assert_eq!(runs.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn nv06_linked_pixel_mask_cache_identity() {
+        let base = [7u8; 32];
+
+        let linked = MeshLink::Pixel { masked: false };
+        let linked_masked = MeshLink::Pixel { masked: true };
+        let depth_only = MeshLink::Mesh(None);
+        let paired_a = MeshLink::Mesh(Some(b"synthetic pixel A"));
+        let paired_b = MeshLink::Mesh(Some(b"synthetic pixel B"));
+
+        assert!(!variant_masked(None, false));
+        assert!(variant_masked(None, true));
+        assert!(!variant_masked(Some(&linked), false));
+        assert!(variant_masked(Some(&linked_masked), false));
+        assert!(!variant_masked(Some(&depth_only), false));
+
+        let keys = [
+            variant_key(base, None, false),
+            variant_key(base, None, true),
+            variant_key(base, Some(&linked), false),
+            variant_key(base, Some(&linked_masked), false),
+            variant_key(base, Some(&depth_only), false),
+            variant_key(base, Some(&paired_a), false),
+            variant_key(base, Some(&paired_b), false),
+        ];
+
+        let distinct: std::collections::HashSet<_> =
+            keys.iter().collect();
+
+        assert_eq!(distinct.len(), keys.len());
+        assert_eq!(keys[0], base);
+
+        // Existing linked-pixel cache keys remain unchanged.
+        let mut hash = blake3::Hasher::new();
+        hash.update(&base);
+        hash.update(b"linked pixel");
+        assert_eq!(keys[2], *hash.finalize().as_bytes());
+
+        // The linked and masked modes compose into a distinct key.
+        let mut hash = blake3::Hasher::new();
+        hash.update(&keys[2]);
+        hash.update(b"pixel-mask");
+        assert_eq!(keys[3], *hash.finalize().as_bytes());
+
+        assert_eq!(
+            keys[3],
+            variant_key(base, Some(&linked_masked), true)
+        );
+    }
+
+    #[test]
     fn translations_come_back_from_the_cache() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path()).unwrap();
@@ -557,6 +726,29 @@ mod tests {
         // Failures are not stored.
         let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
         assert!(cached(&cache, &build, b"other", fail).is_err());
+    }
+
+    /// No more than the limit translate at once, and every one gets a turn.
+    #[test]
+    fn turns_hold_the_limit() {
+        use std::sync::atomic::AtomicU32;
+        let turns = &Turns::new(3);
+        let (now, most) = (&AtomicU32::new(0), &AtomicU32::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..12 {
+                s.spawn(move || {
+                    for _ in 0..20 {
+                        let _turn = turns.take();
+                        most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                        std::thread::yield_now();
+                        now.fetch_sub(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert!((1..=3).contains(&most.load(Ordering::SeqCst)));
+        assert_eq!(*turns.busy.lock().unwrap(), 0);
+        assert_eq!(Turns::new(0).limit, 1);
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {

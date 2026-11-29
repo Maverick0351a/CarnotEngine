@@ -1046,6 +1046,24 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// Whether a full wait recorded now in the title list `this` has anything
+/// to wait for (`crate::draw::State::wait_needed`).
+#[cfg(windows)]
+fn wait_needed(this: This) -> bool {
+    let mut needed = true;
+    with_state(this, |list, state| needed = state.wait_needed(list));
+    needed
+}
+
+/// `VICTORY_BARRIER_STATS`: the title's wait for shader writes just recorded on `this`
+/// (`global`: for every resource).
+#[cfg(windows)]
+fn title_wait(this: This, global: bool) {
+    if crate::barstat::on() {
+        with_state(this, |_, state| state.bar.wait(global));
+    }
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -1059,8 +1077,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         let needs_uav = barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        });
+        }) && wait_needed(this);
         let submit = |slice: &[Barrier]| {
+            if slice.iter().any(|h| h.kind == 2) {
+                title_wait(this, slice.iter().any(|h| h.kind == 2 && h.first.is_null()));
+            }
             if slice.is_empty() {
                 return;
             }
@@ -1075,7 +1096,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 )
             };
             // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
+            unsafe { crate::barstat::rb(&list.list, host) };
         };
         // With `VICTORY_NARROW_BARRIERS` (`legacy`), skip read-only buffer
         // transitions and split-barrier begins, and scope write-involving
@@ -1223,7 +1244,7 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
         let state = crate::host::legal_state(texture, state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        unsafe { crate::barstat::rb(&list.list, &[barrier]) };
     }
 }
 
@@ -1346,6 +1367,8 @@ impl CopyLaps {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
+    with_state(this, |_, state| state.wrote());
+    #[cfg(windows)]
     {
         let Some(list) = host_list(this) else {
             return;
@@ -1435,6 +1458,8 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    #[cfg(windows)]
+    with_state(this, |_, state| state.wrote());
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
@@ -1737,6 +1762,8 @@ extern "system" fn resolve(
     format: u32,
 ) {
     #[cfg(windows)]
+    with_state(this, |_, state| state.wrote());
+    #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
@@ -1805,6 +1832,28 @@ pub(crate) struct Rect {
     bottom: i32,
 }
 
+/// A clear the host never did, counted by why: 0 colour clear with no host
+/// list, 1 no view recorded at its handle, 2 no host texture, 3 to 5 the same
+/// for depth clears. The first of each kind is logged with its handle, then
+/// every 4096th.
+#[cfg(windows)]
+fn clear_lost(why: usize, handle: u64, resource: This) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LOST: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    const WHY: [&str; 3] = ["no host list", "no view at the handle", "no host texture"];
+    let n = LOST[why].fetch_add(1, Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(4096) {
+        tracing::warn!(
+            depth = why >= 3,
+            why = WHY[why % 3],
+            lost = n,
+            handle = format_args!("{handle:#x}"),
+            resource = ?resource,
+            "a clear the host never did"
+        );
+    }
+}
+
 extern "system" fn clear_rtv(
     this: This,
     handle: u64,
@@ -1813,16 +1862,20 @@ extern "system" fn clear_rtv(
     rects: *const Rect,
 ) {
     #[cfg(windows)]
+    with_state(this, |_, state| state.wrote());
+    #[cfg(windows)]
     {
-        let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
-        else {
-            return;
+        let Some(list) = host_list(this) else {
+            return clear_lost(0, handle, std::ptr::null());
+        };
+        let Some(record) = crate::descriptor::rtv_record(handle) else {
+            return clear_lost(1, handle, std::ptr::null());
         };
         let (Some(texture), Some(host)) = (
             crate::resource::host_resource(record.resource),
             crate::host::host(),
         ) else {
-            return;
+            return clear_lost(2, handle, record.resource);
         };
         // SAFETY: the title passes four floats (null is tolerated).
         let Some(color) = (unsafe { color.as_ref() }) else {
@@ -1838,7 +1891,7 @@ extern "system" fn clear_rtv(
         unsafe {
             if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
                 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-                list.list.ResourceBarrier(&[crate::host::transition(
+                crate::barstat::rb(&list.list, &[crate::host::transition(
                     texture,
                     State(before as i32),
                     State(RENDER_TARGET as i32),
@@ -1863,17 +1916,21 @@ extern "system" fn clear_dsv(
     rects: *const Rect,
 ) {
     #[cfg(windows)]
+    with_state(this, |_, state| state.wrote());
+    #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
-        let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
-        else {
-            return;
+        let Some(list) = host_list(this) else {
+            return clear_lost(3, handle, std::ptr::null());
+        };
+        let Some(record) = crate::descriptor::dsv_record(handle) else {
+            return clear_lost(4, handle, std::ptr::null());
         };
         let (Some(texture), Some(host)) = (
             crate::resource::host_resource(record.resource),
             crate::host::host(),
         ) else {
-            return;
+            return clear_lost(5, handle, record.resource);
         };
         let rects = (count > 0 && !rects.is_null()).then(|| {
             // SAFETY: the title passes `count` rectangles, laid out as the host's.
@@ -1960,6 +2017,8 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    #[cfg(windows)]
+    with_state(this, |_, state| state.wrote());
     const OCCLUSION: u32 = 0;
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
@@ -2049,10 +2108,13 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 }
                 crate::host::place::NARROW_STATS[8].fetch_add(1, Relaxed);
             }
-            // SAFETY: the same layout; no resource named.
-            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-            // SAFETY: an open list.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
+            title_wait(this, true);
+            if wait_needed(this) {
+                // SAFETY: the same layout; no resource named.
+                let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+                // SAFETY: an open list.
+                unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+            }
         }
     }
     let _ = (this, flags, control, address, size);
@@ -3297,10 +3359,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             if !crate::host::place::narrow_groups() && !group_waits(writes) {
                 return;
             }
-            // SAFETY: the same layout; no resource named.
-            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-            // SAFETY: an open list.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
+            title_wait(this, true);
+            if wait_needed(this) {
+                // SAFETY: the same layout; no resource named.
+                let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+                // SAFETY: an open list.
+                unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+            }
         }
     }
     #[cfg(not(windows))]

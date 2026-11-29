@@ -181,6 +181,7 @@ impl RetryGate {
 }
 
 fn fill() {
+    crate::cores::keep_off_the_frames_cores("victory-ahead");
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
