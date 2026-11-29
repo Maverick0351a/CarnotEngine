@@ -580,6 +580,14 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
     h.finalize().to_hex()[..32].to_owned()
 }
 
+/// `VICTORY_LIBRARY_LOADS=never`: nothing is loaded from the library, every
+/// pipeline is made and stored, for telling the driver's loads apart from
+/// its compiles when a run stalls in them. Unset: loads as before.
+fn never_load() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LIBRARY_LOADS").is_ok_and(|v| v.trim() == "never"))
+}
+
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
 pub(crate) fn pipeline(
@@ -600,15 +608,20 @@ pub(crate) fn pipeline(
         return create();
     };
     let began = std::time::Instant::now();
-    let loaded = {
-        let _all = one_call();
-        let _one = same_name(name);
-        let _call = call("load", name);
-        load(&library.library, PCWSTR(wide.as_ptr()))
+    let loaded = if never_load() {
+        Err(windows::core::Error::new(windows::Win32::Foundation::E_INVALIDARG, "VICTORY_LIBRARY_LOADS=never"))
+    } else {
+        let loaded = {
+            let _all = one_call();
+            let _one = same_name(name);
+            let _call = call("load", name);
+            load(&library.library, PCWSTR(wide.as_ptr()))
+        };
+        // The load read the library's file (see `trim`).
+        LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
+        TRIMMED.store(false, Ordering::Relaxed);
+        loaded
     };
-    // The load read the library's file (see `trim`).
-    LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
-    TRIMMED.store(false, Ordering::Relaxed);
     let refused = match loaded {
         Ok(pso) => {
             LOADED.fetch_add(1, Ordering::Relaxed);
