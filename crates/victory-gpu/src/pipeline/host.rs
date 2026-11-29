@@ -1420,7 +1420,7 @@ mod tests {
     /// The empty graphics root signature. Windows 10's own D3D12 refuses its
     /// directly indexed heap flags (`E_INVALIDARG`) and only victory.exe
     /// loads the Agility SDK, so there the test is skipped.
-    fn empty_root(device: &ID3D12Device) -> Option<(ID3D12RootSignature, Vec<u8>)> {
+    fn empty_root(device: &ID3D12Device) -> Option<(ID3D12RootSignature, Arc<[u8]>)> {
         match root_signature(device, &[], &[], false) {
             Ok(r) => Some(r),
             Err(e) if e.code() == windows::Win32::Foundation::E_INVALIDARG => {
@@ -1909,6 +1909,7 @@ mod tests {
             tables: crate::draw::TablePlan::new(&[], &[]),
             stores,
             stores_by_address: false,
+            writes: stores,
             picks: Default::default(),
         }));
         Arc::new(Shader {
@@ -1919,6 +1920,7 @@ mod tests {
             translated,
             masked: false,
             masked_twin: std::sync::OnceLock::new(),
+            mirror: None,
         })
     }
 
@@ -2749,7 +2751,7 @@ mod tests {
 
         list.close();
         host.execute(&[&list]);
-        state.tables_done();
+        state.tables_done(true);
 
         assert_eq!(host.log_messages(), None, "unexpected D3D12 InfoQueue error");
         if let Ok(iq) = host.device.cast::<ID3D12InfoQueue>() {
