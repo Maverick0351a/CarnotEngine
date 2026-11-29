@@ -1102,6 +1102,22 @@ fn pads_only_for(controls: Controls, mnk: bool) -> bool {
     }
 }
 
+/// Whether the active input path uses the keys pictured by the stock prompt renderer.
+#[cfg(windows)]
+pub fn uses_stock_key_prompts() -> bool {
+    stock_key_prompts_for(
+        controls(), mnk_on(), native_mouse_enabled(),
+        std::env::var_os("VICTORY_MNK_BINDINGS").is_some(),
+    )
+}
+
+#[cfg(windows)]
+fn stock_key_prompts_for(mode: Controls, mnk: bool, native_mouse: bool, bindings_set: bool) -> bool {
+    // The launcher also supplies bindings.ini in native mouse mode. Only the legacy
+    // sampler consumes that profile in fallback_for_seat; the native path uses fallback_key.
+    !pads_only_for(mode, mnk) && (native_mouse || !bindings_set)
+}
+
 /// MOUSE AND KEYBOARD in F1 (`VICTORY_MNK=1`).
 #[cfg(windows)]
 fn mnk_on() -> bool {
@@ -3668,6 +3684,22 @@ mod tests {
             assert!(pads_only_for(Controls::DualSense, mnk));
             assert!(!pads_only_for(Controls::Keyboard, mnk));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prompt_art_matches_the_active_input_path() {
+        use super::{Controls, stock_key_prompts_for};
+        // F1 AUTO: the launcher adds the profile when the user turns MNK on.
+        assert!(!stock_key_prompts_for(Controls::Auto, false, false, false));
+        assert!(stock_key_prompts_for(Controls::Auto, true, true, true));
+        // An explicit controller mode wins even with native mouse and a profile.
+        for mode in [Controls::Gamepad, Controls::DualSense] {
+            assert!(!stock_key_prompts_for(mode, true, true, true));
+        }
+        assert!(stock_key_prompts_for(Controls::Keyboard, false, false, false));
+        assert!(!stock_key_prompts_for(Controls::Keyboard, true, false, true));
+        assert!(stock_key_prompts_for(Controls::Auto, true, false, false));
     }
 
     #[test]
