@@ -399,7 +399,8 @@ speed, in the picture and in simply being able to play it:
 - **The F1 settings menu**, in every build: DLSS, frame generation, frame rate
   cap, console profile, picture size, the light estimates and the main speed
   switches, saved to `victory-settings.txt` and applied at the next start
-  ("SAVE AND RESTART NOW" does that for you; lines marked LIVE change at once).
+  ("SAVE AND RESTART NOW" does that for you, "SAVE AND CLOSE GAME" saves and
+  closes the game; lines marked LIVE change at once).
 - **The F3 stats panel**, in every build: frame rate and frame time, frames
   shown with frame generation, draws, how busy the GPU and the submitting
   thread are, copies, RAM and VRAM. The menu switches it too.
