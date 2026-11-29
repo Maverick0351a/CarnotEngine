@@ -464,6 +464,39 @@ fn xor_offset(pattern: &XorPattern, bits: u32, x: u32, y: u32, z: u32) -> u64 {
         .sum()
 }
 
+/// Invert the low address bits in a standard XOR block. The block and slice
+/// give the high coordinate bits. In each equation with just one coordinate
+/// bit still unknown, that bit is the address bit XOR the known parity.
+fn xor_coordinate(
+    pattern: &XorPattern,
+    block: [u32; 3],
+    origin: [u32; 3],
+    within: u32,
+) -> Option<[u32; 3]> {
+    // Each equation holds three 16-bit masks. Keep x, y and z separate even
+    // when an equation uses the same bit index on more than one axis.
+    let pack = |[x, y, z]: [u32; 3]| u64::from(x) | (u64::from(y) << 16) | (u64::from(z) << 32);
+    let mut coordinate = pack(origin);
+    let mut unknown = pack(block.map(|size| size - 1));
+    while unknown != 0 {
+        let before = unknown;
+        for (bit, row) in pattern.iter().enumerate() {
+            let mask = pack(row.map(u32::from));
+            let missing = mask & unknown;
+            if missing.is_power_of_two() {
+                if ((within >> bit) ^ (coordinate & mask).count_ones()) & 1 != 0 {
+                    coordinate |= missing;
+                }
+                unknown ^= missing;
+            }
+        }
+        if unknown == before {
+            return None;
+        }
+    }
+    Some([0, 16, 32].map(|shift| ((coordinate >> shift) as u16).into()))
+}
+
 type SwizzlePattern = [Vec<u32>; 3];
 static EMPTY_PATTERN: SwizzlePattern = [const { Vec::new() }; 3];
 
@@ -1010,15 +1043,19 @@ impl Layout {
             let at = r - m.offset;
             let block = at >> self.alignment.trailing_zeros();
             let within = (at & (self.alignment - 1)) as u32 & !(self.desc.element_bytes - 1);
+            let x_base = (block % per_row) as u32 * bw;
+            let y_base = (block / per_row) as u32 * bh;
+            if let Some(pattern) = self.xor {
+                let [x, y, z] = xor_coordinate(pattern, self.block, [x_base, y_base, z_of(0)], within)?;
+                return holds(i, x, y, z);
+            }
             let part = |axis: usize| -> Option<u32> {
                 let mask = self.pattern[axis].iter().fold(0, |m, &v| m | v);
                 let bits = within & mask;
                 self.pattern[axis].iter().position(|&v| v == bits).map(|p| p as u32)
             };
             let (xi, yi, zi) = (part(0)?, part(1)?, part(2).unwrap_or(0));
-            let x = (block % per_row) as u32 * bw + xi;
-            let y = (block / per_row) as u32 * bh + yi;
-            return holds(i, x, y, z_of(zi));
+            return holds(i, x_base + xi, y_base + yi, z_of(zi));
         }
         // The tail: one block at the start of the slice, its mips searched.
         if r >= self.alignment {
@@ -1665,6 +1702,47 @@ mod tests {
             layout.detile(&tiled, 0, 0, &mut round_trip, pitch, 256 * pitch).unwrap();
             assert_eq!(round_trip, linear);
         }
+    }
+
+    #[test]
+    fn coordinates_invert_configured_xor_standard_blocks() {
+        use Dimension::{Tex2d, Tex3d};
+        let mut checked = 0;
+        let mut mismatches = 0;
+        for config in [PipeConfig::Pipes8Packers4, PipeConfig::Pipes32Packers8] {
+            for (dimension, modes) in [
+                (Tex2d, &[17, 18, 21, 22, 24, 25, 26, 27][..]),
+                (Tex3d, &[17, 21, 24, 25, 26, 27][..]),
+            ] {
+                for &mode in modes {
+                    for bytes in [1, 2, 4, 8, 16] {
+                        let mut layout = Layout::new(&Desc {
+                            dimension, depth: 33, ..desc(301, 273, 2, bytes, Swizzle(mode))
+                        }).unwrap();
+                        layout.configure_xor(config);
+                        for (mip, m) in layout.mips.iter().enumerate() {
+                            assert!(m.tail.is_none());
+                            let mip = mip as u32;
+                            let depth = if dimension == Tex3d { m.depth } else { layout.slices };
+                            for (x, y, z) in [(0, 0, 0), (9, 13, 3), (m.width - 1, m.height - 1, depth - 1)] {
+                                let at = layout.offset(mip, x, y, z).unwrap();
+                                for byte in [at, at + u64::from(bytes - 1)] {
+                                    checked += 1;
+                                    if layout.coordinate(byte) != Some((mip, x, y, z)) {
+                                        mismatches += 1;
+                                    }
+                                }
+                            }
+                        }
+                        // The last standard block has padding beside the final column.
+                        let m = &layout.mips[0];
+                        let padding = layout.xor_address(layout.xor.unwrap(), m, m.width, 0, 0);
+                        assert_eq!(layout.coordinate(padding), None);
+                    }
+                }
+            }
+        }
+        assert_eq!(mismatches, 0, "wrong coordinates among {checked} XOR byte queries");
     }
 
     #[test]
