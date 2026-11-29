@@ -139,7 +139,9 @@ unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
     let &[a, b, c, d, e, _, _, x, y, z, 0x72, 0xf4] = code else {
         return false;
     };
-    if (at & 15) + 5 > 16 {
+    // (a form the stub has, before any room is taken: a loop of another form would reserve a
+    // region at every pass, as it faults again each time)
+    if (at & 15) + 5 > 16 || clzero_stub(at, at, [x, y, z]).is_none() {
         return false;
     }
     let cmp = [x, y, z];
@@ -676,5 +678,69 @@ mod tests {
         }
         assert!(clzero_stub(0x1000, 0x2000, [0x48, 0x39, 0xc0]).is_none(), "against rax itself");
         assert!(jump(0x1000, 0x9000_0000_0000).is_none(), "out of reach");
+    }
+
+    /// `clzero` loops more than 2 GiB apart (in two images, say) are each replaced. The room
+    /// for the stubs was one region, put near the first loop replaced, and a loop out of a
+    /// `jmp rel32`'s reach of it was emulated at every pass. (On an Intel CPU,
+    /// `crash::tests::clzero_loops_end_like_their_last_pass` runs such a loop in the test
+    /// program's image: when it was replaced first, `a_clzero_loop_becomes_plain_stores`,
+    /// whose loop is in memory of its own, failed, about one run of this crate's tests in
+    /// seven.)
+    #[test]
+    fn clzero_loops_far_apart_are_each_replaced() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        /// Memory at the highest free address (winnt.h; `windows-sys` has it in a module this
+        /// crate does not ask for).
+        const MEM_TOP_DOWN: u32 = 0x0010_0000;
+        if !std::is_x86_feature_detected!("cmpxchg16b") {
+            return; // nothing is replaced without it
+        }
+        // A function of (start, end): mov rax, rcx; the loop against rdx at 16; what rax became.
+        let mut code = vec![0x48, 0x89, 0xc8];
+        code.resize(16, 0x90);
+        code.extend([0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x72, 0xf4, 0xc3]);
+        // SAFETY: memory of our own, written and run inside it.
+        unsafe {
+            let low = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            let high = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN, PAGE_EXECUTE_READWRITE) as usize;
+            assert!(low != 0 && high != 0);
+            assert!(high.abs_diff(low) > 1 << 32, "{low:#x} and {high:#x} are within reach of each other");
+            for page in [high, low] {
+                std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len());
+                assert!(patch_clzero(page + 16, &code[16..28]), "the loop at {:#x}", page + 16);
+                assert_eq!(*((page + 16) as *const u8), 0xe9, "a jump at {:#x}", page + 16);
+                let mut block = vec![0xaau8; 64 * 4];
+                let base = block.as_mut_ptr() as usize;
+                let first = base.next_multiple_of(64);
+                let run: extern "system" fn(usize, usize) -> usize = std::mem::transmute(page);
+                assert_eq!(run(first, first + 128), first + 128);
+                let at = first - base;
+                assert!(block[at..at + 128].iter().all(|&b| b == 0));
+                assert!(block[..at].iter().chain(&block[at + 128..]).all(|&b| b == 0xaa));
+            }
+            VirtualFree(low as *mut _, 0, MEM_RELEASE);
+            VirtualFree(high as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// A loop of a form the stub lacks takes no room. It faults again at every pass, and
+    /// each try reserved a region of its own: here `cmp rax, rax`, which the decoder takes as
+    /// a loop against rax but the stub refuses.
+    #[test]
+    fn a_loop_the_stub_cannot_take_reserves_no_room() {
+        let code = [0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xc0, 0x72, 0xf4];
+        assert_eq!(decode::decode(&code), Some((ConsoleOnly::ClzeroLoop { end_reg: 0 }, 12)));
+        let page = [0u8; 64];
+        let at = (page.as_ptr() as usize).next_multiple_of(16);
+        let regions = || STUBS.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let before = regions();
+        for _ in 0..50 {
+            // SAFETY: nothing is written at `at` for a loop that is not replaced.
+            assert!(!unsafe { patch_clzero(at, &code) });
+        }
+        // (other tests may reserve a region or two meanwhile)
+        let more = regions() - before;
+        assert!(more < 10, "{more} regions reserved for a loop that was not replaced");
     }
 }
