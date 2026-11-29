@@ -5094,8 +5094,60 @@ impl State {
                 crate::host::settle_for_fence();
                 host.dynamic(n)
             }) else {
-                // No room: the draw must not run with the title's own
-                // offsets (slots never made for it); `bind` drops it.
+                // No room, but another list made a table of the same
+                // records this frame at another table: the draw reads that
+                // run, and this table's title slots are marked a table's as
+                // a made one's are.
+                if shared_tables()
+                    && same_tables()
+                    && let Some(first) = SharedTables::find_same(heap_key.0, host.id(), n, key.2)
+                {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        crate::copystat::add(crate::copystat::C::FreshSameUsed, 1);
+                        crate::copystat::add(crate::copystat::C::FreshSameUsedSlots, u64::from(n));
+                    }
+                    self.shared.push((heap_key.0, host.id(), first));
+                    self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+                    for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                        let handle = table + u64::from(u.table_offset_dwords) * 4;
+                        if let Some(view) = crate::descriptor::view(handle) {
+                            readable(list, u.kind, &view);
+                        }
+                    }
+                    for &k in selected.iter() {
+                        if group.entry(k).is_some() {
+                            continue;
+                        }
+                        let handle = table + u64::from(k) * 32;
+                        if let Some(view) = crate::descriptor::view(handle)
+                            && let Some(kind) = view_kind(&view)
+                        {
+                            readable(list, kind, &view);
+                        }
+                    }
+                    if let Some(title) = heap.index(table).filter(|first| first + n <= host.count()) {
+                        for k in 0..n {
+                            let read = group.entry(k).is_some() || selected.binary_search(&k).is_ok();
+                            if n <= 64 || group.entry(k).is_some() {
+                                host.slot_tabled(title + k);
+                            }
+                            let at = table + u64::from(k) * 32;
+                            if let Some(view) = crate::descriptor::view(at)
+                                && crate::descriptor::host::is_texture_view(&view)
+                            {
+                                host.texture_slot_tabled(title + k, read);
+                                if read {
+                                    host.mirror_after(list, title + k, at);
+                                }
+                            }
+                        }
+                    }
+                    made.push((slot, first * 32));
+                    continue;
+                }
+                // The draw must not run with the title's own offsets
+                // (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
                 continue;
             };
@@ -6244,6 +6296,17 @@ fn park_tables() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_PARK_TABLES"))
 }
 
+/// Whether a table that finds no dynamic slots reads a run another list
+/// made this frame from the same records at another table, rather than
+/// its draw being dropped (`VICTORY_SAME_TABLES=1`, with [`shared_tables`];
+/// off, dropped as before). In one frame of a flash of light the title asked
+/// for 451,641 slots against a ring of 606,784, 340,417 of them for tables
+/// remade, and 4,531 tables were refused.
+fn same_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SAME_TABLES"))
+}
+
 /// `n` dynamic slots of `host` once the tables parked in the title heap at
 /// `heap` went back, if any were.
 fn unparked_room(heap: usize, host: &crate::descriptor::host::HostHeap, n: u32) -> Option<u32> {
@@ -6265,6 +6328,9 @@ struct SharedTables {
     /// (title heap, host heap id, first dynamic slot): slot count, lists
     /// using it (0: parked), key.
     held: std::collections::HashMap<(usize, u64, u32), (u32, u32, (u64, u32, u64))>,
+    /// (title heap, host heap id, slot count, contents): the run of `made`
+    /// last made from them, at whichever table ([`same_tables`]).
+    same: std::collections::HashMap<(usize, u64, u32, u64), u32>,
     /// Runs parked.
     parked: u32,
     /// Parked runs of past frames, to go back once the lock is let go:
@@ -6279,6 +6345,7 @@ impl SharedTables {
         if self.frame != frame {
             self.frame = frame;
             self.made.clear();
+            self.same.clear();
             self.unparked(None);
         }
     }
@@ -6290,13 +6357,16 @@ impl SharedTables {
             return false;
         }
         let before = self.gone.len();
-        let (made, gone) = (&mut self.made, &mut self.gone);
+        let (made, same, gone) = (&mut self.made, &mut self.same, &mut self.gone);
         self.held.retain(|&(at, id, first), &mut (n, users, key)| {
             if users > 0 || heap.is_some_and(|h| h != (at, id)) {
                 return true;
             }
             if made.get(&((at, key), id)) == Some(&first) {
                 made.remove(&((at, key), id));
+            }
+            if same.get(&(at, id, key.1, key.2)) == Some(&first) {
+                same.remove(&(at, id, key.1, key.2));
             }
             gone.push((at, id, first, n));
             false
@@ -6311,7 +6381,20 @@ impl SharedTables {
     fn found(&mut self, frame: u64, key: FreshKey, id: u64) -> Option<u32> {
         self.this_frame(frame);
         let first = *self.made.get(&(key, id))?;
-        let users = &mut self.held.get_mut(&(key.0, id, first))?.1;
+        self.used(key.0, id, first)
+    }
+
+    /// The first slot of a run made this frame from the records `contents`
+    /// of `n` slots in title heap `heap` and host heap `id`, at any table,
+    /// now used by one list more.
+    fn found_same(&mut self, frame: u64, heap: usize, id: u64, n: u32, contents: u64) -> Option<u32> {
+        self.this_frame(frame);
+        let first = *self.same.get(&(heap, id, n, contents))?;
+        self.used(heap, id, first)
+    }
+
+    fn used(&mut self, heap: usize, id: u64, first: u32) -> Option<u32> {
+        let users = &mut self.held.get_mut(&(heap, id, first))?.1;
         if *users == 0 {
             self.parked -= 1;
         }
@@ -6322,6 +6405,7 @@ impl SharedTables {
     fn added(&mut self, frame: u64, key: FreshKey, id: u64, first: u32, n: u32) {
         self.this_frame(frame);
         self.made.insert((key, id), first);
+        self.same.insert((key.0, id, key.1.1, key.1.2), first);
         self.held.insert((key.0, id, first), (n, 1, key.1));
     }
 
@@ -6342,6 +6426,9 @@ impl SharedTables {
         if self.made.get(&((heap, key), id)) == Some(&first) {
             self.made.remove(&((heap, key), id));
         }
+        if self.same.get(&(heap, id, key.1, key.2)) == Some(&first) {
+            self.same.remove(&(heap, id, key.1, key.2));
+        }
         Some(n)
     }
 
@@ -6349,6 +6436,16 @@ impl SharedTables {
         let mut guard = SHARED_TABLES.lock().unwrap_or_else(|e| e.into_inner());
         let shared = guard.get_or_insert_with(Default::default);
         let found = shared.found(crate::frame::current(), key, id);
+        let gone = std::mem::take(&mut shared.gone);
+        drop(guard);
+        Self::give_back(gone);
+        found
+    }
+
+    fn find_same(heap: usize, id: u64, n: u32, contents: u64) -> Option<u32> {
+        let mut guard = SHARED_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = guard.get_or_insert_with(Default::default);
+        let found = shared.found_same(crate::frame::current(), heap, id, n, contents);
         let gone = std::mem::take(&mut shared.gone);
         drop(guard);
         Self::give_back(gone);
@@ -6825,6 +6922,42 @@ mod tests {
         assert_eq!(shared.dropped(1, 7, 300, false), Some(4));
         assert_eq!(shared.found(6, a, 7), None);
         assert!(shared.gone.is_empty());
+    }
+
+    #[test]
+    fn same_records_at_another_table_are_found_until_their_run_goes() {
+        let mut shared = SharedTables::default();
+        let (a, b) = ((1, (0x1000, 4, 9)), (1, (0x2000, 4, 9)));
+        assert_eq!(shared.found_same(5, 1, 7, 4, 9), None);
+        shared.added(5, a, 7, 100, 4);
+        // Another table of the same records, not another heap, host heap,
+        // count or contents.
+        assert_eq!(shared.found(5, b, 7), None);
+        assert_eq!(shared.found_same(5, 1, 7, 4, 9), Some(100));
+        assert_eq!(shared.found_same(5, 2, 7, 4, 9), None);
+        assert_eq!(shared.found_same(5, 1, 8, 4, 9), None);
+        assert_eq!(shared.found_same(5, 1, 7, 8, 9), None);
+        assert_eq!(shared.found_same(5, 1, 7, 4, 7), None);
+        // Parked, it is used again; once it goes back, it is not found.
+        assert_eq!(shared.dropped(1, 7, 100, true), None);
+        assert_eq!(shared.dropped(1, 7, 100, true), None);
+        assert_eq!(shared.parked, 1);
+        assert_eq!(shared.found_same(5, 1, 7, 4, 9), Some(100));
+        assert_eq!(shared.parked, 0);
+        assert_eq!(shared.dropped(1, 7, 100, false), Some(4));
+        assert_eq!(shared.found_same(5, 1, 7, 4, 9), None);
+        // The last made of the same records is the one found; a parked
+        // run unparked for room is not.
+        shared.added(5, a, 7, 200, 4);
+        shared.added(5, b, 7, 300, 4);
+        assert_eq!(shared.found_same(5, 1, 7, 4, 9), Some(300));
+        assert_eq!(shared.dropped(1, 7, 300, true), None);
+        assert_eq!(shared.dropped(1, 7, 300, true), None);
+        assert!(shared.unparked(Some((1, 7))));
+        assert_eq!(shared.found_same(5, 1, 7, 4, 9), None);
+        // Nor one of a frame gone by.
+        assert_eq!(shared.found_same(6, 1, 7, 4, 9), None);
+        assert_eq!(shared.dropped(1, 7, 200, true), Some(4));
     }
 
     #[test]
