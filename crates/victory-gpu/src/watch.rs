@@ -1004,13 +1004,17 @@ fn ask_rest(ranges: &[(usize, usize)]) {
             added.push((first, last));
             continue;
         }
-        // Not one write-watched reservation: ask each piece on its own.
-        for &(a, b) in pieces.iter().filter(|&&(a, b)| first <= a && b <= last) {
-            if !added.iter().any(|&(x, y)| x <= a && b <= y)
-                && let Some(pages) = kernel_written(a, b)
-            {
+        // Pieces are sorted by start and the merged groups are disjoint.
+        // Within this group, an earlier successful probe covers a piece
+        // exactly when its end reaches the end of that piece.
+        let begin = pieces.partition_point(|&(a, _)| a < first);
+        let end = begin + pieces[begin..].partition_point(|&(a, _)| a < last);
+        let mut covered_to = first;
+        for &(a, b) in &pieces[begin..end] {
+            if covered_to < b && let Some(pages) = kernel_written(a, b) {
                 written.extend(pages);
                 added.push((a, b));
+                covered_to = b;
             }
         }
     }
