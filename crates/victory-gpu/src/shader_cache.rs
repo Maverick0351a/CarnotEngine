@@ -6,8 +6,7 @@
 //! atomically; an entry that does not read back is translated again.
 //!
 //! The entry is our own encoding of [`HostShader`]: a field added to it
-//! must be added to `encode` and `decode` too (entries of older builds
-//! are ignored anyway).
+//! must be added to `encode` and `decode` too, and [`FORMAT`] raised.
 
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -18,16 +17,34 @@ use victory_shader::emit::{HostShader, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
+/// The form of an entry. This file is not part of the translator's
+/// fingerprint (`build.rs`), so a change to `encode` or `decode` that old
+/// entries do not read back right must raise it.
+pub(crate) const FORMAT: u32 = 1;
+
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
+/// `VICTORY_SHADER_CACHE_DAYS=n`: entries not used for `n` days are removed,
+/// on a thread of their own (a folder kept every translation each translator
+/// change made: 77,082 entries, 2.7 GB).
 pub fn use_shader_cache(dir: PathBuf) {
     #[cfg(windows)]
     crate::pipeline::samplers::use_folder(dir.with_file_name("pipelines"));
     match Cache::open(dir) {
         Ok(cache) => {
+            let days = std::env::var("VICTORY_SHADER_CACHE_DAYS").ok().and_then(|v| v.parse::<u64>().ok());
+            if let Some(days) = days.filter(|&d| d > 0) {
+                let cache = cache.clone();
+                let max_age = std::time::Duration::from_secs(days * 24 * 60 * 60);
+                let _ = std::thread::Builder::new()
+                    .name("shader cache prune".into())
+                    .spawn(move || {
+                        cache.prune(max_age);
+                    });
+            }
             let _ = CACHE.set(cache);
         }
         Err(e) => tracing::warn!(error = %e, "no shader cache"),
@@ -140,6 +157,7 @@ fn build() -> [u8; 32] {
             );
         }
         let mut bytes = env!("VICTORY_TRANSLATOR").as_bytes().to_vec();
+        bytes.extend_from_slice(&FORMAT.to_le_bytes());
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Whether atomic subtractions on group memory are loops ([`host_settings`]).
         bytes.extend_from_slice(b"atomic_sub_loops=");
@@ -436,13 +454,14 @@ fn cached(
     if let Some(shader) = std::fs::read(&path).ok().and_then(|bytes| decode(&bytes)) {
         if !victory_shader::emit::sampled_marks_on() && shader.root_uavs.contains(&victory_shader::emit::SLOT_SAMPLED) {
             tracing::debug!(
-                path = %path.display(),
+                entry = %entry_name(&path),
                 "shader cache entry carries SLOT_SAMPLED while VICTORY_SAMPLED_MARKS=0; translating again"
             );
             let _ = std::fs::remove_file(&path);
         } else {
             HITS.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(path = %path.display(), "shader from the cache");
+            Cache::mark_used(&path);
+            tracing::debug!(entry = %entry_name(&path), "shader from the cache");
             return Ok(shader);
         }
     }
@@ -451,12 +470,18 @@ fn cached(
     if let Some(shader) = converter.produced.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
         MISSES.fetch_add(1, Ordering::Relaxed);
         match published {
-            Ok(()) => tracing::debug!(path = %path.display(), "shader translated and cached"),
-            Err(error) => tracing::debug!(path = %path.display(), %error, "shader translated, cache write failed"),
+            Ok(()) => tracing::debug!(entry = %entry_name(&path), "shader translated and cached"),
+            Err(error) => tracing::debug!(entry = %entry_name(&path), %error, "shader translated, cache write failed"),
         }
         return Ok(shader);
     }
     Err(format!("{:#}", published.expect_err("successful conversion retains its shader")))
+}
+
+/// An entry's name without the folders above it (they are the user's).
+fn entry_name(path: &std::path::Path) -> String {
+    let parent = path.parent().and_then(|p| p.file_name()).unwrap_or_default();
+    format!("<path>/{}/{}", parent.to_string_lossy(), path.file_name().unwrap_or_default().to_string_lossy())
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
