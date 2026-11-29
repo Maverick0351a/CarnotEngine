@@ -973,6 +973,28 @@ pub(crate) fn pads_only() -> bool {
     false
 }
 
+/// Whether the title's prompts are to show keys: MOUSE AND KEYBOARD on in F1 or CONTROLS
+/// KEYBOARD, the opposite of [`pads_only`]. GAMEPAD and DUALSENSE never.
+#[cfg(windows)]
+pub fn key_prompts() -> bool {
+    !pads_only_for(controls(), mnk_on())
+}
+#[cfg(not(windows))]
+pub fn key_prompts() -> bool {
+    false
+}
+
+/// The keys MOUSE AND KEYBOARD binds to each gamepad control (`bindings.ini`), for the
+/// keyboard prompts; `None` while it is off or its file does not read.
+#[cfg(windows)]
+pub fn prompt_keys() -> Option<Vec<(victory_core::pad::PadControl, Vec<u8>)>> {
+    mnk::prompt_keys()
+}
+#[cfg(not(windows))]
+pub fn prompt_keys() -> Option<Vec<(victory_core::pad::PadControl, Vec<u8>)>> {
+    None
+}
+
 #[cfg(windows)]
 fn host() -> Box<dyn Source> {
     Box::new(host::Host::default())

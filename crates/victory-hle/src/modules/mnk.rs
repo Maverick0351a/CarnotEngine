@@ -3,6 +3,7 @@ use super::{
     RIGHT_STICK, UP, VIEW, X, Y,
 };
 use std::sync::atomic::Ordering::Relaxed;
+use victory_core::pad::PadControl;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{
@@ -208,6 +209,48 @@ fn load() -> Option<Bindings> {
     }
 }
 
+/// The keys bound to each gamepad control, first choice first, for the keyboard prompts
+/// (`victory_game::prompts::use_bound_keys`); `None` while mouse and keyboard is off. The right
+/// stick is the mouse, so it has none.
+pub(crate) fn prompt_keys() -> Option<Vec<(PadControl, Vec<u8>)>> {
+    config().map(|b| bound_controls(&b))
+}
+
+/// [`prompt_keys`] for one set of bindings.
+fn bound_controls(b: &Bindings) -> Vec<(PadControl, Vec<u8>)> {
+    const BUTTON_CONTROLS: [(u32, PadControl); 14] = [
+        (A, PadControl::A),
+        (B, PadControl::B),
+        (X, PadControl::X),
+        (Y, PadControl::Y),
+        (LEFT_SHOULDER, PadControl::LeftShoulder),
+        (RIGHT_SHOULDER, PadControl::RightShoulder),
+        (LEFT_STICK, PadControl::LeftStick),
+        (RIGHT_STICK, PadControl::RightStick),
+        (MENU, PadControl::Menu),
+        (VIEW, PadControl::View),
+        (UP, PadControl::Up),
+        (DOWN, PadControl::Down),
+        (LEFT, PadControl::Left),
+        (RIGHT, PadControl::Right),
+    ];
+    // In `AXES`' order.
+    const AXIS_CONTROLS: [PadControl; 6] = [
+        PadControl::LeftTrigger,
+        PadControl::RightTrigger,
+        PadControl::LeftStickLeft,
+        PadControl::LeftStickRight,
+        PadControl::LeftStickDown,
+        PadControl::LeftStickUp,
+    ];
+    let buttons = BUTTON_CONTROLS.iter().map(|&(bit, control)| {
+        let keys = b.buttons.iter().filter(|&&(_, on)| on == bit).map(|&(key, _)| key);
+        (control, keys.collect())
+    });
+    let axes = AXIS_CONTROLS.iter().zip(&b.axes).map(|(&control, keys)| (control, keys.clone()));
+    buttons.chain(axes).collect()
+}
+
 /// The bindings, read again each time F1's KEY BINDINGS wrote the file
 /// (`victory_gpu::MNK_BINDINGS_CHANGED`); a file that no longer reads keeps the last ones.
 fn config() -> Option<Arc<Bindings>> {
@@ -400,6 +443,17 @@ pub(super) fn sample() -> Option<PadState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prompts_name_the_bound_keys() {
+        let b = parse("A = Shift, Enter\nRT = Mouse1\nMoveUp = W").unwrap();
+        let keys = bound_controls(&b);
+        let of = |control| keys.iter().find(|(c, _)| *c == control).map(|(_, k)| k.clone());
+        assert_eq!(of(PadControl::A), Some(vec![16, 13]));
+        assert_eq!(of(PadControl::RightTrigger), Some(vec![1]));
+        assert_eq!(of(PadControl::LeftStickUp), Some(vec![b'W']));
+        assert_eq!(of(PadControl::B), Some(vec![]));
+        assert_eq!(of(PadControl::RightStickUp), None, "the mouse");
+    }
     #[test]
     fn continuous_motion_and_release() {
         let mut m = Mouse::default();

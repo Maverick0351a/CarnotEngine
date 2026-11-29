@@ -686,8 +686,19 @@ pub fn run(
     // generation is on (bound as before otherwise).
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
-    if execute && std::env::var_os("VICTORY_PROMPTS").is_none_or(|mode| mode == "keys") {
+    // Keys in the prompts only while the keys play: MOUSE AND KEYBOARD or CONTROLS KEYBOARD.
+    // They were shown whenever VICTORY_PROMPTS was unset and left out under MOUSE AND
+    // KEYBOARD, so a controller got keys and the keyboard got pad buttons (2026-11-29).
+    // VICTORY_PROMPTS=keys or =gamepad still decides by itself.
+    let key_prompts = match std::env::var("VICTORY_PROMPTS").as_deref() {
+        Ok("keys") => true,
+        Ok(_) => false,
+        Err(_) => victory_hle::modules::gameinput::key_prompts(),
+    };
+    if execute && key_prompts {
         show_keys_in_prompts(&image, build);
+    } else if execute {
+        println!("prompts        gamepad pictures: a controller plays");
     }
     if execute {
         let size = image.info().size_of_image as usize;
@@ -832,9 +843,12 @@ fn show_keys_in_prompts(
         println!("prompts        gamepad pictures: keyboard prompts require a known build");
         return;
     };
-    if std::env::var_os("VICTORY_MNK_BINDINGS").is_some() {
-        println!("prompts        gamepad pictures: keyboard prompts use the stock Victory bindings");
-        return;
+    // MOUSE AND KEYBOARD: its keys from bindings.ini, not the stand-in pad's.
+    if std::env::var_os("VICTORY_MNK_BINDINGS").is_some()
+        && let Some(keys) = victory_hle::modules::gameinput::prompt_keys()
+    {
+        victory_game::prompts::use_bound_keys(keys);
+        println!("prompts        keys of the mouse and keyboard bindings");
     }
     // SAFETY: the original executable's hash matched this build. The mapped
     // image is bound and no title thread is running yet.
