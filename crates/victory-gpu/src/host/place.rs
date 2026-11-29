@@ -33,7 +33,9 @@
 //!
 //! Copies to memory that has no host copy yet are done as before: nothing on
 //! the card has read or written it. So are those of more than 8 MiB out of
-//! memory shaders do not write (streaming).
+//! memory shaders do not write (streaming). With `VICTORY_BVH_SIZE_COPY=1`,
+//! a small one out of the ray-tracing builder's compacted sizes is done when
+//! its list has run instead ([`late_size_copy`]).
 
 use super::*;
 use crate::shadow::Shadow;
@@ -199,7 +201,48 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
 /// a place in a list is not what title memory holds at submission.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
-    crate::shadow::peek(src as u64, len as u64).filter(|s| s.written() && !s.in_place())
+    crate::shadow::peek(src as u64, len as u64).filter(|s| owned(s.written(), s.in_place(), s.stores_kept(), by_address_sources()))
+}
+
+/// `VICTORY_BVH_SIZE_COPY=1` (off unless asked for): a source that shaders
+/// store in by address without declaring it (the ray-tracing structure
+/// builder's compacted sizes, which the title copies from where the builder
+/// put them to its own structures in the same list) is copied out of its host
+/// copy on the card at the copy's place, as a declared one is. Off, such a
+/// source counts as the title's CPU's, and the copy takes the bytes title
+/// memory has at submission: the sizes from before the builder stored them.
+pub(crate) fn by_address_sources() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_SIZE_COPY").is_some_and(|v| v == "1"))
+}
+
+/// Whether a source's host copy is the shaders' ([`shaders_own`]): written by
+/// declared shader writes, or (`by_address`, [`by_address_sources`]) stored in
+/// by address; never one that is title memory itself. Pure, for testing.
+fn owned(written: bool, in_place: bool, stores_kept: bool, by_address: bool) -> bool {
+    !in_place && (written || (by_address && stores_kept))
+}
+
+/// With [`by_address_sources`]: a copy of at most this many bytes out of a
+/// buffer the builder stores in by address, into memory without a host copy,
+/// goes behind the list ([`late_size_copy`]).
+const LATE_MOST: usize = 64;
+
+/// `VICTORY_BVH_SIZE_COPY=1`: whether a copy that cannot be placed is one of
+/// the builder's sizes into memory the card does not hold (the title's own
+/// objects, which its CPU reads): then it is done when the list has run, as a
+/// bottom-of-pipe write, from title memory, which by then has what the card
+/// stored. Otherwise it stays at submission.
+pub(crate) fn late_size_copy(dst: usize, src: usize, len: usize) -> bool {
+    if !by_address_sources() || len > LATE_MOST || crate::shadow::peek(dst as u64, len as u64).is_some_and(|s| !s.in_place()) {
+        return false;
+    }
+    match crate::shadow::peek(src as u64, len as u64) {
+        // (A size the builder stored there comes back with the landing of its
+        // list: `crate::memory::small` declares it.)
+        None => crate::memory::in_size_pages(src as u64, len as u64),
+        Some(s) => owned(s.written(), s.in_place(), s.stores_kept(), true),
+    }
 }
 
 impl HostList {
@@ -391,6 +434,17 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn by_address_sources_are_the_shaders_only_when_asked() {
+        // (written, in place, stores kept, switch)
+        assert!(super::owned(true, false, false, false));
+        assert!(!super::owned(true, true, false, false));
+        assert!(!super::owned(false, false, true, false));
+        assert!(super::owned(false, false, true, true));
+        assert!(!super::owned(false, true, true, true));
+        assert!(!super::owned(false, false, false, true));
+    }
+
     /// What copies with two sides cost to make (ignored: a measurement for
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.

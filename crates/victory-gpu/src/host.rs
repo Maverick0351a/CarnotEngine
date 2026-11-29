@@ -275,6 +275,8 @@ struct Aside {
 // thread at a time (the lock).
 unsafe impl Send for Aside {}
 
+static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
+
 /// New memory of the card is mapped into its address space when this
 /// returns: a copy of a few bytes is sent to a queue of ours after the
 /// memory was made, which the system starts only when all mappings asked
@@ -282,7 +284,6 @@ unsafe impl Send for Aside {}
 /// that: run n11 was lost as n08 was with it alone.) Best done off a hot
 /// path: a tenth of a millisecond to some.
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
-    static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
     if !wait_resident() {
         return Ok(());
     }
@@ -357,6 +358,70 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
 
 /// Times, microseconds and the longest of [`mapped`].
 static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Runs `f` on the dedicated `COPY` queue under `ASIDE`'s lock, then signals
+/// and waits for completion so GPU page-table updates (`UpdateTileMappings`)
+/// are visible to every queue before returning.
+pub(crate) fn with_copy_queue_sync(
+    device: &ID3D12Device,
+    f: impl FnOnce(&ID3D12CommandQueue),
+) -> windows::core::Result<()> {
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: plain queue/fence/event initialization and synchronous fence wait.
+    unsafe {
+        if aside.is_none() {
+            let buffer = |kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| -> windows::core::Result<ID3D12Resource> {
+                let mut made: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: 256,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    state,
+                    None,
+                    &mut made,
+                )?;
+                made.ok_or_else(windows::core::Error::empty)
+            };
+            let from = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+            let to = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                ..Default::default()
+            })?;
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+            list.CopyBufferRegion(&to, 0, &from, 0, 16);
+            list.Close()?;
+            *aside = Some(Aside {
+                queue,
+                list: list.cast()?,
+                fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                event: CreateEventW(None, false, false, None)?,
+                value: 0,
+                _keep: (allocator, [from, to]),
+            });
+        }
+        let Some(a) = aside.as_mut() else { return Ok(()) };
+        f(&a.queue);
+        a.value += 1;
+        a.queue.Signal(&a.fence, a.value)?;
+        if a.fence.GetCompletedValue() < a.value {
+            a.fence.SetEventOnCompletion(a.value, a.event)?;
+            WaitForSingleObject(a.event, INFINITE);
+        }
+    }
+    Ok(())
+}
 
 /// New memory (made with [`not_resident`]) is resident when this returns.
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
@@ -1410,6 +1475,12 @@ pub(crate) struct HostList {
     /// ([`HostList::leave_open`]): that reset finds nothing to undo. The
     /// list's title calls and epoch then, each plus one (0: not left open).
     left_open: [std::sync::atomic::AtomicU64; 2],
+    /// A mesh pipeline is bound on the list ([`HostList::leave_mesh`]).
+    mesh_bound: std::sync::atomic::AtomicBool,
+    /// The times the rest pipeline was bound in place of a mesh pipeline
+    /// ([`crate::mesh_rest`]): a draw state that saw another number binds
+    /// its pipeline and root signature again.
+    rests: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -1629,20 +1700,9 @@ float plane(float4 p : SV_Position) : SV_Depth {
 }
 "#;
 
-/// Views of twins the pass reads, in a heap of ours used as a ring.
-/// shortcut: a view must last until its list has run; with one or two
-/// passes a frame the ring is far from coming round.
-const PLANE_VIEWS: u32 = 256;
-
-/// What the pass draws with: the heap of its views of twins, and per kind
-/// of twin (16-bit steps or floats) and depth format the root signature
-/// and pipeline, made when first needed (`None`: the host refused).
+/// Per kind of twin and depth format, the root signature and pipeline
+/// made when first needed (`None` if the host refused).
 struct PlanePass {
-    views: ID3D12DescriptorHeap,
-    cpu: usize,
-    gpu: u64,
-    step: u32,
-    next: AtomicU32,
     made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
 }
 
@@ -1655,81 +1715,60 @@ unsafe impl Send for PlanePass {}
 // SAFETY: as above.
 unsafe impl Sync for PlanePass {}
 
-fn plane_pass() -> Option<&'static PlanePass> {
-    static PASS: OnceLock<Option<PlanePass>> = OnceLock::new();
-    PASS.get_or_init(|| {
-        let host = host()?;
-        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        // SAFETY: plain heap creation and queries.
-        unsafe {
-            let views: ID3D12DescriptorHeap = host
-                .device
-                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: kind,
-                    NumDescriptors: PLANE_VIEWS,
-                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                    NodeMask: 0,
-                })
-                .ok()?;
-            Some(PlanePass {
-                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
-                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
-                step: host.device.GetDescriptorHandleIncrementSize(kind),
-                views,
-                next: AtomicU32::new(0),
-                made: Mutex::default(),
-            })
+/// A shader-visible heap owned by this twin. Each draw may still read its
+/// descriptor when another list records a pass, so populate each (slice,
+/// mip) exactly once. Lists retain the twin through their last execution.
+fn plane_views(
+    device: &ID3D12Device,
+    plane: &ID3D12Resource,
+    desc: &D3D12_RESOURCE_DESC,
+    step: u32,
+) -> windows::core::Result<ID3D12DescriptorHeap> {
+    let mips = u32::from(desc.MipLevels);
+    let count = u32::from(desc.DepthOrArraySize) * mips;
+    // SAFETY: the live plane supplies the mip and array bounds. Each write
+    // goes to its own slot before the heap is published.
+    unsafe {
+        let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: count,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        })?;
+        let mut cpu = heap.GetCPUDescriptorHandleForHeapStart();
+        for slot in 0..count {
+            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: if desc.Format == DXGI_FORMAT_R16_TYPELESS { DXGI_FORMAT_R16_UINT } else { DXGI_FORMAT_R32_FLOAT },
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                        MostDetailedMip: slot % mips,
+                        MipLevels: 1,
+                        FirstArraySlice: slot / mips,
+                        ArraySize: 1,
+                        ..Default::default()
+                    },
+                },
+            };
+            device.CreateShaderResourceView(plane, Some(&view), cpu);
+            cpu.ptr += step as usize;
         }
-    })
-    .as_ref()
+        Ok(heap)
+    }
 }
 
-/// Compiles function `entry` of `source` for `target` with the system's
-/// compiler, as the indirect-argument clamp is (`crate::indirect`).
+/// Compiles function `entry` of `source` for `target`: the system's
+/// compiler, then DXC ([`crate::hlsl::compile_for`]; Wine's builtin compiler
+/// refuses many of these helpers), as the indirect-argument clamp is.
 pub(crate) fn compile(
     source: &str,
     entry: windows::core::PCSTR,
     target: windows::core::PCSTR,
 ) -> windows::core::Result<Vec<u8>> {
-    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-    use windows::Win32::Graphics::Direct3D::ID3DBlob;
-    let mut code: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
-    let compiled = unsafe {
-        D3DCompile(
-            source.as_ptr().cast(),
-            source.len(),
-            windows::core::s!("victory"),
-            None,
-            None,
-            entry,
-            target,
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
-    };
-    if let Err(e) = compiled {
-        if let Some(errors) = errors {
-            // SAFETY: the blob's own bytes.
-            let text = unsafe {
-                std::slice::from_raw_parts(
-                    errors.GetBufferPointer().cast::<u8>(),
-                    errors.GetBufferSize(),
-                )
-            };
-            tracing::warn!("a shader of ours: {}", String::from_utf8_lossy(text));
-        }
-        return Err(e);
-    }
-    let code = code.ok_or_else(windows::core::Error::empty)?;
-    // SAFETY: the blob's own bytes.
-    let bytes = unsafe {
-        std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
-    };
-    Ok(bytes.to_vec())
+    // SAFETY: both are NUL-terminated literals of our own.
+    let (entry, target) = unsafe { (entry.to_string().unwrap_or_default(), target.to_string().unwrap_or_default()) };
+    crate::hlsl::compile_for("a shader of ours", source, &entry, &target)
 }
 
 impl PlanePass {
@@ -1759,9 +1798,15 @@ impl PlanePass {
     fn make(steps: bool, format: DXGI_FORMAT) -> windows::core::Result<PlanePipeline> {
         use windows::core::s;
         let device = &host().ok_or_else(windows::core::Error::empty)?.device;
-        let vs = compile(PLANE_CORNERS, s!("corner"), s!("vs_5_1"))?;
         let source = if steps { PLANE_STEPS } else { PLANE_FLOATS };
         let ps = compile(source, s!("plane"), s!("ps_5_1"))?;
+        // Both stages of one kind: when DXC made the pixel shader (Wine's
+        // own compiler leaves out its root signature), it makes this too.
+        let vs = if crate::hlsl::is_dxil(&ps) {
+            crate::hlsl::dxc_compile_for("the depth planes' corners", PLANE_CORNERS, "corner", "vs_6_0")?
+        } else {
+            compile(PLANE_CORNERS, s!("corner"), s!("vs_5_1"))?
+        };
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
             pShaderBytecode: bytes.as_ptr().cast(),
             BytecodeLength: bytes.len(),
@@ -1812,10 +1857,10 @@ fn record_plane_pass(
     list: &ID3D12GraphicsCommandList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
+    views: &Mutex<Option<ID3D12DescriptorHeap>>,
 ) {
-    let (Some(host), Some(pass)) = (host(), plane_pass()) else {
-        return;
-    };
+    static PASS: PlanePass = PlanePass { made: Mutex::new(Vec::new()) };
+    let Some(host) = host() else { return };
     // SAFETY: live resources.
     let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
     // An R16 typeless twin (53) holds steps, read as R16_UINT (57); an R32
@@ -1827,26 +1872,32 @@ fn record_plane_pass(
         19 => 20,
         typed => typed,
     });
-    let Some((root, pipeline)) = pass.pipeline(steps, format) else {
+    let Some((root, pipeline)) = PASS.pipeline(steps, format) else {
         return;
+    };
+    // SAFETY: a plain query on the device that owns the plane and heap.
+    let step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    let heap = {
+        let mut views = views.lock().unwrap_or_else(|e| e.into_inner());
+        match views.as_ref() {
+            Some(heap) => heap.clone(),
+            None => match plane_views(&host.device, plane, &twin, step) {
+                Ok(heap) => views.insert(heap).clone(),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no descriptor heap for a depth-plane twin");
+                    return;
+                }
+            },
+        }
+    };
+    // SAFETY: the list holds this twin and its immutable heap until reset.
+    let base = unsafe {
+        list.SetDescriptorHeaps(&[Some(heap.clone())]);
+        heap.GetGPUDescriptorHandleForHeapStart()
     };
     for slice in 0..u32::from(of.DepthOrArraySize) {
         for mip in 0..u32::from(of.MipLevels) {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
-            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
-                        MostDetailedMip: mip,
-                        MipLevels: 1,
-                        FirstArraySlice: slice,
-                        ArraySize: 1,
-                        ..Default::default()
-                    },
-                },
-            };
+            let slot = slice * u32::from(of.MipLevels) + mip;
             let target = D3D12_DEPTH_STENCIL_VIEW_DESC {
                 Format: format,
                 ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
@@ -1861,18 +1912,9 @@ fn record_plane_pass(
             };
             let target = host.dsv(depth, Some(&target));
             let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
-            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: pass.cpu + (slot * pass.step) as usize,
-            };
-            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: pass.gpu + u64::from(slot * pass.step),
-            };
-            // SAFETY: an open list; a slot of our heap; live resources and
-            // objects (the pass's own live as long as the process).
+            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: base.ptr + u64::from(slot) * u64::from(step) };
+            // SAFETY: an open list, immutable SRV and live resources.
             unsafe {
-                host.device
-                    .CreateShaderResourceView(plane, Some(&view), cpu);
-                list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
                 list.SetGraphicsRootSignature(&root);
                 list.SetPipelineState(&pipeline);
                 list.SetGraphicsRootDescriptorTable(0, gpu);
@@ -2256,12 +2298,13 @@ impl Drop for Counted {
     }
 }
 
-/// A chunk of upload memory for lists' scratch data: the buffer, its
-/// mapping, and its cached GPU virtual address.
+/// A chunk of scratch/upload memory for lists: the buffer, its mapping, its
+/// cached GPU virtual address, and whether it uses CPU write-back (`L0`) memory.
 struct Chunk {
     buffer: ID3D12Resource,
     data: usize,
     gpu: u64,
+    wb: bool,
 }
 
 // SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
@@ -2326,8 +2369,14 @@ impl<T> Spare<T> {
     }
 
     /// A kept thing of `size` bytes, the one given last.
+    #[cfg(test)]
     fn take(&mut self, size: u64) -> Option<T> {
-        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
+        self.take_if(size, |_| true)
+    }
+
+    /// A kept thing of `size` bytes matching `pred`, the one given last.
+    fn take_if(&mut self, size: u64, pred: impl Fn(&T) -> bool) -> Option<T> {
+        let at = self.kept.iter().rposition(|(t, s)| *s == size && pred(t))?;
         self.bytes -= size;
         self.low = self.low.min(self.bytes);
         Some(self.kept.remove(at).0)
@@ -2365,32 +2414,32 @@ impl<T> Spare<T> {
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
-/// Whether [`HostList`] scratch chunks use CPU write-back (`L0`) memory
-/// instead of write-combined upload memory (on by default;
-/// `VICTORY_SCRATCH_WB=0`: write-combined upload heap, as before).
-/// Scratch chunks hold a small hot working set (~4–12 MiB of constant buffers,
-/// draw arguments and uniforms) that fits in L3/3D V-Cache, cutting batch fill
-/// and command translation latency while staying coherent for GPU reads.
+/// Whether pooled [`HostList`] scratch chunks (`<= SCRATCH_CHUNK`) use CPU
+/// write-back (`L0`) memory instead of write-combined upload memory
+/// (`VICTORY_SCRATCH_WB=1`; opt-in by default until discrete AMD/Intel PCIe
+/// snoop behavior is measured). Scratch chunks hold a small hot working set
+/// (~4–12 MiB of constant buffers, draw arguments, and uniforms) that fits in
+/// L3/3D V-Cache, cutting batch fill and command translation latency while
+/// staying coherent for GPU reads.
 fn scratch_wb() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_WB").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_WB").is_some_and(|v| v == "1"))
 }
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
-fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
+/// `wb` requests CPU write-back (`L0`) memory for hot pooled scratch chunks;
+/// streaming callers (`plane_upload`) pass `false` so they stay write-combined
+/// and never swap with write-back scratch chunks.
+fn take_chunk(host: &Host, size: u64, wb: bool) -> Option<Chunk> {
     if scratch_pool()
-        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
+        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take_if(size, |c| c.wb == wb)
     {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
         ALIVE[4].fetch_sub(size, Ordering::Relaxed);
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = if scratch_wb() {
-        host.writeback_upload_buffer(size).or_else(|| host.upload_buffer(size))?
-    } else {
-        host.upload_buffer(size)?
-    };
+    let (buffer, data, actual_wb) = host.upload_buffer_maybe_wb(size, wb)?;
     name(&buffer, || "list scratch".into());
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2400,6 +2449,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         buffer,
         data: data as usize,
         gpu,
+        wb: actual_wb,
     })
 }
 
@@ -2481,7 +2531,7 @@ fn upload_pool_most() -> u64 {
 }
 
 fn take_upload(shared: bool, class: u64) -> Option<Chunk> {
-    UPLOAD_SPARE[usize::from(shared)].lock().unwrap_or_else(|e| e.into_inner()).take(class)
+    UPLOAD_SPARE[usize::from(shared)].lock().unwrap_or_else(|e| e.into_inner()).take_if(class, |c| !c.wb)
 }
 
 /// The copy sources of a list whose submissions have run.
@@ -2529,6 +2579,11 @@ fn trim_spare_uploads() {
 /// (PR #57).
 fn keeps_under_pressure() -> bool {
     crate::residency::physical_free() >= 8 << 30
+}
+
+/// [`trim_spare_chunks`] for a hard flush (F7).
+pub(crate) fn drop_spare_chunks() {
+    trim_spare_chunks();
 }
 
 /// Drops spare scratch chunks kept idle when host memory is pressured (down
@@ -4418,7 +4473,7 @@ pub(crate) mod indirects;
 mod font;
 mod menu;
 mod panel;
-mod place;
+pub(crate) mod place;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -4854,6 +4909,8 @@ impl Host {
                 upscale: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+                mesh_bound: std::sync::atomic::AtomicBool::new(false),
+                rests: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -4923,27 +4980,8 @@ impl Host {
     }
 
     fn make_card_work(&self) -> windows::core::Result<CardWork> {
-        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-        use windows::Win32::Graphics::Direct3D::ID3DBlob;
-        let mut code: Option<ID3DBlob> = None;
-        // SAFETY: the source and names live through the call; the out
-        // pointer is ours.
-        unsafe {
-            D3DCompile(
-                CARD_COMPARE.as_ptr().cast(),
-                CARD_COMPARE.len(),
-                windows::core::s!("card compare"),
-                None,
-                None,
-                windows::core::s!("main"),
-                windows::core::s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                None,
-            )?;
-        }
-        let code = code.ok_or_else(windows::core::Error::empty)?;
+        // The system's compiler, then DXC (Wine's builtin refuses it).
+        let code = crate::hlsl::compile_for("card compare", CARD_COMPARE, "main", "cs_5_1")?;
         let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission.
@@ -4953,7 +4991,7 @@ impl Host {
         // SAFETY: the blob's own bytes; the root signature is inside the
         // shader.
         unsafe {
-            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+            let bytes = code.as_slice();
             let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
             let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
@@ -7106,6 +7144,7 @@ impl HostList {
         let _closing = crate::timeline::span("closing a host list");
         self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
+        self.leave_mesh();
         self.twins_to_depth();
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -7231,6 +7270,7 @@ impl HostList {
         self.changed_something();
         self.holding.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
+        self.mesh_bound.store(false, Ordering::Relaxed);
         *self.indirect_run.lock().unwrap_or_else(|e| e.into_inner()) = None;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -7300,8 +7340,47 @@ impl HostList {
     /// binds, `crate::list`): the indirect execution held back, if one is,
     /// is recorded first ([`crate::indirect::merge`]).
     pub(crate) fn title_call(&self) {
+        self.title_call_keeping_mesh();
+        self.leave_mesh();
+    }
+
+    /// As [`HostList::title_call`], for a call that records no work of its
+    /// own past a bound mesh pipeline (a mesh dispatch, state that goes
+    /// straight onto the list): the mesh pipeline stays bound.
+    pub(crate) fn title_call_keeping_mesh(&self) {
         self.title_calls.fetch_add(1, Ordering::Relaxed);
         self.flush_indirect();
+    }
+
+    /// A mesh pipeline was just bound on the list.
+    pub(crate) fn mesh_bound(&self) {
+        crate::mesh_rest::note_mesh_bind();
+        if crate::mesh_rest::mode() != crate::mesh_rest::Mode::Off {
+            self.mesh_bound.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// If a mesh pipeline is bound, the rest pipeline in its place
+    /// ([`crate::mesh_rest`]): before anything else is recorded. An indirect
+    /// execution held back is recorded first, with the pipeline it was
+    /// bound with, and the list's run is no longer one the next execution
+    /// joins without binding again ([`crate::indirect::merge`]).
+    pub(crate) fn leave_mesh(&self) {
+        if !self.mesh_bound.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        self.flush_indirect();
+        if let Some((run, _)) = self.indirect_run().as_mut() {
+            run.settled = false;
+        }
+        if crate::mesh_rest::record(&self.list) {
+            self.rests.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The times the rest pipeline took a mesh pipeline's place in the list.
+    pub(crate) fn rests(&self) -> u64 {
+        self.rests.load(Ordering::Relaxed)
     }
 
     /// The title calls recorded into the list so far.
@@ -7362,9 +7441,10 @@ impl HostList {
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
+        let aliased_rt = copy.aliased_rt;
         let wanted = legal_for(copy.flags(), wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
+        let out = match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
                 self.changed_something();
@@ -7377,7 +7457,27 @@ impl HostList {
                 }
                 (before != wanted).then_some((texture, before))
             }
+        };
+        drop(states);
+        // An aliased transient RT/DS/UAV transitioning into a write state
+        // requires an aliasing barrier to flush/invalidate prior tile metadata.
+        const WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x400;
+        if aliased_rt && out.is_some() && wanted & WRITE_STATES != 0 {
+            let barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                        pResourceBefore: std::mem::ManuallyDrop::new(None),
+                        // SAFETY: borrowed pointer held alive by `self.states`.
+                        pResourceAfter: unsafe { std::mem::transmute_copy(texture) },
+                    }),
+                },
+            };
+            // SAFETY: open command list and live aliased reserved texture.
+            unsafe { self.list.ResourceBarrier(&[barrier]) };
         }
+        out
     }
 
     /// Moves host texture `copy` to `wanted` (a host state) in this list,
@@ -7431,7 +7531,11 @@ impl HostList {
         write: bool,
     ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
-        // Asked for every texture a draw reads: most have no twin.
+        // Asked for every texture a draw reads: most have no twin. For non-UAV
+        // depth draws, skip lazy twin allocation if no UAV has ever needed one.
+        if !colour && !crate::resource::has_twin(resource) {
+            return false;
+        }
         let Some(twin) = crate::resource::twin(resource) else {
             return false;
         };
@@ -7508,7 +7612,7 @@ impl HostList {
         let Some(plane) = &twin.plane else { return };
         self.settle(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
-        record_plane_pass(&self.list, &depth.texture, &plane.texture);
+        record_plane_pass(&self.list, &depth.texture, &plane.texture, &twin.plane_views);
         self.settle(plane, UNORDERED_ACCESS);
     }
 
@@ -7735,6 +7839,21 @@ impl HostList {
             }
             copying.insert(key, COPY_DEST);
         }
+        for (_, _, copy) in states.values() {
+            if copy.aliased_rt {
+                aliasing.push(D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                            pResourceBefore: std::mem::ManuallyDrop::new(None),
+                            // SAFETY: borrowed pointer held alive by `states`.
+                            pResourceAfter: unsafe { std::mem::transmute_copy(&copy.texture) },
+                        }),
+                    },
+                });
+            }
+        }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = if copying.is_empty() { real } else { copying.get(key).copied().unwrap_or(real) };
@@ -7742,7 +7861,7 @@ impl HostList {
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
         let detiles: Vec<_> = self.deferred().detiles.clone();
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && detiles.is_empty() {
+        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && detiles.is_empty() && aliasing.is_empty() {
             return None;
         }
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
@@ -8027,7 +8146,7 @@ impl HostList {
                     {
                         // SAFETY: a live buffer.
                         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-                        Chunk { buffer, data: data as usize, gpu }
+                        Chunk { buffer, data: data as usize, gpu, wb: false }
                     }
                 }
             };
@@ -8041,8 +8160,9 @@ impl HostList {
         Some((buffer, data))
     }
 
-    /// `len` bytes of upload memory (256-byte aligned) until the list is
-    /// reset: the host GPU address and the CPU pointer.
+    /// `len` bytes of scratch memory (256-byte aligned; CPU write-back `L0`
+    /// when `VICTORY_SCRATCH_WB=1`, otherwise write-combined upload memory)
+    /// alive until the list is reset: the host GPU address and the CPU pointer.
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
         let (_, gpu, _, data) = self.scratch_alloc(len, false)?;
         Some((gpu, data))
@@ -8052,14 +8172,14 @@ impl HostList {
     /// slot to hold: the slot outlives the list's use of it.
     pub(crate) fn scratch_held(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
         let (buffer, gpu, _, data) = self.scratch_alloc(len, true)?;
-        Some((buffer?, gpu, data))
+        Some((buffer.expect("need_buffer"), gpu, data))
     }
 
     /// [`HostList::scratch`]: the buffer, the offset in it and the CPU
     /// pointer.
     fn scratch_at(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
         let (buffer, _, at, data) = self.scratch_alloc(len, true)?;
-        Some((buffer?, at, data))
+        Some((buffer.expect("need_buffer"), at, data))
     }
 
     /// [`HostList::scratch`]: optional cloned buffer (only when `need_buffer`),
@@ -8069,11 +8189,8 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
-            let (buffer, data) = if scratch_wb() {
-                host.writeback_upload_buffer(len).or_else(|| host.upload_buffer(len))?
-            } else {
-                host.upload_buffer(len)?
-            };
+            // One-shot streaming allocation (>4 MiB): stay write-combined to avoid L3 eviction.
+            let (buffer, data) = host.upload_buffer(len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -8092,7 +8209,7 @@ impl HostList {
             } else {
                 SCRATCH_CHUNK
             };
-            let chunk = take_chunk(host, size)?;
+            let chunk = take_chunk(host, size, scratch_wb())?;
             s.chunks.push((chunk, size));
             s.used = 0;
         }
@@ -8418,10 +8535,10 @@ impl HostList {
     /// prelude records if the check finds it due
     /// (`crate::texture::prelude_uploads`; [`HostList::prelude_uploads`]).
     pub(crate) fn defer_prelude_upload(&self, upload: crate::texture::PreludeUpload) {
-        self.has_prelude_uploads.store(true, Ordering::Relaxed);
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Texture(upload.staging()));
         deferred.prelude_uploads.push(upload);
+        self.has_prelude_uploads.store(true, Ordering::Relaxed);
     }
 
     /// At submission, after the list's steps: the textures whose upload its
@@ -8452,7 +8569,7 @@ impl HostList {
         read: (usize, usize),
         fill: impl Fn(usize) + Send + 'static,
     ) -> Option<ID3D12Resource> {
-        let chunk = take_chunk(host()?, size)?;
+        let chunk = take_chunk(host()?, size, false)?;
         // Hold frame generation off for the presents that show this movie
         // plane; generated frames interpolate the still letterbox edges.
         // Ordinary one-byte UI textures can match Bink's exact `R8_UNORM`
@@ -9995,13 +10112,16 @@ impl Host {
         }
     }
 
-    /// CPU-cached (`WRITE_BACK`, `L0`) read-only GPU buffer in `COMMON` state
-    /// (implicitly promotable to `COPY_SOURCE` / `SRV` / `CBV` and decaying
-    /// back to `COMMON` after each submission). Lets CPU upload fills hit L3
-    /// cache instead of bypassing it through write-combined `UPLOAD` memory.
-    pub(crate) fn writeback_upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        MADE[0].fetch_add(1, Ordering::Relaxed);
-        MADE[1].fetch_add(size, Ordering::Relaxed);
+    /// CPU-cached (`WRITE_BACK`, `L0`) GPU buffer in `COMMON` state (implicitly
+    /// promotable to read states such as `COPY_SOURCE` / `SRV` / `CBV` and
+    /// decaying back to `COMMON` after each submission). Lets hot CPU scratch
+    /// fills hit L3 cache instead of bypassing it through write-combined
+    /// `UPLOAD` memory.
+    ///
+    /// Does not trigger [`crate::residency::allocation_error`] on failure so
+    /// callers can cleanly fall back to [`Host::upload_buffer`] without pausing
+    /// staging uploads globally.
+    pub(crate) fn writeback_upload_buffer(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -10037,6 +10157,7 @@ impl Host {
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     resident(&self.device, b)?;
+                    mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -10047,13 +10168,36 @@ impl Host {
             crate::book::made(b, || "a write-back upload buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                MADE[0].fetch_add(1, Ordering::Relaxed);
+                MADE[1].fetch_add(size, Ordering::Relaxed);
+                Ok((buffer.ok_or_else(windows::core::Error::empty)?, data.cast()))
+            }
             Err(e) => {
-                crate::residency::allocation_error(&e);
-                tracing::warn!(error = %e, size, "no write-back upload buffer");
-                None
+                tracing::debug!(error = %e, size, "write-back upload buffer failed; falling back to upload heap");
+                Err(e)
             }
         }
+    }
+
+    /// Allocates a CPU write-back `L0` buffer when `wb` is requested and the
+    /// driver supports it, otherwise falls back cleanly to [`Host::upload_buffer`].
+    /// Latches write-back off after a non-OOM driver error so unsupported
+    /// adapters do not retry on every chunk. Returns `(buffer, ptr, is_wb)`.
+    pub(crate) fn upload_buffer_maybe_wb(&self, size: u64, wb: bool) -> Option<(ID3D12Resource, *mut u8, bool)> {
+        static WB_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        if wb && WB_OK.load(Ordering::Relaxed) {
+            match self.writeback_upload_buffer(size) {
+                Ok((buffer, data)) => return Some((buffer, data, true)),
+                Err(e) if e.code() != windows::Win32::Foundation::E_OUTOFMEMORY => {
+                    tracing::warn!(error = %e, "write-back upload memory refused; using upload heap from now on");
+                    WB_OK.store(false, Ordering::Relaxed);
+                }
+                Err(_) => {}
+            }
+        }
+        let (buffer, data) = self.upload_buffer(size)?;
+        Some((buffer, data, false))
     }
 }
 
@@ -10119,6 +10263,7 @@ struct Presenter {
     panel: panel::Panel,
     /// What the card does for frame generation, for the first seconds.
     notice: panel::Notice,
+    advisor: panel::Advisor,
     /// The F1 settings menu.
     menu: menu::Menu,
     /// The swap chain lets a frame be shown at once ([`tearing`]): its flags, kept for
@@ -10286,6 +10431,7 @@ impl Meter {
         crate::shadow::back_line(frames);
         submit_split_line(frames);
         fresh_open_line(frames);
+        crate::mesh_rest::line(frames);
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
@@ -10983,6 +11129,7 @@ impl Host {
             };
             p.panel.draw(self, copy, &back, (width, height), format);
             p.notice.draw(self, copy, &back, (width, height), format);
+            p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
             p.menu.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
@@ -11069,6 +11216,7 @@ impl Host {
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
+            p.advisor.frame();
             p.menu.frame();
             p.meter.frame(p.hwnd);
             showing.end();
@@ -11164,6 +11312,7 @@ impl Host {
                 composer: None,
                 panel: panel::Panel::new(),
                 notice: panel::Notice::new(),
+                advisor: panel::Advisor::new(),
                 menu: menu::Menu::new(),
                 tearing,
                 presents_tearing: tearing,
