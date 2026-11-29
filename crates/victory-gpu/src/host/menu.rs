@@ -567,6 +567,8 @@ const BINDS_TITLE: &str = "KEY BINDINGS                      ESC GOES BACK";
 const BINDS_HELP: &str = "UP/DOWN PICK  ENTER, THEN A KEY OR MOUSE BUTTON";
 const BINDS_BACK: &str = "BACK TO THE SETTINGS";
 const BINDS_OFF: &str = "TURN ON MOUSE AND KEYBOARD AND RESTART FIRST";
+/// A wait for a key ended because another program came in front ([`binds::Heard::Lost`]).
+const BINDS_LOST: &str = "NOT CHANGED: THE GAME WINDOW WAS NOT IN FRONT";
 const ABOUT_BINDS: [&str; 3] = [
     "THE KEY OR MOUSE BUTTON PRESSED REPLACES THE LINE KEYS.",
     "ESC CANCELS. LEFT/RIGHT CHANGES THE SENSITIVITY.",
@@ -1210,7 +1212,15 @@ impl Menu {
     /// While a binding waits for its key: the key or button pressed is written.
     fn hear_binding(&mut self) {
         let Some(b) = self.binds.as_mut() else { return };
-        let Some(vk) = b.heard() else { return };
+        let vk = match b.heard() {
+            binds::Heard::Key(vk) => vk,
+            binds::Heard::Lost => {
+                self.note = BINDS_LOST.to_owned();
+                self.changed = true;
+                return;
+            }
+            binds::Heard::Nothing => return,
+        };
         let (name, label) = binds::ROWS[b.at];
         let key = binds::name(vk);
         self.note = if b.set(name, &key) { format!("{label}: {}", key.to_ascii_uppercase()) } else { "COULD NOT SAVE BINDINGS.INI".to_owned() };
@@ -2089,7 +2099,11 @@ mod binds {
     impl Binds {
         /// The file the game was started with (VICTORY_MNK_BINDINGS), if any.
         pub(super) fn open() -> Option<Binds> {
-            let file = PathBuf::from(std::env::var_os("VICTORY_MNK_BINDINGS")?);
+            Self::read(PathBuf::from(std::env::var_os("VICTORY_MNK_BINDINGS")?))
+        }
+
+        /// The bindings in `file`, if it reads.
+        pub(super) fn read(file: PathBuf) -> Option<Binds> {
             let text = std::fs::read_to_string(&file).ok()?;
             Some(Binds { file, text, at: 0, waiting: None })
         }
@@ -2105,10 +2119,15 @@ mod binds {
         }
 
         /// `name` set to `value` (its first line replaced, others of it dropped), written.
+        /// What the list shows changes only once the file took it: the text was changed first,
+        /// so after a write that failed (a read-only file, a folder gone, a full disk) the list
+        /// showed a key the game did not use, under COULD NOT SAVE, and the next line that did
+        /// save wrote that key with it.
         pub(super) fn set(&mut self, name: &str, value: &str) -> bool {
-            self.text = with(&self.text, name, value);
-            let written = std::fs::write(&self.file, &self.text).is_ok();
+            let text = with(&self.text, name, value);
+            let written = std::fs::write(&self.file, &text).is_ok();
             if written {
+                self.text = text;
                 crate::MNK_BINDINGS_CHANGED.fetch_add(1, Relaxed);
             }
             written
@@ -2126,16 +2145,44 @@ mod binds {
         }
 
         /// While waiting: a key or mouse button pressed since (not Esc, which cancels, nor F1).
-        pub(super) fn heard(&mut self) -> Option<u8> {
-            let was = self.waiting.as_mut()?;
+        pub(super) fn heard(&mut self) -> Heard {
+            self.heard_from(super::focused(), held)
+        }
+
+        /// [`Binds::heard`]'s rule, with `ours` (a window of ours is in front) and the keys held
+        /// now given. `GetAsyncKeyState` answers for the whole desktop, not for our window: the
+        /// menu's own keys are only counted while we are in front (`watch_keys`), but a wait for
+        /// a key went on after Alt+Tab or a click on another window, and the next key typed or
+        /// button clicked there was written to `bindings.ini`. So a wait ends, with the line as
+        /// it was, as soon as we are not in front, before any key is asked for.
+        pub(super) fn heard_from(&mut self, ours: bool, held: impl FnOnce() -> [bool; 256]) -> Heard {
+            let Some(was) = self.waiting.as_mut() else { return Heard::Nothing };
+            if !ours {
+                self.waiting = None;
+                return Heard::Lost;
+            }
             let now = held();
             let key = (1..255).find(|&vk| now[vk] && !was[vk] && !matches!(vk, 0x1B | 0x70)).map(|vk| vk as u8);
             *was = now;
-            if key.is_some() {
-                self.waiting = None;
+            match key {
+                Some(vk) => {
+                    self.waiting = None;
+                    Heard::Key(vk)
+                }
+                None => Heard::Nothing,
             }
-            key
         }
+    }
+
+    /// What a frame of [`Binds::heard`] came to.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum Heard {
+        /// Not waiting, or nothing pressed yet.
+        Nothing,
+        /// This key or mouse button: the wait is over.
+        Key(u8),
+        /// Another program is in front: the wait is over and nothing is bound.
+        Lost,
     }
 
     fn held() -> [bool; 256] {
@@ -2682,7 +2729,7 @@ mod tests {
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
         let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), backbuffer: (0, 0), scale: 1, last_cursor: None };
         menu.started = menu.values.clone();
-        let mut fixed = [BINDS_TITLE, BINDS_HELP, BINDS_BACK, BINDS_OFF, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
+        let mut fixed = [BINDS_TITLE, BINDS_HELP, BINDS_BACK, BINDS_OFF, BINDS_LOST, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
         fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
         for at in 0..=binds::ROWS.len() {
             menu.binds.as_mut().expect("shown").at = at;
@@ -2698,6 +2745,34 @@ mod tests {
                 assert_ne!(glyph(c.to_ascii_uppercase()), glyph(b'#'), "{line}: {}", c as char);
             }
         }
+    }
+
+    /// A wait for a key ends when another program comes in front, before any key is asked
+    /// for: what is typed there is not bound, and the wait does not go on once we are back.
+    #[test]
+    fn a_wait_for_a_key_ends_when_the_window_is_not_in_front() {
+        let pressed = |vk: usize| {
+            let mut down = [false; 256];
+            down[vk] = true;
+            down
+        };
+        let mut b = binds::Binds::of("Y = F\n");
+        // not waiting: nothing, in front or not, and no key is asked for
+        assert_eq!(b.heard_from(false, || panic!("keys asked for with no wait")), binds::Heard::Nothing);
+        // waiting and in front: Esc and F1 are not bound, the first other key is
+        b.waiting = Some([false; 256]);
+        assert_eq!(b.heard_from(true, || [false; 256]), binds::Heard::Nothing);
+        assert_eq!(b.heard_from(true, || pressed(0x1B)), binds::Heard::Nothing);
+        assert!(b.waiting.is_some());
+        assert_eq!(b.heard_from(true, || pressed(usize::from(b'E'))), binds::Heard::Key(b'E'));
+        assert!(b.waiting.is_none());
+        // waiting, and another program in front: over, with no key asked for
+        b.waiting = Some([false; 256]);
+        assert_eq!(b.heard_from(false, || panic!("keys asked for while not in front")), binds::Heard::Lost);
+        assert!(b.waiting.is_none(), "the wait went on");
+        // back in front: a key pressed now is not bound
+        assert_eq!(b.heard_from(true, || panic!("keys asked for after the wait ended")), binds::Heard::Nothing);
+        assert_eq!(b.value("Y"), "F");
     }
 
     #[test]
@@ -3143,5 +3218,33 @@ mod tests {
         assert_eq!(menu.import_at, 2);
         menu.scroll(-1);
         assert_eq!(menu.import_at, 0);
+    }
+
+    /// A key that could not be written to `bindings.ini` is not shown as the line's key, and
+    /// is not written later with another line's; one that was written is shown.
+    #[test]
+    fn a_binding_is_shown_only_once_its_file_took_it() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = std::env::temp_dir().join(format!("victory-menu-binds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("bindings.ini");
+        std::fs::write(&file, "Y = F\nSensitivity = 0.135\n").unwrap();
+        let mut b = binds::Binds::read(file.clone()).expect("reads");
+        let count = crate::MNK_BINDINGS_CHANGED.load(Relaxed);
+        // the folder is gone: nothing can be written
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!b.set("Y", "E"));
+        assert_eq!(b.value("Y"), "F", "a key that was not saved is shown");
+        assert_eq!(b.sensitivity(1), None);
+        assert_eq!(b.value(binds::SENSITIVITY), "0.135");
+        assert_eq!(crate::MNK_BINDINGS_CHANGED.load(Relaxed), count, "the game was told to read the file again");
+        // the folder is back: this line is written, without the ones that failed
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(b.set("LB", "Tab"));
+        assert_eq!((b.value("LB").as_str(), b.value("Y").as_str()), ("TAB", "F"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "Y = F\nSensitivity = 0.135\nLB = Tab\n");
+        assert_eq!(crate::MNK_BINDINGS_CHANGED.load(Relaxed), count + 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
