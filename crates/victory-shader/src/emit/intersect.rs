@@ -206,6 +206,9 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        let k7 = self.s.m.i32(7);
+        let kind = self.s.m.bin(c, Bin::And, pointer, k7);
+        let k6 = self.s.m.i32(6);
         let at = match nodes {
             BvhNodes::Resource => {
                 let src = self
@@ -234,8 +237,13 @@ impl<'a> Lower<'a> {
                 let (low, high) = self.bvh_address(words[0], words[1], pointer, pointer_high);
                 // One look for the node's copy, before the branches: a
                 // node is 64 bytes on 64, so its first half lies in one
-                // 64 KiB page whatever its kind.
-                let (handle, byte, mapped) = self.bvh_memory(low, high, guard, true);
+                // 64 KiB page whatever its kind. Only triangles and boxes
+                // read the page, so only they can ask the host to fetch it.
+                let reads_node = self.s.m.cmp(c, pred::IULT, kind, k6);
+                let fault_guard = guard.map_or(reads_node, |active| {
+                    self.s.m.bin(c, Bin::And, active, reads_node)
+                });
+                let (handle, byte, mapped) = self.bvh_memory(low, high, Some(fault_guard), true);
                 NodeAt::Memory {
                     handle,
                     byte,
@@ -248,8 +256,7 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         let gate = self.begin_guarded(guard);
         let head = self.cur;
-        let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
-        let kind = self.s.m.bin(head, Bin::And, pointer, k7);
+        let k4 = self.s.m.i32(4);
         let pair = self.s.m.bin(head, Bin::And, pointer, k6);
         let is_box = self.s.m.cmp(head, pred::EQ, pair, k4);
         let is_triangle = self.s.m.cmp(head, pred::IULT, kind, k4);

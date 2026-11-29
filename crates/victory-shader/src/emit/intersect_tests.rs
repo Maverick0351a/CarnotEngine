@@ -10,9 +10,9 @@
 //! descriptor of numbers over title memory with the structure's address in
 //! the node pointer or in the descriptor. These tests have no host that
 //! keeps copies of title memory and their directory, so for the second
-//! they put a stand-in under the node reader
-//! (`lower::intersect::TEST_MEMORY`); without it the same program reads
-//! through the directory, which is only checked to lower and validate.
+//! they put a stand-in under the node reader for the scene tests
+//! (`lower::intersect::TEST_MEMORY`). A separate test supplies the real
+//! directory and checks which pages the shader asks the host to fetch.
 
 use super::host::{Dispatch, Host, Root, Stride, View};
 use super::lower::intersect::TEST_MEMORY;
@@ -667,6 +667,81 @@ fn a_descriptor_of_numbers_is_title_memory_read_through_the_directory() {
         let (shader, _) = build(wide, WHOLE).expect("lowers through the directory");
         assert!(shader.root_srvs.contains(&super::SLOT_MEMORY));
         assert!(shader.root_uavs.contains(&super::SLOT_FAULTS));
+    }
+}
+
+#[test]
+fn only_active_nodes_with_bounds_or_vertices_report_missing_pages() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // One unmapped page per lane so false faults cannot hide behind real ones.
+    let first_page = 16u32;
+    let cases = [(4, true), (0, true), (6, true), (7, true), (4, false)];
+    let mut data = vec![0; (NODES / 4) as usize];
+    for (lane, (kind, active)) in cases.into_iter().enumerate() {
+        let page = first_page + lane as u32;
+        let record = &mut data[lane * (RECORD / 4) as usize..];
+        record[0] = (page << 13) | kind;
+        record[2] = 100.0f32.to_bits();
+        record[6] = 1.0f32.to_bits();
+        record[9] = 1.0f32.to_bits();
+        record[10] = f32::INFINITY.to_bits();
+        record[11] = f32::INFINITY.to_bits();
+        record[12] = u32::from(active);
+    }
+    let directory = vec![0; 2 * (first_page as usize + cases.len())];
+    let faults = [first_page, first_page + 1].map(|page| {
+        let slot = (page % (super::MEMORY_FAULTS - 1) + 1) as usize;
+        (slot, page)
+    });
+
+    for (label, warp) in [("hardware", false), ("WARP", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        for wide in [false, true] {
+            let (shader, _) = build(wide, WHOLE).expect("lowers through the directory");
+            let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
+            let mut constants = vec![0; shader.user_data_dwords() as usize];
+            for u in &shader.user_data {
+                if u.root == RootType::Other(super::USER_MEMORY_BASE) {
+                    constants[u.index as usize] = 2;
+                }
+            }
+            let out = host
+                .dispatch(&root, &pso, &Dispatch {
+                    roots: vec![
+                        (0, Root::Constants(constants)),
+                        (1, Root::Uav(vec![0; super::MEMORY_FAULTS as usize])),
+                        (2, Root::View { srv: true, data: directory.clone() }),
+                    ],
+                    views: &[
+                        View::Buffer { data: &data, stride: Stride::Raw },
+                        View::RawUav(4 * THREADS),
+                        View::Buffer { data: &[0; 32], stride: Stride::Raw },
+                    ],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                })
+                .expect("dispatch with unmapped pages");
+            let results = [
+                [bvh::NONE; 4],
+                bvh::MISS.map(f32::to_bits),
+                [u32::MAX; 4],
+                [u32::MAX; 4],
+                BEFORE,
+            ];
+            for (lane, want) in results.iter().enumerate() {
+                assert_eq!(&out[0][4 * lane..4 * lane + 4], want, "{label} wide={wide} lane={lane}");
+            }
+            let reported: Vec<_> = out[1].iter().copied().enumerate()
+                .filter(|&(_, page)| page != 0)
+                .collect();
+            assert_eq!(reported, faults, "{label} wide={wide} reported pages by slot");
+            eprintln!("{label} wide={wide}: only pages {first_page} and {} reported", first_page + 1);
+        }
     }
 }
 
