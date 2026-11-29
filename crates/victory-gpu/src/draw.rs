@@ -4143,8 +4143,17 @@ impl State {
         }
         let mut served = true;
         let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH), rechecks: Vec::new() };
+        let mut claim_cache: std::collections::VecDeque<(usize, Option<crate::descriptor::host::TextureRecheck<'_>>)> =
+            std::collections::VecDeque::new();
         use crate::descriptor::host::Told;
-        for ((index, write), knew) in due.into_iter().zip(known) {
+        for pos in 0..due.len() {
+            let cached_claim = if claim_cache.front().is_some_and(|&(p, _)| p == pos) {
+                claim_cache.pop_front().map(|(_, c)| c)
+            } else {
+                None
+            };
+            let (index, write) = due[pos];
+            let knew = known[pos];
             let at_time = began.elapsed() > span;
             if at_time || SPENT.load(Ordering::Relaxed) >= bytes_at_most {
                 HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
@@ -4198,7 +4207,40 @@ impl State {
                 // An ordinary pass can leave a recheck to another pass.
                 // Bakes must record their own inputs before sampling them.
                 if frame_pass && queue_batch() {
-                    let Some(claim) = host.claim_texture_recheck(index, write, frame, expected) else {
+                    let claim = match cached_claim {
+                        Some(claim) if mark == Some(write) && knew == Some(expected) => claim,
+                        other => {
+                            drop(other);
+                            if claim_cache.is_empty() && mark == Some(write) && knew == Some(expected) {
+                                let mut cands = Vec::with_capacity(Tells::BATCH);
+                                let mut cand_pos = Vec::with_capacity(Tells::BATCH);
+                                cands.push((index, write, expected));
+                                cand_pos.push(pos);
+                                let look_end = (pos + 1 + Tells::BATCH * 2).min(due.len());
+                                for j in (pos + 1)..look_end {
+                                    if cands.len() >= Tells::BATCH {
+                                        break;
+                                    }
+                                    if let Some(exp) = known[j] {
+                                        let (idx, w) = due[j];
+                                        if host.texture_slot_write(idx) == Some(w) {
+                                            cands.push((idx, w, exp));
+                                            cand_pos.push(j);
+                                        }
+                                    }
+                                }
+                                let mut claims = host.claim_texture_rechecks(&cands, frame).into_iter();
+                                let first = claims.next().flatten();
+                                for (j, claim) in cand_pos.into_iter().skip(1).zip(claims) {
+                                    claim_cache.push_back((j, claim));
+                                }
+                                first
+                            } else {
+                                host.claim_texture_recheck(index, write, frame, expected)
+                            }
+                        }
+                    };
+                    let Some(claim) = claim else {
                         continue;
                     };
                     tells.rechecks.push(claim);
