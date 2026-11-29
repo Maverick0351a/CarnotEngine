@@ -285,23 +285,17 @@ pub(crate) struct HostHeap {
 pub(crate) static SPANS_QUICK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Whether a slot's write of no placed texture view leaves `placed` alone
-/// when the slot is not in it ([`HostHeap::spanned`]; `VICTORY_SPANS_QUICK=1`;
-/// off by default: its lock is taken for every write, as before).
-///
-/// Ported from Belobug/VIctory-Belobug-AMD a284ca7 (on by default there).
-/// Every record the pass over records copied as bytes mirrors went by that
-/// one lock of the heap, from six threads, with the title's own threads and
-/// the texture passes: 4 of the 16 ms a frame the submitting thread waited
-/// for that pass were its threads waiting there (their run city4, timeline
-/// 113). What is done is the same: forgetting a slot that is not there does
-/// nothing.
+/// when the slot is not in it ([`HostHeap::spanned`]; `VICTORY_SPANS_QUICK=0`:
+/// off; on by default). Ported from Belobug/VIctory-Belobug-AMD a284ca7
+/// (on by default there). Saved 4 of the 16 ms the submitting thread waited
+/// for the records pass with six recording threads (run city4, timeline 113).
 fn spans_quick() -> bool {
     #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(on) = crate::ab::pick("VICTORY_SPANS_QUICK") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SPANS_QUICK").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPANS_QUICK").is_none_or(|v| v != "0"))
 }
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
@@ -2279,7 +2273,22 @@ pub(crate) struct QueueBatch {
     seen_bits: u64,
 }
 
+/// The batch size for [QueueBatch]: ops accumulated before the texture
+/// queue's lock is taken. `VICTORY_QUEUE_BATCH_MAX=N` (1-4096; default 64)
+/// raises it to reduce lock acquisitions in descriptor-mirror loops.
+fn queue_batch_max() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_QUEUE_BATCH_MAX")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1 && n <= 4096)
+            .unwrap_or(64)
+    })
+}
+
 impl QueueBatch {
+    #[allow(dead_code)] // referenced in test comments; flush trigger uses queue_batch_max()
     const LIMIT: usize = 64;
 
     fn has_slot(&self, index: u32) -> bool {
@@ -2290,7 +2299,7 @@ impl QueueBatch {
     fn push(&mut self, host: &HostHeap, op: QueueOp) {
         self.seen_bits |= 1u64 << (op.index() & 63);
         self.ops.push(op);
-        if self.ops.len() >= Self::LIMIT {
+        if self.ops.len() >= queue_batch_max() {
             self.flush(host);
         }
     }
