@@ -246,7 +246,8 @@ pub(super) fn lds_mesh_free() -> bool {
 }
 
 /// Programs the bounds above are not applied to (`VICTORY_LDS_BOUNDS_EXEMPT=<16 hex digits>[,..]`,
-/// the BLAKE3 of the title's container as run logs name shaders; `all`: every program, for finding
+/// the BLAKE3 of the title's container as run logs name shaders, matched whole and not as a prefix:
+/// any other entry is ignored, with a warning; `all`: every program, for finding
 /// the ones missing below, at about half the frame rate; `0` or empty: none; unset: the face
 /// programs below). The face network's operations (`compute_graph_ops`: the matrix
 /// products, dot products and reductions) and the two programs that rebuild the face's normals
@@ -286,14 +287,40 @@ pub fn lds_clamped_mesh() -> bool {
 }
 
 /// Runs `f` (a translation) with `hash` (16 hex digits of the container's BLAKE3) as the program
-/// being translated, for the settings that name programs ([`lds_bounds_exempt`]).
+/// being translated, for the settings that name programs ([`lds_bounds_exempt`]). What was on the
+/// thread before (the outer program of a nested call, or none) is put back when `f` returns or
+/// unwinds, so a panicking translation leaves no stale hash on a reused worker thread.
 pub fn with_program<T>(hash: &str, f: impl FnOnce() -> T) -> T {
-    PROGRAM.with(|p| hash.clone_into(&mut p.borrow_mut()));
-    CLAMPED.set(0);
-    CLAMPED_MESH.set(false);
-    let out = f();
-    PROGRAM.with(|p| p.borrow_mut().clear());
-    out
+    /// The thread's program and its counts from before [`with_program`], put back on drop.
+    struct Restore {
+        program: String,
+        clamped: u32,
+        mesh: bool,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PROGRAM.with_borrow_mut(|p| p.clone_from(&self.program));
+            CLAMPED.set(self.clamped);
+            CLAMPED_MESH.set(self.mesh);
+        }
+    }
+    // (Cloning the outer program allocates only when there is one: a nested call.)
+    let _restore = Restore {
+        program: PROGRAM.with_borrow_mut(|p| {
+            let outer = p.clone();
+            hash.clone_into(p);
+            outer
+        }),
+        clamped: CLAMPED.replace(0),
+        mesh: CLAMPED_MESH.replace(false),
+    };
+    f()
+}
+
+/// The program [`with_program`] set on this thread (empty outside it).
+#[cfg(test)]
+fn current_program() -> String {
+    PROGRAM.with_borrow(String::clone)
 }
 
 /// The reflections' programs (`sr_tracing:CS_RayPrePass_Opaque_SSR`, `sr_denoising:CS_TemporalResolve*`):
@@ -362,21 +389,39 @@ pub(in crate::emit) fn last_resort_wanted() -> bool {
 
 fn lds_bounds_exempt() -> bool {
     static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let list = LIST.get_or_init(|| match std::env::var("VICTORY_LDS_BOUNDS_EXEMPT") {
-        Err(_) => FACE_PROGRAMS.iter().map(|h| (*h).to_owned()).collect(),
-        Ok(v) => v
-            .split(',')
-            .map(|h| h.trim().to_ascii_lowercase())
-            .filter(|h| !h.is_empty() && h != "0")
-            .collect(),
+    let list = LIST.get_or_init(|| {
+        let value = std::env::var("VICTORY_LDS_BOUNDS_EXEMPT").ok();
+        let (list, ignored) = exempt_list(value.as_deref());
+        if !ignored.is_empty() {
+            eprintln!(
+                "VICTORY_LDS_BOUNDS_EXEMPT: ignored {ignored:?} (each entry is a program's 16 hex \
+                 digits, `all` or `0`)"
+            );
+        }
+        list
     });
-    if list.iter().any(|h| h == "all") {
-        return true;
-    }
-    !list.is_empty() && PROGRAM.with(|p| {
-        let p = p.borrow();
-        !p.is_empty() && list.iter().any(|h| p.starts_with(h.as_str()))
-    })
+    PROGRAM.with_borrow(|p| exempt(list, p))
+}
+
+/// The programs `VICTORY_LDS_BOUNDS_EXEMPT` names (`None`: unset, the face programs), in lower
+/// case, and the entries left out. An entry is a whole program hash (16 hex digits), `all`, or
+/// `0` (none); anything else is left out, so a short value cannot exempt every program whose
+/// hash starts with it.
+fn exempt_list(value: Option<&str>) -> (Vec<String>, Vec<String>) {
+    let Some(value) = value else {
+        return (FACE_PROGRAMS.map(String::from).into(), Vec::new());
+    };
+    value
+        .split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty() && h != "0")
+        .partition(|h| h == "all" || (h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())))
+}
+
+/// Whether `program` (16 hex digits; empty: none) is in an [`exempt_list`], hash for hash.
+fn exempt(list: &[String], program: &str) -> bool {
+    list.iter()
+        .any(|h| h == "all" || program.eq_ignore_ascii_case(h))
 }
 
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host
@@ -1283,4 +1328,81 @@ pub(in crate::emit) fn lds_init_hoists(p: &Program, dwords: u32) -> Vec<(u32, u3
                 .then_some((dword, k))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CLAMPED, current_program, exempt, exempt_list, lds_clamped, with_program};
+
+    const FACE: &str = "38a65783327c30b6";
+
+    #[test]
+    fn an_lds_bounds_exempt_entry_names_a_whole_program_hash() {
+        let (list, ignored) = exempt_list(Some(" 38A65783327C30B6 ,38a6,38a65783327c30bz"));
+        assert_eq!(list, [FACE]);
+        assert_eq!(ignored, ["38a6", "38a65783327c30bz"]);
+        assert!(exempt(&list, FACE));
+        assert!(exempt(&list, &FACE.to_uppercase()));
+        assert!(!exempt(&list, "38a65783327c30b7"));
+        assert!(!exempt(&list, ""));
+        // A prefix exempts no program, not even the ones whose hash starts with it.
+        for prefix in ["38a6", "3", "38a65783327c30b"] {
+            let (list, ignored) = exempt_list(Some(prefix));
+            assert!(list.is_empty() && ignored == [prefix], "{prefix}");
+            assert!(!exempt(&list, FACE), "{prefix}");
+        }
+        // Sixteen characters that are not all hex digits are no hash either.
+        let (list, ignored) = exempt_list(Some("38a65783327c30g6"));
+        assert!(list.is_empty() && ignored.len() == 1);
+    }
+
+    #[test]
+    fn lds_bounds_exempt_zero_is_none_and_unset_is_the_face_programs() {
+        for value in ["0", "", " , 0 "] {
+            let (list, ignored) = exempt_list(Some(value));
+            assert!(list.is_empty() && ignored.is_empty(), "{value:?}");
+            assert!(!exempt(&list, FACE), "{value:?}");
+        }
+        let (faces, ignored) = exempt_list(None);
+        assert_eq!(faces.len(), 25);
+        assert!(ignored.is_empty());
+        assert!(faces.iter().all(|h| exempt(&faces, h)));
+        assert!(!exempt(&faces, "0123456789abcdef"));
+        let (all, ignored) = exempt_list(Some("ALL"));
+        assert!(ignored.is_empty());
+        assert!(exempt(&all, "0123456789abcdef") && exempt(&all, ""));
+    }
+
+    #[test]
+    fn a_nested_with_program_gives_the_outer_program_back() {
+        with_program("1111111111111111", || {
+            CLAMPED.set(3);
+            with_program("2222222222222222", || {
+                assert_eq!(current_program(), "2222222222222222");
+                assert_eq!(lds_clamped(), 0);
+                CLAMPED.set(5);
+            });
+            assert_eq!(current_program(), "1111111111111111");
+            assert_eq!(lds_clamped(), 3);
+        });
+        assert_eq!(current_program(), "");
+    }
+
+    #[test]
+    fn a_panicking_translation_leaves_the_program_it_found() {
+        fn translation_fails() {
+            panic!("a translation that panics");
+        }
+        let caught =
+            std::panic::catch_unwind(|| with_program("3333333333333333", translation_fails));
+        assert!(caught.is_err());
+        assert_eq!(current_program(), "");
+        with_program("1111111111111111", || {
+            let caught =
+                std::panic::catch_unwind(|| with_program("2222222222222222", translation_fails));
+            assert!(caught.is_err());
+            assert_eq!(current_program(), "1111111111111111");
+        });
+        assert_eq!(current_program(), "");
+    }
 }
