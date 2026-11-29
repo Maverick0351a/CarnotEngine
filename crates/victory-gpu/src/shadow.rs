@@ -4615,7 +4615,7 @@ pub(crate) fn let_go_idle() {
                     && crate::host::references(&s.buffer) == 1
                     // Slots made before a window went to the card late
                     // show its CPU's side ([`card_late_windows`]).
-                    && s.card.as_ref().is_none_or(|c| crate::host::references(&c.staging) == 1)
+                    && s.card.as_ref().is_none_or(|c| c.staging.shared().is_none_or(|b| crate::host::references(b) == 1))
             })
             .map(|(key, _)| *key)
             .collect();
