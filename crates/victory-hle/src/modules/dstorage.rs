@@ -3778,7 +3778,7 @@ mod tests {
         let guest_reads = GUEST_WIN32_READS.load(Ordering::Relaxed);
         let mut raw = vec![0u8; 1000];
         let r = request(0, raw.as_mut_ptr().cast(), raw.len(), source, 5000, raw.len());
-        assert_eq!(execute(&r), Ok(()));
+        assert_eq!(execute(&r, || ()), Ok(()));
         assert_eq!(&raw[..], &plain[5000..6000]);
         assert_eq!(NATIVE_READ_ATTEMPTS.load(Ordering::Relaxed), attempts,
             "raw guest destination must never use native memcpy");
@@ -3788,7 +3788,7 @@ mod tests {
         let r = request(ZLIB, inflated.as_mut_ptr().cast(), inflated.len(), source,
             plain.len() as u64, packed.len());
         let successes = NATIVE_READ_SUCCESSES.load(Ordering::Relaxed);
-        assert_eq!(execute(&r), Ok(()));
+        assert_eq!(execute(&r, || ()), Ok(()));
         assert_eq!(inflated, plain);
         assert!(files.native.get().is_some_and(Option::is_some), "native bridge not loaded");
         assert!(NATIVE_READ_ATTEMPTS.load(Ordering::Relaxed) > attempts);

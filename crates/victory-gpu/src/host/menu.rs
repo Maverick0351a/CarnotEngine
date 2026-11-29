@@ -1899,7 +1899,7 @@ mod tests {
         let mut values = started.clone();
         values[0] = "1".to_owned();
         Menu {
-            started, values, at: 0, note: String::new(), changed: true, painted: None,
+            launched: started.clone(), started, values, at: 0, note: String::new(), changed: true, painted: None,
             buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false,
             binds: None,
         }
