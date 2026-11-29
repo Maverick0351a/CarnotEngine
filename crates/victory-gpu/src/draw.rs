@@ -164,6 +164,21 @@ pub(crate) struct VertexView {
     stride: u32,
 }
 
+#[cfg(any(windows, test))]
+fn rectangle_vertex_bounds(v: VertexView, count: u32, first: u32) -> Option<(u64, u64, u32)> {
+    let stride = u64::from(v.stride);
+    let offset = u64::from(first).checked_mul(stride)?;
+    let from = v.address.checked_add(offset)?;
+    let end = (u64::from(first) + u64::from(count)).checked_mul(stride)?;
+    let src_bytes = u64::from(count / 3).checked_mul(3)?.checked_mul(stride)?;
+    from.checked_add(src_bytes)?;
+    if v.address == 0 || stride == 0 || end > u64::from(v.size) {
+        return None;
+    }
+    let dst_bytes = u32::try_from(u64::from(count / 3).checked_mul(6)?.checked_mul(stride)?).ok()?;
+    Some((from, src_bytes, dst_bytes))
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct IndexView {
@@ -6097,11 +6112,18 @@ impl State {
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
-        let ran = ready && (!rects || self.rectangles(list, vertices, first));
+        let expanded = if rects {
+            (vertices / 3).checked_mul(6)
+        } else {
+            Some(vertices)
+        };
+        let ran = ready
+            && expanded.is_some()
+            && (!rects || self.rectangles(list, vertices, first));
         if ran {
             // Rectangles were expanded into their own vertex buffers.
             let (count, from) = if rects {
-                (vertices / 3 * 6, 0)
+                (expanded.unwrap_or(0), 0)
             } else {
                 (vertices, first)
             };
@@ -6220,7 +6242,6 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
-        let rects = u64::from(count / 3);
         for slot in 0..32 {
             let elements: Vec<(u32, u32)> = p
                 .inputs
@@ -6232,42 +6253,38 @@ impl State {
                 continue;
             }
             let v = self.vertex[slot as usize];
-            let stride = u64::from(v.stride);
-            let from = v.address + u64::from(first) * stride;
-            if v.address == 0
-                || stride == 0
-                || u64::from(first + count) * stride > u64::from(v.size)
-                || crate::shadow::find(from, rects * 3 * stride).is_none()
-            {
+            let Some((from, src_bytes, dst_bytes)) = rectangle_vertex_bounds(v, count, first)
+                .filter(|&(from, src_bytes, _)| crate::shadow::find(from, src_bytes).is_some())
+            else {
                 once!(slot, "rectangle vertices outside their buffer");
                 return false;
-            }
-            let Some((gpu, to)) = list.scratch(rects * 6 * stride) else {
+            };
+            let Some((gpu, to)) = list.scratch(u64::from(dst_bytes)) else {
                 return false;
             };
-            let (from, to, stride) = (from as usize, to as usize, stride as usize);
-            let n = rects as usize;
-            list.defer_host_read(from, n * 3 * stride, move || {
+            let (from, to, stride) = (from as usize, to as usize, v.stride as usize);
+            let (src_len, dst_len) = (src_bytes as usize, dst_bytes as usize);
+            list.defer_host_read(from, src_len, move || {
                 // The vertices are read through the kernel, at submission; in
                 // place only if that fails, with no change of mapping under
                 // the read (see `crate::watch::title_memory_reading`): while
                 // the world streams a change is under way most of the time,
                 // and this is the thread that submits.
-                let mut read = vec![0u8; n * 3 * stride];
+                let mut read = vec![0u8; src_len];
                 let held = (!crate::host::read_into(from as *const u8, &mut read)).then(crate::watch::title_memory_reading);
                 // SAFETY: the vertices lie in a title buffer (checked when
                 // recorded) and the scratch memory is the list's.
                 let (src, dst) = unsafe {
                     (
-                        if held.is_some() { std::slice::from_raw_parts(from as *const u8, n * 3 * stride) } else { &read[..] },
-                        std::slice::from_raw_parts_mut(to as *mut u8, n * 6 * stride),
+                        if held.is_some() { std::slice::from_raw_parts(from as *const u8, src_len) } else { &read[..] },
+                        std::slice::from_raw_parts_mut(to as *mut u8, dst_len),
                     )
                 };
                 crate::primitive::expand_rects(src, dst, stride, &elements);
             });
             let view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: gpu,
-                SizeInBytes: (rects * 6 * stride as u64) as u32,
+                SizeInBytes: dst_bytes,
                 StrideInBytes: v.stride,
             };
             // SAFETY: an open list; the view names live scratch memory.
@@ -8083,6 +8100,31 @@ mod tests {
         assert_eq!(got.len(), 1024);
         assert_eq!(got.first(), Some(&2999));
         assert!(bake_candidates(vec![0, 0], |_| true).is_empty());
+    }
+
+    #[test]
+    fn rectangle_vertex_bounds_widens_first_plus_count() {
+        use super::{VertexView, rectangle_vertex_bounds};
+        let view = VertexView {
+            address: 0x1000_0000,
+            size: 96,
+            stride: 16,
+        };
+        assert_eq!(rectangle_vertex_bounds(view, 3, 1), Some((0x1000_0010, 48, 96)));
+        assert_eq!(rectangle_vertex_bounds(view, 3, u32::MAX - 2), None);
+        assert_eq!(rectangle_vertex_bounds(view, u32::MAX, 1), None);
+        let wrap_addr = VertexView {
+            address: u64::MAX - 16,
+            ..view
+        };
+        assert_eq!(rectangle_vertex_bounds(wrap_addr, 3, 2), None);
+        assert_eq!(rectangle_vertex_bounds(wrap_addr, 3, 0), None);
+        let wide = VertexView {
+            size: u32::MAX,
+            stride: 0x4000_0000,
+            ..view
+        };
+        assert_eq!(rectangle_vertex_bounds(wide, 3, 0), None);
     }
 }
 
