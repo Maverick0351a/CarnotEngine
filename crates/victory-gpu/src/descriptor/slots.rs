@@ -27,9 +27,70 @@ pub(crate) struct DynamicSlots {
     /// Level 1 coarse summary bitmap: bit `w` is `1` iff `bits[w] == u64::MAX`
     /// (or `w >= bits.len()`).
     full: Vec<u64>,
+    /// One flag per slot, scanned as before #704; the default (see [`plain`]).
+    /// `None`: the bitmaps above are used.
+    plain: Option<Vec<bool>>,
+}
+
+/// The bitmap allocator only with `VICTORY_SLOTS_BITMAP=1`: with it, draws
+/// on the character could pick up another draw's descriptors (blocky,
+/// see-through patches while moving), so the plain scan is the default.
+fn plain() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOTS_BITMAP").is_none_or(|v| v != "1"))
 }
 
 impl DynamicSlots {
+    /// The pre-#704 next-fit scan over one flag per slot.
+    fn plain_alloc(&mut self, n: u32) -> Option<u32> {
+        let taken = self.plain.as_mut()?;
+        let end = taken.len();
+        let enough = n > 0 && self.free >= n && n < self.too_long;
+        let n = n as usize;
+        let cursor = self.cursor as usize;
+        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
+        let starts = (cursor..end).chain(0..second_end);
+        let mut run = 0;
+        let mut found = None;
+        let mut last = usize::MAX;
+        for at in starts.take(if enough { usize::MAX } else { 0 }) {
+            if at != last.wrapping_add(1) {
+                run = 0;
+            }
+            last = at;
+            run = if taken[at] { 0 } else { run + 1 };
+            if run == n {
+                found = Some(at + 1 - n);
+                break;
+            }
+        }
+        let Some(first) = found else {
+            if enough {
+                self.too_long = self.too_long.min(n as u32);
+            }
+            return None;
+        };
+        taken[first..first + n].fill(true);
+        self.free -= n as u32;
+        self.cursor = ((first + n) % end) as u32;
+        Some(first as u32)
+    }
+
+    /// The pre-#704 release: flags cleared, the freed count given back.
+    fn plain_release(&mut self, at: u32, n: u32) -> u32 {
+        let Some(taken) = self.plain.as_mut() else { return 0 };
+        let end = (at as usize).saturating_add(n as usize).min(taken.len());
+        let Some(slots) = taken.get_mut(at as usize..end) else { return 0 };
+        let given = slots.iter().filter(|t| **t).count() as u32;
+        slots.fill(false);
+        self.free += given;
+        self.too_long = u32::MAX;
+        given
+    }
+
     /// Creates an allocator managing `len` initially free slots (`0..len`).
     pub(crate) fn new(len: u32) -> Self {
         if len == 0 {
@@ -40,6 +101,7 @@ impl DynamicSlots {
                 too_long: u32::MAX,
                 bits: Vec::new(),
                 full: Vec::new(),
+                plain: plain().then(Vec::new),
             };
         }
         let words = (len as usize).div_ceil(64);
@@ -61,6 +123,7 @@ impl DynamicSlots {
             too_long: u32::MAX,
             bits,
             full,
+            plain: plain().then(|| vec![false; len as usize]),
         }
     }
 
@@ -74,6 +137,9 @@ impl DynamicSlots {
     #[cfg_attr(not(any(feature = "diagnostics", test)), allow(dead_code))]
     #[inline]
     pub(crate) fn is_taken(&self, index: u32) -> Option<bool> {
+        if let Some(taken) = &self.plain {
+            return taken.get(index as usize).copied();
+        }
         (index < self.len).then(|| {
             let i = index as usize;
             (self.bits[i >> 6] >> (i & 63)) & 1 != 0
@@ -84,6 +150,9 @@ impl DynamicSlots {
     /// wrapping to `0` (extending past the cursor by `n - 1` so runs crossing
     /// the cursor are found, while never wrapping a single run past `len`).
     pub(crate) fn alloc(&mut self, n: u32) -> Option<u32> {
+        if self.plain.is_some() {
+            return self.plain_alloc(n);
+        }
         if n == 0 || n > self.len {
             return None;
         }
@@ -125,6 +194,9 @@ impl DynamicSlots {
     /// overlapping, duplicate, zero-length, or out-of-range inputs. Returns
     /// the number of slots that were actually taken and freed.
     pub(crate) fn release(&mut self, at: u32, n: u32) -> u32 {
+        if self.plain.is_some() {
+            return self.plain_release(at, n);
+        }
         if at >= self.len || n == 0 {
             return 0;
         }
@@ -141,6 +213,9 @@ impl DynamicSlots {
     /// Produces the exact same state as calling [`Self::release`] on each
     /// range in order. Returns total slots freed.
     pub(crate) fn release_batch(&mut self, ranges: impl IntoIterator<Item = (u32, u32)>) -> u32 {
+        if self.plain.is_some() {
+            return ranges.into_iter().map(|(at, n)| self.plain_release(at, n)).sum();
+        }
         let mut total_given = 0u32;
         for (at, n) in ranges {
             if at >= self.len || n == 0 {
