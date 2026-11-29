@@ -98,6 +98,48 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
+
+/// A queued wait or signal can outlive the title's last reference to its
+/// fence: this keeps the fence until the command has run or its queue has
+/// thrown it away. (The queues held fence addresses, and a fence the title
+/// released was read after it was freed.)
+#[cfg(windows)]
+pub(crate) struct FenceRef(usize);
+
+#[cfg(windows)]
+impl FenceRef {
+    /// A reference to `this`, which the caller holds one to.
+    pub(crate) fn retain(this: This) -> Self {
+        object::add_ref(this);
+        Self(this as usize)
+    }
+
+    pub(crate) fn as_this(&self) -> This {
+        self.0 as This
+    }
+
+    /// Holds no fence: a place taker for a job being rebuilt, never asked.
+    pub(crate) const fn none() -> Self {
+        Self(0)
+    }
+}
+
+/// Another reference to the same fence.
+#[cfg(windows)]
+impl Clone for FenceRef {
+    fn clone(&self) -> Self {
+        if self.0 == 0 { Self(0) } else { Self::retain(self.as_this()) }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            release(self.as_this());
+        }
+    }
+}
 pub(crate) extern "system" fn completed(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
