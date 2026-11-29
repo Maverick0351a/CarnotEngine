@@ -363,8 +363,8 @@ enum Command {
         #[arg(long, default_value_t = 60)]
         seconds: u64,
     },
-    /// Print the highest shader model the default GPU runs here (`play`
-    /// asks it in a process of its own).
+    /// Print the highest shader model the card the game runs on runs here
+    /// (`play` asks it in a process of its own).
     #[cfg(windows)]
     #[command(hide = true)]
     ShaderModel,
