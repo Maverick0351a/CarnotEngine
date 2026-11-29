@@ -11,14 +11,37 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+/// Asserts a struct's size and field offsets: the numbers a C++ probe
+/// prints for the struct titles pass
+/// (`sizeof`/`offsetof`).
+#[cfg(test)]
+macro_rules! assert_layout {
+    ($t:ty, $size:expr, { $($field:ident: $offset:expr),* $(,)? }) => {{
+        assert_eq!(::core::mem::size_of::<$t>(), $size, "size of {}", stringify!($t));
+        $(
+            assert_eq!(
+                ::core::mem::offset_of!($t, $field),
+                $offset,
+                "{}.{}",
+                stringify!($t),
+                stringify!($field)
+            );
+        )*
+    }};
+}
+
 mod host;
 mod image_watch;
+#[cfg(windows)]
+pub use victory_gpu::frame::decline_coupled_interval;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
 
 pub mod awake;
 pub mod modules;
+#[cfg(windows)]
+pub mod mousehook;
 mod registry;
 pub mod runtime;
 

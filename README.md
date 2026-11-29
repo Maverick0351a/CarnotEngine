@@ -24,7 +24,7 @@
 | --- | --- | --- |
 | GeForce RTX 40 and RTX 50 | **DLSS frame generation** | 2x on RTX 40; more than 2x (up to 6x) needs an RTX 50 |
 | GeForce RTX 20 and RTX 30 | **AMD FSR 3 frame generation**, or **DLSS multi frame generation (MFG) through the [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) mod** (F1, MFG UNLOCKER; see [below](#mfg-unlocker)) | FSR 3: **2x at most**. MFG Unlocker: a third-party mod, not made or supported by NVIDIA or by this fork; NVIDIA itself offers DLSS frame generation only on RTX 40 and later. DLSS upscaling works on these cards either way, so the Series X profile is fine |
-| Other cards (no DLSS) | **AMD FSR 3 frame generation** | **2x at most, Series S profile only** (F1 menu, CONSOLE): without DLSS the game's own upscaler, which FSR 3 needs, only takes the Series S sizes. Not tested here |
+| Other cards (no DLSS) | **None** | FSR 3 frame generation needs DLSS upscaling on, on both consoles |
 
 - **At every start the game tells you** which one your card runs, and why
   not if it can't, at the top of the picture for the first 30 seconds (and
@@ -32,6 +32,8 @@
 - **F1 menu, FRAME GEN TYPE**: AUTO (DLSS where the card has it, else FSR 3),
   DLSS, or FSR 3 (also on an RTX 40/50, if you prefer it). FRAME GENERATION
   switches it off or on.
+- FSR 3 needs DLSS upscaling on, on both consoles (so does a Series S picture
+  other than 1280x720; with DLSS off the start says what was turned off).
 - FSR 3 needs AMD's FidelityFX DLLs (`amd_fidelityfx_loader_dx12.dll` and
   `amd_fidelityfx_framegeneration_dx12.dll`, about 30 MB). They are AMD's and
   not part of this program. On a card without DLSS frame generation (or with
@@ -52,6 +54,11 @@
    build v1.0.2.1, next to `game_scarlett_master.exe`.
 3. Double-click it. Windows may say the publisher is unknown (the file is not
    signed): "More info", then "Run anyway".
+
+The supported Xbox Series build shows the stock Victory keyboard prompts by
+default. Animated hold prompts retain their original icons.
+Use `--set VICTORY_PROMPTS=gamepad` with `victory play` to show Xbox prompts.
+The optional custom mouse-and-keyboard profile continues to use gamepad prompts.
 
 - The first start asks once whether to download NVIDIA's DLSS and frame
   generation files (about 70 MB) from NVIDIA's own GitHub. They are NVIDIA's
@@ -105,11 +112,16 @@
   restart. On, the next start
   downloads it by itself from the mod's own GitHub release (v1.7.2, about 5 MB,
   checked against the SHA-256 its author published) into
-  `%LOCALAPPDATA%\victory\mfg-unlocker`, and every start with DLSS frame
-  generation on (or ready) loads it. With frame generation off, or FSR 3 picked,
-  it is left out: it has nothing to unlock there, and with frame generation off
-  it still gave an RTX 3060 black, glitching textures (#955). Nothing is
-  renamed or copied. On an RTX 20 or 30 the first start also asks once (No unless
+  `%LOCALAPPDATA%\victory\mfg-unlocker`, and every start loads it. Nothing is
+  renamed or copied. The script launcher loads it too
+  (`scripts\play-foxhound.ps1`, and Steam through it): before, only
+  `victory play` did, so a start from the script carried the switch and no mod.
+  What it unlocks is DLSS frame generation, so **DLSS has to be on and FRAME
+  GENERATION at 2X or more**; with frame generation off, or FSR 3 picked, the
+  mod is left out rather than loaded for nothing, and the start says so.
+  Generated frames appear only in the game itself, with its window focused —
+  not on the title screen or while loading. The start's notice then reads
+  `FRAME GEN: DLSS, UNLOCKED BY A MOD`. On an RTX 20 or 30 the first start also asks once (No unless
   you type y). `victory.exe get-mfg` downloads it by hand. The mod writes its own
   `RTXMFG-...` logs and settings beside `victory.exe`, and Backspace opens its
   menu. The start's notice says "UNLOCKED BY A MOD" and the log says it was
@@ -144,7 +156,7 @@ on the `host device on the card` line in the play log to see which GPU it chose.
 In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save and restart to apply it. Auto keeps the mixed input behavior. Keyboard uses keyboard gamepad emulation. Mouse capture remains a separate setting for Auto and Keyboard. Gamepad accepts XInput and uses native Sony HID when XInput is unavailable. DualSense (Native) reads the original DualSense and DualSense Edge over USB or Bluetooth, even if a virtual XInput pad is present.
 
 - **F1** brings up the settings menu (arrow keys pick and change, Enter does
-  it): DLSS, frame generation, frame rate cap and more.
+  it): DLSS, frame generation, frame rate cap, `VEHICLE AUTO-CENTER`, and more.
 - For controller navigation in F1, set `VICTORY_MENU_PAD=menu` before
   launch. Open F1 with the keyboard or a spare controller button mapped
   to F1 in your input software. On the physical pad in slot 0, D-pad
@@ -181,6 +193,34 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
   button). The default is `VICTORY_PAD_BUTTONS=3,2,4,1,5,6,7,8,9,10,11,12`.
   `VICTORY_GENERIC_PADS=0` turns generic pads off (`VICTORY_DUALSENSE=0`
   turns off only the PlayStation pads).
+- **F8** toggles vehicle camera auto-center bypass live (bypassed by default;
+  `VICTORY_VEHICLE_AUTO_CENTER=1` or **F1 > VEHICLE AUTO-CENTER** re-enables it).
+- **F9** manually toggles mouse cursor capture; **`[`** / **`]`** step mouse
+  sensitivity down/up by 15%.
+- **Native 1:1 mouse aiming & keyboard controls** (`VICTORY_NATIVE_MOUSE=1` by
+  default; `=0` falls back to `VICTORY_MOUSE_CAPTURE`):
+  - **Camera & menus**: raw mouse deltas drive 1:1 camera radians with native
+    ADS/zoom scaling, and automatically release/restore the cursor on the Pause
+    menu, Map, Shop/Modal UI, and the **F1** overlay (click back in to re-lock
+    without firing).
+  - **On foot / aircraft**: `WASD` move/pitch, `LMB` = RT (fire), `RMB` = LT
+    (aim), `MMB` / `H` / `Ctrl` = R3, `Shift` / `F` = L3, `Space` / `Enter` = A,
+    `R` / `Backspace` = B, `X` / `Y`, `Q` = LB, `E` = RB, `Esc` = Menu,
+    `Tab` = View, Arrow keys = D-pad (when no controller is attached, `IJKL` and
+    `Z`/`C` also drive the stand-in right stick and triggers).
+  - **Radial wheel (`Q`)**: moving the mouse selects sectors; scrolling the
+    mouse wheel cycles sub-slot items via `RT` / `LT` (`VICTORY_WHEEL_SCROLL_INVERT=1`
+    inverts wheel direction).
+  - **Driving (non-aircraft vehicles)**: `W` = RT (throttle), `S` = LT
+    (brake/reverse), `A`/`D` steer, `LShift`/`LCtrl` pitch forward/back
+    (bikes/boats), `Space` = A, `E` = RB (handbrake), `F` = L3 (horn), `MMB` = R3
+    (look behind), and when the radial wheel is closed `RMB` = LB / `LMB` = RB.
+  - **Tuning env vars**: `VICTORY_MOUSE_SENS` (default `0.0015`),
+    `VICTORY_MOUSE_INVERT_Y=1`, `VICTORY_WHEEL_SENS` (default `0.008`),
+    `VICTORY_WHEEL_SCROLL_INVERT=1`, `VICTORY_VEHICLE_AUTO_CENTER=1`,
+    `VICTORY_NATIVE_MOUSE=0`. With native aiming disabled, the existing
+    **F1 > MOUSE AND KEYBOARD** mode uses the custom keys and sensitivity in
+    `bindings.ini`.
 
 **Building it yourself instead**
 
@@ -197,6 +237,79 @@ powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\
 
 Put the path to **your** `game_scarlett_master.exe` in the last line. The
 first start builds the layer, which takes a few minutes.
+
+**Starting it through Steam (controller support)**
+
+Steam's *Add a Non-Steam Game* browser lists `.exe` files only, so
+`play-foxhound.ps1` cannot be picked there — and a game started outside Steam
+gets neither Steam's overlay nor Steam Input, which is what a Stadia controller
+needs (over Bluetooth it is a generic HID pad, not XInput, and Steam Input is
+what turns it into the virtual Xbox pad the title reads).
+
+`scripts\play-foxhound.exe` is that script as a program Steam takes: it starts
+Windows PowerShell with `play-foxhound.ps1` beside it and hands every argument
+on, so the launch options are the script's own.
+
+1. Build it once (Rust is needed for this repository anyway):
+
+   ```powershell
+   scripts\build-steam-launcher.cmd
+   ```
+
+2. Steam, **Games → Add a Non-Steam Game → Browse** → the
+   `scripts\play-foxhound.exe` that step 1 built, then **Add Selected
+   Programs**. Rename it if you like (right-click, Properties).
+
+3. Right-click it, **Properties → Launch Options**, and put the path of **your
+   own** `game_scarlett_master.exe` there — nothing else:
+
+   ```
+   "D:\Games\MyDump\game_scarlett_master.exe"
+   ```
+
+   A first argument that is not a switch is taken as the title and gets `-Exe`
+   in front of it; the script's options work as well, e.g.
+   `"D:\Games\MyDump\game_scarlett_master.exe" -FrameGen -Dlss balanced`.
+   Or write the same lines into `scripts\play-args.txt` (one argument a line,
+   `#` for comments) and leave the launch options empty.
+
+   Switches the script takes through `-More` work here too, as `NAME=VALUE`
+   (a hashtable cannot be written on a command line): several of them
+   comma-separated, in one argument —
+   `-More VICTORY_GAMEPAD_LOG=1,VICTORY_AMBIENT=0.8`. `NAME=` unsets a switch.
+
+4. Controllers: Steam, **Settings → Controller** — turn on **Steam Input for
+   Xbox/PlayStation controllers** and **Generic Gamepad Configuration Support**
+   (a Stadia controller is a generic pad, so that second one is what makes
+   Steam Input answer for it). Start the game from Steam and, in its controller
+   settings, pick a gamepad template.
+
+   The game has to be started from Steam for this: Steam Input only reaches a
+   game Steam itself started. Pair the controller first (Stadia: hold
+   **Stadia** + **Y** until the light flashes; Windows, Settings, Bluetooth),
+   and check under Settings → Controller that Steam lists it.
+
+   If nothing answers in the game, start it once with
+   `... -More VICTORY_GAMEPAD_LOG=1`: the log
+   (`%LOCALAPPDATA%\victory\logs`, the file the console names on its `Log:`
+   line) then says, per pad slot, which XInput path answered and what the pad
+   sent, or that no pad answered it at all.
+
+   **F1's MOUSE AND KEYBOARD (`VICTORY_MNK=1`) turns the pad reader off
+   altogether** — the mouse and the keyboard stand in for the pad instead, and
+   then neither the Stadia controller nor Steam Input's virtual pad is read.
+   For a controller, switch MOUSE AND KEYBOARD off in F1 (the console line
+   `mouse/keyboard on: ...` at the start says when it is on).
+
+- The whole chain is what Steam started (its PowerShell, the script,
+  `victory.exe`, the title), so Steam counts the game as running and keeps its
+  overlay and Steam Input on it until the game window closes.
+- The F1 menu's saved settings stay where the script keeps them
+  (`victory-settings.txt` in this folder), because this runs the same script.
+- **Release download instead:** if `victory.exe` sits in your dump's folder, add
+  *that* to Steam with no launch options — started with no arguments it plays
+  the title beside it. Its switches are the built-in launcher's own, though,
+  and its F1 menu saves to `%LOCALAPPDATA%\victory\victory-settings.txt`.
 
 Options, requirements in full and the details are under
 [How to run it](#how-to-run-it).
@@ -433,13 +546,20 @@ fork has always had; its options:
 | `-Preload` | every shader and the pipelines of earlier runs made before the game starts (once per build or driver; what is done is kept), with a progress window over the title's own splash screen: the step, how far it is, about how long is left, and Skip (or Esc) to start the game at once |
 | `-Splash <file or URL>` / `-NoPreloadWindow` | another picture behind the preload's window (a URL is fetched once into `%LOCALAPPDATA%\victory\splash`) / the preload's progress in the console only |
 | `-Build diag` | the diagnostics build (slower; captures, timelines, recording time in the F3 panel) |
-| `-More @{VICTORY_X='1'}` | add or override any switch |
+| `-More @{VICTORY_X='1'}`, `-More VICTORY_X=1` | add or override any switch (the second form where a hashtable cannot be written: Steam's launch options, `play-args.txt`) |
 
 The script reads F1 settings from `victory-settings.txt` in `VICTORY_HOME`
 when set, or in the repository folder by default. Rename that file to restore
 the script defaults. To switch to full screen, start the game and run
-`.\scripts\fullscreen.ps1` in another window. The launcher prints its
+`.\scripts\fullscreen.ps1` in another window. Alt+Enter toggles borderless
+full screen; exclusive full screen isn't used. The launcher prints its
 log path at startup. Run `victory.exe config` to see the active save directory.
+
+`Play-MyRig.cmd` (`scripts\play-rig.ps1`) is a wrapper around `victory.exe play`
+that checks the PC first (commit room, a game process left behind, fast and slow
+cores, the card's memory) and picks the settings for it. Its `-Summary` turns a
+run's log into frame rate, stalls and memory numbers, so settings can be compared.
+See [docs/rig-launcher.md](docs/rig-launcher.md).
 
 If the menu works but loading a scene closes the game, see the
 [Windows memory troubleshooting guide](docs/windows-memory.md). It shows how

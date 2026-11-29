@@ -215,6 +215,7 @@ macro_rules! once {
     }};
 }
 
+pub(crate) mod fg_rect;
 pub(crate) mod fsr;
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
@@ -397,6 +398,9 @@ static MFG_LOADED: AtomicBool = AtomicBool::new(false);
 pub fn mfg_loaded() -> bool {
     MFG_LOADED.load(Acquire)
 }
+
+/// Streamline's watchdog noticed that the combined diagnostic skipped its present hook.
+static CHECK_PRESENT_MISSING: AtomicBool = AtomicBool::new(false);
 
 /// Loads Streamline from `asked.dir` and asks for what `asked` names; call
 /// once, before the host device is made (`crate::host::host`) and before the
@@ -853,6 +857,9 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     match kind {
         abi::LOG_ERROR => {
             tracing::error!(target: "streamline", "{text}");
+            if CHECKING.load(Relaxed) && text.contains("presentCommon() was not observed") {
+                CHECK_PRESENT_MISSING.store(true, Relaxed);
+            }
             if text.contains("NGX evaluate feature failed") {
                 ngx_evaluate_failed(text);
             }
@@ -1366,6 +1373,29 @@ pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactor
     Some((proxy, queue))
 }
 
+/// Let FidelityFX create its display swap chain through Streamline's DXGI
+/// factory. The app still presents to FidelityFX, which owns interpolation
+/// and reports its own Present result. Streamline sees the display presents
+/// without being placed between the app and the interpolation swap chain.
+fn fsr_present_factory(factory: &IDXGIFactory2) -> Option<IDXGIFactory2> {
+    if !std::env::var("VICTORY_FSR_STREAMLINE_PRESENT").is_ok_and(|v| v.trim() == "1")
+        || !DLSS_READY.load(Acquire)
+    {
+        return None;
+    }
+    let sl = SL.get()?;
+    let mut raw = factory.as_raw();
+    // SAFETY: the native factory stays live; Streamline provides a separate
+    // proxy reference on success.
+    let code = unsafe { (sl.upgrade_interface)(&mut raw) };
+    if code != 0 || raw.is_null() || raw == factory.as_raw() {
+        tracing::warn!(code, "Streamline: could not proxy FidelityFX's DXGI factory");
+        return None;
+    }
+    // SAFETY: the new proxy supports IDXGIFactory2 and its reference is ours.
+    Some(unsafe { IDXGIFactory2::from_raw(raw) })
+}
+
 /// The swap chain was made through the proxy (or not, after all: then
 /// frame generation stays off).
 pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error>) {
@@ -1741,8 +1771,33 @@ pub fn bink_movie_closed() {
 /// This is called once at the title's Present, before the present is put in
 /// the async line. The answer travels with the present: the worker, the
 /// composer fallbacks, FSR and DLSS all use the same class for that frame.
+///
+/// Only with `VICTORY_MOVIE_GATE=1` ([`movie_gate`]): in the world the title
+/// works its Bink player about once a present, so the lease never ran out and
+/// frame generation stayed off for the whole game.
 pub(crate) fn take_movie_plane(frame: u64) -> bool {
+    if !movie_gate() {
+        MOVIE_PLANE_MISSES.fetch_add(1, Relaxed);
+        return false;
+    }
     take_movie_plane_at(frame, crate::host::now_ms())
+}
+
+/// `VICTORY_MOVIE_GATE=1`: frame generation is held off for presents classed
+/// as a movie ([`take_movie_plane`]). Off by default. In the open world the
+/// title calls its Bink player about once a present (194 Bink signs in five
+/// seconds, two movies left open, RTX 5080), every call renews the lease, and
+/// "DLSS Frame Generation: 0 presents with it on" stayed so for the whole run.
+#[cfg(not(test))]
+fn movie_gate() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_MOVIE_GATE"))
+}
+
+/// (The tests below are of the lease, so with the gate on.)
+#[cfg(test)]
+fn movie_gate() -> bool {
+    true
 }
 
 /// The same decision with the clock passed in, so a test can expire the wall
@@ -2928,6 +2983,8 @@ fn shut_down() -> Option<String> {
     let sl = SL.get()?;
     if CHECK_DEVICE.load(Relaxed) && let Some(host) = crate::host::host() {
         resizing();
+        crate::host::settle_for_fence();
+        fsr::drop_swap_chain();
         host.drop_presenter();
     }
     for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &HUDLESS_WANTED] {
@@ -2947,8 +3004,9 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         Err(why) => return vec![why],
     };
     asked.dlss = true;
+    let check_fsr_framegen = present && asked.fsr_framegen;
     // (`VICTORY_STREAMLINE_PRESENT=1` is for DLSS without frame generation.)
-    asked.framegen = !asked.present_hook;
+    asked.framegen = !asked.present_hook && !check_fsr_framegen;
     let outcome = match load_and_init(&asked, false, mfg_loaded()) {
         Ok(outcome) => outcome,
         Err(why) => return vec![format!("Streamline did not load from {}: {why}", asked.dir.display())],
@@ -2975,6 +3033,10 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
     if !device {
         return lines;
     }
+    if check_fsr_framegen && !(available.dlss && fsr::init(&asked.fidelityfx_dir)) {
+        lines.push("FSR 3 diagnostic needs DLSS and the signed FidelityFX runtime".into());
+        return lines;
+    }
     let Some(host) = crate::host::host() else {
         lines.push("no host D3D12 device".into());
         return lines;
@@ -2982,6 +3044,17 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
     CHECK_DEVICE.store(true, Relaxed);
     let (dlss, framegen) = (DLSS_READY.load(Acquire), FG_READY.load(Acquire));
     lines.push(format!("device handed over: DLSS ready {dlss}, frame generation ready {framegen} (queue through Streamline's device proxy)"));
+    if check_fsr_framegen {
+        if dlss {
+            CHECKING.store(true, Relaxed);
+            if let Err(why) = check_present_with_fsr(host, output, asked.mode, &mut lines) {
+                lines.push(format!("FSR 3 + DLSS check failed: {why}"));
+            }
+        } else {
+            lines.push("FSR 3 diagnostic: DLSS was unavailable on the host device".into());
+        }
+        return lines;
+    }
     let render = asked.mode.render_size(output);
     let camera = plan::Camera {
         jitter: [0.0, 0.0],
@@ -3122,6 +3195,86 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         lines.push("frame generation is not ready: no presents tried".into());
     }
     lines
+}
+
+/// Run past Streamline's present watchdog on both sides of a resize. Each
+/// frame records a real DLSS evaluation and submits exactly one game present
+/// to FidelityFX, with synthetic depth, motion and colour inputs.
+fn check_present_with_fsr(
+    host: &crate::host::Host,
+    output: [u32; 2],
+    mode: plan::Mode,
+    lines: &mut Vec<String>,
+) -> Result<(), String> {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    if output.iter().any(|&d| d < 256) {
+        return Err("output dimensions must be at least 256 for the resize check".into());
+    }
+    let resized = output.map(|d| d - 32);
+    let device = &host.device;
+    let mut frame = 0;
+    for output in [output, resized] {
+        let render = mode.render_size(output);
+        let camera = plan::Camera {
+            jitter: [0.0, 0.0],
+            motion_scale: [render[0] as f32, render[1] as f32],
+            render,
+            output,
+            near: 10_000.0,
+            far: 0.15,
+            fov_y: 1.0,
+            reset: true,
+            flags: plan::FFX_HIGH_DYNAMIC_RANGE | plan::FFX_DEPTH_INVERTED | plan::FFX_AUTO_EXPOSURE,
+        };
+        let make = |size, format, flags, state| texture(device, size, format, flags, state).map_err(|e| e.to_string());
+        let depth = make(render, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, SHADER_READ)?;
+        let motion = make(render, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, SHADER_READ)?;
+        let colour = make(render, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, SHADER_READ)?;
+        let upscaled = make(output, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, UNORDERED)?;
+        let base = make(output, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, 0)?;
+        let mut textures: Textures = Default::default();
+        textures[COLOUR] = Some((colour, SHADER_READ));
+        textures[DEPTH] = Some((depth.clone(), SHADER_READ));
+        textures[MOTION] = Some((motion.clone(), SHADER_READ));
+        textures[OUTPUT] = Some((upscaled, UNORDERED));
+
+        let mut active = 0;
+        for _ in 0..72 {
+            frame += 1;
+            let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
+            let list = host.new_list().map_err(|e| e.to_string())?;
+            record(list.list.as_raw(), &textures, &camera, 1.0, id)?;
+            list.close();
+            host.execute_sync_internal(&list);
+            *lock(&SUBMITTED) = Some(Noted {
+                id,
+                depth: Source::Fixed(depth.clone(), SHADER_READ),
+                motion: Source::Fixed(motion.clone(), SHADER_READ),
+                camera,
+                frame_ms: 16.7,
+                view_space_to_meters: 1.0,
+                pose: None,
+            });
+            if host.present_planes(&base, 0, None, frame, false).is_none() {
+                return Err(format!("no presentation for frame {frame} at {output:?}"));
+            }
+            active += u32::from(fsr::shown_per_frame() == Some(2));
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        crate::host::settle_for_fence();
+        // SAFETY: a plain query on the live host device.
+        unsafe { device.GetDeviceRemovedReason() }.map_err(|e| e.to_string())?;
+        lines.push(format!("FSR 3 + DLSS {render:?} -> {output:?}: 72 DLSS evaluations, {active}/72 presents with FSR active"));
+        if active != 72 {
+            return Err("FidelityFX did not prepare and configure every frame".into());
+        }
+    }
+    if CHECK_PRESENT_MISSING.load(Relaxed) {
+        return Err("Streamline did not observe presentCommon()".into());
+    }
+    lines.push("FSR 3 + DLSS: Streamline's present watchdog remained quiet through the resize".into());
+    Ok(())
 }
 
 const SHADER_READ: u32 = 0xc0;

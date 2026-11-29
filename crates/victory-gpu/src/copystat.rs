@@ -644,8 +644,14 @@ fn memory_map() -> bool {
 }
 
 /// Asks which of the pages in `asked` (address, answer) are in physical
-/// memory and adds the bytes each stands for (kind, bytes) to its kind.
-fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, present: &mut [u64; 10]) {
+/// memory and adds the bytes each stands for (kind, allocation, bytes) to its
+/// kind, and those of the kinds the sizes below group to their allocation.
+fn in_memory(
+    asked: &mut Vec<[usize; 2]>,
+    stands: &mut Vec<(usize, usize, u64)>,
+    present: &mut [u64; 10],
+    present_by_base: &mut HashMap<usize, u64>,
+) {
     use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // SAFETY: our own process; `asked` holds that many entries of two
@@ -654,10 +660,15 @@ fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, presen
         K32QueryWorkingSetEx(GetCurrentProcess(), asked.as_mut_ptr().cast(), (asked.len() * 16) as u32)
     } != 0;
     if ok {
-        for (a, &(kind, bytes)) in asked.iter().zip(stands.iter()) {
+        for (a, &(kind, base, bytes)) in asked.iter().zip(stands.iter()) {
             // Bit 0 of the answer: the page is in the process's memory.
             if a[1] & 1 != 0 {
                 present[kind] += bytes;
+                // Only the kinds the sizes below group, so their map stays
+                // small.
+                if kind == 5 || kind == 6 {
+                    *present_by_base.entry(base).or_default() += bytes;
+                }
             }
         }
     }
@@ -761,22 +772,25 @@ fn log_memory_map() {
     let mut committed = [0u64; 10];
     let mut present = [0u64; 10];
     let mut asked: Vec<[usize; 2]> = Vec::with_capacity(4096);
-    let mut stands: Vec<(usize, u64)> = Vec::with_capacity(4096);
+    let mut stands: Vec<(usize, usize, u64)> = Vec::with_capacity(4096);
+    // What lies in the PC's memory, by allocation, for the kinds the sizes
+    // below group.
+    let mut present_by_base: HashMap<usize, u64> = HashMap::new();
     for r in regions.iter().filter(|r| r.3) {
         let k = kind(r);
         committed[k] += r.2 as u64;
         let mut offset = 0;
         while offset < r.2 {
             asked.push([r.1 + offset, 0]);
-            stands.push((k, STEP.min(r.2 - offset) as u64));
+            stands.push((k, r.0, STEP.min(r.2 - offset) as u64));
             if asked.len() == 4096 {
-                in_memory(&mut asked, &mut stands, &mut present);
+                in_memory(&mut asked, &mut stands, &mut present, &mut present_by_base);
             }
             offset += STEP;
         }
     }
     if !asked.is_empty() {
-        in_memory(&mut asked, &mut stands, &mut present);
+        in_memory(&mut asked, &mut stands, &mut present, &mut present_by_base);
     }
     let text: Vec<String> = (0..KINDS.len())
         .filter(|&k| committed[k] > 0)
@@ -792,7 +806,10 @@ fn log_memory_map() {
     // write-combined ones), grouped by their size: the sizes name their
     // owners (the pipeline library's file to the byte, a snapshot buffer
     // of a title heap's size, the driver's blocks). Committed bytes by
-    // allocation first, then allocations by (kind, whole size).
+    // allocation first, then allocations by (kind, whole size), each with
+    // what of it is in the PC's memory: the driver's own `DEFAULT` blocks
+    // (video memory the card holds, here `PAGE_WRITECOMBINE`) show 0 MB
+    // there, the uploads and staging buffers that sit in RAM their own.
     let mut by_allocation: HashMap<usize, (usize, u64)> = HashMap::new();
     for r in regions.iter().filter(|r| r.3) {
         let k = kind(r);
@@ -800,33 +817,63 @@ fn log_memory_map() {
             by_allocation.entry(r.0).or_insert((k, 0)).1 += r.2 as u64;
         }
     }
-    let mut groups: HashMap<(usize, usize), (u64, u64)> = HashMap::new();
-    for (base, &(k, bytes)) in &by_allocation {
-        let group = groups.entry((k, whole.get(base).copied().unwrap_or(0))).or_default();
-        group.0 += 1;
-        group.1 += bytes;
-    }
-    let mut groups: Vec<((usize, usize), (u64, u64))> = groups.into_iter().collect();
-    groups.sort_by_key(|g| std::cmp::Reverse(g.1.1));
-    let biggest: Vec<String> = groups
-        .iter()
-        .take(20)
-        .map(|&((k, size), (n, bytes))| {
-            format!(
-                "{n} of {:.2} MB{}: {} MB",
-                size as f64 / (1 << 20) as f64,
-                if k == 5 { " write-combined" } else { "" },
-                bytes >> 20
-            )
-        })
-        .collect();
+    let (total, biggest) = format_biggest_groups(&by_allocation, &whole, &present_by_base, 20);
     tracing::info!(
-        "memory map, other private allocations by size, the {} biggest groups of {} (committed): {}",
+        "memory map, other private allocations by size, the {} biggest groups of {total} \
+         (committed, in memory): {}",
         biggest.len(),
-        groups.len(),
         biggest.join("; ")
     );
     log_console_private(&regions, &whole);
+}
+
+/// A group of allocations of one kind and one whole size, for the sizes
+/// line: how many there are, what they have committed, and how much of it
+/// is in the PC's memory.
+#[derive(Default)]
+struct Group {
+    count: u64,
+    committed: u64,
+    present: u64,
+}
+
+/// Groups `by_allocation` by (kind, whole size), sums each group's committed
+/// and in-memory bytes, and returns how many groups there are beside the
+/// `limit` biggest, as the sizes line prints them: the biggest first, equal
+/// sizes by kind and by size, so that the line does not move between runs.
+fn format_biggest_groups(
+    by_allocation: &HashMap<usize, (usize, u64)>,
+    whole: &HashMap<usize, usize>,
+    present_by_base: &HashMap<usize, u64>,
+    limit: usize,
+) -> (usize, Vec<String>) {
+    let mut groups: HashMap<(usize, usize), Group> = HashMap::new();
+    for (base, &(k, bytes)) in by_allocation {
+        let group = groups.entry((k, whole.get(base).copied().unwrap_or(0))).or_default();
+        group.count += 1;
+        group.committed += bytes;
+        group.present += present_by_base.get(base).copied().unwrap_or(0);
+    }
+    let mut groups: Vec<((usize, usize), Group)> = groups.into_iter().collect();
+    groups.sort_by_key(|entry| (std::cmp::Reverse(entry.1.committed), entry.0.0, entry.0.1));
+    let total = groups.len();
+    let biggest: Vec<String> = groups
+        .iter()
+        .take(limit)
+        .map(|entry| {
+            let (k, size) = entry.0;
+            let group = &entry.1;
+            let n = group.count;
+            let mb = group.committed >> 20;
+            let present = group.present >> 20;
+            let wc = if k == 5 { " write-combined" } else { "" };
+            format!(
+                "{n} of {:.2} MB{wc}: {mb} MB ({present} MB in memory)",
+                size as f64 / (1 << 20) as f64
+            )
+        })
+        .collect();
+    (total, biggest)
 }
 
 /// Splits the title's heaps of [`log_memory_map`] (private memory at console
@@ -1016,8 +1063,68 @@ fn log_memory() {
         mb(card[3]),
     );
     {
+        let out = crate::resource::STREAMED_OUT.each_ref().map(|n| n.load(Relaxed));
+        let gone = crate::descriptor::host::GONE_NEUTRAL.each_ref().map(|n| n.load(Relaxed));
+        tracing::info!(
+            "memory of streamed-out textures: host copies of placed textures the title fills whose memory is not mapped \
+             now {:.0} MB, of them {:.0} MB still shown by a slot (estimates from every 16th); since the start the sweep \
+             let go {} such copies first ({:.0} MB; VICTORY_SWEEP_UNMAPPED=0: not); slots given up as streamed out {} \
+             shown the neutral texture, {} of them put first in the queue when their memory came back \
+             (VICTORY_GONE_NEUTRAL=0: null, as before)",
+            mb(census[8]),
+            mb(census[9]),
+            out[0],
+            mb(out[1]),
+            gone[0],
+            gone[1],
+        );
+        tracing::info!(
+            "texture memory kept: soft budget {} (VICTORY_TEXTURE_SOFT_MB), sweeps past it {}; empty texture blocks kept now at most {} (VICTORY_SPARE_BLOCKS)",
+            crate::resource::soft_budget().map_or("off".to_owned(), |b| format!("{} MB", b >> 20)),
+            crate::resource::SOFT_SWEEPS.load(Relaxed),
+            crate::pool::spares_now(),
+        );
+        let h = crate::resource::unmapped_holders();
+        tracing::info!(
+            "what holds host copies of placed textures whose memory is not mapped now (every 4th): all {} {:.0} MB; \
+             a list not reset {} {:.0} MB; another reference (slot, transition, twin) {} {:.0} MB; never asked for {} \
+             {:.0} MB; asked for within 5 s {} {:.0} MB; within 5-30 s {} {:.0} MB; written by the host {} {:.0} MB; \
+             held by nothing, idle 30 s+ {} {:.0} MB",
+            h[0],
+            mb(h[1]),
+            h[2],
+            mb(h[3]),
+            h[4],
+            mb(h[5]),
+            h[6],
+            mb(h[7]),
+            h[8],
+            mb(h[9]),
+            h[10],
+            mb(h[11]),
+            h[12],
+            mb(h[13]),
+            h[14],
+            mb(h[15]),
+        );
+        let s = crate::resource::SWEEP_LIMITED.each_ref().map(|n| n.load(Relaxed));
+        tracing::info!(
+            "sweeps with a limit since the start (card over its line): {}, asked to let go {:.0} MB, let go {:.0} MB, \
+             {} old enough copies looked at",
+            s[0],
+            mb(s[1]),
+            mb(s[2]),
+            s[3],
+        );
+    }
+    {
         let [textures, staging] = crate::pool::memory();
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
+        let [q0, q1, q2, q3] = crate::pool::texture_fullness();
+        tracing::info!(
+            "texture blocks by how full they are (VICTORY_POOL_FULLEST=0: pieces from the first block with room): \
+             under 25 % {q0}, 25-50 % {q1}, 50-75 % {q2}, 75 % and more {q3}"
+        );
     {
         let [copies, bytes] = crate::resource::host_pressure_reclaimed();
         let [blocks, block_bytes] = crate::pool::let_go();
@@ -1334,6 +1441,91 @@ fn submitter(all: &mut Vec<(u32, Submitter)>, id: u32) -> &mut Submitter {
         }
     };
     &mut all[at].1
+}
+
+/// Whether list calls are counted by the method that made them
+/// (`VICTORY_CALL_STATS=1`; off by default): in the open world the title's
+/// recording threads spend ~100 ms a frame each in some 79,000 list calls
+/// (~10 us each, run f-dl1), and which methods those are was not known.
+fn call_stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CALL_STATS").is_some_and(|v| v == "1"))
+}
+
+/// [`by_method`]'s counts of all threads: method, calls, nanoseconds.
+static BY_METHOD: Mutex<Vec<(&'static str, u64, u64)>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// This thread's counts since it last gave them to [`BY_METHOD`], and
+    /// how many calls that is.
+    static MINE: std::cell::RefCell<(u32, Vec<(&'static str, u64, u64)>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
+/// A list call of `method` that began at `started` has returned
+/// ([`call_stats_on`]). Counted on the thread and given to the others' every
+/// 1,024 calls, so the count adds no lock of its own to each call.
+pub(crate) fn by_method(method: &'static str, started: std::time::Instant) {
+    if !call_stats_on() {
+        return;
+    }
+    let ns = started.elapsed().as_nanos() as u64;
+    MINE.with(|mine| {
+        let mut mine = mine.borrow_mut();
+        let (calls, counts) = &mut *mine;
+        match counts.iter_mut().find(|c| std::ptr::eq(c.0, method)) {
+            Some(c) => {
+                c.1 += 1;
+                c.2 += ns;
+            }
+            None => counts.push((method, 1, ns)),
+        }
+        *calls += 1;
+        if *calls >= 1024 {
+            *calls = 0;
+            let mut all = BY_METHOD.lock().unwrap_or_else(|e| e.into_inner());
+            for (m, n, t) in counts.drain(..) {
+                match all.iter_mut().find(|c| c.0 == m) {
+                    Some(c) => {
+                        c.1 += n;
+                        c.2 += t;
+                    }
+                    None => all.push((m, n, t)),
+                }
+            }
+        }
+    });
+}
+
+/// With [`call_stats_on`]: now, the start of a call's first stage
+/// ([`stage`]).
+pub(crate) fn stage_mark() -> Option<std::time::Instant> {
+    call_stats_on().then(std::time::Instant::now)
+}
+
+/// With [`call_stats_on`]: the time since `mark` is counted as `stage` (as a
+/// method of [`by_method`]), and the next stage begins now.
+pub(crate) fn stage(stage: &'static str, mark: &mut Option<std::time::Instant>) {
+    if let Some(at) = *mark {
+        by_method(stage, at);
+        *mark = Some(std::time::Instant::now());
+    }
+}
+
+/// `victory_gpu::list::state::draw_indexed::{{closure}}` as `draw_indexed`.
+fn method_name(full: &str) -> &str {
+    let full = full.split('<').next().unwrap_or(full);
+    let full = full.trim_end_matches("::{{closure}}");
+    full.rsplit("::").next().unwrap_or(full)
+}
+
+#[cfg(test)]
+mod method_name_tests {
+    #[test]
+    fn a_closure_type_name_is_cut_to_its_method() {
+        assert_eq!(super::method_name("victory_gpu::list::state::draw_indexed::{{closure}}"), "draw_indexed");
+        assert_eq!(super::method_name("victory_gpu::list::with_binding<victory_gpu::list::state::topology::{{closure}}>::{{closure}}"), "with_binding");
+        assert_eq!(super::method_name("execute_indirect"), "execute_indirect");
+    }
 }
 
 /// A list call on this thread that began at `started` has returned.
@@ -1763,6 +1955,24 @@ pub(crate) fn log(frames: f64) {
         .map(|r| format!("thread {} {:.0} ms in {:.0} calls", r.0, r.1 as f64 / 1e6 / frames, r.2 as f64 / frames))
         .collect();
     tracing::info!("  list calls by thread: {} threads; {}", recorders.len(), busiest.join(", "));
+    if call_stats_on() {
+        let mut all = std::mem::take(&mut *BY_METHOD.lock().unwrap_or_else(|e| e.into_inner()));
+        all.sort_by_key(|c| std::cmp::Reverse(c.2));
+        let top: Vec<String> = all
+            .iter()
+            .take(26)
+            .map(|&(m, n, t)| {
+                format!(
+                    "{} {:.0}/frame {:.1} us {:.1} ms",
+                    method_name(m),
+                    n as f64 / frames,
+                    t as f64 / 1e3 / n.max(1) as f64,
+                    t as f64 / 1e6 / frames
+                )
+            })
+            .collect();
+        tracing::info!("  list calls by method, all threads (VICTORY_CALL_STATS=1): {}", top.join(", "));
+    }
     log_memory();
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
@@ -1779,6 +1989,85 @@ pub(crate) fn log(frames: f64) {
             n as f64 / frames,
             bytes as f64 / 1e6 / frames,
             us as f64 / 1e3 / frames
+        );
+    }
+}
+
+#[cfg(test)]
+mod memory_map_tests {
+    use super::format_biggest_groups;
+    use std::collections::HashMap;
+
+    /// One allocation of `kind`, `whole` bytes wide, holding `committed`
+    /// bytes of which `in_memory` are in the PC's memory: `by_allocation`,
+    /// `whole` and `present_by_base` as `log_memory_map` builds them.
+    type World = (
+        HashMap<usize, (usize, u64)>,
+        HashMap<usize, usize>,
+        HashMap<usize, u64>,
+    );
+
+    fn add(
+        world: &mut World,
+        base: usize,
+        (kind, whole, committed, in_memory): (usize, usize, u64, u64),
+    ) {
+        world.0.insert(base, (kind, committed));
+        world.1.insert(base, whole);
+        world.2.insert(base, in_memory);
+    }
+
+    /// The card's own blocks: `DEFAULT`, 64 MB whole and committed, and
+    /// nothing of them in the PC's memory.
+    #[test]
+    fn vram_blocks_show_nothing_in_memory() {
+        let mut world = World::default();
+        add(&mut world, 0x1000, (5, 64 << 20, 64 << 20, 0));
+        let (total, biggest) = format_biggest_groups(&world.0, &world.1, &world.2, 20);
+        assert_eq!(total, 1);
+        assert_eq!(biggest.join("; "), "1 of 64.00 MB write-combined: 64 MB (0 MB in memory)");
+    }
+
+    /// A group made of card memory and of a staging buffer in RAM says how
+    /// much of it is really here.
+    #[test]
+    fn a_group_says_what_of_it_is_in_memory() {
+        let mut world = World::default();
+        add(&mut world, 0x1000, (5, 64 << 20, 64 << 20, 0));
+        add(&mut world, 0x2000, (5, 64 << 20, 64 << 20, 64 << 20));
+        let (total, biggest) = format_biggest_groups(&world.0, &world.1, &world.2, 20);
+        assert_eq!(total, 1);
+        assert_eq!(biggest.join("; "), "2 of 64.00 MB write-combined: 128 MB (64 MB in memory)");
+    }
+
+    /// A 32 MB arena with holes, groups of the other private kind, and the
+    /// order and the limit the line prints them in.
+    #[test]
+    fn biggest_are_first_and_equal_sizes_keep_the_same_order() {
+        let mut world = World::default();
+        // An arena the driver keeps with 4 MB of it uncommitted.
+        add(&mut world, 0x3000, (5, 32 << 20, 28 << 20, 28 << 20));
+        // Other private allocations: the same 32 MB, and a bigger one.
+        add(&mut world, 0x4000, (6, 32 << 20, 20 << 20, 20 << 20));
+        add(&mut world, 0x5000, (6, 1 << 30, 40 << 20, 40 << 20));
+        // A staging block made and not written yet.
+        add(&mut world, 0x6000, (5, 64 << 20, 20 << 20, 0));
+        let (total, biggest) = format_biggest_groups(&world.0, &world.1, &world.2, 2);
+        assert_eq!(total, 4);
+        assert_eq!(
+            biggest.join("; "),
+            "1 of 1024.00 MB: 40 MB (40 MB in memory); \
+             1 of 32.00 MB write-combined: 28 MB (28 MB in memory)"
+        );
+        // Equal committed bytes: the write-combined kind comes first, then
+        // the sizes, so the same walk prints the same line.
+        let (_, all) = format_biggest_groups(&world.0, &world.1, &world.2, 20);
+        assert_eq!(
+            all.join("; "),
+            "1 of 1024.00 MB: 40 MB (40 MB in memory); \
+             1 of 32.00 MB write-combined: 28 MB (28 MB in memory); \
+             1 of 64.00 MB write-combined: 20 MB (0 MB in memory); \
+             1 of 32.00 MB: 20 MB (20 MB in memory)"
         );
     }
 }

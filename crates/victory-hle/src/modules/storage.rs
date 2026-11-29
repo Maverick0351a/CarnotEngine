@@ -87,7 +87,8 @@ pub struct SpaceInfo {
     pub total: u64,
 }
 
-fn used_bytes(dir: &Path) -> u64 {
+/// The bytes of every file under `dir`.
+pub(crate) fn used_bytes(dir: &Path) -> u64 {
     let mut pending = vec![dir.to_owned()];
     let mut bytes = 0u64;
     while let Some(dir) = pending.pop() {
@@ -192,7 +193,7 @@ extern "system" fn prompt_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     xasync::XAsyncGetResult(block, (&raw const PROMPT).cast(), 0, none, none.cast())
 }
 
-static VTABLE: Methods<16> = with_spare([
+static VTABLE: Methods<17> = with_spare([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -201,6 +202,7 @@ static VTABLE: Methods<16> = with_spare([
     space_info as *const (),       // 0x28
     prompt_for_space as *const (), // 0x30
     prompt_result as *const (),    // 0x38
+    missing::<8> as *const (), // 0x40 XPersistentLocalStorageMountForPackage
 ]);
 
 #[cfg(test)]
@@ -309,5 +311,17 @@ mod tests {
         }
 
         assert_eq!(used_bytes(root.path()), 100);
+    }
+}
+
+/// Sizes and offsets as the GDK 2610 headers lay them out (a C++ probe
+/// compiled against them).
+#[cfg(test)]
+mod abi {
+    use super::*;
+
+    #[test]
+    fn layouts_match_the_gdk() {
+        assert_layout!(SpaceInfo, 32, { available_free: 0, total_free: 8, used: 16, total: 24 });
     }
 }

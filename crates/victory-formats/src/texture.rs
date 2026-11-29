@@ -966,6 +966,80 @@ impl Layout {
         [&self.pattern[0], &self.pattern[1], &self.pattern[2]]
     }
 
+    /// The element whose bytes hold byte `offset` of the layout: (mip, x, y,
+    /// z), the inverse of [`Layout::offset`] (z is the array slice or the
+    /// depth slice). `None` outside the layout, in padding, or where the
+    /// layout is not [`Layout::addressable`].
+    ///
+    /// The slice comes of the slice size and the mip of the mips' ranges;
+    /// in a block each address bit is one coordinate's (the modes without
+    /// XOR), so the position in the block splits into its x, y and z
+    /// patterns. Tail mips, which share one block, are searched. What is
+    /// found is checked against [`Layout::offset`].
+    pub fn coordinate(&self, offset: u64) -> Option<(u32, u32, u32, u32)> {
+        if offset >= self.size || !self.addressable() {
+            return None;
+        }
+        let bpe = u64::from(self.desc.element_bytes);
+        let (slice, r) = ((offset / self.slice_size) as u32, offset % self.slice_size);
+        let holds = |mip: u32, x: u32, y: u32, z: u32| {
+            let at = self.offset(mip, x, y, z).ok()?;
+            (at <= offset && offset < at + bpe).then_some((mip, x, y, z))
+        };
+        let [bw, bh, bd] = self.block;
+        let z_of = |z_in: u32| if self.thick { slice * bd + z_in } else { slice };
+        for (i, m) in self.mips.iter().enumerate() {
+            if m.tail.is_some() {
+                continue;
+            }
+            let i = i as u32;
+            if self.desc.swizzle == Swizzle::LINEAR {
+                let row = u64::from(m.pitch) * bpe;
+                let bytes = row * u64::from(m.rows);
+                if (m.offset..m.offset + bytes).contains(&r) {
+                    let at = r - m.offset;
+                    return holds(i, ((at % row) / bpe) as u32, (at / row) as u32, slice);
+                }
+                continue;
+            }
+            let per_row = u64::from(m.pitch / bw);
+            let bytes = per_row * u64::from(m.rows / bh) * self.alignment;
+            if !(m.offset..m.offset + bytes).contains(&r) {
+                continue;
+            }
+            let at = r - m.offset;
+            let block = at >> self.alignment.trailing_zeros();
+            let within = (at & (self.alignment - 1)) as u32 & !(self.desc.element_bytes - 1);
+            let part = |axis: usize| -> Option<u32> {
+                let mask = self.pattern[axis].iter().fold(0, |m, &v| m | v);
+                let bits = within & mask;
+                self.pattern[axis].iter().position(|&v| v == bits).map(|p| p as u32)
+            };
+            let (xi, yi, zi) = (part(0)?, part(1)?, part(2).unwrap_or(0));
+            let x = (block % per_row) as u32 * bw + xi;
+            let y = (block / per_row) as u32 * bh + yi;
+            return holds(i, x, y, z_of(zi));
+        }
+        // The tail: one block at the start of the slice, its mips searched.
+        if r >= self.alignment {
+            return None;
+        }
+        let depth = if self.thick { bd } else { 1 };
+        for i in self.first_tail_mip..self.mips.len() as u32 {
+            let m = &self.mips[i as usize];
+            for z_in in 0..depth.min(m.depth.max(1)) {
+                for y in 0..m.height {
+                    for x in 0..m.width {
+                        if let Some(found) = holds(i, x, y, z_of(z_in)) {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Depth slices a subresource of mip `mip` covers: the mip's depth for
     /// 3D textures, else 1 (one array slice).
     pub fn subresource_depth(&self, mip: u32) -> u32 {
@@ -1316,6 +1390,54 @@ pub fn format(dxgi: u32) -> Option<Format> {
     })
 }
 
+/// `D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET` (`XG12_RESOURCE_MISC_ALLOW_RENDER_TARGET`).
+pub const ALLOW_RENDER_TARGET: u32 = 1;
+/// `D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL` (`XG12_RESOURCE_MISC_ALLOW_DEPTH_STENCIL`).
+pub const ALLOW_DEPTH_STENCIL: u32 = 2;
+
+/// `XG_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE`: 64 KiB tiles in a swizzle of
+/// the driver's choosing, how a reserved (tiled) resource is described
+/// (`XGSuggestSwizzleMode`).
+pub const LAYOUT_64KB_UNDEFINED: u32 = 2;
+/// `XG_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE`: 64 KiB tiles in the standard
+/// swizzle.
+pub const LAYOUT_64KB_STANDARD: u32 = 3;
+
+/// The swizzle mode of a D3D12-style description (`XG_RESOURCE_DESC`): its
+/// layout field (`XG_TEXTURE_LAYOUT`) and flags. One rule for the console's
+/// layout library (`victory-hle`'s `xg`) and the device, which must agree on
+/// every texture's size and placement.
+///
+/// - 0, the library's pick: linear for 1D, the XOR modes for depth and
+///   render targets, else 4 KiB standard. shortcut: the rule of the
+///   library's older optimal-mode function; the driver's own choice for
+///   large textures is not known.
+/// - 1: row major (linear).
+/// - 2 and 3, 64 KiB tiles: `SW_64KB_S`, the standard swizzle (`S`) in
+///   64 KiB blocks without pipe or bank XOR, so a tile's bytes do not depend
+///   on where it is mapped. For 3 this is what the layout names; 2 leaves
+///   the swizzle to the driver, and titles reach those bytes only through
+///   the library (copies, offsets), which uses the same mode. Not for 1D
+///   textures, and not for depth and stencil, whose 64 KiB modes here are
+///   XOR modes (`None`).
+/// - `0x100 | mode`: that mode.
+pub fn layout_swizzle(dimension: Dimension, layout: u32, flags: u32) -> Option<Swizzle> {
+    Some(match layout {
+        0 if dimension == Dimension::Tex1d => Swizzle::LINEAR,
+        0 if flags & ALLOW_DEPTH_STENCIL != 0 => Swizzle::SW_64KB_Z_X,
+        0 if flags & ALLOW_RENDER_TARGET != 0 => Swizzle::SW_64KB_R_X,
+        0 => Swizzle::SW_4KB_S,
+        1 => Swizzle::LINEAR,
+        LAYOUT_64KB_UNDEFINED | LAYOUT_64KB_STANDARD
+            if dimension != Dimension::Tex1d && flags & ALLOW_DEPTH_STENCIL == 0 =>
+        {
+            Swizzle::SW_64KB_S
+        }
+        l if l & !0xff == 0x100 => Swizzle(l & 0xff),
+        _ => return None,
+    })
+}
+
 /// A texture as the console allocates it: a D3D12-style description with
 /// a swizzle mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1543,6 +1665,77 @@ mod tests {
             layout.detile(&tiled, 0, 0, &mut round_trip, pitch, 256 * pitch).unwrap();
             assert_eq!(round_trip, linear);
         }
+    }
+
+    #[test]
+    fn layout_fields_name_their_modes() {
+        let s = |d, l, f| layout_swizzle(d, l, f);
+        assert_eq!(s(Dimension::Tex2d, 0, 0), Some(Swizzle::SW_4KB_S));
+        assert_eq!(s(Dimension::Tex2d, 0, ALLOW_RENDER_TARGET), Some(Swizzle::SW_64KB_R_X));
+        assert_eq!(s(Dimension::Tex2d, 0, ALLOW_DEPTH_STENCIL), Some(Swizzle::SW_64KB_Z_X));
+        assert_eq!(s(Dimension::Tex1d, 0, 0), Some(Swizzle::LINEAR));
+        assert_eq!(s(Dimension::Tex2d, 1, 0), Some(Swizzle::LINEAR));
+        for layout in [LAYOUT_64KB_UNDEFINED, LAYOUT_64KB_STANDARD] {
+            assert_eq!(s(Dimension::Tex2d, layout, 0), Some(Swizzle::SW_64KB_S));
+            assert_eq!(s(Dimension::Tex3d, layout, ALLOW_RENDER_TARGET), Some(Swizzle::SW_64KB_S));
+            assert_eq!(s(Dimension::Tex2d, layout, ALLOW_DEPTH_STENCIL), None);
+            assert_eq!(s(Dimension::Tex1d, layout, 0), None);
+        }
+        assert_eq!(s(Dimension::Tex2d, 0x11a, 0), Some(Swizzle::SW_64KB_D_X));
+        assert_eq!(s(Dimension::Tex2d, 4, 0), None);
+    }
+
+    /// Every byte of every element maps back to that element, in layouts of
+    /// each kind; what no element covers (padding) maps to nothing. Tail
+    /// elements are all looked at where the tail block is small (4 KiB).
+    #[test]
+    fn coordinates_invert_offsets() {
+        let three_d = |w, h, d, mips, bpe, swizzle| Desc { dimension: Dimension::Tex3d, depth: d, ..desc(w, h, mips, bpe, swizzle) };
+        let layouts = [
+            (desc(64, 48, 4, 4, Swizzle::LINEAR), true),
+            (desc(128, 128, 8, 4, Swizzle::SW_4KB_S), true),
+            (desc(100, 60, 7, 8, Swizzle::SW_4KB_D), true),
+            (Desc { depth: 3, ..desc(64, 64, 7, 4, Swizzle::SW_4KB_S) }, true),
+            (desc(256, 256, 9, 2, Swizzle::SW_64KB_S), false),
+            (three_d(32, 32, 16, 6, 4, Swizzle::SW_64KB_S), false),
+            (three_d(16, 16, 8, 1, 4, Swizzle::LINEAR), true),
+        ];
+        for (d, whole_tail) in layouts {
+            let l = Layout::new(&d).unwrap();
+            let bpe = d.element_bytes;
+            let mut covered = std::collections::HashSet::new();
+            for (mip, m) in l.mips.iter().enumerate() {
+                let mip = mip as u32;
+                let depth = if d.dimension == Dimension::Tex3d { m.depth } else { d.depth };
+                if m.tail.is_some() && !whole_tail {
+                    // One element of each tail mip.
+                    let at = l.offset(mip, 0, 0, 0).unwrap();
+                    assert_eq!(l.coordinate(at), Some((mip, 0, 0, 0)), "{d:?} tail mip {mip}");
+                    continue;
+                }
+                for z in 0..depth {
+                    for y in 0..m.height {
+                        for x in 0..m.width {
+                            let at = l.offset(mip, x, y, z).unwrap();
+                            for byte in [at, at + u64::from(bpe) - 1] {
+                                assert_eq!(l.coordinate(byte), Some((mip, x, y, z)), "{d:?} byte {byte}");
+                            }
+                            covered.insert(at / u64::from(bpe));
+                        }
+                    }
+                }
+            }
+            if whole_tail {
+                for element in 0..l.size / u64::from(bpe) {
+                    let found = l.coordinate(element * u64::from(bpe));
+                    assert_eq!(found.is_some(), covered.contains(&element), "{d:?} element {element}: {found:?}");
+                }
+            }
+            assert_eq!(l.coordinate(l.size), None);
+        }
+        // Not addressable: an XOR mode.
+        let xor = Layout::new(&desc(256, 256, 1, 4, Swizzle::SW_64KB_R_X)).unwrap();
+        assert_eq!(xor.coordinate(0), None);
     }
 
     fn desc(w: u32, h: u32, mips: u32, bpe: u32, swizzle: Swizzle) -> Desc {

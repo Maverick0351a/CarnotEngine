@@ -82,7 +82,7 @@ the logs and what to include.
 | `VICTORY_DLSS_JITTER` | `x,y` | `1,1` | multipliers for the jitter DLSS is given (`-1,1` flips x) |
 | `VICTORY_DLSS_MV` | `x,y` | `1,1` | multipliers for the motion-vector scale |
 | `VICTORY_DLSS_REACTIVE` | `0` | on | `0`: the title's reactive mask is not given to DLSS |
-| `VICTORY_FSR_PATH` | `1` | off | the title's FidelityFX path at `VICTORY_DLSS_MODE`'s scale with its own FidelityFX (no Streamline): the comparison for DLSS |
+| `VICTORY_FSR_PATH` | `1` | off | the title's FidelityFX path at `VICTORY_DLSS_MODE`'s scale with its own FidelityFX (no Streamline): the comparison for DLSS; Series S only, at `quality` or `dlaa` (see Frame generation alone) |
 | `VICTORY_FRAMEGEN_HUDLESS` | `0` | on (with `VICTORY_FRAMEGEN=1`) | `0`: no colour without the interface is copied or tagged on Series X (generated frames then warp the interface) |
 | `VICTORY_STREAMLINE_PRESENT` | `1` | off | DLSS without frame generation: our swap chain is Streamline's proxy of it, so Streamline sees the presents (no "presentCommon() was not observed") |
 
@@ -181,17 +181,24 @@ colour and alpha: its size is not the back buffer's at a 1440p output.
 generation's constants get them in order (near 0.15, far 10000), and the
 projection made of them; DLSS Super Resolution's are as before.
 
-**Windowed and full screen.** With frame generation the system's Alt+Enter is
-not taken for the window (`DXGI_MWA_NO_ALT_ENTER`): Streamline wants frame
-generation off across such a change. When the presented size or format
+**Windowed and full screen.** The system's Alt+Enter is not taken for the
+window on any swap chain the host makes (`DXGI_MWA_NO_ALT_ENTER`): Streamline
+wants frame generation off across such a change, and FidelityFX's frame
+interpolation swap chain hangs in exclusive full screen. Alt+Enter toggles
+borderless full screen; exclusive full screen isn't used. The swap chain
+keeps its size and the system scales it to the window. When the presented size or format
 changes, frame generation is switched off before the swap chain's buffers are
 made again, and on again at the next present with an upscaling.
 
 **Frame generation alone** (`VICTORY_FRAMEGEN=1` without `VICTORY_DLSS=1`)
 leaves the upscaling to the title's own FidelityFX, which is made for the
-Series S sizes only (1280x720 or 1920x1080 in, 1920x1080 out): at a 1440p
-output its upscaler is not made (an error in the log says so) and the title
-fails at its first upscaling. Use both switches there.
+Series S sizes only (1280x720 or 1920x1080 in, 1920x1080 out); at other sizes
+its upscaler is not made and the title divides by zero at its first upscaling.
+So without DLSS (asked, or available on this card) the app leaves the
+FidelityFX path out on Series X, where frame generation then gets no
+upscalings and stays off, and on Series S keeps the scene at 1280x720 unless
+the mode is `dlaa` (an `upscaling` line at the start says which). The same
+holds for `VICTORY_FSR_PATH=1`. Use both switches on Series X.
 
 ## Log lines
 

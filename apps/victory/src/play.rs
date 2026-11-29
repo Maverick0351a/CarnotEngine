@@ -88,10 +88,13 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
     ("VICTORY_TEXTURE_CATCHUP", "1"),
     ("VICTORY_TEXTURE_STAGE_MS", "24"),
-    ("VICTORY_LEVELS_ON_DEMAND", "0"),
+    ("VICTORY_LEVELS_ON_DEMAND", "auto"),
     ("VICTORY_PRELUDE_UPLOADS", "1"),
     ("VICTORY_SHOW_NEW_LATER", "1"),
-    ("VICTORY_POOL_SMALL", "0"),
+    // Small textures at 4 KiB in the pool. One switch, RTX 2060, Series S:
+    // about 10 fps to 13, about 800 MB less on the card (2026-11-28).
+    // The device losses that kept this off are where the switch is read.
+    ("VICTORY_POOL_SMALL", "1"),
     ("VICTORY_TABLED_REREAD", "1"),
     ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
     // Descriptor heaps' records
@@ -149,6 +152,13 @@ const KEPT: &[&str] = &[
     "VICTORY_LOG",
     "VICTORY_ALLOW_MODDED",
     "VICTORY_MENU_PAD",
+    "VICTORY_NATIVE_MOUSE",
+    "VICTORY_MOUSE_SENS",
+    "VICTORY_MOUSE_INVERT_Y",
+    "VICTORY_WHEEL_SENS",
+    "VICTORY_WHEEL_SCROLL_INVERT",
+    "VICTORY_VEHICLE_AUTO_CENTER",
+    "VICTORY_PROMPTS",
 ];
 
 /// A `VICTORY_...` variable (in any case, as Windows reads the names) that is not a kept path.
@@ -157,6 +167,8 @@ fn stale_switch(name: &str) -> bool {
 }
 
 const FG_TYPES: [&str; 4] = ["auto", "dlss", "fsr", "fsr4"];
+/// Not a switch: what `settings` turned off for want of DLSS, for `prepare` to say and take out.
+const NO_DLSS_NOTE: &str = "VICTORY_MENU_NO_DLSS_NOTE";
 /// The default mouse and keyboard bindings, written beside the settings on first use.
 const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
 
@@ -206,7 +218,7 @@ pub(crate) struct Play {
     /// it, RTX 40 and later, else AMD FSR 3), dlss, fsr, or experimental fsr4 (2X at most).
     /// FSR 4 can use the SDK's PC FidelityFX upscaler. FSR 3
     /// needs AMD's FidelityFX DLLs (`VICTORY_FIDELITYFX_DIR`, else a
-    /// `fidelityfx` folder beside this program) and, on Series X, DLSS.
+    /// `fidelityfx` folder beside this program) and DLSS on, on either console.
     #[arg(long, default_value = "auto", value_parser = FG_TYPES)]
     fg_type: String,
     /// Frames a second at most (30: the title's own rate; 1000: no cap).
@@ -512,6 +524,18 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     set("VICTORY_MENU_FRAMEGEN", &menu_framegen.to_string());
     set("VICTORY_MENU_FG_TYPE", fg_type);
     set("VICTORY_MENU_FPS", &fps.to_string());
+    if !dlss_on {
+        let mut off = Vec::new();
+        if fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
+            off.push("FRAME GEN OFF: DLSS IS OFF (FSR 3 NEEDS DLSS'S UPSCALING)");
+        }
+        if series_s && s_res != "720" {
+            off.push("SERIES S PICTURE SET BACK TO 1280X720: OTHER SIZES NEED DLSS");
+        }
+        if !off.is_empty() {
+            set(NO_DLSS_NOTE, &off.join("\n"));
+        }
+    }
     (s, series_s)
 }
 
@@ -795,17 +819,44 @@ fn mfg_loaded(s: &BTreeMap<String, String>) -> bool {
     on("VICTORY_MFG_UNLOCKER") && on("VICTORY_FRAMEGEN")
 }
 
-/// Loads MFG Unlocker (`VICTORY_MFG_UNLOCKER_DLL`, set by [`prepare`] with the option on) into
-/// this process, before the layer makes its device or loads Streamline: it wraps NVIDIA's frame
-/// generation from there, as it would loaded by Windows in place of `winmm.dll`. It writes its
-/// own logs and settings (`RTXMFG-...`) beside the program; Backspace opens its menu.
+/// Loads MFG Unlocker's DLL into this process, before the layer makes its device or loads
+/// Streamline: it wraps NVIDIA's frame generation from there, as it would loaded by Windows in
+/// place of `winmm.dll`. It writes its own logs and settings (`RTXMFG-...`) beside the program;
+/// Backspace opens its menu.
+fn load_mfg_dll(dll: &Path) {
+    match victory_hle::streamline::load_mod("MFG Unlocker (F1, MFG UNLOCKER)", dll) {
+        Ok(()) => println!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display()),
+        Err(code) => println!("MFG Unlocker did not load (Windows error {code}): running without it."),
+    }
+}
+
+/// Loads MFG Unlocker (`VICTORY_MFG_UNLOCKER_DLL`, set by [`prepare`] with the option on).
 pub(crate) fn load_mfg() {
     let Some(dll) = std::env::var_os("VICTORY_MFG_UNLOCKER_DLL").filter(|v| !v.is_empty()).map(PathBuf::from) else {
         return;
     };
-    match victory_hle::streamline::load_mod("MFG Unlocker (F1, MFG UNLOCKER)", &dll) {
-        Ok(()) => println!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display()),
-        Err(code) => println!("MFG Unlocker did not load (Windows error {code}): running without it."),
+    load_mfg_dll(&dll);
+}
+
+/// The same for `victory run` (what `scripts\play-foxhound.ps1` and the Steam program that runs
+/// it start): that launcher only puts the F1 menu's `VICTORY_MFG_UNLOCKER=1` into the
+/// environment and never named the DLL — that was `victory play`'s doing — so the mod was on in
+/// the settings and never loaded in a game started from the script. Loaded under the condition
+/// `victory play` uses (#955, #1089: with `VICTORY_FRAMEGEN=1`, the one thing it unlocks), and
+/// with that off it is left out and not fetched either; the reason is said in this window and in
+/// the start's log.
+pub(crate) fn load_mfg_from_menu() {
+    let on = |k: &str| std::env::var(k).is_ok_and(|v| v.trim() == "1");
+    if !on("VICTORY_MFG_UNLOCKER") {
+        return;
+    }
+    if !on("VICTORY_FRAMEGEN") {
+        println!("MFG Unlocker is on but not loaded: this start has no DLSS frame generation (off, or");
+        println!("AMD's FSR 3 picked), the one thing it unlocks. A start with it on or ready loads it.");
+        return;
+    }
+    if let Some(dll) = mfg_dll() {
+        load_mfg_dll(&dll);
     }
 }
 
@@ -1132,6 +1183,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
+    let no_dlss_note = s.remove(NO_DLSS_NOTE).unwrap_or_default();
     // Mouse and keyboard (F1, MOUSE AND KEYBOARD; ItsMK1/VIctory-MnK-patches, GPL-3.0): the
     // bindings in `bindings.ini` here, written with the defaults the first time; a
     // VICTORY_MNK_BINDINGS already set (--set) names another file.
@@ -1226,7 +1278,11 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         println!("Beside this program, loaded in its place by Windows: {} (a mod, e.g. MFG Unlocker).", mods.join(", "));
         format!("# beside victory.exe (mods, loaded instead of Windows' own): {}\n", mods.join(" "))
     };
-    std::fs::write(&log, format!("# console={console} build=release switches: {}\n{mods_line}", line.join(" ")))
+    let note_lines: String = no_dlss_note.lines().map(|l| format!("# {l}\n")).collect();
+    for l in no_dlss_note.lines() {
+        println!("{l}");
+    }
+    std::fs::write(&log, format!("# console={console} build=release switches: {}\n{mods_line}{note_lines}", line.join(" ")))
         .with_context(|| format!("writing {}", log.display()))?;
     println!("Log: {}", log.display());
     s.insert("VICTORY_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
@@ -1556,6 +1612,20 @@ mod tests {
         assert_eq!(settings["VICTORY_MENU_FRAMEGEN"], "2");
         assert!(!settings.contains_key("VICTORY_DLSS"));
         assert!(!settings.contains_key("VICTORY_FRAMEGEN"));
+    }
+
+    #[test]
+    fn what_dlss_off_turns_off_is_said() {
+        let note = |o: &Play, menu: &str, dir: Option<&Path>| settings(o, &parse_menu(menu), dir).0.remove(NO_DLSS_NOTE);
+        let mut o = options();
+        assert_eq!(note(&o, "", None), None);
+        (o.series_s, o.framegen, o.dlss) = (true, Some(2), "performance".to_owned());
+        let said = note(&o, "", None).unwrap();
+        assert!(said.contains("FRAME GEN OFF") && said.contains("SERIES S PICTURE"), "{said}");
+        assert_eq!(note(&o, "", Some(Path::new("x"))), None);
+        // DLSS off chosen, at the game's own 720: only frame generation is lost
+        let said = note(&o, "VICTORY_MENU_DLSS=off\r\nVICTORY_MENU_S_RES=720\r\n", Some(Path::new("x"))).unwrap();
+        assert!(said.contains("FRAME GEN OFF") && !said.contains("SERIES S PICTURE"), "{said}");
     }
 
     #[test]

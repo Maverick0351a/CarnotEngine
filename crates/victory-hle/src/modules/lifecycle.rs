@@ -232,19 +232,7 @@ fn fullscreen(hwnd: HWND, orig_w: i32, orig_h: i32) {
             .and_then(parse_window_limit)
             .unwrap_or_else(|| (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)));
         let (x, y, width, height) = fullscreen_box(sw, sh, cw, ch, stretch);
-        let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
-        let ex = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
-        wm::SetWindowLongW(hwnd, wm::GWL_STYLE, ((style & !wm::WS_OVERLAPPEDWINDOW) | wm::WS_POPUP) as i32);
-        wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, (ex & !(wm::WS_EX_CLIENTEDGE | wm::WS_EX_WINDOWEDGE | wm::WS_EX_DLGMODALFRAME | wm::WS_EX_STATICEDGE)) as i32);
-        wm::SetWindowPos(
-            hwnd,
-            std::ptr::null_mut(),
-            x,
-            y,
-            width,
-            height,
-            wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE,
-        );
+        enter_borderless(hwnd, RECT { left: x, top: y, right: x + width, bottom: y + height });
         let bars = std::env::var_os("VICTORY_FULLSCREEN_BARS").is_none_or(|v| v != "0");
         if bars && cw >= 320 && ch >= 200 && (width < sw || height < sh) {
             spawn_backdrop(hwnd, sw, sh);
@@ -256,6 +244,92 @@ fn fullscreen(hwnd: HWND, orig_w: i32, orig_h: i32) {
             stretch,
             "borderless fullscreen applied"
         );
+    }
+}
+
+/// The style bits of a borderless full-screen window: no frame or title
+/// bar, `WS_POPUP`, none of the edge styles. Pure, for testing.
+fn borderless_style(style: u32, ex: u32) -> (u32, u32) {
+    (
+        (style & !wm::WS_OVERLAPPEDWINDOW) | wm::WS_POPUP,
+        ex & !(wm::WS_EX_CLIENTEDGE | wm::WS_EX_WINDOWEDGE | wm::WS_EX_DLGMODALFRAME | wm::WS_EX_STATICEDGE),
+    )
+}
+
+/// What a window was before it was made borderless: Alt+Enter goes back to it.
+struct Windowed {
+    window: usize,
+    style: u32,
+    ex: u32,
+    rect: RECT,
+}
+static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
+
+/// Makes `hwnd` borderless over `area` (screen coordinates), keeping what
+/// it was to go back to.
+///
+/// # Safety
+/// `hwnd` is a window of this thread.
+unsafe fn enter_borderless(hwnd: HWND, area: RECT) {
+    // SAFETY: the caller's window; local out-parameters.
+    unsafe {
+        let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+        let ex = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
+        let mut rect = RECT::default();
+        wm::GetWindowRect(hwnd, &mut rect);
+        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed { window: hwnd as usize, style, ex, rect });
+        let (style, ex) = borderless_style(style, ex);
+        wm::SetWindowLongW(hwnd, wm::GWL_STYLE, style as i32);
+        wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, ex as i32);
+        wm::SetWindowPos(hwnd, std::ptr::null_mut(), area.left, area.top, area.right - area.left, area.bottom - area.top,
+            wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
+    }
+}
+
+/// Alt+Enter: borderless over the window's monitor, or back to the style and
+/// rectangle it had. The swap chain keeps its size (the title's render
+/// size); the system scales it to the window. Exclusive full screen is not used.
+/// Going back also removes the black backdrop `VICTORY_FULLSCREEN` may have
+/// put behind an aspect-fitted window.
+fn toggle_fullscreen(hwnd: HWND) {
+    use windows_sys::Win32::Graphics::Gdi as gdi;
+    // SAFETY: runs on the window's thread; local structures.
+    unsafe {
+        let saved = {
+            let mut windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+            if windowed.as_ref().is_some_and(|w| w.window == hwnd as usize) { windowed.take() } else { None }
+        };
+        if let Some(saved) = saved {
+            let backdrop = wm::RemovePropW(hwnd, BACKDROP_PROP);
+            if !backdrop.is_null() {
+                wm::DestroyWindow(backdrop);
+            }
+            wm::SetWindowLongW(hwnd, wm::GWL_STYLE, saved.style as i32);
+            wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, saved.ex as i32);
+            let r = saved.rect;
+            wm::SetWindowPos(hwnd, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top,
+                wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
+            return;
+        }
+        let mut info: gdi::MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<gdi::MONITORINFO>() as u32;
+        let monitor = gdi::MonitorFromWindow(hwnd, gdi::MONITOR_DEFAULTTONEAREST);
+        if monitor.is_null() || gdi::GetMonitorInfoW(monitor, &mut info) == 0 {
+            return;
+        }
+        enter_borderless(hwnd, info.rcMonitor);
+    }
+}
+
+/// Alt+Enter as the window procedure sees it: the key's down, up or
+/// character message with Alt held (bit 29 of `lparam`). Pure, for testing.
+fn is_alt_enter(message: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
+    let alt = lparam & (1 << 29) != 0;
+    match message {
+        wm::WM_SYSKEYDOWN | wm::WM_SYSKEYUP => alt && wparam == VK_RETURN as usize,
+        wm::WM_SYSCHAR => alt && wparam == 0x0d,
+        _ => false,
     }
 }
 
@@ -304,7 +378,7 @@ pub(crate) fn mouse_dragging() -> bool {
 }
 
 fn capture_mouse(hwnd: HWND, active: bool) {
-    if !mouse_capture_enabled() || offscreen() { return; }
+    if super::gameinput::native_mouse_enabled() || !mouse_capture_enabled() || offscreen() { return; }
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: runs on the window thread; local geometry, balanced cursor count.
     unsafe {
@@ -340,7 +414,7 @@ fn capture_mouse(hwnd: HWND, active: bool) {
 }
 
 pub(super) fn captured_mouse_delta() -> Option<(i64, i64)> {
-    if !mouse_capture_enabled() { return None; }
+    if super::gameinput::native_mouse_enabled() || !mouse_capture_enabled() { return None; }
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: sampling and warping serialize with capture/focus messages.
     unsafe {
@@ -558,6 +632,7 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
             capture_mouse(hwnd, true);
         }
     }
+    super::gameinput::register_raw_mouse(hwnd);
 }
 
 extern "system" fn window_proc(
@@ -568,6 +643,7 @@ extern "system" fn window_proc(
 ) -> LRESULT {
     if message == wm::WM_SETCURSOR
         && (lparam as u16) == wm::HTCLIENT as u16
+        && !super::gameinput::native_mouse_enabled()
         && super::gameinput::mnk::enabled()
         && unsafe { wm::GetForegroundWindow() } == hwnd
     {
@@ -594,20 +670,106 @@ extern "system" fn window_proc(
         // The wheel as WheelUp / WheelDown in the mouse and keyboard bindings.
         super::gameinput::mnk::wheel_scroll(hwnd, ((wparam >> 16) as u16 as i16).into());
     }
+    // A close asked of the window ends the title as the console would (`close_request`).
+    // SAFETY: the window this procedure runs for.
+    let top_level = message == wm::WM_CLOSE && unsafe { wm::GetParent(hwnd) }.is_null();
+    if let Some(why) = close_request(message, wparam, top_level) {
+        super::gameinput::on_window_unfocused(hwnd);
+        end_title(why, Box::new(|| {}));
+        return 0;
+    }
+    // Alt or F10 puts a window into menu mode: the system runs a modal menu
+    // loop on the thread that owns the window, which is the title's. The
+    // title then stops (no frames, no input) until a key ends the loop, and
+    // nothing shows it, since the window has no menu bar;
+    // the title aborts itself about half a minute later. A console has no window
+    // menu. The mouse still opens it from the title bar.
+    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
+        return 0;
+    }
+    let f1_open = victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
     match message {
-        wm::WM_KILLFOCUS | wm::WM_NCDESTROY => {
+        wm::WM_SETCURSOR => {
+            if super::gameinput::native_mouse_enabled()
+                && (lparam & 0xffff) == wm::HTCLIENT as isize
+            {
+                // SAFETY: hides cursor during live gameplay capture; restores standard
+                // arrow cursor whenever released (Map / Pause / Frontend / F1 menu).
+                unsafe {
+                    if super::gameinput::mouse_captured() {
+                        wm::SetCursor(std::ptr::null_mut());
+                    } else {
+                        wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW));
+                    }
+                }
+                return 1;
+            }
+        }
+        wm::WM_INPUT => {
+            if super::gameinput::mouse_captured() {
+                super::gameinput::on_raw_input(hwnd, lparam);
+                return 0;
+            }
+        }
+        wm::WM_KILLFOCUS => {
             MOUSE_DRAGGING.store(false, Ordering::Relaxed);
             capture_mouse(hwnd, false);
+            super::gameinput::on_window_unfocused(std::ptr::null_mut());
+        }
+        wm::WM_NCDESTROY => {
+            MOUSE_DRAGGING.store(false, Ordering::Relaxed);
+            capture_mouse(hwnd, false);
+            super::gameinput::on_window_unfocused(hwnd);
         }
         wm::WM_ENTERSIZEMOVE | wm::WM_NCLBUTTONDOWN => {
             MOUSE_DRAGGING.store(true, Ordering::Relaxed);
             capture_mouse(hwnd, false);
         }
-        wm::WM_EXITSIZEMOVE | wm::WM_LBUTTONDOWN => {
-            if MOUSE_DRAGGING.swap(false, Ordering::Relaxed) || message == wm::WM_LBUTTONDOWN {
+        wm::WM_EXITSIZEMOVE => {
+            if MOUSE_DRAGGING.swap(false, Ordering::Relaxed) {
                 capture_mouse(hwnd, true);
             }
         }
+        wm::WM_LBUTTONDOWN => {
+            MOUSE_DRAGGING.store(false, Ordering::Relaxed);
+            capture_mouse(hwnd, true);
+            if !f1_open && super::gameinput::on_client_lbutton_down(hwnd) {
+                return 0;
+            }
+        }
+        wm::WM_LBUTTONUP => {
+            super::gameinput::on_lbutton_up();
+        }
+        wm::WM_MOUSEWHEEL => {
+            if super::gameinput::mouse_captured() {
+                let delta = ((wparam >> 16) as u16) as i16;
+                super::gameinput::on_mouse_wheel(delta);
+                return 0;
+            }
+        }
+        wm::WM_KEYDOWN if (lparam & (1 << 30)) == 0 && !f1_open => match wparam as u32 {
+            0x77 if super::gameinput::native_mouse_enabled() => {
+                // VK_F8 toggles vehicle camera auto-center bypass
+                crate::mousehook::toggle_vehicle_auto_center();
+                return 0;
+            }
+            0x78 => {
+                // VK_F9 toggles manual capture override
+                super::gameinput::toggle_user_mouse_capture(hwnd);
+                return 0;
+            }
+            0xDB if super::gameinput::native_mouse_enabled() => {
+                // '[' decreases sensitivity
+                super::gameinput::adjust_mouse_sensitivity(1.0 / 1.15);
+                return 0;
+            }
+            0xDD if super::gameinput::native_mouse_enabled() => {
+                // ']' increases sensitivity
+                super::gameinput::adjust_mouse_sensitivity(1.15);
+                return 0;
+            }
+            _ => {}
+        },
         wm::WM_ACTIVATE => {
             let active = wparam & 0xffff != wm::WA_INACTIVE as usize;
             if !active {
@@ -632,28 +794,27 @@ extern "system" fn window_proc(
                 }
             }
         }
+        wm::WM_ACTIVATEAPP if wparam == 0 => {
+            super::gameinput::on_window_unfocused(std::ptr::null_mut());
+        }
         wm::WM_SETFOCUS => capture_mouse(hwnd, true),
         wm::WM_MOVE | wm::WM_SIZE => {
             if !MOUSE_DRAGGING.load(Ordering::Relaxed) {
                 capture_mouse(hwnd, true);
             }
+            super::gameinput::refresh_cursor_clip(hwnd);
         }
         _ => {}
     }
-    // A close asked of the window ends the title as the console would (`close_request`).
-    // SAFETY: the window this procedure runs for.
-    let top_level = message == wm::WM_CLOSE && unsafe { wm::GetParent(hwnd) }.is_null();
-    if let Some(why) = close_request(message, wparam, top_level) {
-        end_title(why, Box::new(|| {}));
-        return 0;
-    }
-    // Alt or F10 puts a window into menu mode: the system runs a modal menu
-    // loop on the thread that owns the window, which is the title's. The
-    // title then stops (no frames, no input) until a key ends the loop, and
-    // nothing shows it, since the window has no menu bar;
-    // the title aborts itself about half a minute later. A console has no window
-    // menu. The mouse still opens it from the title bar.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
+    // Alt+Enter toggles borderless full screen; the title does not see it,
+    // and the system's own switch to exclusive full screen is off
+    // (`DXGI_MWA_NO_ALT_ENTER` on every swap chain the host makes).
+    if is_alt_enter(message, wparam, lparam) {
+        // Not on key repeat (bit 30), and only for a top-level window.
+        // SAFETY: a plain query on the window of this call.
+        if message == wm::WM_SYSKEYDOWN && lparam & (1 << 30) == 0 && unsafe { wm::GetParent(hwnd) }.is_null() {
+            toggle_fullscreen(hwnd);
+        }
         return 0;
     }
     // `VICTORY_WINDOW_OFFSCREEN`: a move of a top-level window stays off the
@@ -986,6 +1147,29 @@ mod tests {
         assert_eq!(fullscreen_box(2560, 1600, 2560, 1440, false), (0, 80, 2560, 1440));
         // Explicit stretch fills the screen.
         assert_eq!(fullscreen_box(5120, 2160, 3840, 2160, true), (0, 0, 5120, 2160));
+    }
+
+    #[test]
+    fn borderless_style_drops_the_frame_and_keeps_the_rest() {
+        let style = wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE;
+        let ex = wm::WS_EX_WINDOWEDGE | wm::WS_EX_CLIENTEDGE | wm::WS_EX_TOPMOST;
+        let (s, e) = borderless_style(style, ex);
+        assert_eq!(s, wm::WS_POPUP | wm::WS_VISIBLE);
+        assert_eq!(e, wm::WS_EX_TOPMOST);
+        assert_eq!(borderless_style(s, e), (s, e));
+    }
+
+    #[test]
+    fn alt_enter_is_told_from_enter_and_other_keys() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_RETURN};
+        let alt = 1isize << 29;
+        let ret = VK_RETURN as usize;
+        assert!(is_alt_enter(wm::WM_SYSKEYDOWN, ret, alt));
+        assert!(is_alt_enter(wm::WM_SYSKEYUP, ret, alt));
+        assert!(is_alt_enter(wm::WM_SYSCHAR, 0x0d, alt));
+        assert!(!is_alt_enter(wm::WM_SYSKEYDOWN, ret, 0));
+        assert!(!is_alt_enter(wm::WM_KEYDOWN, ret, alt));
+        assert!(!is_alt_enter(wm::WM_SYSKEYDOWN, VK_F4 as usize, alt));
     }
 
     #[test]

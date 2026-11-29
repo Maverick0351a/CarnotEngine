@@ -99,7 +99,8 @@ $fsrText = if ($hasFsr) {
 }
 $hags = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name HwSchMode -ErrorAction SilentlyContinue).HwSchMode
 $isWin11 = [Environment]::OSVersion.Version.Build -ge 22000
-$hagsOff = ($hags -eq 1) -or ($null -eq $hags -and -not $isWin11)
+$hagsOn = ($hags -eq 2) -or ($null -eq $hags -and $isWin11)
+$hagsOff = -not $hagsOn
 $hagsText = if ($hags -eq 2) {
     'on'
 } elseif ($null -eq $hags -and $isWin11) {

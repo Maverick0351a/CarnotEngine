@@ -422,3 +422,7 @@ run).
 - **Title bar follows the system theme** (`VICTORY_DARK_TITLE`: unset/`auto` follows the apps
   setting, `1` always dark, `0` off). Sets `DWMWA_USE_IMMERSIVE_DARK_MODE` at the first top-level
   window and again on a live theme switch. Not yet checked in a run.
+
+## Warm once per translator (VICTORY_WARM_SHARED=1, off by default)
+
+Every new worktree re-warmed ~4,250 used pipelines (about 6.5 min) because the warm mark hashed the running victory.exe path. With VICTORY_WARM_SHARED=1, `warm --used` also stores what it makes in host-pipelines.bin, marks each pipeline done only after a save that holds it, and the mark leaves the program path out (translator, driver, samplers, card only). A second worktree on the same cache folder with the same translator then finds every mark and the library and makes nothing. Not measured yet.

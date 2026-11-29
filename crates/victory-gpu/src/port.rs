@@ -295,6 +295,11 @@ pub(crate) fn forget(at: usize, len: usize) {
     bounds(&regions);
 }
 
+/// Whether any region is ported at all (a quick look).
+pub(crate) fn holds_any() -> bool {
+    BOUNDS[1].load(Ordering::Relaxed) != 0
+}
+
 /// Whether `[at, at + len)` touches ported memory (a quick look).
 fn touches(at: usize, len: usize) -> bool {
     let hi = BOUNDS[1].load(Ordering::Relaxed);

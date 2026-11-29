@@ -2825,3 +2825,5 @@ fn sdwa_16bit_dst_unused_sext_sign_extends_word0() {
         });
     }
 }
+
+mod cost_checks;

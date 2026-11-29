@@ -193,6 +193,7 @@ static DEVICE_FUNCTIONS: Table<32> = {
     f[7] = device_adapter as *const (); // 0x38
     Table(f)
 };
+const _: () = assert!(object::slots(&DEVICE_FUNCTIONS) >= object::console_slots::DXGI_DEVICE);
 
 /// IUnknown 3, object 4, adapter 3 + 1 + 1.
 static ADAPTER_FUNCTIONS: Table<24> = {
@@ -203,6 +204,7 @@ static ADAPTER_FUNCTIONS: Table<24> = {
     f[8] = adapter_description as *const (); // 0x40
     Table(f)
 };
+const _: () = assert!(object::slots(&ADAPTER_FUNCTIONS) >= object::console_slots::ADAPTER);
 
 /// IUnknown 3, object 4, factory 5 + 2 + 11.
 static FACTORY_FUNCTIONS: Table<40> = {
@@ -212,6 +214,7 @@ static FACTORY_FUNCTIONS: Table<40> = {
     f[12] = factory_adapters as *const (); // 0x60, the same for version 1
     Table(f)
 };
+const _: () = assert!(object::slots(&FACTORY_FUNCTIONS) >= object::console_slots::FACTORY);
 
 /// A display mode as the console lists it: size, refresh rate (numerator,
 /// denominator), format, scanline order, scaling, flags.
@@ -320,6 +323,7 @@ static OUTPUT_FUNCTIONS: Table<32> = {
     f[21] = modes as *const (); // 0xa8
     Table(f)
 };
+const _: () = assert!(object::slots(&OUTPUT_FUNCTIONS) >= object::console_slots::OUTPUT);
 
 #[cfg(test)]
 mod tests {

@@ -344,6 +344,8 @@ struct Live {
     generated_start: u64,
     prepare_start: u64,
     reported_presents: bool,
+    /// The generation rectangle (`VICTORY_FG_RECT`; the whole back buffer by default).
+    bars: super::fg_rect::Bars,
 }
 
 // SAFETY: FidelityFX contexts, used under the lock by one thread at a time.
@@ -542,6 +544,28 @@ pub(crate) fn swap_chain(
     } else {
         None
     };
+    if let Some(proxy) = super::fsr_present_factory(factory) {
+        if let Some(chain) = make_swap_chain(ffx, &proxy, queue, hwnd, desc, ml) {
+            tracing::info!("FSR 3 frame generation: the display swap chain was created through Streamline's DXGI factory");
+            return Some(chain);
+        }
+        tracing::warn!("FSR 3 frame generation: Streamline's DXGI factory was refused; retrying with the native factory");
+    }
+    let chain = make_swap_chain(ffx, factory, queue, hwnd, desc, ml);
+    if chain.is_none() {
+        tracing::warn!("FSR 3 frame generation: FidelityFX did not make the swap chain; made as before, frame generation off");
+    }
+    chain
+}
+
+fn make_swap_chain(
+    ffx: &Ffx,
+    factory: &IDXGIFactory2,
+    queue: &ID3D12CommandQueue,
+    hwnd: HWND,
+    desc: &DXGI_SWAP_CHAIN_DESC1,
+    ml: Option<MlProviders>,
+) -> Option<IDXGISwapChain3> {
     let mut made: *mut c_void = std::ptr::null_mut();
     let mut version = Version { header: Header::new(CREATE_SWAPCHAIN_VERSION_DX12), version: SWAPCHAIN_VERSION };
     let mut create = CreateSwapChainForHwnd {
@@ -561,8 +585,13 @@ pub(crate) fn swap_chain(
     let mut context: Box<Context> = Box::new(std::ptr::null_mut());
     // SAFETY: filled descriptions that live through the call.
     let code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
-    if code != OK || made.is_null() {
-        tracing::warn!(code, "FSR 3 frame generation: FidelityFX did not make the swap chain; made as before, frame generation off");
+    if code != OK {
+        tracing::warn!(code, "FSR 3 frame generation: FidelityFX swap chain creation failed");
+        return None;
+    }
+    if made.is_null() {
+        // SAFETY: creation succeeded, so the context must be retired before retrying.
+        unsafe { (ffx.destroy)(&mut *context, std::ptr::null()) };
         return None;
     }
     // SAFETY: the swap chain FidelityFX made, with the reference it gave us.
@@ -570,6 +599,8 @@ pub(crate) fn swap_chain(
     let swap_chain = match swap_chain.cast::<IDXGISwapChain3>() {
         Ok(s) => s,
         Err(e) => {
+            // SAFETY: the context just created and an interpolation swap chain still held here.
+            unsafe { (ffx.destroy)(&mut *context, std::ptr::null()) };
             tracing::warn!(error = %e, "FSR 3 frame generation: the swap chain has no IDXGISwapChain3");
             return None;
         }
@@ -595,6 +626,7 @@ pub(crate) fn swap_chain(
         swap_chain_context: context, swap_chain: swap_chain.as_raw(), framegen: None,
         frame_id: 0, refused: None, ml, missing_camera: Default::default(), reset_history: true,
         first_present_count: None, generated_start: 0, prepare_start: 0, reported_presents: false,
+        bars: super::fg_rect::Bars::new(),
     });
     ML_ACTIVE.store(ml.is_some(), Release);
     SWAP_CHAIN.store(true, Release);
@@ -623,6 +655,18 @@ pub(crate) fn resizing() {
     {
         tracing::info!("FSR 3 frame generation: its context goes with the swap chain's buffers");
     }
+}
+
+/// Shut down the diagnostic's FidelityFX contexts while the host still
+/// owns the interpolation swap chain and before Streamline shuts down.
+pub(crate) fn drop_swap_chain() {
+    let Some(ffx) = FFX.get() else { return };
+    let Some(mut live) = live().take() else { return };
+    retire(ffx, &mut live);
+    // SAFETY: all presents have settled, and frame generation has retired.
+    let code = unsafe { (ffx.destroy)(&mut *live.swap_chain_context, std::ptr::null()) };
+    tracing::info!(code, "FSR 3 frame generation: destroyed the diagnostic's swap chain context");
+    SWAP_CHAIN.store(false, Release);
 }
 
 /// The frame generation context goes: the swap chain is told to stop calling
@@ -744,7 +788,7 @@ pub(crate) fn before_present(
     }
     // The textures' states are those the submissions before this present
     // left: only the line of submissions orders the two.
-    let line = crate::queue::line_on();
+    let line = crate::queue::line_on() || super::CHECKING.load(Relaxed);
     if !line {
         once!(warn, "FSR 3 frame generation: the line of submissions did not start; frame generation stays off");
     }
@@ -826,6 +870,10 @@ pub(crate) fn before_present(
         };
         let depth = Resource::texture(&inputs.depth.0, inputs.depth.1);
         let motion = Resource::texture(&inputs.motion.0, inputs.motion.1);
+        live.bars.before_prepare(list, &camera, size, (&inputs.depth.0, inputs.depth.1), (&inputs.motion.0, inputs.motion.1));
+        // SAFETY: live textures.
+        let (depth_desc, motion_desc) = unsafe { (inputs.depth.0.GetDesc(), inputs.motion.0.GetDesc()) };
+        live.bars.note(size, [depth_desc.Width as u32, depth_desc.Height], [motion_desc.Width as u32, motion_desc.Height]);
         let mut prepare = PrepareV2 {
             header: Header::new(DISPATCH_PREPARE_V2),
             frame_id,
@@ -858,6 +906,9 @@ pub(crate) fn before_present(
                 render = ?camera.render,
                 output = ?camera.output,
                 back_buffer = ?size,
+                depth_size = ?[depth_desc.Width as u32, depth_desc.Height],
+                motion_size = ?[motion_desc.Width as u32, motion_desc.Height],
+                generation_rect = ?live.bars.band(),
                 depth_state = format_args!("{:#x}", inputs.depth.1),
                 motion_state = format_args!("{:#x}", inputs.motion.1),
                 near = camera.near,
@@ -889,7 +940,10 @@ pub(crate) fn before_present(
         },
         flags: debug,
         only_present_generated: false,
-        generation_rect: Rect { left: 0, top: 0, width: size[0] as i32, height: size[1] as i32 },
+        generation_rect: {
+            let (top, bottom) = live.bars.band().unwrap_or((0, size[1]));
+            Rect { left: 0, top: top as i32, width: size[0] as i32, height: (bottom - top) as i32 }
+        },
         frame_id,
     };
     // SAFETY: our context and a filled description.

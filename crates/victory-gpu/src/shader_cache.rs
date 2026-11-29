@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use victory_pipeline::{Cache, Converter};
+use victory_pipeline::{Cache, CacheKey, Converter};
 use victory_shader::emit::{HostShader, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
@@ -47,7 +47,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 38] = [
+const KEYED: [&str; 45] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_SCALAR_SPLITS",
     "VICTORY_WATER_VOLUME_PORTALS",
@@ -86,6 +86,13 @@ const KEYED: [&str; 38] = [
     "VICTORY_SAMPLED_MARKS",
     "VICTORY_DEFRAG",
     "VICTORY_CODE_TABLE_AFTER",
+    "VICTORY_WAVE_FOLDED",
+    "VICTORY_WAVE_FOLDED_ONLY",
+    "VICTORY_WAVE_FOLDED_SKIP",
+    "VICTORY_WAVE_PAIR",
+    "VICTORY_WAVE_PAIR_NOT",
+    "VICTORY_MINMAX_NONZERO",
+    "VICTORY_MED3_CLAMP",
 ];
 
 /// What identifies a translation beside its container: the translator
@@ -114,6 +121,17 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(name.as_bytes());
             append_setting_value(&mut bytes, std::env::var_os(name).as_deref());
         }
+        // `VICTORY_BVH_MISS` is in that list by its value, but whether rays
+        // miss every node is that and the title's builder being off
+        // (`victory_shader::emit::bvh_miss`). `victory play` sets the switch
+        // always and the menu's RAY TRACING sets the builder: under one key
+        // a run with the builder was served the translations of the runs
+        // without it, and a run without it those of a run with. Keyed only
+        // where the switch is set: the caches of runs without it are what
+        // they were.
+        if std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1") {
+            bytes.extend_from_slice(if victory_shader::emit::bvh_miss() { b"rays miss every node\0".as_slice() } else { b"rays walk: the builder runs\0" });
+        }
         // So is whether pixel programs keep the console's early depth test
         // (`VICTORY_EARLY_DEPTH=1`): only while it is on, so that the
         // translations cached without it are still served without it.
@@ -127,6 +145,13 @@ fn build() -> [u8; 32] {
         // And the NaN scrub (`VICTORY_NAN_SCRUB=1`), only while it is on, as above.
         if std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1") {
             bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=1");
+            bytes.push(0);
+        }
+        // And sampled-slot marks (`VICTORY_SAMPLED_MARKS=1`): shaders translated
+        // with root UAV `u251` (`SLOT_SAMPLED`) must never be served when the
+        // switch is off, or `draw` leaves the root UAV unbound and the GPU faults.
+        if victory_shader::emit::sampled_marks_on() {
+            bytes.extend_from_slice(b"VICTORY_SAMPLED_MARKS=1");
             bytes.push(0);
         }
         // And which clean-up passes ran over the translated code.
@@ -343,10 +368,10 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
 }
 
 /// The cache entry's converter: the build and the container in, the
-/// encoded translation out. `ran` tells a miss from a hit.
+/// encoded translation out, retaining the shader for the caller.
 struct Translate<F> {
     translate: F,
-    ran: AtomicBool,
+    produced: Mutex<Option<HostShader>>,
 }
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
@@ -358,9 +383,10 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         1
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.ran.store(true, Ordering::Relaxed);
         let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
-        Ok(encode(&shader))
+        let encoded = encode(&shader);
+        *self.produced.lock().unwrap_or_else(|e| e.into_inner()) = Some(shader);
+        Ok(encoded)
     }
 }
 
@@ -371,29 +397,36 @@ fn cached(
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     let input = [&build[..], container].concat();
-    let converter = Translate {
+    let mut converter = Translate {
         translate,
-        ran: AtomicBool::new(false),
+        produced: Mutex::new(None),
     };
-    for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
-        if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
-                (&MISSES, "translated and cached")
-            } else {
-                (&HITS, "from the cache")
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(path = %path.display(), "shader {what}");
+    let key = CacheKey::new(&converter, &input);
+    let path = cache.path_for(&key);
+    if let Some(shader) = std::fs::read(&path).ok().and_then(|bytes| decode(&bytes)) {
+        if !victory_shader::emit::sampled_marks_on() && shader.root_uavs.contains(&victory_shader::emit::SLOT_SAMPLED) {
+            tracing::debug!(
+                path = %path.display(),
+                "shader cache entry carries SLOT_SAMPLED while VICTORY_SAMPLED_MARKS=0; translating again"
+            );
+            let _ = std::fs::remove_file(&path);
+        } else {
+            HITS.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(path = %path.display(), "shader from the cache");
             return Ok(shader);
         }
-        tracing::debug!(path = %path.display(), "unreadable shader cache entry; translating again");
-        let _ = std::fs::remove_file(&path);
     }
-    MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+
+    let published = cache.convert_and_store(&key, &converter, &input);
+    if let Some(shader) = converter.produced.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+        MISSES.fetch_add(1, Ordering::Relaxed);
+        match published {
+            Ok(()) => tracing::debug!(path = %path.display(), "shader translated and cached"),
+            Err(error) => tracing::debug!(path = %path.display(), %error, "shader translated, cache write failed"),
+        }
+        return Ok(shader);
+    }
+    Err(format!("{:#}", published.expect_err("successful conversion retains its shader")))
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -751,6 +784,26 @@ mod tests {
         assert_eq!(Turns::new(0).limit, 1);
     }
 
+    #[test]
+    fn unreplaceable_cache_entry_still_yields_the_translation() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [7; 32];
+        let container = b"synthetic shader";
+        assert_eq!(cached(&cache, &build, container, |_| Ok(shader())), Ok(shader()));
+        let path = walk(dir.path()).pop().expect("published cache entry");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let runs = AtomicU64::new(0);
+        assert_eq!(cached(&cache, &build, container, |_| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader())
+        }), Ok(shader()));
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        assert!(path.is_dir());
+        assert!(walk(dir.path()).is_empty());
+    }
+
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
         let mut files = Vec::new();
         for e in std::fs::read_dir(dir).unwrap().flatten() {
@@ -891,6 +944,7 @@ mod tests {
         // and its tests'.
         const NOT_TRANSLATION: &[&str] = &[
             "VICTORY_WAVE_WHY",
+            "VICTORY_FOLD_DUMP",
             "VICTORY_DESC_WHY",
             "VICTORY_EMIT_DUMP",
             "VICTORY_SHADER_CENSUS",
@@ -926,5 +980,50 @@ mod tests {
         for name in KEYED.iter().chain(ELSEWHERE).chain(NOT_TRANSLATION) {
             assert!(read.contains(name), "{name} is not read by the translator any more");
         }
+    }
+
+    /// The key of a run with `vars` set (and the other names of `clear`
+    /// unset), from a process of its own: the key is made once a process.
+    fn key_with(test: &str, clear: &[&str], vars: &[(&str, &str)]) -> String {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([test, "--nocapture", "--test-threads=1"]).env(KEY_CHILD, "1");
+        for name in clear {
+            cmd.env_remove(name);
+        }
+        for (name, value) in vars {
+            cmd.env(name, value);
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.split_once("cache-key-of-child=").map(|(_, k)| k.to_owned()))
+            .expect("child printed its cache key")
+    }
+
+    const KEY_CHILD: &str = "VICTORY_CACHE_KEY_CHILD";
+
+    /// `victory play` sets `VICTORY_BVH_MISS=1` in every run, and the menu's
+    /// RAY TRACING sets `VICTORY_BVH_BUILDER=1` beside it, which turns the
+    /// misses off in the translator. The two runs had one key: each was
+    /// served the other's translations.
+    #[test]
+    fn the_builder_beside_bvh_miss_changes_the_shader_cache_key() {
+        const ME: &str = "the_builder_beside_bvh_miss_changes_the_shader_cache_key";
+        if std::env::var_os(KEY_CHILD).is_some() {
+            println!("\ncache-key-of-child={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let clear = ["VICTORY_BVH_MISS", "VICTORY_BVH_BUILDER", "VICTORY_BVH_NO_HIT"];
+        let miss = key_with(ME, &clear, &[("VICTORY_BVH_MISS", "1")]);
+        let miss_and_builder = key_with(ME, &clear, &[("VICTORY_BVH_MISS", "1"), ("VICTORY_BVH_BUILDER", "1")]);
+        let miss_builder_off = key_with(ME, &clear, &[("VICTORY_BVH_MISS", "1"), ("VICTORY_BVH_BUILDER", "0")]);
+        let neither = key_with(ME, &clear, &[]);
+        let builder_alone = key_with(ME, &clear, &[("VICTORY_BVH_BUILDER", "1")]);
+        assert_ne!(miss, miss_and_builder, "rays that miss every node and rays that walk are two translations");
+        assert_eq!(miss, miss_builder_off, "a builder that is off changes nothing");
+        assert_ne!(miss, neither);
+        assert_eq!(neither, builder_alone, "without the switch the builder changes no translation");
     }
 }

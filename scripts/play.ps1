@@ -9,6 +9,9 @@
 # after every command (=light) cost an RTX 2080 Ti about 37 ms of card time a frame. For a device
 # loss: -More @{VICTORY_D3D12_DRED='light'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
+# These are the settings docs\findings.md was measured with. scripts\play-foxhound.ps1 and victory.exe play set
+# more since (the heaps' records at the submit, write-combined copies left on the card, the texture pool's): to
+# compare with those, pass them with -More.
 param(
     [Parameter(Mandatory)][string]$Exe,
     [switch]$Safe,

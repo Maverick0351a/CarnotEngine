@@ -293,6 +293,46 @@ fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
     }
 }
 
+/// The scene scale to patch the title's FidelityFX path in at
+/// (`native_1440p::prepare_upscaler`), if at all, and what to say of a
+/// change to what was asked.
+///
+/// `wanted`: something needs that path (DLSS, either frame generation, or
+/// `VICTORY_FSR_PATH=1`). With DLSS taking the upscalings
+/// (`dlss_available`) any scale goes. Without it the title's own FidelityFX
+/// upscales, and its shipping FSR4 carries the Series S tables only (1280x720
+/// or 1920x1080 in, 1920x1080 out): at another size its context is not made
+/// and the title, which does not look, divides by zero at its first upscaling
+/// (0xc0000094). So without DLSS the path is left out on Series X (a 1440p or
+/// 4K output), and on Series S (a 1920x1080 output) the scene is at 1280x720
+/// unless it is the output's own size.
+#[cfg(windows)]
+fn upscaler_mode(
+    wanted: bool,
+    dlss_available: bool,
+    series_s: bool,
+    asked: victory_hle::streamline::Mode,
+) -> (Option<victory_hle::streamline::Mode>, Option<&'static str>) {
+    use victory_hle::streamline::Mode;
+    match (wanted, dlss_available, series_s) {
+        (false, _, _) => (None, None),
+        (true, true, _) => (Some(asked), None),
+        (true, false, false) => (
+            None,
+            Some(
+                "the title's FidelityFX path is left out: without DLSS the title's own FidelityFX upscales, which takes the Series S sizes only (1920x1080 out), and at this output the title stops at its first upscaling; frame generation and VICTORY_FSR_PATH need DLSS on Series X",
+            ),
+        ),
+        (true, false, true) if matches!(asked, Mode::Dlaa | Mode::Quality) => (Some(asked), None),
+        (true, false, true) => (
+            Some(Mode::Quality),
+            Some(
+                "scene at 1280x720 (quality): without DLSS the title's own FidelityFX upscales, which takes 1280x720 or 1920x1080 in only",
+            ),
+        ),
+    }
+}
+
 #[cfg(windows)]
 pub fn run(
     exe: &Path,
@@ -347,16 +387,24 @@ pub fn run(
         && victory_hle::streamline::enable_host_fsr4(&asked.fidelityfx_dir);
     // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
-    // comparison, and on Series X what that path alone looks like.
+    // comparison (Series S only: see `upscaler_mode`).
     let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
     // (FSR 3 frame generation reads the upscaling's inputs as DLSS Frame
     // Generation does: the title renders through its FidelityFX path too.)
     // Series S keeps its established title dimensions. Series X uses the
     // existing startup scale patch only when the host upscaler passed preflight.
     let pc_mode = pc_fsr && matches!(console, Console::SeriesX);
-    let upscaler = (available.dlss || available.framegen || available.fsr_framegen || pc_mode || fsr_path).then_some(asked.mode);
+    let (upscaler, changed) = upscaler_mode(
+        available.dlss || available.framegen || available.fsr_framegen || pc_mode || fsr_path,
+        available.dlss,
+        asked.series_s,
+        asked.mode,
+    );
     if pc_fsr {
         println!("upscaling      PC FidelityFX; experimental FSR 4 frame generation {}", if pc_fg4 { "requested" } else { "off" });
+    }
+    if let Some(why) = changed {
+        println!("upscaling      {why}");
     }
     // What this card does for frame generation (also on the picture for the first seconds).
     for (i, line) in victory_hle::streamline::notice_at_start().iter().enumerate() {
@@ -370,8 +418,8 @@ pub fn run(
         }
         victory_hle::start_notice::add(&NO_OUTPUT_NOTICE);
     }
-    if fsr_path && !asked.any() {
-        println!("upscaling      the title's own FidelityFX at the {} scale (VICTORY_FSR_PATH=1)", asked.mode.name());
+    if let Some(mode) = upscaler.filter(|_| fsr_path && !asked.any()) {
+        println!("upscaling      the title's own FidelityFX at the {} scale (VICTORY_FSR_PATH=1)", mode.name());
     }
     if asked.any() {
         println!(
@@ -424,7 +472,7 @@ pub fn run(
             println!("display        VICTORY_RENDER_1080P is left out: VICTORY_DLSS_MODE sets the scene's size");
         }
         let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())
-            .map_err(|e| if victory_game::identify(&hash).is_some() { e } else { e.context(changed_copy(exe)) })?;
+            .map_err(|e| if build.is_some() { e } else { e.context(changed_copy(exe)) })?;
         // The display mode reported to the title stays the 3840x2160 default
         // (`dxgi::display_size`), as on Series S: the output is 1440p from the
         // title's own settings (`native_1440p::prepare`).
@@ -638,6 +686,9 @@ pub fn run(
     // generation is on (bound as before otherwise).
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
+    if execute && std::env::var_os("VICTORY_PROMPTS").is_none_or(|mode| mode == "keys") {
+        show_keys_in_prompts(&image, build);
+    }
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
@@ -682,24 +733,31 @@ pub fn run(
         use victory_loader::frame_rate::{
             Patched, SITES, apply, asked_interval_ms, asked_interval_us, title_interval_us, title_rate,
         };
-        let clock = asked_interval_ms()
+        let coupled = asked_interval_ms();
+        let clock = coupled
             .map(|ms| (ms, "VICTORY_FRAME_INTERVAL_MS"))
             .or_else(|| asked_interval_us().map(|us| (us as f64 / 1000.0, "VICTORY_FRAME_INTERVAL_US")));
         if let Some((ms, from)) = clock {
             let asked = std::env::var("VICTORY_TITLE_FPS").ok();
-            match title_rate(ms, asked.as_deref()) {
-                Some(rate) => {
-                    let size = image.info().size_of_image as usize;
-                    // SAFETY: the image stays mapped and nothing of it has run yet.
-                    let done = unsafe { apply(image.base(), size, rate, &SITES) };
-                    let patched = done.iter().filter(|d| **d == Patched::Done).count();
-                    println!(
-                        "frame rate: our clock {ms} ms ({from}); the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
-                        SITES.len(),
-                        title_interval_us(rate, false)
-                    );
+            if let Some(rate) = title_rate(ms, asked.as_deref()) {
+                let size = image.info().size_of_image as usize;
+                // SAFETY: the image stays mapped and nothing of it has run yet.
+                let done = unsafe { apply(image.base(), size, rate, &SITES) };
+                if done.iter().all(|&status| status == Patched::Done) {
+                    println!("frame rate: our clock {ms} ms ({from}); the title's rate {rate} ({} reads patched; it asks for {} us at 60 Hz)", done.len(), title_interval_us(rate, false));
+                } else {
+                    if coupled.is_some() {
+                        victory_hle::decline_coupled_interval();
+                    }
+                    eprintln!("frame rate: could not patch all title-rate sites for {from}={ms} ms");
                 }
-                None => println!("frame rate: our clock {ms} ms ({from}); the title's own rate (30) left as it is"),
+            } else if asked.as_deref().is_some_and(|spec| spec.trim() == "off") {
+                println!("frame rate: our clock {ms} ms ({from}); the title's own rate left as it is");
+            } else {
+                if coupled.is_some() {
+                    victory_hle::decline_coupled_interval();
+                }
+                eprintln!("frame rate: invalid VICTORY_TITLE_FPS with {from}={ms} ms");
             }
         }
     }
@@ -710,6 +768,8 @@ pub fn run(
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
+    // SAFETY: the title image is mapped and bound, and no title thread runs yet.
+    unsafe { victory_hle::mousehook::install(image.base()) };
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     // In every build, so a release run can be timed on the game clock.
@@ -720,6 +780,7 @@ pub fn run(
     if std::env::var_os("VICTORY_CAPTURE").is_some() {
         eprintln!("VIctory: VICTORY_CAPTURE is set, but this build has no diagnostics feature: nothing is captured");
     }
+    quiet_title_watchdog(image.base(), image.info().size_of_image as usize);
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -760,6 +821,27 @@ pub fn run(
     #[cfg(windows)]
     victory_hle::heap_hooks::write_trace();
     Ok(())
+}
+
+#[cfg(windows)]
+fn show_keys_in_prompts(
+    image: &victory_loader::LoadedImage,
+    build: Option<&victory_game::KnownBuild>,
+) {
+    let Some(build) = build else {
+        println!("prompts        gamepad pictures: keyboard prompts require a known build");
+        return;
+    };
+    if std::env::var_os("VICTORY_MNK_BINDINGS").is_some() {
+        println!("prompts        gamepad pictures: keyboard prompts use the stock Victory bindings");
+        return;
+    }
+    // SAFETY: the original executable's hash matched this build. The mapped
+    // image is bound and no title thread is running yet.
+    match unsafe { victory_game::prompts::hook::install(image, build.key_prompts) } {
+        Ok(()) => println!("prompts        keyboard keys: hook placed"),
+        Err(refused) => println!("prompts        gamepad pictures: {refused}"),
+    }
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and
@@ -857,6 +939,53 @@ fn timers(base: usize, size: usize) {
         }
     });
 }
+
+/// The title's watchdog thread ends the process when the title's heartbeat has not changed for 30
+/// one-second ticks: it writes `0x4D8BD421` to address 0 (`+0x23cf683`, an access violation
+/// that reads as a crash). Here a stall that recovers (a long shader build or stream-in on a slow
+/// PC) is not a hang, and every run on an RTX 5060 Laptop that ended at `+0x23cf683` had stood 30 s
+/// with its frames stopped first. Bit 0 of the byte at `+0x71b6340` is the watchdog's quit flag:
+/// set, its thread leaves before it counts (found in trustno1-coder/VIctory-NVIDIA#1428). Set here
+/// only for the image this was read from: the trap must be where it was found. Set again every
+/// half second, as the title may clear it while it starts. `VICTORY_TITLE_WATCHDOG=1`: the
+/// title's watchdog is left alone.
+#[cfg(windows)]
+fn quiet_title_watchdog(base: usize, size: usize) {
+    const TRAP: usize = 0x23cf683;
+    const TRAP_BYTES: [u8; 11] = [0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x21, 0xd4, 0x8b, 0x4d];
+    const QUIT: usize = 0x71b6340;
+    if std::env::var_os("VICTORY_TITLE_WATCHDOG").is_some_and(|v| v == "1") {
+        return;
+    }
+    if TRAP + TRAP_BYTES.len() > size || QUIT >= size {
+        return;
+    }
+    // SAFETY: inside the mapped image (checked above); code is readable.
+    let found = unsafe { std::slice::from_raw_parts((base + TRAP) as *const u8, TRAP_BYTES.len()) };
+    if found != TRAP_BYTES {
+        eprintln!("VIctory: the title's watchdog was not found where it is in the image this was made for: left alone");
+        return;
+    }
+    eprintln!(
+        "VIctory: the title's 30 s watchdog is told to quit, so a long stall is not ended as a crash at +0x23cf683 \
+         (VICTORY_TITLE_WATCHDOG=1: left alone)"
+    );
+    let flag = base + QUIT;
+    let started = std::thread::Builder::new().name("victory-watchdog-off".to_owned()).spawn(move || {
+        loop {
+            // SAFETY: a byte of the image's writable data (the flag the watchdog reads), checked above.
+            let byte = unsafe { &*(flag as *const std::sync::atomic::AtomicU8) };
+            byte.fetch_or(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    });
+    if let Err(error) = started {
+        eprintln!("VIctory: the title's watchdog could not be told to quit: {error}");
+    }
+}
+
+#[cfg(not(windows))]
+fn quiet_title_watchdog(_: usize, _: usize) {}
 
 /// Debugging aid: `VICTORY_POKE=<rva>:<byte>,...` (hex) writes the byte at
 /// each title+rva twice a second. A title that ends itself when its main
@@ -1154,6 +1283,34 @@ mod tests {
         });
         other.join().unwrap();
         assert_eq!(*order.lock().unwrap(), [1, 2]);
+    }
+
+    /// Without DLSS the title's own FidelityFX upscales: never at a Series X
+    /// output, and on Series S only from 1280x720 or 1920x1080.
+    #[test]
+    fn the_titles_own_upscaler_gets_only_sizes_it_takes() {
+        use super::upscaler_mode;
+        use victory_hle::streamline::Mode;
+        let all = [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance];
+        for mode in all {
+            // Nothing needs the path: it is not patched in.
+            for (dlss, series_s) in [(false, false), (true, false), (false, true), (true, true)] {
+                assert_eq!(upscaler_mode(false, dlss, series_s, mode), (None, None));
+            }
+            // DLSS takes the upscalings: the scale asked, on both consoles.
+            assert_eq!(upscaler_mode(true, true, false, mode), (Some(mode), None));
+            assert_eq!(upscaler_mode(true, true, true, mode), (Some(mode), None));
+            // Series X without DLSS: left out, and said why.
+            let (x, why) = upscaler_mode(true, false, false, mode);
+            assert_eq!(x, None);
+            assert!(why.is_some_and(|w| w.contains("Series X")), "{why:?}");
+            // Series S without DLSS: a scene its tables take.
+            let (s, why) = upscaler_mode(true, false, true, mode);
+            let s = s.expect("patched in on Series S");
+            assert!(matches!(s, Mode::Dlaa | Mode::Quality), "{mode:?} -> {s:?}");
+            assert!([[1920, 1080], [1280, 720]].contains(&s.render_size([1920, 1080])), "{s:?}");
+            assert_eq!(why.is_some(), s != mode, "{mode:?}");
+        }
     }
 
     #[test]
