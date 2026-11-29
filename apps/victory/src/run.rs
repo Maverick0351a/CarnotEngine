@@ -406,6 +406,26 @@ pub fn run(
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // The screen stays on while the title runs: the pad's input reaches the
+    // title through GameInput's synthetic pad, which the system's own activity
+    // timer never counts, so the power plan's display timeout would turn the
+    // picture off with the pad still in hand (`VICTORY_KEEP_AWAKE=0`: leave it
+    // to the power plan). Held until the title's main thread ends.
+    let _awake = if victory_hle::awake::asked() {
+        match victory_hle::awake::hold() {
+            Some(held) => {
+                println!("display        the screen stays on while the title runs");
+                Some(held)
+            }
+            None => {
+                println!("display        the screen could not be held on: the power plan's timeouts apply");
+                None
+            }
+        }
+    } else {
+        println!("display        the power plan's own screen timeout (VICTORY_KEEP_AWAKE=0)");
+        None
+    };
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main

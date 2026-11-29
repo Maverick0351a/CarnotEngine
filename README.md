@@ -222,6 +222,11 @@ speed, in the picture and in simply being able to play it:
   `--set VICTORY_WATER_VOLUME_PORTALS=1` separately enables an experimental
   lowering for the volume-portals compute shader on 32-lane hosts. An explicit
   `VICTORY_WAVE_WIDE` setting takes precedence.
+- **The screen stays on with a pad in hand.** The title's pad input arrives
+  through GameInput's synthetic pad, which the system's activity timer never
+  counts, so Windows turned the picture off mid-session on its display
+  timeout. A display and sleep request is now held for the whole run
+  (`VICTORY_KEEP_AWAKE=0` leaves the power plan alone).
 - **One command to play**: the launcher builds the layer the first time and
   applies what the menu saved.
 - **`Get-NVIDIA-DLSS.cmd`**: the eight NVIDIA files that are loaded, about
