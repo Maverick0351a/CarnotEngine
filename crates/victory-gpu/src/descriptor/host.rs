@@ -210,6 +210,8 @@ pub(crate) struct HostHeap {
     /// table; one a shader picks by a computed index is brought up to date
     /// from here ([`HostHeap::texture_slots_due`]).
     textures: Mutex<TextureQueue>,
+    /// Slots whose speculative texture recheck another pass is recording.
+    checking: Mutex<std::collections::HashSet<u32>>,
     /// What `textures` holds, read without its lock ([`QueueMarks`]).
     marks: std::sync::Arc<QueueMarks>,
     /// Capacity hints for [`Due`] (`again`, `fresh`, `checked`), pre-allocated
@@ -1758,6 +1760,18 @@ impl TextureQueue {
 /// unchanged, the frame of the upload.
 pub(crate) type Checked = (u64, u64, u64, u8, u64);
 
+/// A speculative recheck owns the slot until its result is told to the queue.
+pub(crate) struct TextureRecheck<'a> {
+    checking: &'a Mutex<std::collections::HashSet<u32>>,
+    index: u32,
+}
+
+impl Drop for TextureRecheck<'_> {
+    fn drop(&mut self) {
+        self.checking.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.index);
+    }
+}
+
 /// What the pass over textures picked by index found of a slot it took, as
 /// told to the queue ([`HostHeap::texture_slots_told`]).
 #[derive(Clone, Copy, Debug)]
@@ -2830,6 +2844,7 @@ impl HostHeap {
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
             textures: Mutex::new(TextureQueue::with_marks_and_index(marks.clone(), due_index())),
+            checking: Mutex::new(std::collections::HashSet::new()),
             marks,
             due_hints: [const { std::sync::atomic::AtomicUsize::new(0) }; 3],
             tabled: (0..if sampler { 0 } else { count })
@@ -3109,6 +3124,26 @@ impl HostHeap {
             return None;
         }
         self.marks.get(index)
+    }
+
+    /// A due snapshot may outlive both another pass and a mapping change.
+    /// Check the current write, fingerprint and due time after claiming it.
+    pub(crate) fn claim_texture_recheck(
+        &self,
+        index: u32,
+        write: u64,
+        frame: u64,
+        expected: Checked,
+    ) -> Option<TextureRecheck<'_>> {
+        if !self.checking.lock().unwrap_or_else(|e| e.into_inner()).insert(index) {
+            return None;
+        }
+        let claim = TextureRecheck { checking: &self.checking, index };
+        let textures = self.queue(super::queue_site::DUE);
+        let pos = textures.same_pos(index, write)?;
+        let current = textures.entries[pos].due <= frame && textures.checked(index) == Some(expected);
+        drop(textures);
+        current.then_some(claim)
     }
 
     /// What the pass found of slots it took, each with the write it was
@@ -7617,6 +7652,34 @@ mod tests {
         assert_eq!(heap.slots_written_under(&written, 60, true), [1, 1, 1]);
         assert_eq!(slots(61), []);
         assert_eq!(slots(62), [1]);
+    }
+
+    #[test]
+    fn a_speculative_recheck_is_claimed_once_and_old_snapshots_cannot_stage() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let (at, len, print) = (0x7fed_1200_0000, 0x1_0000, 9);
+        heap.queue(super::super::queue_site::WRITE).written(1, 1, 2, false);
+        let (_, write) = heap.texture_slots_due(2, 8).0[0];
+        heap.texture_slot_recheck(1, write, 2, (at, len), print, 0, 1);
+        let expected = (at, len, print, 0, 1);
+        let claim = heap.claim_texture_recheck(1, write, 2, expected).unwrap();
+        assert!(heap.claim_texture_recheck(1, write, 2, expected).is_none());
+        drop(claim);
+        // An abandoned pass can be retried.
+        let claim = heap.claim_texture_recheck(1, write, 2, expected).unwrap();
+        // A second snapshot taken before the first pass told the queue
+        // cannot claim the new fingerprint or upload ahead of its due time.
+        heap.texture_slot_recheck(1, write, 3, (at, len), print + 1, 0, 2);
+        drop(claim);
+        assert!(heap.claim_texture_recheck(1, write, 3, expected).is_none());
+        let next = (at, len, print + 1, 0, 2);
+        assert!(heap.claim_texture_recheck(1, write, 2, next).is_none());
+        assert!(heap.claim_texture_recheck(1, write, 3, next).is_some());
+        // A remap invalidates a checked entry even if the address is reused.
+        heap.queue(super::super::queue_site::MADE_DUE).changed(1, 3, 4);
+        assert!(heap.claim_texture_recheck(1, write, 4, next).is_none());
     }
 
     /// `VICTORY_STALE_TEXTURES=0`: nothing is ever stale, and a view that

@@ -1242,6 +1242,7 @@ fn queue_batch() -> bool {
 struct Tells<'a> {
     host: &'a crate::descriptor::host::HostHeap,
     told: Vec<(u32, u64, u64, crate::descriptor::host::Told)>,
+    rechecks: Vec<crate::descriptor::host::TextureRecheck<'a>>,
 }
 
 impl Tells<'_> {
@@ -1275,6 +1276,7 @@ impl Tells<'_> {
             let host = self.host;
             rest(0, || host.texture_slots_told(&mut self.told));
         }
+        self.rechecks.clear();
     }
 }
 
@@ -3664,7 +3666,7 @@ impl State {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
         let mut served = true;
-        let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH) };
+        let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH), rechecks: Vec::new() };
         use crate::descriptor::host::Told;
         for ((index, write), knew) in due.into_iter().zip(known) {
             let at_time = began.elapsed() > span;
@@ -3714,7 +3716,15 @@ impl State {
                 Some(0) => None,
                 _ => rest(0, || host.texture_slot_checked(index)),
             };
-            if let Some((at, len, print, looks, uploaded)) = checked {
+            if let Some(expected @ (at, len, print, looks, uploaded)) = checked {
+                // An ordinary pass can leave a recheck to another pass.
+                // Bakes must record their own inputs before sampling them.
+                if frame_pass && queue_batch() {
+                    let Some(claim) = host.claim_texture_recheck(index, write, frame, expected) else {
+                        continue;
+                    };
+                    tells.rechecks.push(claim);
+                }
                 let looked = timed(0, || crate::texture::fingerprint(at, len));
                 if looked == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
