@@ -53,11 +53,13 @@ const SCC: u8 = 253;
 const TEMP_VGPRS: u16 = 2;
 
 /// Whether console wave64 compute programs that a 32-lane host cannot run in
-/// another exact form are folded: on unless `VICTORY_WAVE_FOLDED=0`. Part of
-/// the translation: the shader cache keys on it.
+/// another exact form are folded: only with `VICTORY_WAVE_FOLDED=1`. Off by
+/// default: on many cards the folded programs cost so much card time that
+/// play fell to a few frames a second, and foliage flickered. Part of the
+/// translation: the shader cache keys on it.
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_FOLDED").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_FOLDED").is_some_and(|v| v == "1"))
 }
 
 /// Which console half a copy of a vector instruction runs for.
