@@ -892,6 +892,8 @@ const PAGE_WRITE_AFTER: u64 = 2;
 /// ([`HostHeap::texture_slots_page_written`]), as [`remapped`] keeps its
 /// ranges; locks one mutex and calls nothing.
 pub(crate) fn page_written(at: usize, len: usize) {
+    // The hooked view heap's slots there changed with no hooked write.
+    crate::heap_hooks::changed(at, len);
     use std::sync::atomic::Ordering::Relaxed;
     /// Ranges kept until a pass takes them.
     const MOST: usize = 1 << 15;
@@ -1011,6 +1013,9 @@ pub(crate) fn remapped_ranges(spans: impl IntoIterator<Item = (usize, usize)>) {
     // memory; each range is recorded as `remapped` did.
     let mut ranges = None;
     for (at, len) in spans {
+        // The hooked view heap's slots there changed with no hooked write, and
+        // what shows them may have (lock-free: `heap_hooks::changed`).
+        crate::heap_hooks::changed(at, len);
         let (start, end) = (at as u64, at.saturating_add(len) as u64);
         if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
             continue;
