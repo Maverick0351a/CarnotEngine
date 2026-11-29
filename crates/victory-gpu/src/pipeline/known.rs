@@ -354,7 +354,8 @@ pub(super) fn recipes(dir: &Path, wanted: &HashSet<String>) -> Vec<(Vec<Arc<Shad
     });
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
     let mut entries = Vec::new();
-    walk_pipelines(dir, |_, bytes| {
+    // (A failed read leaves the entries read before it.)
+    let _ = walk_pipelines(dir, |_, bytes| {
         let key: String = bytes.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect();
         if wanted.contains(&key) {
             entries.push(bytes.to_vec());
