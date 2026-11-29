@@ -79,7 +79,16 @@ V vs(uint id : SV_VertexID) {
 float4 plane(Texture2D<float4> t, float4 source, float4 place, float2 uv) {
     float2 f = (uv - place.xy) / (place.zw - place.xy);
     if (any(f < 0) || any(f > 1)) return 0;
-    return t.SampleLevel(smooth_, lerp(source.xy, source.zw, f), 0);
+    float2 sample_uv = lerp(source.xy, source.zw, f);
+    if (any(source.xy != 0) || any(source.zw != 1)) {
+        // The sampler clamps at the texture edge. When a crop is enlarged,
+        // clamp at its outer texel centres so the filter stays inside it.
+        uint width, height;
+        t.GetDimensions(width, height);
+        float2 half_texel = 0.5 / float2(width, height);
+        sample_uv = clamp(sample_uv, source.xy + half_texel, source.zw - half_texel);
+    }
+    return t.SampleLevel(smooth_, sample_uv, 0);
 }
 [RootSignature(RS)]
 // Bit-level NaN/Inf-safe saturate (from aki-gta6/aki-runtime 33c21b9 via ProjectLeonida/mandy a8d2f48):
@@ -758,6 +767,7 @@ mod tests {
                 let start = mapped.cast::<u8>().add(footprint.Offset as usize);
                 let pixels = std::slice::from_raw_parts(start, 8).try_into().unwrap();
                 buffer.Unmap(0, None);
+                eprintln!("crop-readback {pixels:?}");
                 pixels
             }
         };
@@ -770,6 +780,17 @@ mod tests {
         assert_eq!(
             shown(Placement { source: Some([0, 0, 1, 1]), dest: Some([0.5, 0.0, 1.0, 1.0]) }),
             [0, 0, 0, 255, 255, 0, 0, 255]
+        );
+        // Linear filtering inside a three-texel crop still mixes neighbours.
+        assert_eq!(
+            shown(Placement { source: Some([0, 0, 3, 1]), dest: None }),
+            [191, 64, 0, 255, 0, 64, 191, 255]
+        );
+        // Enlarge the green texel to fill the screen. Neither excluded
+        // neighbour (red on its left, blue on its right) belongs in it.
+        assert_eq!(
+            shown(Placement { source: Some([1, 0, 2, 1]), dest: None }),
+            [0, 255, 0, 255, 0, 255, 0, 255]
         );
     }
 }
