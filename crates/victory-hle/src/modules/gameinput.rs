@@ -730,6 +730,26 @@ impl State {
 }
 
 #[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Controls {
+    Auto,
+    Keyboard,
+    Gamepad,
+    DualSense,
+}
+
+#[cfg(windows)]
+pub(super) fn controls() -> Controls {
+    static MODE: LazyLock<Controls> = LazyLock::new(|| match std::env::var("VICTORY_CONTROLS").as_deref() {
+        Ok("keyboard") => Controls::Keyboard,
+        Ok("gamepad") => Controls::Gamepad,
+        Ok("dualsense") => Controls::DualSense,
+        _ => Controls::Auto,
+    });
+    *MODE
+}
+
+#[cfg(windows)]
 fn host() -> Box<dyn Source> {
     Box::new(host::Host::default())
 }
@@ -1473,12 +1493,19 @@ mod host {
             Some(super::apply_mouse_sample(&mut self.mouse, delta, buttons, menu_open))
         }
         fn pad(&mut self, slot: usize) -> Option<PadState> {
+            if controls() == Controls::Keyboard {
+                return None;
+            }
             // XInput first; HID PlayStation pads (PS4 and PS5) take the slots XInput leaves free
-            // (`VICTORY_DUALSENSE`: 0 off, 1 both).
+            // (`VICTORY_DUALSENSE`: 0 off, 1 both; the F1 menu's DualSense source: both, no XInput).
             if slot == 0 {
-                let xinput = std::array::from_fn(|slot| self.xinput(slot));
+                let (mode, xinput) = if controls() == Controls::DualSense {
+                    (super::playstation::Mode::Both, [None; PADS])
+                } else {
+                    (super::playstation::mode(), std::array::from_fn(|slot| self.xinput(slot)))
+                };
                 self.pads = super::playstation::slots(
-                    super::playstation::mode(),
+                    mode,
                     xinput,
                     &mut self.hid_slots,
                     super::playstation::pads,
@@ -1502,7 +1529,9 @@ mod host {
 
         fn keys(&mut self) -> Vec<KeyState> {
             // The F1 settings menu takes the keyboard while it is shown.
-            if victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+            if matches!(controls(), Controls::Gamepad | Controls::DualSense)
+                || victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+            {
                 return Vec::new();
             }
             let mut down = scripted();
@@ -1538,6 +1567,9 @@ mod host {
             // A slot a HID pad has is one XInput left empty.
             if let Some(id) = self.hid_slots[slot] {
                 super::playstation::rumble(id, low, high);
+                return;
+            }
+            if matches!(controls(), Controls::Keyboard | Controls::DualSense) {
                 return;
             }
             let speeds = XINPUT_VIBRATION {
