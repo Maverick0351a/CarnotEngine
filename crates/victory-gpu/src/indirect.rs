@@ -524,6 +524,22 @@ fn record_clamp_as(
     true
 }
 
+/// Makes both clamps now, before the pipeline workers start, if
+/// `VICTORY_CLAMP_EARLY=1` (off by default). Made by the first list thread
+/// that records an indirect execution, the creation was queued in the driver
+/// behind the workers' pipelines with an empty cache: one list thread was in
+/// `make_from` past 30 s, the other seven waited on its `OnceLock`, and the
+/// present behind that submission held the title's thread past its watchdog.
+pub(crate) fn early() {
+    if std::env::var_os("VICTORY_CLAMP_EARLY").is_none_or(|v| v != "1") || host().is_none() {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let one = clamp().is_some();
+    let batched = batch_clamp().is_some();
+    tracing::info!(one, batched, ms = began.elapsed().as_millis() as u64, "argument clamps made early");
+}
+
 /// The batched clamp's pipeline ([`batch`]).
 fn batch_clamp() -> Option<&'static Clamp> {
     static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
