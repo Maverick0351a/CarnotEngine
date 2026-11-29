@@ -88,13 +88,61 @@ struct HeapChunk {
 // SAFETY: `ID3D12Heap` is free-threaded in D3D12.
 unsafe impl Send for HeapChunk {}
 
+struct OverflowSlots {
+    chunks: usize,
+    next_tile: u32,
+    free: Vec<(usize, u32)>,
+}
+
+impl OverflowSlots {
+    fn new() -> Self {
+        Self { chunks: 0, next_tile: OVERFLOW_CHUNK_TILES, free: Vec::new() }
+    }
+
+    fn pop_free(&mut self) -> Option<(usize, u32)> {
+        self.free.pop()
+    }
+
+    fn needs_chunk(&self) -> bool {
+        self.next_tile >= OVERFLOW_CHUNK_TILES
+    }
+
+    fn push_chunk(&mut self) {
+        self.chunks += 1;
+        self.next_tile = 0;
+    }
+
+    fn take_fresh(&mut self) -> (usize, u32) {
+        let tile = self.next_tile;
+        self.next_tile += 1;
+        (self.chunks - 1, tile)
+    }
+
+    fn release(&mut self, tiles: &mut Vec<(usize, u32)>) {
+        self.free.append(tiles);
+    }
+}
+
 struct OverflowPool {
     heaps: Vec<ID3D12Heap>,
-    next_tile: u32,
+    slots: OverflowSlots,
 }
 
 // SAFETY: `ID3D12Heap` is free-threaded in D3D12.
 unsafe impl Send for OverflowPool {}
+
+/// RAII lease of overflow tiles from [`OverflowPool`]. Returned to the pool's
+/// free list when the owning `HostTexture` drops (after GPU fence retirement)
+/// or if [`try_create`] fails before constructing a `HostTexture`.
+pub(crate) struct OverflowLease(Vec<(usize, u32)>);
+
+impl Drop for OverflowLease {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            release_overflow_tiles(&mut self.0);
+        }
+    }
+}
 
 /// D3D12 states that write into an aliased render target, depth buffer, or UAV:
 /// `RENDER_TARGET | UNORDERED_ACCESS | DEPTH_WRITE | COPY_DEST | RESOLVE_DEST`.
@@ -474,28 +522,51 @@ fn ensure_chunks(
     Some(out)
 }
 
-/// Allocates `count` non-aliased overflow tiles (for minor NVIDIA vs console pitch padding).
-fn take_overflow_tiles(device: &ID3D12Device, count: usize) -> Option<Vec<(usize, ID3D12Heap, u32)>> {
+fn release_overflow_tiles(tiles: &mut Vec<(usize, u32)>) {
+    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pool) = st.overflow.as_mut() {
+        let count = tiles.len() as u64;
+        pool.slots.release(tiles);
+        STATS[ST_OVERFLOW].fetch_sub(count, Ordering::Relaxed);
+    }
+}
+
+/// Allocates `count` non-aliased overflow tiles (for minor NVIDIA vs console pitch padding),
+/// reusing freed tiles from dropped aliased RTs before growing a new 4 MiB Tier-2 heap.
+fn take_overflow_tiles(device: &ID3D12Device, count: usize) -> Option<(Vec<(usize, ID3D12Heap, u32)>, OverflowLease)> {
     if count == 0 {
-        return Some(Vec::new());
+        return Some((Vec::new(), OverflowLease(Vec::new())));
     }
     let mut out = Vec::with_capacity(count);
-    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let pool = st.overflow.get_or_insert_with(|| OverflowPool { heaps: Vec::new(), next_tile: OVERFLOW_CHUNK_TILES });
-    for _ in 0..count {
-        if pool.next_tile >= OVERFLOW_CHUNK_TILES {
-            let heap = create_tier2_heap(device, u64::from(OVERFLOW_CHUNK_TILES) * TILE_BYTES)?;
-            STATS[ST_PHYSICAL].fetch_add(u64::from(OVERFLOW_CHUNK_TILES) * TILE_BYTES, Ordering::Relaxed);
-            pool.heaps.push(heap);
-            pool.next_tile = 0;
+    let mut leased = Vec::with_capacity(count);
+    {
+        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = st.overflow.get_or_insert_with(|| OverflowPool {
+            heaps: Vec::new(),
+            slots: OverflowSlots::new(),
+        });
+        for _ in 0..count {
+            let (heap_idx, tile) = if let Some(reused) = pool.slots.pop_free() {
+                reused
+            } else {
+                if pool.slots.needs_chunk() {
+                    let Some(heap) = create_tier2_heap(device, u64::from(OVERFLOW_CHUNK_TILES) * TILE_BYTES) else {
+                        pool.slots.release(&mut leased);
+                        return None;
+                    };
+                    STATS[ST_PHYSICAL].fetch_add(u64::from(OVERFLOW_CHUNK_TILES) * TILE_BYTES, Ordering::Relaxed);
+                    pool.heaps.push(heap);
+                    pool.slots.push_chunk();
+                }
+                pool.slots.take_fresh()
+            };
+            let heap = pool.heaps[heap_idx].clone();
+            out.push((heap_idx, heap, tile));
+            leased.push((heap_idx, tile));
         }
-        let heap_idx = pool.heaps.len() - 1;
-        let heap = pool.heaps[heap_idx].clone();
-        out.push((heap_idx, heap, pool.next_tile));
-        pool.next_tile += 1;
     }
     STATS[ST_OVERFLOW].fetch_add(count as u64, Ordering::Relaxed);
-    Some(out)
+    Some((out, OverflowLease(leased)))
 }
 
 #[derive(Clone)]
@@ -527,7 +598,7 @@ pub(crate) fn try_create(
     clear: Option<&D3D12_CLEAR_VALUE>,
     address: usize,
     xbox_bytes: u64,
-) -> Option<(ID3D12Resource, AliasFootprint)> {
+) -> Option<(ID3D12Resource, AliasFootprint, OverflowLease)> {
     if !on() || address == 0 || xbox_bytes < TILE_BYTES || desc.SampleDesc.Count > 1 {
         return None;
     }
@@ -602,7 +673,7 @@ pub(crate) fn try_create(
         return None;
     }
     let chunks = ensure_chunks(&host.device, section, &pages[..total.min(pages.len())])?;
-    let overflow = take_overflow_tiles(&host.device, overflow_needed)?;
+    let (overflow, overflow_lease) = take_overflow_tiles(&host.device, overflow_needed)?;
     let mut targets: Vec<TileTarget> = Vec::with_capacity(total);
     for &p in &pages[..total.min(pages.len())] {
         let c = p / CHUNK_TILES;
@@ -752,7 +823,7 @@ pub(crate) fn try_create(
         );
     }
     let footprint = AliasFootprint::new(section, &pages[..total.min(pages.len())]);
-    Some((texture, footprint))
+    Some((texture, footprint, overflow_lease))
 }
 
 #[cfg(test)]
@@ -763,6 +834,37 @@ mod tests {
     const UAV: u32 = 0x8;
     const SRV: u32 = 0x80;
     const COPY_SRC: u32 = 0x800;
+
+    #[test]
+    fn overflow_slots_recycle_released_tiles_without_growing_chunks() {
+        let mut slots = OverflowSlots::new();
+        let mut batch = Vec::new();
+        for _ in 0..8 {
+            if let Some(reused) = slots.pop_free() {
+                batch.push(reused);
+            } else {
+                if slots.needs_chunk() {
+                    slots.push_chunk();
+                }
+                batch.push(slots.take_fresh());
+            }
+        }
+        assert_eq!(slots.chunks, 1);
+        assert_eq!(slots.next_tile, 8);
+        slots.release(&mut batch);
+        assert!(batch.is_empty());
+
+        // Allocating 8 tiles again across many cycles reuses the freed tiles and never allocates a 2nd chunk.
+        for _ in 0..100 {
+            let mut next = Vec::new();
+            for _ in 0..8 {
+                next.push(slots.pop_free().expect("reused tile"));
+            }
+            assert_eq!(slots.chunks, 1);
+            assert_eq!(slots.next_tile, 8);
+            slots.release(&mut next);
+        }
+    }
 
     #[test]
     fn coalesce_runs_merges_contiguous_tile_ranges() {

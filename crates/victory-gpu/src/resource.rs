@@ -1346,6 +1346,9 @@ pub(crate) struct HostTexture {
     /// physical page footprint used to emit D3D12 aliasing barriers only on
     /// cross-resource write handoffs.
     pub(crate) aliased_rt: Option<crate::alias_rt::AliasFootprint>,
+    /// Overflow tiles leased from `alias_rt`'s pool; dropped after `texture` so
+    /// the tiles are returned only once the reserved resource is released.
+    _overflow_tiles: Option<crate::alias_rt::OverflowLease>,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1947,7 +1950,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
         let mut host = match (tiled, aliased_rt) {
             (Some(tiled), _) => HostTexture::new_tiled(texture, state, tiled),
-            (None, Some(fp)) => HostTexture::new_aliased_rt(texture, state, fp),
+            (None, Some((fp, overflow))) => HostTexture::new_aliased_rt(texture, state, fp, overflow),
             (None, None) => HostTexture::new(texture, state),
         };
         host.base = base;
@@ -3020,6 +3023,7 @@ pub(crate) fn let_go_idle() {
                 if free {
                     crate::texture::unstage(at as This);
                     r.host.wanted.store(u32::MAX, Relaxed);
+                    r.host.used.store(0, Relaxed);
                     made.take()
                 } else {
                     None
@@ -3103,7 +3107,7 @@ pub(crate) fn let_go_idle() {
             }
         }
         let gone = {
-            let mut made = if host_idle.is_some() {
+            let mut made = if unmapped_only {
                 let Ok(made) = r.host.made.try_lock() else { continue };
                 made
             } else {
@@ -3115,7 +3119,7 @@ pub(crate) fn let_go_idle() {
                     && crate::host::references(&host.texture) == 1
             });
             if idle {
-                let pressure_gone = if host_idle.is_some() {
+                let pressure_gone = if unmapped_only {
                     let Backing::Address(address) = r.backing else { continue };
                     if !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
                         continue;
@@ -3911,6 +3915,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: None,
+            _overflow_tiles: None,
         }
     }
 
@@ -3921,6 +3926,7 @@ impl HostTexture {
         texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
         state: u32,
         footprint: crate::alias_rt::AliasFootprint,
+        overflow: crate::alias_rt::OverflowLease,
     ) -> HostTexture {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: a live texture.
@@ -3938,6 +3944,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: Some(footprint),
+            _overflow_tiles: Some(overflow),
         }
     }
 
@@ -3964,6 +3971,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: None,
+            _overflow_tiles: None,
         }
     }
 }
@@ -4066,7 +4074,10 @@ fn host_texture_as(
     clear: *const c_void,
     reserved: bool,
     alias: Option<(usize, u64)>,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<crate::alias_rt::AliasFootprint>)> {
+) -> Option<(
+    windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    Option<(crate::alias_rt::AliasFootprint, crate::alias_rt::OverflowLease)>,
+)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -4156,13 +4167,13 @@ fn host_texture_as(
         let d3d_clear = clear_value
             .as_ref()
             .map(|v| unsafe { &*std::ptr::from_ref(v).cast::<D3D12_CLEAR_VALUE>() });
-        if let Some((t, fp)) =
+        if let Some((t, fp, overflow)) =
             crate::alias_rt::try_create(host, d3d_desc, initial_state, d3d_clear, addr, xbox_bytes)
         {
             crate::host::name(&t, || {
                 format!("aliased RT {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
             });
-            return Some((t, Some(fp)));
+            return Some((t, Some((fp, overflow))));
         }
     }
     let mut texture: Option<ID3D12Resource> = None;
