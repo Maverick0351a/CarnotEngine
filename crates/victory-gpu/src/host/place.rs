@@ -49,8 +49,9 @@ pub(super) fn on() -> bool {
 const MOST: usize = 8 << 20;
 
 /// Since the last frame-rate line: copies at their place, their bytes, those
-/// out of a host copy, and texture copies out of one.
-pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// out of a host copy, texture copies out of one, and fills that took a
+/// copy's bytes ([`forwards`]).
+pub(super) static STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Constants read on the card directly from a placed copy's host copy.
 pub(super) static CONSTANTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -89,9 +90,10 @@ impl Placed {
     /// At submission, in the order of the steps: the list's upload memory
     /// takes the source's bytes and, if `free` (no flight in the air may write
     /// source or destination), title memory at the destination does. Gives
-    /// the bytes if it took them.
-    pub(super) fn prepare(&self, free: bool) -> Option<Vec<u8>> {
-        if !free && self.from.is_none() {
+    /// the bytes if it took them (always if `keep`), and whether title memory
+    /// holds them.
+    pub(super) fn prepare(&self, free: bool, keep: bool) -> Option<(Vec<u8>, bool)> {
+        if !free && self.from.is_none() && !keep {
             return None;
         }
         let mut bytes = vec![0u8; self.len];
@@ -102,13 +104,14 @@ impl Placed {
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
         }
         if !free {
-            return None;
+            return Some((bytes, false));
         }
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
         crate::watch::wrote(self.dst, self.len);
         // Title memory that is not all there was left alone.
         let mut there = vec![0u8; self.len];
-        (read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes)
+        let held = read_into(self.dst as *const u8, &mut there) && there == bytes;
+        Some((bytes, held))
     }
 }
 
@@ -121,12 +124,14 @@ pub(super) enum Waits {
     Yes,
 }
 
-/// Whether a step of `runs` reads one of `ranges` on the CPU.
-pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bool {
+/// Whether a step of `runs` reads one of `ranges` on the CPU (fills of
+/// `forwards` read a copy's bytes instead).
+pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>, forwards: &[Forward]) -> bool {
     join_ranges(&mut ranges, []);
-    runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| match step {
-            &Step::Copy(_, src, len) | &Step::Fill(_, src, len, _) => touches(&ranges, src, src + len),
+    runs.iter().enumerate().any(|(n, list)| {
+        list.deferred().copies.iter().enumerate().any(|(i, step)| match step {
+            &Step::Copy(_, src, len) => touches(&ranges, src, src + len),
+            &Step::Fill(_, src, len, _) => !forwarded(forwards, n, i) && touches(&ranges, src, src + len),
             Step::Texture(staging) => {
                 let (at, len) = staging.memory();
                 touches(&ranges, at, at + len)
@@ -137,6 +142,83 @@ pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bo
             _ => false,
         })
     })
+}
+
+/// Fills of upload memory that read only bytes an earlier copy at its place
+/// in the submission put take the bytes the copy took at submission
+/// (`VICTORY_FORWARD_PLACED=1`; off by default: from title memory, as
+/// before). From title memory such a fill waited for flights that may write
+/// the copy's destination, although the copy stands over what they write
+/// (two of the three longest waits in one run). A copy out of a host copy
+/// counts where no flight may write its source: title memory there is what
+/// the wait would have found.
+pub(super) fn forward_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FORWARD_PLACED").is_some_and(|v| v == "1"))
+}
+
+/// A fill that takes its bytes from a copy at its place: each by its list's
+/// place in the submission and its own in the list; `at`, where in the copy
+/// the fill's bytes begin.
+pub(super) struct Forward {
+    pub(super) fill: (usize, usize),
+    pub(super) copy: (usize, usize),
+    pub(super) at: usize,
+}
+
+/// The fills of `runs` that read only what a copy at its place put in front
+/// of them, with no step between that writes there. `written`: what flights
+/// may write.
+pub(super) fn forwards(written: &[(usize, usize)], runs: &[&HostList]) -> Vec<Forward> {
+    let mut found = Vec::new();
+    if !on() || !forward_on() {
+        return found;
+    }
+    let mut standing = Standing::default();
+    for (n, list) in runs.iter().enumerate() {
+        for (i, step) in list.deferred().copies.iter().enumerate() {
+            match step {
+                &Step::Fill(_, src, len, _) => found.extend(standing.fill((n, i), src, len)),
+                &Step::Copy(dst, _, len) => standing.written(dst, len),
+                Step::Placed(p) => {
+                    let known = p.from.is_some() || !touches(written, p.src, p.src + p.len);
+                    standing.copy((n, i), p.dst, p.len, known);
+                }
+                Step::Run(_) => standing.0.clear(),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+/// Copies at their place whose bytes stand, in the order of the steps:
+/// destination, its end, the copy.
+#[derive(Default)]
+struct Standing(Vec<(usize, usize, (usize, usize))>);
+
+impl Standing {
+    fn written(&mut self, dst: usize, len: usize) {
+        self.0.retain(|s| !(s.0 < dst + len && dst < s.1));
+    }
+
+    /// `known`: its bytes are known at submission.
+    fn copy(&mut self, copy: (usize, usize), dst: usize, len: usize, known: bool) {
+        self.written(dst, len);
+        if known && len > 0 {
+            self.0.push((dst, dst + len, copy));
+        }
+    }
+
+    fn fill(&self, fill: (usize, usize), src: usize, len: usize) -> Option<Forward> {
+        let &(dst, _, copy) = self.0.iter().find(|s| len > 0 && s.0 <= src && src + len <= s.1)?;
+        Some(Forward { fill, copy, at: src - dst })
+    }
+}
+
+/// Whether step `i` of the `n`th list is a fill of `forwards`.
+pub(super) fn forwarded(forwards: &[Forward], n: usize, i: usize) -> bool {
+    forwards.iter().any(|f| f.fill == (n, i))
 }
 
 /// Everything recorded so far is done, and seen, before what follows.
@@ -434,6 +516,8 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
+    use super::{Forward, Standing};
+
     #[test]
     fn by_address_sources_are_the_shaders_only_when_asked() {
         // (written, in place, stores kept, switch)
@@ -443,6 +527,30 @@ mod tests {
         assert!(super::owned(false, false, true, true));
         assert!(!super::owned(false, true, true, true));
         assert!(!super::owned(false, false, false, true));
+    }
+
+    /// A fill takes a copy's bytes only if all it reads is that copy's, and
+    /// nothing wrote over them in between.
+    #[test]
+    fn fills_take_the_bytes_of_the_copy_in_front() {
+        let found = |s: &Standing, src, len| s.fill((9, 9), src, len).map(|f: Forward| (f.copy, f.at));
+        let mut s = Standing::default();
+        assert_eq!(found(&s, 2000, 8), None);
+        s.copy((0, 1), 2000, 64, true);
+        assert_eq!(found(&s, 2000, 64), Some(((0, 1), 0)));
+        assert_eq!(found(&s, 2032, 16), Some(((0, 1), 32)));
+        assert_eq!(found(&s, 2032, 64), None);
+        assert_eq!(found(&s, 1990, 16), None);
+        // A later copy over part of it: the bytes there are its.
+        s.copy((1, 0), 2040, 8, true);
+        assert_eq!(found(&s, 2000, 8), None);
+        assert_eq!(found(&s, 2040, 8), Some(((1, 0), 0)));
+        // One whose source flights may write.
+        s.copy((1, 1), 2040, 8, false);
+        assert_eq!(found(&s, 2040, 8), None);
+        s.copy((1, 2), 3000, 16, true);
+        s.written(3008, 1);
+        assert_eq!(found(&s, 3000, 4), None);
     }
 
     /// What copies with two sides cost to make (ignored: a measurement for
