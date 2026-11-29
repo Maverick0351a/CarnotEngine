@@ -947,7 +947,7 @@ pub(super) fn controls() -> Controls {
 /// controller prompts from the start. True unless MOUSE AND KEYBOARD is on in F1
 /// (`VICTORY_MNK=1`) or CONTROLS is KEYBOARD; GAMEPAD and DUALSENSE are pads only always.
 #[cfg(windows)]
-fn pads_only() -> bool {
+pub(crate) fn pads_only() -> bool {
     // The device tests feed keys and a mouse whatever the switches say.
     !cfg!(test) && pads_only_for(controls(), mnk_on())
 }
@@ -969,7 +969,7 @@ fn mnk_on() -> bool {
     *ON
 }
 #[cfg(not(windows))]
-fn pads_only() -> bool {
+pub(crate) fn pads_only() -> bool {
     false
 }
 

@@ -831,6 +831,13 @@ extern "system" fn window_proc(
         pos.y = OFFSCREEN;
         pos.flags = (pos.flags & !wm::SWP_NOMOVE) | wm::SWP_NOACTIVATE;
     }
+    // CONTROLS GAMEPAD (or AUTO without MOUSE AND KEYBOARD): the title gets no key, character
+    // or mouse message either. It took those as "a keyboard is in use" and showed its key
+    // prompts, although it was given no keyboard device (`gameinput::pads_only`).
+    if super::gameinput::pads_only() && keys_or_mouse(message) {
+        // SAFETY: the system's default handling of a message of this window.
+        return unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
@@ -1278,4 +1285,11 @@ mod tests {
             assert_eq!(close_request(message, wm::SC_CLOSE as usize, true), None);
         }
     }
+}
+
+/// Whether `message` is a key, character, raw-input or mouse message (`WM_INPUT`, `WM_KEYFIRST`
+/// to `WM_KEYLAST`, `WM_MOUSEFIRST` to `WM_MOUSELAST`).
+#[cfg(windows)]
+fn keys_or_mouse(message: u32) -> bool {
+    message == 0x00FF || (0x0100..=0x0109).contains(&message) || (0x0200..=0x020E).contains(&message)
 }
