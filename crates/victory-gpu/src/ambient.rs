@@ -50,6 +50,10 @@
 //! `VICTORY_AMBIENT_ONCE=1`: one bounce of the title's own light, without the
 //! stand-in's light coming back to it ([`once`]).
 //!
+//! VICTORY_AMBIENT_TILED=1 selects the tiled mean/gather compute passes.
+//! It does not enable the stand-in by itself. Unset, and after a tiled PSO
+//! creation failure, the original scalar passes remain in use.
+//!
 //! The air of a room is lit by the same probes: without rays they hold the
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
 //! bounds what the air scatters by a multiple of the light around.
@@ -391,6 +395,26 @@ void mean() {
     float3 now = sum / CELLS;
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
 }
+
+// The reduction changes float association: compare with the scalar pass by tolerance.
+groupshared float3 g_mean[64];
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void mean_tiled(uint gi : SV_GroupIndex) {
+    float3 sum = 0;
+    for (uint i = gi; i < CELLS; i += 64) sum += cells[i].rgb;
+    g_mean[gi] = sum;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint s = 32; s > 0; s >>= 1) {
+        if (gi < s) g_mean[gi] += g_mean[gi + s];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi == 0) {
+        float4 was = cells[CELLS];
+        float3 now = g_mean[0] / CELLS;
+        cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    }
+}
 #endif
 
 #ifdef PLACE
@@ -433,6 +457,58 @@ void gather(uint3 at : SV_DispatchThreadID) {
     points[at0] = float4(red / whole - light.r * toward, light.r);
     points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
     points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+}
+
+groupshared float4 g_pos[128];
+groupshared float4 g_col[128];
+[RootSignature(RS)]
+[numthreads(16, 8, 1)]
+void gather_tiled(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    bool valid = at.x < PX && at.y < 90;
+    float2 size = float2(width, height);
+    float3 p = valid ? seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size) : float3(0.0, 0.0, 1.0);
+    float r2 = 0.25 + 0.0025 * p.z * p.z;
+    float r2_q = 0.25 * r2;
+    float whole = 0;
+    float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
+    // CELLS is 18 * 128; every lane loads one cell of each tile.
+    for (uint base = 0; base < CELLS; base += 128) {
+        g_pos[gi] = cells[CELLS + 1 + base + gi];
+        g_col[gi] = cells[base + gi];
+        GroupMemoryBarrierWithGroupSync();
+        if (valid) {
+            // FXC miscompiles [unroll(8)] here into eight constant-index reads
+            // of each groupshared array (j = 0..7 only), silently dropping
+            // 120 of every 128 contributions, and rejects [unroll] and [loop]
+            // together. A plain [loop] keeps the full 128-iteration loop;
+            // validated by Yoshi-233 on an RTX 4070 Ti SUPER and on WARP.
+            [loop]
+            for (uint j = 0; j < 128; j++) {
+                float4 c = g_pos[j];
+                float3 L = g_col[j].rgb;
+                float3 d = c.xyz - p;
+                float dd = dot(d, d);
+                float w = c.w / (dd + r2);
+                float3 wdir = d * (w * rsqrt(dd + r2_q));
+                whole += w;
+                toward += wdir;
+                light += w * L;
+                red += L.r * wdir;
+                green += L.g * wdir;
+                blue += L.b * wdir;
+            }
+        }
+        // Padding lanes must reach both barriers too.
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (!valid) return;
+    float inv_whole = 1.0 / max(whole, 1e-6);
+    light *= inv_whole;
+    toward *= inv_whole;
+    uint at0 = (at.y * PX + at.x) * 3;
+    points[at0] = float4(red * inv_whole - light.r * toward, light.r);
+    points[at0 + 1] = float4(green * inv_whole - light.g * toward, light.g);
+    points[at0 + 2] = float4(blue * inv_whole - light.b * toward, light.b);
 }
 #endif
 
@@ -672,12 +748,27 @@ const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
+const TILED_GATHER_DISPATCH: (u32, u32) = (10, 12);
+
+fn tiled_for(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+/// Whether the experimental groupshared mean/gather passes are requested.
+/// The scalar pipelines are always built as a fallback.
+fn tiled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| tiled_for(std::env::var_os("VICTORY_AMBIENT_TILED").as_deref()))
+}
+
 struct Pass {
     root: ID3D12RootSignature,
     keep: ID3D12PipelineState,
     mean: ID3D12PipelineState,
+    mean_tiled: Option<ID3D12PipelineState>,
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
+    gather_tiled: Option<ID3D12PipelineState>,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
@@ -710,8 +801,22 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     };
     let keep = pipeline("KEEP", s!("keep"))?;
     let mean = pipeline("KEEP", s!("mean"))?;
+    let mean_tiled = if tiled() {
+        pipeline("KEEP", s!("mean_tiled"))
+            .inspect_err(|e| tracing::warn!(error = %e, "tiled ambient mean unavailable; using scalar pass"))
+            .ok()
+    } else {
+        None
+    };
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
+    let gather_tiled = if tiled() {
+        pipeline("GATHER", s!("gather_tiled"))
+            .inspect_err(|e| tracing::warn!(error = %e, "tiled ambient gather unavailable; using scalar pass"))
+            .ok()
+    } else {
+        None
+    };
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
@@ -723,8 +828,10 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         root: root.ok_or_else(windows::core::Error::empty)?,
         keep,
         mean,
+        mean_tiled,
         place,
         gather,
+        gather_tiled,
         raise,
         air,
         reflect,
@@ -1165,17 +1272,22 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             l.Dispatch(x, y, z);
             uav_barrier(l);
         };
+        let gather = || match &pass.gather_tiled {
+            Some(p) => run(p, TILED_GATHER_DISPATCH.0, TILED_GATHER_DISPATCH.1, 1),
+            None => run(&pass.gather, 20, 45, 1),
+        };
         match role {
             Role::Radiance => {
                 run(&pass.keep, 8, 9, 1);
-                run(&pass.mean, 1, 1, 1);
+                let mean = pass.mean_tiled.as_ref().unwrap_or(&pass.mean);
+                run(mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    gather();
                     GATHERED.store(true, Ordering::Relaxed);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
@@ -1184,7 +1296,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
                 run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
+                gather();
                 GATHERED.store(true, Ordering::Relaxed);
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
@@ -1197,15 +1309,17 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 mod tests {
     use super::*;
 
-    /// Every pass compiles: one that did not would take the stand-in away
-    /// at the first frame (and the one without a depth, itself alone).
+    /// Every scalar and tiled pass compiles. A scalar failure takes the stand-in
+    /// away; a tiled failure falls back at runtime and must not hide a broken shader.
     #[test]
     fn the_passes_compile() {
         let passes = [
             ("KEEP", s!("keep")),
             ("KEEP", s!("mean")),
+            ("KEEP", s!("mean_tiled")),
             ("PLACE", s!("place")),
             ("GATHER", s!("gather")),
+            ("GATHER", s!("gather_tiled")),
             ("RAISE", s!("raise")),
             ("AIR", s!("clear_air")),
             ("REFLECT", s!("reflect_light")),
@@ -1216,6 +1330,25 @@ mod tests {
 {SOURCE}"), entry, s!("cs_5_1"));
             assert!(code.is_ok(), "{part}: {:?}", code.err());
         }
+    }
+
+    #[test]
+    fn tiled_layout_covers_points_and_cells_without_overrun() {
+        assert_eq!(CELLS, 18 * 128);
+        assert_eq!(TILED_GATHER_DISPATCH.0 * 16, 160);
+        assert!(TILED_GATHER_DISPATCH.1 * 8 >= 90);
+        assert!((TILED_GATHER_DISPATCH.1 - 1) * 8 < 90);
+        assert_eq!(TILED_GATHER_DISPATCH.0 * TILED_GATHER_DISPATCH.1 * 128, 160 * 96);
+    }
+
+    #[test]
+    fn tiled_passes_are_opt_in() {
+        use std::ffi::OsStr;
+        assert!(!tiled_for(None));
+        for value in ["", "0", "off", "true", "2"] {
+            assert!(!tiled_for(Some(OsStr::new(value))), "{value}");
+        }
+        assert!(tiled_for(Some(OsStr::new("1"))));
     }
 
     #[test]
@@ -1685,6 +1818,7 @@ mod tests {
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 );
 
+
                 let mut ptr = std::ptr::null_mut();
                 up_light.Map(0, None, Some(&mut ptr)).unwrap();
                 for (i, &(_, rgb, _, _)) in inputs.iter().enumerate() {
@@ -1914,5 +2048,398 @@ mod tests {
             ran += 1;
         }
         assert!(ran > 0, "no D3D12 device available for ambient chroma test");
+    }
+
+    /// FXC once compiled the tiled gather's inner `[unroll(8)]` loop into eight
+    /// constant-index groupshared reads (j = 0..7), silently dropping 120 of
+    /// every 128 cell contributions. This differential fixture catches that:
+    /// every cell shares position and weight, so each contributes equally and
+    /// the expected light is analytic — 144 red cells against 2,160 green ones.
+    /// Reading only the first eight cells of each tile yields (1, 0, 0) and
+    /// fails here. It runs the production `gather` and `gather_tiled` entries
+    /// on the same buffers and compares them with a documented tolerance, so
+    /// it also prices the tiled pass against the scalar baseline.
+    #[test]
+    fn tiled_gather_matches_scalar_on_two_colour_fixture_on_hardware_and_warp() {
+        use crate::host::transition;
+        use crate::indirect::tests::WarpHarness;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC,
+        };
+
+        // Tolerance: both passes accumulate ~2,304 weighted float terms, and
+        // FXC may associate them differently (the tiled pass restarts its
+        // accumulator set per tile). Compare by tolerance, never bit equality;
+        // 2e-3 is three orders above the observed ~2e-6 deviation.
+        const TOL: f32 = 2e-3;
+        // Every cell at the same spot with the same weight: per-cell weights
+        // are identical for any query point, so the light is the plain ratio.
+        // First 8 cells of each 128-cell tile red, the other 120 green-blue.
+        let red = [1.0f32, 0.0, 0.0];
+        let green = [0.0f32, 1.0, 0.25];
+        let red_cells = (CELLS / 128) * 8;
+        let green_cells = CELLS - red_cells;
+        let expected = [
+            red_cells as f32 / CELLS as f32,
+            green_cells as f32 / CELLS as f32,
+            green_cells as f32 * 0.25 / CELLS as f32,
+        ];
+
+        let mut ran = 0;
+        for (label, software) in [("hardware", false), ("warp", true)] {
+            let Some(mut harness) = WarpHarness::on(software) else {
+                eprintln!("no {label} D3D12 device; skipped");
+                continue;
+            };
+
+            // Both gather entries against the production root signature.
+            let code =
+                crate::host::compile(&format!("#define GATHER\n{SOURCE}"), s!("gather"), s!("cs_5_1"))
+                    .expect("scalar gather compiles");
+            let root: ID3D12RootSignature =
+                unsafe { harness.device.CreateRootSignature(0, &code) }
+                    .expect("ambient root signature");
+            let scalar_pso = unsafe {
+                harness.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+            }
+            .expect("scalar gather PSO");
+            // SAFETY: plain D3D12 resource and descriptor creation, plus
+            // mapped buffers kept alive until the submitted work completes.
+            unsafe {
+                let tiled_code = crate::host::compile(
+                    &format!("#define GATHER\n{SOURCE}"),
+                    s!("gather_tiled"),
+                    s!("cs_5_1"),
+                )
+                .expect("tiled gather compiles");
+                let tiled_pso = harness
+                    .device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: tiled_code.as_ptr().cast(),
+                            BytecodeLength: tiled_code.len(),
+                        },
+                        ..Default::default()
+                    })
+                    .expect("tiled gather PSO");
+    
+                let make_tex = |format, flags, width, height| -> ID3D12Resource {
+                    let mut res: Option<ID3D12Resource> = None;
+                    harness
+                        .device
+                        .CreateCommittedResource(
+                            &D3D12_HEAP_PROPERTIES {
+                                Type: D3D12_HEAP_TYPE_DEFAULT,
+                                ..Default::default()
+                            },
+                            D3D12_HEAP_FLAG_NONE,
+                            &D3D12_RESOURCE_DESC {
+                                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                Width: width,
+                                Height: height,
+                                DepthOrArraySize: 1,
+                                MipLevels: 1,
+                                Format: format,
+                                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                                Flags: flags,
+                                ..Default::default()
+                            },
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            None,
+                            &mut res,
+                        )
+                        .unwrap();
+                    res.unwrap()
+                };
+                let make_buf = |heap_type, width, state, flags| -> ID3D12Resource {
+                    let mut res: Option<ID3D12Resource> = None;
+                    harness
+                        .device
+                        .CreateCommittedResource(
+                            &D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() },
+                            D3D12_HEAP_FLAG_NONE,
+                            &D3D12_RESOURCE_DESC {
+                                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                                Width: width,
+                                Height: 1,
+                                DepthOrArraySize: 1,
+                                MipLevels: 1,
+                                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                Flags: flags,
+                                ..Default::default()
+                            },
+                            state,
+                            None,
+                            &mut res,
+                        )
+                        .unwrap();
+                    res.unwrap()
+                };
+
+                // Constant depth: every query point reconstructs, cells dominate.
+                let depth = make_tex(DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, 160, 90);
+                let dummy = make_tex(
+                    DXGI_FORMAT_R32_UINT,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    8,
+                    1,
+                );
+                let cells = make_buf(
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    CELL_BYTES,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                );
+                let points = make_buf(
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    POINT_BYTES,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                );
+                // Buffers want Subresource 0; D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+                // is only for textures.
+                fn buffer_transition(
+                    resource: &ID3D12Resource,
+                    before: D3D12_RESOURCE_STATES,
+                    after: D3D12_RESOURCE_STATES,
+                ) -> D3D12_RESOURCE_BARRIER {
+                    D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                // SAFETY: a borrowed pointer; the barrier never releases it.
+                                pResource: unsafe { std::mem::transmute_copy(resource) },
+                                Subresource: 0,
+                                StateBefore: before,
+                                StateAfter: after,
+                            }),
+                        },
+                    }
+                }
+
+                // 256-byte-aligned row pitch, as placed footprints require.
+                let depth_pitch = 768u32;
+                let up_depth = make_buf(
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    90 * depth_pitch as u64,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    D3D12_RESOURCE_FLAG_NONE,
+                );
+                let up_cells = make_buf(
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    CELL_BYTES,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    D3D12_RESOURCE_FLAG_NONE,
+                );
+                // NaN-filled sentinel points: anything the shader leaves
+                // untouched reads back as NaN and fails the slice check below.
+                let up_points = make_buf(
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    POINT_BYTES,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    D3D12_RESOURCE_FLAG_NONE,
+                );
+                let readback = make_buf(
+                    D3D12_HEAP_TYPE_READBACK,
+                    POINT_BYTES,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_FLAG_NONE,
+                );
+
+                let mut ptr = std::ptr::null_mut();
+                up_depth.Map(0, None, Some(&mut ptr)).unwrap();
+                for y in 0..90usize {
+                    for x in 0..160usize {
+                        ptr.cast::<f32>()
+                            .add(y * depth_pitch as usize / 4 + x)
+                            .write(0.5);
+                    }
+                }
+                up_depth.Unmap(0, None);
+
+                up_cells.Map(0, None, Some(&mut ptr)).unwrap();
+                let cell_floats = ptr.cast::<f32>();
+                for i in 0..CELLS as usize {
+                    let rgb = if i % 128 < 8 { red } else { green };
+                    std::ptr::copy_nonoverlapping([rgb[0], rgb[1], rgb[2], 1.0].as_ptr(), cell_floats.add(i * 4), 4);
+                }
+                for i in (CELLS as usize + 1)..=(2 * CELLS as usize) {
+                    std::ptr::copy_nonoverlapping([0.1f32, -0.05, 3.0, 1.0].as_ptr(), cell_floats.add(i * 4), 4);
+                }
+                up_cells.Unmap(0, None);
+
+                up_points.Map(0, None, Some(&mut ptr)).unwrap();
+                let count = (POINT_BYTES / 4) as usize;
+                for i in 0..count {
+                    ptr.cast::<f32>().add(i).write(f32::NAN);
+                }
+                up_points.Unmap(0, None);
+
+                let heap: ID3D12DescriptorHeap = harness
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 2,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let step = harness
+                    .device
+                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                    as usize;
+                let cpu0 = heap.GetCPUDescriptorHandleForHeapStart();
+                let cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + step };
+                harness.device.CreateShaderResourceView(&depth, None, cpu0);
+                harness.device.CreateUnorderedAccessView(&dummy, None::<&ID3D12Resource>, None, cpu1);
+                let gpu0 = heap.GetGPUDescriptorHandleForHeapStart();
+                let gpu1 = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu0.ptr + step as u64 };
+
+                let placed = |resource: &ID3D12Resource, format, width, height| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(resource),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: format,
+                                Width: width,
+                                Height: height,
+                                Depth: 1,
+                                RowPitch: depth_pitch,
+                            },
+                        },
+                    },
+                };
+                let sub = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(resource),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+
+                // Upload the fixture once; both gathers read the same cells.
+                harness.list.CopyBufferRegion(&cells, 0, &up_cells, 0, CELL_BYTES);
+                harness.list.CopyTextureRegion(
+                    &sub(&depth),
+                    0,
+                    0,
+                    0,
+                    &placed(&up_depth, DXGI_FORMAT_R32_FLOAT, 160, 90),
+                    None,
+                );
+                harness.list.ResourceBarrier(&[
+                    buffer_transition(
+                        &cells,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    ),
+                    transition(
+                        &depth,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    ),
+                ]);
+                harness.submit_and_wait();
+
+                // Run one gather entry and read the points back.
+                let run_gather = |pso: &ID3D12PipelineState, dispatch: (u32, u32), harness: &mut WarpHarness| -> Vec<f32> {
+                    let list = &harness.list;
+                    list.CopyBufferRegion(&points, 0, &up_points, 0, POINT_BYTES);
+                    list.ResourceBarrier(&[buffer_transition(
+                        &points,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+                    let mut words = [0u32; 13];
+                    words[0] = 0.8f32.to_bits(); // level (unused by gather)
+                    words[1] = 0.0f32.to_bits(); // constant
+                    words[2] = 0.0f32.to_bits(); // strength
+                    words[3] = 0.6f32.to_bits(); // radius
+                    words[4] = 0.1f32.to_bits(); // near
+                    words[5] = 0.45f32.to_bits(); // tan_y
+                    words[6] = 160; // width
+                    words[7] = 90; // height
+                    words[8] = 0.0f32.to_bits(); // follow
+                    words[9] = 0.0f32.to_bits(); // most
+                    words[10] = 0.0f32.to_bits(); // air
+                    words[11] = 0.0f32.to_bits(); // once
+                    words[12] = 0; // chroma_scrub
+                    list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                    list.SetComputeRootSignature(&root);
+                    list.SetPipelineState(pso);
+                    list.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
+                    list.SetComputeRootDescriptorTable(1, gpu0);
+                    list.SetComputeRootDescriptorTable(2, gpu1);
+                    list.SetComputeRootUnorderedAccessView(3, cells.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(4, points.GetGPUVirtualAddress());
+                    list.Dispatch(dispatch.0, dispatch.1, 1);
+                    list.ResourceBarrier(&[buffer_transition(
+                        &points,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    list.CopyBufferRegion(&readback, 0, &points, 0, POINT_BYTES);
+                    list.ResourceBarrier(&[buffer_transition(
+                        &points,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                    harness.submit_and_wait();
+                    let mut ptr = std::ptr::null_mut();
+                    readback.Map(0, None, Some(&mut ptr)).unwrap();
+                    let got = std::slice::from_raw_parts(ptr.cast::<f32>(), count).to_vec();
+                    readback.Unmap(0, None);
+                    got
+                };
+
+                let scalar = run_gather(&scalar_pso, (20, 45), &mut harness);
+                let tiled = run_gather(&tiled_pso, (TILED_GATHER_DISPATCH.0, TILED_GATHER_DISPATCH.1), &mut harness);
+
+                for i in 0..count {
+                    assert!(
+                        !scalar[i].is_nan(),
+                        "{label}: scalar left sentinel at float {i} (point {})",
+                        i / 12
+                    );
+                    assert!(
+                        !tiled[i].is_nan(),
+                        "{label}: tiled left sentinel at float {i} (point {})",
+                        i / 12
+                    );
+                    assert!(
+                        (scalar[i] - tiled[i]).abs() <= TOL,
+                        "{label}: scalar vs tiled mismatch at float {i}: {} vs {}",
+                        scalar[i],
+                        tiled[i]
+                    );
+                }
+
+                // The analytic light must show through at probe points across
+                // the grid, including the y=89 row (the y=90 padding lanes of
+                // the tiled dispatch must not write it) and the x=159 column.
+                for (x, y) in [(0u32, 0u32), (79, 44), (159, 0), (0, 89), (159, 89)] {
+                    let at0 = ((y * 160 + x) * 3) as usize;
+                    for (ch, want) in expected.iter().enumerate() {
+                        let got = tiled[(at0 + ch) * 4 + 3];
+                        assert!(
+                            (got - want).abs() <= TOL,
+                            "{label}: light at ({x},{y}) ch {ch}: got {got}, want {want}"
+                        );
+                    }
+                }
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no D3D12 device available for the tiled gather differential");
     }
 }
