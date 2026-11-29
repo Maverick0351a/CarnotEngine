@@ -289,7 +289,9 @@ static MOUSE_CAPTURE: std::sync::LazyLock<Mutex<MouseCapture>> =
     std::sync::LazyLock::new(|| Mutex::new(MouseCapture::default()));
 
 fn capture_mouse(hwnd: HWND, active: bool) {
-    if !enabled("VICTORY_MOUSE_CAPTURE") { return; }
+    if super::gameinput::native_mouse_enabled() || !enabled("VICTORY_MOUSE_CAPTURE") {
+        return;
+    }
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: runs on the window thread; local geometry, balanced cursor count.
     unsafe {
@@ -322,7 +324,9 @@ fn capture_mouse(hwnd: HWND, active: bool) {
 }
 
 pub(super) fn captured_mouse_delta() -> Option<(i64, i64)> {
-    if !enabled("VICTORY_MOUSE_CAPTURE") { return None; }
+    if super::gameinput::native_mouse_enabled() || !enabled("VICTORY_MOUSE_CAPTURE") {
+        return None;
+    }
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: sampling and warping serialize with capture/focus messages.
     unsafe {
@@ -504,6 +508,7 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
             capture_mouse(hwnd, true);
         }
     }
+    super::gameinput::register_raw_mouse(hwnd);
 }
 
 extern "system" fn window_proc(
@@ -514,6 +519,7 @@ extern "system" fn window_proc(
 ) -> LRESULT {
     if message == wm::WM_SETCURSOR
         && (lparam as u16) == wm::HTCLIENT as u16
+        && !super::gameinput::native_mouse_enabled()
         && super::gameinput::mnk::enabled()
         && unsafe { wm::GetForegroundWindow() } == hwnd
     {
@@ -527,8 +533,84 @@ extern "system" fn window_proc(
     if message == wm::WM_SETFOCUS {
         english_input();
     }
+    // A user close (close button, Alt+F4, window or taskbar menu); a
+    // console title never sees one, nor a WM_CLOSE from it.
+    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+        super::gameinput::on_window_unfocused(hwnd);
+        end_title("window closed", Box::new(|| {}));
+        return 0;
+    }
+    // Alt or F10 puts a window into menu mode: the system runs a modal menu
+    // loop on the thread that owns the window, which is the title's. The
+    // title then stops (no frames, no input) until a key ends the loop, and
+    // nothing shows it, since the window has no menu bar;
+    // the title aborts itself about half a minute later. A console has no window
+    // menu. The mouse still opens it from the title bar.
+    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
+        return 0;
+    }
+    let f1_open = victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
     match message {
-        wm::WM_KILLFOCUS | wm::WM_NCDESTROY => capture_mouse(hwnd, false),
+        wm::WM_SETCURSOR => {
+            if super::gameinput::native_mouse_enabled()
+                && (lparam & 0xffff) == wm::HTCLIENT as isize
+            {
+                // SAFETY: hides cursor during live gameplay capture; restores standard
+                // arrow cursor whenever released (Map / Pause / Frontend / F1 menu).
+                unsafe {
+                    if super::gameinput::mouse_captured() {
+                        wm::SetCursor(std::ptr::null_mut());
+                    } else {
+                        wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW));
+                    }
+                }
+                return 1;
+            }
+        }
+        wm::WM_INPUT => {
+            if super::gameinput::mouse_captured() {
+                super::gameinput::on_raw_input(hwnd, lparam);
+                return 0;
+            }
+        }
+        wm::WM_LBUTTONDOWN if !f1_open => {
+            if super::gameinput::on_client_lbutton_down(hwnd) {
+                return 0;
+            }
+        }
+        wm::WM_LBUTTONUP => {
+            super::gameinput::on_lbutton_up();
+        }
+        wm::WM_MOUSEWHEEL => {
+            if super::gameinput::mouse_captured() {
+                let delta = ((wparam >> 16) as u16) as i16;
+                super::gameinput::on_mouse_wheel(delta);
+                return 0;
+            }
+        }
+        wm::WM_KEYDOWN if (lparam & (1 << 30)) == 0 && !f1_open => match wparam as u32 {
+            0x77 if super::gameinput::native_mouse_enabled() => {
+                // VK_F8 toggles vehicle camera auto-center bypass
+                crate::mousehook::toggle_vehicle_auto_center();
+                return 0;
+            }
+            0x78 => {
+                // VK_F9 toggles manual capture override
+                super::gameinput::toggle_user_mouse_capture(hwnd);
+                return 0;
+            }
+            0xDB if super::gameinput::native_mouse_enabled() => {
+                // '[' decreases sensitivity
+                super::gameinput::adjust_mouse_sensitivity(1.0 / 1.15);
+                return 0;
+            }
+            0xDD if super::gameinput::native_mouse_enabled() => {
+                // ']' increases sensitivity
+                super::gameinput::adjust_mouse_sensitivity(1.15);
+                return 0;
+            }
+            _ => {}
+        },
         wm::WM_ACTIVATE => {
             let active = wparam & 0xffff != wm::WA_INACTIVE as usize;
             capture_mouse(hwnd, active);
@@ -550,23 +632,25 @@ extern "system" fn window_proc(
                 }
             }
         }
-        wm::WM_SETFOCUS | wm::WM_MOVE | wm::WM_SIZE => capture_mouse(hwnd, true),
+        wm::WM_ACTIVATEAPP if wparam == 0 => {
+            super::gameinput::on_window_unfocused(std::ptr::null_mut());
+        }
+        wm::WM_KILLFOCUS => {
+            capture_mouse(hwnd, false);
+            super::gameinput::on_window_unfocused(std::ptr::null_mut());
+        }
+        wm::WM_SETFOCUS => {
+            capture_mouse(hwnd, true);
+        }
+        wm::WM_SIZE | wm::WM_MOVE => {
+            capture_mouse(hwnd, true);
+            super::gameinput::refresh_cursor_clip(hwnd);
+        }
+        wm::WM_NCDESTROY => {
+            capture_mouse(hwnd, false);
+            super::gameinput::on_window_unfocused(hwnd);
+        }
         _ => {}
-    }
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
-        end_title("window closed", Box::new(|| {}));
-        return 0;
-    }
-    // Alt or F10 puts a window into menu mode: the system runs a modal menu
-    // loop on the thread that owns the window, which is the title's. The
-    // title then stops (no frames, no input) until a key ends the loop, and
-    // nothing shows it, since the window has no menu bar;
-    // the title aborts itself about half a minute later. A console has no window
-    // menu. The mouse still opens it from the title bar.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
-        return 0;
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
