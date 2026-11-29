@@ -452,7 +452,7 @@ fn may_hold_shaders(path: &std::path::Path) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+mod scan_tests {
     use super::may_hold_shaders;
     use std::path::Path;
 
