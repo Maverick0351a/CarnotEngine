@@ -148,6 +148,9 @@ pub(crate) enum C {
     ReadBacksMade,
     ReadBacksReused,
     ReadBacksMadeBytes,
+    /// Constant views that found a copy of their bytes made for another
+    /// (`VICTORY_CBV_ONCE`).
+    CbvShared,
 }
 // (Raised from 80 when the PR wave took the counters past it.)
 const COUNTERS: usize = 128;
