@@ -846,6 +846,31 @@ impl Module {
         }
     }
 
+    fn is_complement(&self, a: V, b: V, bits: u32, all: u64) -> bool {
+        if self
+            .bin_with_const(a, Bin::Xor)
+            .is_some_and(|(x, c)| x == b && c == all)
+            || self
+                .bin_with_const(b, Bin::Xor)
+                .is_some_and(|(x, c)| x == a && c == all)
+        {
+            return true;
+        }
+        if bits == 1
+            && let (V::Inst(ia), V::Inst(ib)) = (a, b)
+            && let (&Op::Cmp(pa, xa, ya), &Op::Cmp(pb, xb, yb)) =
+                (&self.insts[ia as usize].op, &self.insts[ib as usize].op)
+            && (pa <= pred::TRUE || (pred::EQ..=pred::SLE).contains(&pa))
+            && (pb <= pred::TRUE || (pred::EQ..=pred::SLE).contains(&pb))
+            && xa == xb
+            && ya == yb
+            && opposite(pa) == pb
+        {
+            return true;
+        }
+        false
+    }
+
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
@@ -1036,6 +1061,21 @@ impl Module {
                         None
                     }
                     Bin::And => {
+                        if self.is_complement(a, b, bits, all) {
+                            return Some(self.k(ty, bits, 0));
+                        }
+                        if let V::Inst(j) = a
+                            && let Op::Bin(Bin::Or, x, y) = self.insts[j as usize].op
+                            && (x == b || y == b)
+                        {
+                            return Some(b);
+                        }
+                        if let V::Inst(j) = b
+                            && let Op::Bin(Bin::Or, x, y) = self.insts[j as usize].op
+                            && (x == a || y == a)
+                        {
+                            return Some(a);
+                        }
                         let const_pair = match (ka, kb) {
                             (None, Some(c2)) => Some((a, c2)),
                             (Some(c2), None) => Some((b, c2)),
@@ -1055,6 +1095,41 @@ impl Module {
                                 *changed = true;
                                 return None;
                             }
+                            if let Some((_, s)) = self.bin_with_const(other, Bin::Shl)
+                                && s > 0
+                                && s < u64::from(bits)
+                            {
+                                let valid = (all << s) & all;
+                                if c2 & valid == 0 {
+                                    return Some(self.k(ty, bits, 0));
+                                }
+                                if c2 & valid == valid {
+                                    return Some(other);
+                                }
+                            }
+                            if let Some((_, s)) = self.bin_with_const(other, Bin::LShr)
+                                && s > 0
+                                && s < u64::from(bits)
+                            {
+                                let valid = all >> s;
+                                if c2 & valid == 0 {
+                                    return Some(self.k(ty, bits, 0));
+                                }
+                                if c2 & valid == valid {
+                                    return Some(other);
+                                }
+                            }
+                            if let Some((x, c1)) = self.bin_with_const(other, Bin::Or) {
+                                if c1 & c2 == c2 {
+                                    return Some(self.k(ty, bits, c2));
+                                }
+                                if c1 & c2 == 0 {
+                                    let ck = self.k(ty, bits, c2);
+                                    self.insts[i as usize].op = Op::Bin(Bin::And, x, ck);
+                                    *changed = true;
+                                    return None;
+                                }
+                            }
                             // `and(zext i1 b, c)` is `zext i1 b` when bit 0 is set, else 0.
                             if let V::Inst(z) = other
                                 && let Op::Cast(Cast::ZExt, src) = self.insts[z as usize].op
@@ -1070,65 +1145,138 @@ impl Module {
                         None
                     }
                     Bin::Or => {
+                        if self.is_complement(a, b, bits, all) {
+                            return Some(self.k(ty, bits, all));
+                        }
+                        if let V::Inst(j) = a
+                            && let Op::Bin(Bin::And, x, y) = self.insts[j as usize].op
+                            && (x == b || y == b)
+                        {
+                            return Some(b);
+                        }
+                        if let V::Inst(j) = b
+                            && let Op::Bin(Bin::And, x, y) = self.insts[j as usize].op
+                            && (x == a || y == a)
+                        {
+                            return Some(a);
+                        }
                         let const_pair = match (ka, kb) {
                             (None, Some(c2)) => Some((a, c2)),
                             (Some(c2), None) => Some((b, c2)),
                             _ => None,
                         };
-                        if let Some((other, c2)) = const_pair
-                            && let Some((x, c1)) = self.bin_with_const(other, Bin::Or)
-                        {
-                            let c = (c1 | c2) & all;
-                            if c == all {
-                                return Some(self.k(ty, bits, all));
+                        if let Some((other, c2)) = const_pair {
+                            if let Some((x, c1)) = self.bin_with_const(other, Bin::Or) {
+                                let c = (c1 | c2) & all;
+                                if c == all {
+                                    return Some(self.k(ty, bits, all));
+                                }
+                                if c == c1 {
+                                    return Some(other);
+                                }
+                                let ck = self.k(ty, bits, c);
+                                self.insts[i as usize].op = Op::Bin(Bin::Or, x, ck);
+                                *changed = true;
+                                return None;
                             }
-                            if c == c1 {
-                                return Some(other);
+                            if let Some((x, c1)) = self.bin_with_const(other, Bin::And)
+                                && (c1 | c2) & all == all
+                            {
+                                let ck = self.k(ty, bits, c2);
+                                self.insts[i as usize].op = Op::Bin(Bin::Or, x, ck);
+                                *changed = true;
+                                return None;
                             }
-                            let ck = self.k(ty, bits, c);
-                            self.insts[i as usize].op = Op::Bin(Bin::Or, x, ck);
-                            *changed = true;
-                            return None;
                         }
                         None
                     }
                     Bin::Shl | Bin::LShr | Bin::AShr => {
                         if let Some(c2) = kb
                             && c2 < u64::from(bits)
-                            && let Some((x, c1)) = self.bin_with_const(a, op)
-                            && c1 < u64::from(bits)
-                            && let Some(sum) = c1.checked_add(c2)
                         {
-                            if sum < u64::from(bits) {
-                                let sk = self.k(ty, bits, sum);
-                                self.insts[i as usize].op = Op::Bin(op, x, sk);
+                            if let Some((x, c1)) = self.bin_with_const(a, op)
+                                && c1 < u64::from(bits)
+                                && let Some(sum) = c1.checked_add(c2)
+                            {
+                                if sum < u64::from(bits) {
+                                    let sk = self.k(ty, bits, sum);
+                                    self.insts[i as usize].op = Op::Bin(op, x, sk);
+                                    *changed = true;
+                                    return None;
+                                }
+                                if matches!(op, Bin::Shl | Bin::LShr) {
+                                    return Some(self.k(ty, bits, 0));
+                                }
+                                let max_s = u64::from(bits - 1);
+                                if c1 == max_s {
+                                    return Some(a);
+                                }
+                                let sk = self.k(ty, bits, max_s);
+                                self.insts[i as usize].op = Op::Bin(Bin::AShr, x, sk);
                                 *changed = true;
                                 return None;
                             }
-                            if matches!(op, Bin::Shl | Bin::LShr) {
-                                return Some(self.k(ty, bits, 0));
+                            if c2 > 0
+                                && matches!(op, Bin::Shl | Bin::LShr)
+                                && let Some((x, m)) = self.bin_with_const(a, Bin::And)
+                            {
+                                let (kept, valid) = if op == Bin::Shl {
+                                    ((m << c2) & all, (all << c2) & all)
+                                } else {
+                                    (m >> c2, all >> c2)
+                                };
+                                if kept == 0 {
+                                    return Some(self.k(ty, bits, 0));
+                                }
+                                if kept == valid {
+                                    self.insts[i as usize].op = Op::Bin(op, x, b);
+                                    *changed = true;
+                                    return None;
+                                }
                             }
-                            let max_s = u64::from(bits - 1);
-                            if c1 == max_s {
-                                return Some(a);
-                            }
-                            let sk = self.k(ty, bits, max_s);
-                            self.insts[i as usize].op = Op::Bin(Bin::AShr, x, sk);
-                            *changed = true;
-                            return None;
                         }
                         None
                     }
                     Bin::Mul => {
-                        let pow2 = match (ka, kb) {
-                            (None, Some(c)) if c > 1 && c.is_power_of_two() => Some((a, c)),
-                            (Some(c), None) if c > 1 && c.is_power_of_two() => Some((b, c)),
+                        let const_pair = match (ka, kb) {
+                            (None, Some(c)) => Some((a, c)),
+                            (Some(c), None) => Some((b, c)),
                             _ => None,
                         };
-                        if let Some((x, c)) = pow2 {
-                            let sh = self.k(ty, bits, u64::from(c.trailing_zeros()));
-                            self.insts[i as usize].op = Op::Bin(Bin::Shl, x, sh);
-                            *changed = true;
+                        if let Some((other, c2)) = const_pair {
+                            let folded = if let Some((x, c1)) = self.bin_with_const(other, Bin::Mul)
+                            {
+                                Some((x, c1.wrapping_mul(c2) & all))
+                            } else if let Some((x, s)) = self.bin_with_const(other, Bin::Shl)
+                                && s > 0
+                                && s < u64::from(bits)
+                            {
+                                Some((x, (c2 << s) & all))
+                            } else {
+                                None
+                            };
+                            if let Some((x, c)) = folded {
+                                if c == 0 {
+                                    return Some(self.k(ty, bits, 0));
+                                }
+                                if c == 1 {
+                                    return Some(x);
+                                }
+                                if c.is_power_of_two() {
+                                    let sh = self.k(ty, bits, u64::from(c.trailing_zeros()));
+                                    self.insts[i as usize].op = Op::Bin(Bin::Shl, x, sh);
+                                } else {
+                                    let ck = self.k(ty, bits, c);
+                                    self.insts[i as usize].op = Op::Bin(Bin::Mul, x, ck);
+                                }
+                                *changed = true;
+                                return None;
+                            }
+                            if c2 > 1 && c2.is_power_of_two() {
+                                let sh = self.k(ty, bits, u64::from(c2.trailing_zeros()));
+                                self.insts[i as usize].op = Op::Bin(Bin::Shl, other, sh);
+                                *changed = true;
+                            }
                         }
                         None
                     }
@@ -3963,6 +4111,195 @@ mod tests {
         assert!(matches!(inst_op(st[9][0]), Op::Bin(Bin::SDiv, a, c) if a == y && c == k8));
         assert!(matches!(inst_op(st[9][1]), Op::Bin(Bin::UDiv, a, c) if a == y && c == k0));
         assert!(matches!(inst_op(st[10][0]), Op::Bin(Bin::URem, a, c) if a == y && c == k0));
+        m.write();
+    }
+
+    #[test]
+    fn shift_mask_mul_complement_and_absorption_fold() {
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+            ..
+        } = kit();
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k2 = m.i32(2);
+        let k3 = m.i32(3);
+        let k4 = m.i32(4);
+        let k6 = m.i32(6);
+        let k24 = m.i32(24);
+        let k32 = m.i32(32);
+        let kall = m.i32(u32::MAX);
+        let m_ff = m.i32(0xFF);
+        let m_lo2 = m.i32(3);
+        let m_not3 = m.i32(!3u32);
+        let m_hi8 = m.i32(0xFF00_0000);
+        let m_mid = m.i32(0x0000_00F0);
+        let m_keep30 = m.i32(0x3FFF_FFFF);
+
+        let x = m.call(b, reads, vec![k1, k1]);
+        let y = m.call(b, reads, vec![k2, k2]);
+
+        // Shift-then-mask:
+        let shl_zero = {
+            let s = m.bin(b, Bin::Shl, x, k2);
+            m.bin(b, Bin::And, s, m_lo2) // (x << 2) & 3 => 0
+        };
+        let shl_keep = {
+            let s = m.bin(b, Bin::Shl, x, k2);
+            m.bin(b, Bin::And, s, m_not3) // (x << 2) & ~3 => x << 2
+        };
+        let lshr_zero = {
+            let s = m.bin(b, Bin::LShr, x, k24);
+            m.bin(b, Bin::And, s, m_hi8) // (x >>u 24) & 0xFF00_0000 => 0
+        };
+        let lshr_keep = {
+            let s = m.bin(b, Bin::LShr, x, k24);
+            m.bin(b, Bin::And, s, m_ff) // (x >>u 24) & 0xFF => x >>u 24
+        };
+        // Mask-then-shift:
+        let and_lshr_zero = {
+            let a = m.bin(b, Bin::And, x, m_lo2);
+            m.bin(b, Bin::LShr, a, k2) // (x & 3) >>u 2 => 0
+        };
+        let and_lshr_keep = {
+            let a = m.bin(b, Bin::And, x, m_not3);
+            m.bin(b, Bin::LShr, a, k2) // (x & ~3) >>u 2 => x >>u 2
+        };
+        let and_shl_zero = {
+            let a = m.bin(b, Bin::And, x, m_hi8);
+            m.bin(b, Bin::Shl, a, k24) // (x & 0xFF00_0000) << 24 => 0
+        };
+        let and_shl_keep = {
+            let a = m.bin(b, Bin::And, x, m_keep30);
+            m.bin(b, Bin::Shl, a, k2) // (x & 0x3FFF_FFFF) << 2 => x << 2
+        };
+        // Masked OR / AND:
+        let or_and_const = {
+            let o = m.bin(b, Bin::Or, x, m_ff);
+            m.bin(b, Bin::And, o, m_lo2) // (x | 0xFF) & 3 => 3
+        };
+        let or_and_drop = {
+            let o = m.bin(b, Bin::Or, x, m_lo2);
+            m.bin(b, Bin::And, o, m_not3) // (x | 3) & ~3 => x & ~3
+        };
+        let and_or_drop = {
+            let a = m.bin(b, Bin::And, x, m_not3);
+            m.bin(b, Bin::Or, a, m_lo2) // (x & ~3) | 3 => x | 3
+        };
+        // Associative mul and mul-of-shl:
+        let mul_mul = {
+            let t = m.bin(b, Bin::Mul, x, k3);
+            m.bin(b, Bin::Mul, t, k6) // (x * 3) * 6 => x * 18
+        };
+        let mul_shl = {
+            let s = m.bin(b, Bin::Shl, x, k2);
+            m.bin(b, Bin::Mul, s, k3) // (x << 2) * 3 => x * 12
+        };
+        let mul_wrap_one = {
+            let inv3 = m.i32(0xAAAA_AAAB);
+            let t = m.bin(b, Bin::Mul, x, k3);
+            m.bin(b, Bin::Mul, t, inv3) // (x * 3) * 0xAAAAAAAB => x (mod 2^32)
+        };
+        let mul_wrap_zero = {
+            let k_half = m.i32(0x8000_0000);
+            let t = m.bin(b, Bin::Mul, x, k6);
+            m.bin(b, Bin::Mul, t, k_half) // (x * 6) * 2^31 => 0 (mod 2^32)
+        };
+        // Complement & absorption (32-bit and 1-bit):
+        let not_x = m.bin(b, Bin::Xor, x, kall);
+        let and_not = m.bin(b, Bin::And, x, not_x);
+        let or_not = m.bin(b, Bin::Or, not_x, x);
+        let absorb_and = {
+            let o = m.bin(b, Bin::Or, x, y);
+            m.bin(b, Bin::And, o, x) // (x | y) & x => x
+        };
+        let absorb_or = {
+            let a = m.bin(b, Bin::And, y, x);
+            m.bin(b, Bin::Or, x, a) // x | (y & x) => x
+        };
+        let cmp = m.cmp(b, pred::NE, x, y);
+        let k_true = m.bool(true);
+        let not_cmp = m.bin(b, Bin::Xor, cmp, k_true);
+        let b_and_not = m.bin(b, Bin::And, cmp, not_cmp);
+        let b_or_not = m.bin(b, Bin::Or, cmp, not_cmp);
+        let i32t = m.int(32);
+        let z_and = m.cast(b, Cast::ZExt, b_and_not, i32t);
+        let z_or = m.cast(b, Cast::ZExt, b_or_not, i32t);
+
+        // Negative controls: partial masks and shift >= 32 must stay intact.
+        let neg_shl_and = {
+            let s = m.bin(b, Bin::Shl, y, k2);
+            m.bin(b, Bin::And, s, m_mid)
+        };
+        let neg_and_lshr = {
+            let a = m.bin(b, Bin::And, y, m_mid);
+            m.bin(b, Bin::LShr, a, k2)
+        };
+        let neg_bad_sh = {
+            let s = m.bin(b, Bin::Shl, y, k32);
+            m.bin(b, Bin::And, s, m_lo2)
+        };
+        let neg_or_and = {
+            let o = m.bin(b, Bin::Or, y, m_lo2);
+            m.bin(b, Bin::And, o, m_ff)
+        };
+
+        for (p, q) in [
+            (shl_zero, shl_keep),
+            (lshr_zero, lshr_keep),
+            (and_lshr_zero, and_lshr_keep),
+            (and_shl_zero, and_shl_keep),
+            (or_and_const, or_and_drop),
+            (and_or_drop, mul_mul),
+            (mul_shl, mul_wrap_one),
+            (mul_wrap_zero, and_not),
+            (or_not, absorb_and),
+            (absorb_or, z_and),
+            (z_or, neg_shl_and),
+            (neg_and_lshr, neg_bad_sh),
+            (neg_or_and, k4),
+        ] {
+            m.call(b, writes, vec![p, q]);
+        }
+        m.terminate(b, Term::Ret);
+        m.optimise(FOLD | DEAD);
+
+        let st = stores(&m, b);
+        let k12 = m.i32(12);
+        let k18 = m.i32(18);
+        let inst_op = |v: V| match v {
+            V::Inst(id) => m.insts[id as usize].op.clone(),
+            other => panic!("expected inst, got {other:?}"),
+        };
+        assert_eq!(st[0][0], k0, "(x << 2) & 3 => 0");
+        assert!(matches!(inst_op(st[0][1]), Op::Bin(Bin::Shl, a, s) if a == x && s == k2));
+        assert_eq!(st[1][0], k0, "(x >>u 24) & 0xFF00_0000 => 0");
+        assert!(matches!(inst_op(st[1][1]), Op::Bin(Bin::LShr, a, s) if a == x && s == k24));
+        assert_eq!(st[2][0], k0, "(x & 3) >>u 2 => 0");
+        assert!(matches!(inst_op(st[2][1]), Op::Bin(Bin::LShr, a, s) if a == x && s == k2));
+        assert_eq!(st[3][0], k0, "(x & 0xFF00_0000) << 24 => 0");
+        assert!(matches!(inst_op(st[3][1]), Op::Bin(Bin::Shl, a, s) if a == x && s == k2));
+        assert_eq!(st[4][0], m_lo2, "(x | 0xFF) & 3 => 3");
+        assert!(matches!(inst_op(st[4][1]), Op::Bin(Bin::And, a, c) if a == x && c == m_not3));
+        assert!(matches!(inst_op(st[5][0]), Op::Bin(Bin::Or, a, c) if a == x && c == m_lo2));
+        assert!(matches!(inst_op(st[5][1]), Op::Bin(Bin::Mul, a, c) if a == x && c == k18));
+        assert!(matches!(inst_op(st[6][0]), Op::Bin(Bin::Mul, a, c) if a == x && c == k12));
+        assert_eq!(st[6][1], x, "(x * 3) * inv(3) => x");
+        assert_eq!(st[7][0], k0, "(x * 6) * 2^31 => 0");
+        assert_eq!(st[7][1], k0, "x & ~x => 0");
+        assert_eq!(st[8][0], kall, "~x | x => -1");
+        assert_eq!(st[8][1], x, "(x | y) & x => x");
+        assert_eq!(st[9][0], x, "x | (y & x) => x");
+        assert_eq!(st[9][1], k0, "zext(b & !b) => 0");
+        assert_eq!(st[10][0], k1, "zext(b | !b) => 1");
+        // Negative controls remain unsimplified:
+        assert!(matches!(inst_op(st[10][1]), Op::Bin(Bin::And, V::Inst(_), c) if c == m_mid));
+        assert!(matches!(inst_op(st[11][0]), Op::Bin(Bin::LShr, V::Inst(_), s) if s == k2));
+        assert!(matches!(inst_op(st[11][1]), Op::Bin(Bin::And, V::Inst(_), c) if c == m_lo2));
+        assert!(matches!(inst_op(st[12][0]), Op::Bin(Bin::And, V::Inst(_), c) if c == m_ff));
         m.write();
     }
 
