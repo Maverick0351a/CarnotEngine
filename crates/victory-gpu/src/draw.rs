@@ -42,6 +42,7 @@ fn note_defrag(p: &HostPipeline, groups: Option<u64>) {
     }
 }
 
+use victory_shader::emit::{USER_VIEW_ADDRESS, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{ResourceType, RootType, UsedResource};
 
@@ -1605,6 +1606,25 @@ impl BoundTargets {
     }
 }
 
+type ViewAddresses = Few<((u8, u32), u64), 8>;
+
+/// Resolve each descriptor once per stage. Use the same address for page
+/// preparation and both words bound to the shader, including split pairs.
+fn snapshot_view_addresses(user_data: &[UserData], mut resolve: impl FnMut(u8, u32) -> u64) -> ViewAddresses {
+    let mut addresses = ViewAddresses::default();
+    for u in user_data {
+        let RootType::Other(kind) = u.root else { continue };
+        if !(USER_VIEW_ADDRESS..=USER_VIEW_ADDRESS + 1).contains(&kind) {
+            continue;
+        }
+        let key = (u.slot, u.dword);
+        if !addresses.iter().any(|&(found, _)| found == key) {
+            addresses.push((key, resolve(u.slot, u.dword)));
+        }
+    }
+    addresses
+}
+
 /// The host address of a root view: its buffer's host copy, or for a
 /// constant buffer not 256-byte aligned there (the console needs 16) a
 /// copy in upload memory.
@@ -2320,7 +2340,7 @@ impl State {
         dword: u32,
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
-        use victory_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
+        use victory_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_BIAS};
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
@@ -2355,6 +2375,11 @@ impl State {
             once!(kind, "a shader reads a host value this build does not know");
             return 0;
         }
+        let address = self.view_address_for_shader(compute, slot, dword);
+        (address >> (32 * (kind - USER_VIEW_ADDRESS))) as u32
+    }
+
+    fn view_address_for_shader(&self, compute: bool, slot: u8, dword: u32) -> u64 {
         let address = self.view_address(compute, slot, dword);
         if address == 0 {
             // The first few say what lies there instead.
@@ -2367,11 +2392,7 @@ impl State {
                 tracing::warn!(slot, dword, ?view, "a shader takes the address of a buffer view that is not there: it reads 0");
             }
         }
-        if kind == USER_VIEW_ADDRESS {
-            address as u32
-        } else {
-            (address >> 32) as u32
-        }
+        address
     }
 
     /// The title address the view at dword `dword` of the table in root
@@ -2396,6 +2417,7 @@ impl State {
         t: &crate::pipeline::Translated,
         compute: bool,
         use_: crate::memory::Use,
+        view_addresses: &ViewAddresses,
     ) -> Option<crate::memory::Ready> {
         let heap = match self.heaps[0] {
             0 => None,
@@ -2421,11 +2443,7 @@ impl State {
                 _ => {}
             }
         }
-        for u in &t.host.user_data {
-            if u.root == RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS) {
-                addresses.push(self.view_address(compute, u.slot, u.dword));
-            }
-        }
+        addresses.extend(view_addresses.iter().map(|&(_, address)| address));
         crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
     }
 
@@ -2760,7 +2778,10 @@ impl State {
             let writes = (t.stores || !write_skip())
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
             // Title memory by address: what the shader finds it by.
-            let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
+            let view_addresses = t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY).then(|| {
+                snapshot_view_addresses(&t.host.user_data, |slot, dword| self.view_address_for_shader(compute, slot, dword))
+            });
+            let memory = if let Some(view_addresses) = &view_addresses {
                 // Only through a store by address: what it stores through
                 // views is declared with them.
                 let use_ = if crate::pipeline::is_builder(self.pipeline as This) || writes && t.stores_by_address {
@@ -2771,7 +2792,7 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
-                let Some(ready) = self.memory_ready(list, t, compute, use_) else {
+                let Some(ready) = self.memory_ready(list, t, compute, use_, view_addresses) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };
@@ -2794,6 +2815,13 @@ impl State {
                 };
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
+                        if let Some(view_addresses) = &view_addresses
+                            && (USER_VIEW_ADDRESS..=USER_VIEW_ADDRESS + 1).contains(&kind)
+                            && let Some(&(_, address)) = view_addresses.iter().find(|&&(key, _)| key == (u.slot, u.dword))
+                        {
+                            values[u.index as usize] = (address >> (32 * (kind - USER_VIEW_ADDRESS))) as u32;
+                            continue;
+                        }
                         values[u.index as usize] =
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
@@ -7999,6 +8027,26 @@ mod tests {
         assert_eq!(direct_mesh_grid([65_536, 1, 1]), Some(([65_535, 1, 1], 65_535)));
         assert_eq!(direct_mesh_grid([4, 0, 2]), Some(([4, 0, 2], 0)));
         assert_eq!(direct_mesh_grid([4, 3, 0]), Some(([4, 3, 0], 0)));
+    }
+
+    #[test]
+    fn view_address_snapshot_resolves_each_descriptor_once() {
+        use super::{RootType, USER_VIEW_ADDRESS, UserData, snapshot_view_addresses};
+        let word = |index, slot, dword, kind| UserData { index, slot, dword, root: RootType::Other(kind) };
+        let data = [
+            word(0, 1, 4, USER_VIEW_ADDRESS + 1),
+            word(1, 1, 8, USER_VIEW_ADDRESS),
+            word(2, 1, 4, USER_VIEW_ADDRESS),
+            word(3, 2, 4, USER_VIEW_ADDRESS + 1),
+            word(4, 3, 4, USER_VIEW_ADDRESS + 4),
+        ];
+        let mut seen = Vec::new();
+        let addresses = snapshot_view_addresses(&data, |slot, dword| {
+            seen.push((slot, dword));
+            (seen.len() as u64) << 32 | u64::from(dword)
+        });
+        assert_eq!(seen, [(1, 4), (1, 8), (2, 4)]);
+        assert_eq!(&*addresses, &[(seen[0], 0x1_0000_0004), (seen[1], 0x2_0000_0008), (seen[2], 0x3_0000_0004)]);
     }
 
     #[test]
