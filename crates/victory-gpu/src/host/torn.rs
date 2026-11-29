@@ -47,6 +47,10 @@ pub(super) static STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync:
 pub(super) struct Suspects(HashSet<Piece>);
 
 impl Suspects {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Whether a flight that may write `piece` fetches it, its compare
     /// having flagged it or not.
     pub(super) fn wanted(&self, piece: Piece, flagged: bool) -> bool {
