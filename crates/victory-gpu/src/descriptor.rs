@@ -1089,9 +1089,10 @@ pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32, retire_r
 
 /// Gives back a batch of `(heap, id, first, n)` dynamic slot ranges, acquiring
 /// `SHADER_HEAPS` once for the whole batch and each host heap's dynamic-slot
-/// lock once per distinct `(heap, id)` pair.
+/// lock once per distinct `(heap, id)` pair. `retire_resources` as for
+/// [`release_dynamic`].
 #[cfg(windows)]
-pub(crate) fn release_dynamic_batch(ranges: &[(usize, u64, u32, u32)]) {
+pub(crate) fn release_dynamic_batch(ranges: &[(usize, u64, u32, u32)], retire_resources: bool) {
     let Some(&(first_heap, first_id, _, _)) = ranges.first() else {
         return;
     };
@@ -1113,7 +1114,7 @@ pub(crate) fn release_dynamic_batch(ranges: &[(usize, u64, u32, u32)]) {
         .all(|&(h, id, _, _)| h == first_heap && id == first_id)
     {
         if let Some(host) = host_for(first_heap) {
-            host.release_batch(first_id, ranges.iter().map(|&(_, _, first, n)| (first, n)));
+            host.release_batch(first_id, ranges.iter().map(|&(_, _, first, n)| (first, n)), retire_resources);
         }
         return;
     }
@@ -1125,7 +1126,7 @@ pub(crate) fn release_dynamic_batch(ranges: &[(usize, u64, u32, u32)]) {
     for group in grouped.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
         let (heap, id, _, _) = group[0];
         if let Some(host) = host_for(heap) {
-            host.release_batch(id, group.iter().map(|&(_, _, first, n)| (first, n)));
+            host.release_batch(id, group.iter().map(|&(_, _, first, n)| (first, n)), retire_resources);
         }
     }
 }
@@ -3276,7 +3277,7 @@ mod dynamic_slots_tests {
     #[test]
     fn release_dynamic_batch_handles_empty_single_multi_wrong_id_and_stale() {
         // Empty batch is a safe no-op.
-        release_dynamic_batch(&[]);
+        release_dynamic_batch(&[], true);
 
         let desc = HeapDesc { kind: VIEWS_KIND, count: 16, flags: SHADER_VISIBLE, nodes: 1 };
         let make_heap = || -> This {
@@ -3327,7 +3328,7 @@ mod dynamic_slots_tests {
         release_dynamic_batch(&[
             (addr1, id1.wrapping_add(999), a1, 5),
             (addr1, id1.wrapping_add(999), a2, 7),
-        ]);
+        ], true);
         assert_eq!(host1.free_dynamic(), free1_init - 15, "wrong id must not free");
 
         release_dynamic_batch(&[
@@ -3336,7 +3337,7 @@ mod dynamic_slots_tests {
             (addr1, id1, a2, 7),
             (addr1, id1, a2, 7), // duplicate
             (addr1, id1, a3, 3),
-        ]);
+        ], true);
         assert_eq!(host1.free_dynamic(), free1_init, "single-heap fast path frees all once");
 
         // Multi-heap + wrong-id + stale dropped heap + unknown address mixed in one batch.
@@ -3357,7 +3358,7 @@ mod dynamic_slots_tests {
             (addr2, id2, c2, 2),
             (addr1, id1, b2, 4),
             (addr2, id1, c2, 2),                   // wrong id for h2
-        ]);
+        ], true);
         assert_eq!(host1.free_dynamic(), free1_init - 3, "only valid h1 ranges freed; keep1 stays taken");
         assert_eq!(host2.free_dynamic(), free2_init, "all valid h2 ranges freed");
 
