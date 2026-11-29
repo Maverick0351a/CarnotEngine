@@ -453,7 +453,7 @@ mod tests {
                         },
                     );
                 }
-                crate::barstat::rb(&l, &[
+                crate::barstat::rb(l, &[
                     crate::host::transition(
                         &base,
                         D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -494,7 +494,7 @@ mod tests {
                     bottom: 1,
                 }]);
                 l.DrawInstanced(3, 1, 0, 0);
-                crate::barstat::rb(&l, &[crate::host::transition(
+                crate::barstat::rb(l, &[crate::host::transition(
                     &output,
                     D3D12_RESOURCE_STATE_RENDER_TARGET,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -651,7 +651,7 @@ mod tests {
                 };
                 cmds.ClearRenderTargetView(overlay_rtv, color, Some(&[rect]));
             }
-            crate::barstat::rb(&cmds, &[
+            crate::barstat::rb(cmds, &[
                 crate::host::transition(&base, target, read),
                 crate::host::transition(&overlay, target, read),
             ]);
@@ -666,7 +666,7 @@ mod tests {
                     (3, 1),
                 )
                 .unwrap();
-            crate::barstat::rb(&cmds, &[crate::host::transition(
+            crate::barstat::rb(cmds, &[crate::host::transition(
                 &output,
                 target,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
