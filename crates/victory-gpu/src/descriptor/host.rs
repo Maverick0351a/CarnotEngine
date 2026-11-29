@@ -4580,6 +4580,7 @@ impl HostHeap {
     /// slot back in the written set, which would have the next pass look at
     /// it again for nothing (a title write leaves a buffer slot for later,
     /// and the pass's own look makes it).
+    #[allow(dead_code)]
     pub(crate) fn mirror_for_pass(&self, index: u32, handle: u64) -> Option<View> {
         if !crate::asked_for!("VICTORY_HEAP_LOOK_QUIET") {
             return self.mirror(index, handle, true);

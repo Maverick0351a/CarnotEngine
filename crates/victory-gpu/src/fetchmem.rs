@@ -33,6 +33,7 @@ pub(crate) fn on() -> bool {
 /// (rounded up to 16 MiB, so the next fetches fit) unless `tight`, then
 /// rounded to 1 MiB, then as small as the bytes allow. Never fewer than
 /// `total`.
+#[allow(dead_code)]
 pub(crate) fn sizes(total: u64, tight: bool) -> Vec<u64> {
     let mut sizes = Vec::with_capacity(3);
     if !tight {
@@ -51,6 +52,7 @@ static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// ([`sizes`]) and then, after `pause`, the least once more. The buffer and
 /// its size; `None` only when not even the least could be made (the caller
 /// skips the fetch, [`skipped`]). With the switch off, the usual size once.
+#[allow(dead_code)]
 pub(crate) fn buffer<T>(
     total: u64,
     tight: bool,

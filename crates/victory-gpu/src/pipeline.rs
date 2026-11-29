@@ -836,11 +836,13 @@ pub(crate) extern "system" fn create_compute_x(
 
 /// The largest part of a console pipeline that is believed (the biggest seen
 /// is 127 KiB of code).
+#[allow(dead_code)]
 const MAX_LOOSE_PART: usize = 16 << 20;
 
 /// A container holding one `ACCC` part: an `FSPX` of `entries` (kind, data), as
 /// the console compiler stores a compute program that another compiler made
 /// (`victory_shader::native::fspx_program` reads it back).
+#[allow(dead_code)]
 fn fspx_container(entries: &[(u32, &[u8])]) -> Vec<u8> {
     let mut fspx = b"FSPX".to_vec();
     fspx.extend(1u32.to_le_bytes());
@@ -880,6 +882,7 @@ fn fspx_container(entries: &[(u32, &[u8])]) -> Vec<u8> {
 ///
 /// # Safety
 /// Every pair names bytes of the title that are mapped.
+#[allow(dead_code)]
 unsafe fn loose_compute(desc: &[u64; 11]) -> Option<Vec<u8>> {
     let part = |at: usize| -> Option<&[u8]> {
         let (address, size) = (desc[at], desc[at + 1] as usize);
@@ -893,6 +896,7 @@ unsafe fn loose_compute(desc: &[u64; 11]) -> Option<Vec<u8>> {
 /// Device method 0x218 `(this, description, iid, out)`: a compute pipeline
 /// whose console parts come loose, not in a container. They are put into one
 /// and the pipeline goes on as any other.
+#[allow(dead_code)]
 pub(crate) extern "system" fn create_loose_compute(
     _: This,
     desc: *const [u64; 11],

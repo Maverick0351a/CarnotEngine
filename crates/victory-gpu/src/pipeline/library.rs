@@ -87,6 +87,7 @@ fn writer(dir: &std::path::Path, wait: std::time::Duration) -> Option<std::fs::F
     let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(LOCK_FILE)).ok()?;
     let began = std::time::Instant::now();
     loop {
+        #[allow(clippy::incompatible_msrv)]
         match file.try_lock() {
             Ok(()) => return Some(file),
             Err(std::fs::TryLockError::WouldBlock) if began.elapsed() < wait => {
@@ -773,7 +774,7 @@ fn load_sharded(
     let copies = shards(library);
     let at = shard_of(text, copies.len() + 1);
     let done = SHARD_LOADS[at].fetch_add(1, Ordering::Relaxed) + 1;
-    if done % 500 == 0 {
+    if done.is_multiple_of(500) {
         let per: Vec<u64> = (0..=copies.len()).map(|i| SHARD_LOADS[i].load(Ordering::Relaxed)).collect();
         tracing::info!(?per, missed = SHARD_MISSES.load(Ordering::Relaxed), "host pipeline library shard loads");
     }
