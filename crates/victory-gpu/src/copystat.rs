@@ -143,6 +143,11 @@ pub(crate) enum C {
     BatchArgsWritten,
     /// Full waits with nothing written since the last one (`crate::draw::State::wait_needed`).
     WaitsQuiet,
+    /// Read-back buffers made, given again from the pool, and the bytes
+    /// of those made, after rounding (`Host::read_back_buffer`).
+    ReadBacksMade,
+    ReadBacksReused,
+    ReadBacksMadeBytes,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of

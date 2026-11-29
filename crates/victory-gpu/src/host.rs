@@ -10222,8 +10222,56 @@ impl Host {
 
     /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
-    /// in the state copies into it need.
+    /// in the state copies into it need. One made before is given again when
+    /// nobody else holds it: every holder keeps its buffer until the list
+    /// that copies into it has run (`defer_read_back`, `texback::Back`), so
+    /// a buffer only the pool holds is not in use. A capture showed about two
+    /// CreateCommittedResource calls a frame here.
+    /// Behind `VICTORY_READ_BACK_POOL=1`; off, a new buffer each time, as
+    /// before.
+    ///
+    /// Buffers up to 16 MiB were kept, 32 at most, never let go: in an
+    /// open world run 12 a frame were still made against 6 given
+    /// again, and the textures-read-back step of the lists' close was slow
+    /// for it. Now buffers up to
+    /// `LARGEST` are kept, up to `KEPT_BYTES` in all, and one nobody holds
+    /// makes room for a new size when the pool is full.
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        /// Buffers up to this size are kept: up to 16 MiB rounded up to a
+        /// power of two from 64 KiB, larger ones to a multiple of 8 MiB.
+        const LARGEST: u64 = 256 << 20;
+        const KEPT: usize = 48;
+        const KEPT_BYTES: u64 = 1 << 30;
+        static POOL: Mutex<Vec<(u64, ID3D12Resource)>> = Mutex::new(Vec::new());
+        static ON: OnceLock<bool> = OnceLock::new();
+        // SAFETY: a live buffer of the pool's; the count before the
+        // reference taken here tells whether anyone else holds it, and only
+        // the pool hands it out, under its lock.
+        let idle = |buffer: &ID3D12Resource| unsafe {
+            let vtable = Interface::vtable(buffer);
+            let count = (vtable.base__.base__.base__.base__.AddRef)(buffer.as_raw());
+            (vtable.base__.base__.base__.base__.Release)(buffer.as_raw());
+            count == 2
+        };
+        let pooled = size <= LARGEST && *ON.get_or_init(|| std::env::var_os("VICTORY_READ_BACK_POOL").is_some_and(|v| v == "1"));
+        let size = match size {
+            _ if !pooled => size,
+            0..=0x100_0000 => size.max(64 << 10).next_power_of_two(),
+            _ => size.next_multiple_of(8 << 20),
+        };
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pooled
+            && let Some((_, buffer)) = pool.iter().find(|(kept, buffer)| *kept == size && idle(buffer))
+        {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::ReadBacksReused, 1);
+            return Some(buffer.clone());
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::copystat::add(crate::copystat::C::ReadBacksMade, 1);
+            crate::copystat::add(crate::copystat::C::ReadBacksMadeBytes, size);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
             ..Default::default()
@@ -10254,7 +10302,23 @@ impl Host {
             )
         };
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                if pooled && let Some(buffer) = &buffer {
+                    let full = |pool: &Vec<(u64, ID3D12Resource)>| {
+                        pool.len() >= KEPT || pool.iter().map(|(kept, _)| kept).sum::<u64>() + size > KEPT_BYTES
+                    };
+                    while full(&pool) {
+                        let Some(i) = pool.iter().position(|(_, b)| idle(b)) else {
+                            break;
+                        };
+                        pool.swap_remove(i);
+                    }
+                    if !full(&pool) {
+                        pool.push((size, buffer.clone()));
+                    }
+                }
+                buffer
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no read-back buffer");
                 None
