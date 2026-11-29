@@ -2827,3 +2827,173 @@ fn sdwa_16bit_dst_unused_sext_sign_extends_word0() {
 }
 
 mod cost_checks;
+
+/// SOP1 `op sdst, src0`.
+const fn sop1(op: u8, sdst: u8, src0: u8) -> u32 {
+    0xBE80_0000 | (sdst as u32) << 16 | (op as u32) << 8 | src0 as u32
+}
+
+#[test]
+fn scalar_sign_extension_takes_the_low_byte_or_half() {
+    let cases = [
+        [0x0000_007F, 0, 0, 0],
+        [0x0000_0080, 0, 0, 0],
+        [0x1234_80FF, 0, 0, 0],
+        [0xFFFF_7F00, 0, 0, 0],
+        [0xABCD_8000, 0, 0, 0],
+        [u32::MAX, 0, 0, 0],
+    ];
+    // (opcode, expected): s_sext_i32_i8 and s_sext_i32_i16 s16, s0.
+    type Sext = fn(u32) -> u32;
+    let sexts: [(u8, Sext); 2] = [
+        (0x19, |a| a as u8 as i8 as i32 as u32),
+        (0x1A, |a| a as u16 as i16 as i32 as u32),
+    ];
+    for (opcode, expect) in sexts {
+        let shader = build_valu_cs(&[
+            sop1(opcode, 16, 0),
+            vop1(1, 0, sgpr(16)), // v_mov_b32 v0, s16
+        ]);
+        run_cases(&shader, &cases, |backend, _, inputs, got| {
+            assert_eq!(
+                got,
+                expect(inputs[0]),
+                "{backend}, opcode {opcode:#x}, {inputs:x?}"
+            );
+        });
+    }
+}
+
+#[test]
+fn scalar_absolute_difference_wraps_and_sets_scc() {
+    let cases = [
+        [5, 3, 0, 0],
+        [3, 5, 0, 0],
+        [7, 7, 0, 0],
+        [(-4i32) as u32, 6, 0, 0],
+        [i32::MIN as u32, 1, 0, 0],
+        [i32::MAX as u32, (-1i32) as u32, 0, 0],
+        [i32::MIN as u32, i32::MAX as u32, 0, 0],
+    ];
+    // The ISA's definition: the wrapped difference, negated when negative.
+    let expect = |a: u32, b: u32| {
+        let d = (a as i32).wrapping_sub(b as i32);
+        if d < 0 {
+            d.wrapping_neg() as u32
+        } else {
+            d as u32
+        }
+    };
+    let shader = build_valu_cs(&[
+        sop2(0x2C, 16, 0, 1), // s_absdiff_i32 s16, s0, s1
+        0x8511_8081,          // s_cselect_b32 s17, 1, 0
+        vop1(1, 0, sgpr(16)), // v_mov_b32 v0, s16
+        vop1(1, 1, sgpr(17)), // v_mov_b32 v1, s17
+        buffer_store_dword(1, 8, 4)[0],
+        buffer_store_dword(1, 8, 4)[1],
+    ]);
+    run_buffer_cases_on(
+        &shader,
+        &cases,
+        &[("hardware", false), ("warp", true)],
+        2,
+        |backend, _, inputs, got| {
+            let want = expect(inputs[0], inputs[1]);
+            assert_eq!(got, [want, (want != 0) as u32], "{backend}: {inputs:x?}");
+        },
+    );
+}
+
+#[test]
+fn sixteen_bit_multiply_add_reads_the_selected_halves() {
+    let cases = [
+        [0x0003_0002, 0x0005_0007, 100, 0],
+        [0xFFFF_8000, 0x7FFF_FFFF, 1, 0],
+        [0x1234_FFFE, 0x8001_0003, (-10i32) as u32, 0],
+        [0xFFFF_FFFF, 0xFFFF_FFFF, 0, 0],
+    ];
+    fn lo(x: u32) -> u32 {
+        x & 0xFFFF
+    }
+    fn hi(x: u32) -> u32 {
+        x >> 16
+    }
+    fn signed(x: u32) -> u32 {
+        x as u16 as i16 as i32 as u32
+    }
+    // (opcode, op_sel for src0 and src1, expected).
+    type Mad = fn(u32, u32, u32) -> u32;
+    let mads: [(u16, u32, Mad); 4] = [
+        (0x373, 0, |a, b, c| {
+            lo(a).wrapping_mul(lo(b)).wrapping_add(c)
+        }),
+        (0x373, 3, |a, b, c| {
+            hi(a).wrapping_mul(hi(b)).wrapping_add(c)
+        }),
+        (0x375, 0, |a, b, c| {
+            signed(lo(a)).wrapping_mul(signed(lo(b))).wrapping_add(c)
+        }),
+        (0x375, 1, |a, b, c| {
+            signed(hi(a)).wrapping_mul(signed(lo(b))).wrapping_add(c)
+        }),
+    ];
+    for (opcode, op_sel, expect) in mads {
+        let [w0, w1] = vop3(opcode, 0, sgpr(0), sgpr(1), vgpr(1));
+        let shader = build_valu_cs(&[
+            vop1(1, 1, sgpr(2)), // v_mov_b32 v1, s2
+            w0 | op_sel << 11,
+            w1,
+        ]);
+        run_cases(&shader, &cases, |backend, _, inputs, got| {
+            assert_eq!(
+                got,
+                expect(inputs[0], inputs[1], inputs[2]),
+                "{backend}, opcode {opcode:#x}, op_sel {op_sel}, {inputs:x?}"
+            );
+        });
+    }
+}
+
+#[test]
+fn ldexp_keeps_every_factor_normal() {
+    // (a, n): results that are normal f32 (no denormal-mode question), with
+    // exponents whose halves alone would overflow or underflow a factor,
+    // and exponents past the clamp.
+    let pairs: [(f32, i32); 14] = [
+        (2f32.powi(-140), 260), // review case: -> 2^120, not +inf
+        (2f32.powi(120), -256), // review case: -> 2^-136 or a flushed 0
+        (1.0, 0),
+        (1.5, 10),
+        (-3.0, -5),
+        (f32::from_bits(0x0080_0000) * 1.5, 252), // 1.5 * 2^-126 -> 1.5 * 2^126
+        (2f32.powi(126), -250),                   // -> 2^-124
+        (2f32.powi(-120), 240),                   // -> 2^120
+        (2f32.powi(120), -240),                   // -> 2^-120
+        (1.0, 128),                               // overflows: +inf
+        (-1.0, 1000),                             // past the clamp: -inf
+        (1.0, -1000),                             // past the clamp: 0
+        (f32::INFINITY, -50),
+        (0.0, 200),
+    ];
+    let cases: Vec<[u32; 4]> = pairs
+        .iter()
+        .map(|&(a, n)| [a.to_bits(), n as u32, 0, 0])
+        .collect();
+    let shader = build_valu_cs(&[
+        vop3(0x362, 0, sgpr(0), sgpr(1), 0)[0], // v_ldexp_f32 v0, s0, s1
+        vop3(0x362, 0, sgpr(0), sgpr(1), 0)[1],
+    ]);
+    run_cases(&shader, &cases, |backend, i, _, got| {
+        let (a, n) = pairs[i];
+        let want = (a as f64 * 2f64.powi(n.clamp(-300, 300))) as f32;
+        let got = f32::from_bits(got);
+        // A denormal input or result may be flushed to a zero of its sign.
+        let flushed = (a.is_subnormal() || want.is_subnormal())
+            && got == 0.0
+            && got.is_sign_negative() == want.is_sign_negative();
+        assert!(
+            got.to_bits() == want.to_bits() || flushed,
+            "{backend}: ldexp({a:e}, {n}) = {got:e}, not {want:e}"
+        );
+    });
+}

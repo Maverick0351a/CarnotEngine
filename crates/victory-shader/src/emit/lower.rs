@@ -7122,11 +7122,16 @@ impl<'a> Lower<'a> {
                 }
             }
             "s_absdiff_i32" => {
-                // |a - b| of signed operands, wrapping; SCC: the result is not 0.
+                // As the ISA defines it: D = S0 - S1 (wrapping), then
+                // D = -D if D is negative; SCC: the result is not 0. With
+                // an overflowing difference this is not the mathematical
+                // |a - b| (i32::MIN - 1 gives 0x7fffffff).
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let (ab, ba) = (self.s.m.bin(c, Bin::Sub, a, b), self.s.m.bin(c, Bin::Sub, b, a));
-                let below = self.s.m.cmp(c, pred::SLT, a, b);
-                (self.s.m.select(c, below, ba, ab), None)
+                let d = self.s.m.bin(c, Bin::Sub, a, b);
+                let z = self.s.m.i32(0);
+                let negative = self.s.m.cmp(c, pred::SLT, d, z);
+                let flipped = self.s.m.bin(c, Bin::Sub, z, d);
+                (self.s.m.select(c, negative, flipped, d), None)
             }
             "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
                 // Two 16-bit halves in one dword, the first operand's in the
@@ -9513,20 +9518,33 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_ldexp_f32" => {
-                // a times 2^n, in two steps so that a small a with a large n
-                // (or the other way round) does not overflow the factor.
+                // a times 2^n. DXIL has no ldexp, so n (clamped to +-300,
+                // past which every finite a saturates to 0 or infinity
+                // anyway) is applied as three exact power-of-two factors,
+                // n/3, n/3 and the rest (at most 101 in size), each built
+                // from its exponent bits, so every factor is a normal f32.
+                // The running product moves monotonically from a towards
+                // the result, so it overflows or underflows only where the
+                // result itself does.
                 let (a, n) = (f(self, 0)?, s(self, 1)?);
                 let (lo, hi) = (self.s.m.i32(-300i32 as u32), self.s.m.i32(300));
                 let i32t = self.s.t.i32;
-                let n = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 37, &[n, lo]);
-                let n = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 38, &[n, hi]);
-                let one = self.s.m.i32(1);
-                let half = self.s.m.bin(c, Bin::AShr, n, one);
-                let rest = self.s.m.bin(c, Bin::Sub, n, half);
+                let n = self
+                    .s
+                    .op(c, "binary.i32", Attr::ReadNone, i32t, 37, &[n, lo]);
+                let n = self
+                    .s
+                    .op(c, "binary.i32", Attr::ReadNone, i32t, 38, &[n, hi]);
+                let three = self.s.m.i32(3);
+                let third = self.s.m.bin(c, Bin::SDiv, n, three);
+                let two_thirds = self.s.m.bin(c, Bin::Add, third, third);
+                let rest = self.s.m.bin(c, Bin::Sub, n, two_thirds);
+                let (bias, shift) = (self.s.m.i32(127), self.s.m.i32(23));
                 let mut r = a;
-                for e in [half, rest] {
-                    let e = self.s.m.cast(c, Cast::SiToFp, e, self.s.t.f32);
-                    let factor = self.unary(21, e);
+                for e in [third, third, rest] {
+                    let e = self.s.m.bin(c, Bin::Add, e, bias);
+                    let bits = self.s.m.bin(c, Bin::Shl, e, shift);
+                    let factor = self.s.m.cast(c, Cast::Bitcast, bits, self.s.t.f32);
                     r = self.s.m.bin(c, Bin::Mul, r, factor);
                 }
                 float(self, r)
