@@ -322,6 +322,7 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
+    crate::alias_rt::section_gone(section);
     let whole = {
         let mut v = views_mut();
         let at = v.whole.iter().position(|w| w.0 == section);
@@ -407,6 +408,49 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
         }
     }
     out
+}
+
+/// If `[start, start + len)` (rounded up to 64 KiB pages) is completely mapped
+/// from one physical `Section` and at least one of its pages is currently
+/// aliased at another virtual address (`shown.len() >= 2`), returns
+/// `(section_handle, section_bytes, page_indices)`.
+pub(crate) fn aliased_section_pages(start: usize, len: usize) -> Option<(usize, u64, Vec<u32>)> {
+    if len == 0 {
+        return None;
+    }
+    let v = views();
+    if v.pages_twice == 0 {
+        return None;
+    }
+    let page_start = start & !(K64 - 1);
+    let page_end = start.checked_add(len)?.next_multiple_of(K64);
+    let count = (page_end - page_start) / K64;
+    let mut pages = Vec::with_capacity(count);
+    let mut section_id: Option<usize> = None;
+    let mut any_aliased = false;
+    for at in (page_start..page_end).step_by(K64) {
+        let (&base, &(_bytes, section, offset)) = v
+            .views
+            .range(..=at)
+            .next_back()
+            .filter(|(base, view)| at < *base + view.0)?;
+        match section_id {
+            None => section_id = Some(section),
+            Some(prev) if prev != section => return None,
+            Some(_) => {}
+        }
+        let page_off = offset + (at - base) as u64;
+        if !any_aliased && v.pages.get(&(section, page_off)).is_some_and(|shown| shown.len() >= 2) {
+            any_aliased = true;
+        }
+        pages.push((page_off / K64 as u64) as u32);
+    }
+    if !any_aliased {
+        return None;
+    }
+    let section = section_id?;
+    let section_bytes = v.sections.iter().find(|s| s.0 == section).map(|s| s.1)?;
+    Some((section, section_bytes, pages))
 }
 
 /// The address of the 64 KiB page shown at `page` in every title view that
