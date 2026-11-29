@@ -446,6 +446,8 @@ fn main() -> Result<()> {
             victory_core::logging::init("info");
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
             play::load_mfg();
+            // Other mods, each in its own place: after MFG's slot, before the title runs.
+            play::load_mods();
             let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
             run::run(&ready.exe, Unimplemented::Trap, false, true, console)
         });
@@ -544,6 +546,9 @@ fn main() -> Result<()> {
             title_args,
         } => {
             victory_hle::runtime::set_title_args(title_args);
+            // The mods folder is every path's, not only play's: a script that runs the
+            // title directly loads the same DLLs.
+            play::load_mods();
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
