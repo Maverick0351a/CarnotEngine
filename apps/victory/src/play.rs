@@ -147,6 +147,11 @@ const KEPT: &[&str] = &[
     "VICTORY_LOG",
 ];
 
+/// A `VICTORY_...` variable (in any case, as Windows reads the names) that is not a kept path.
+fn stale_switch(name: &str) -> bool {
+    name.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("VICTORY_")) && !KEPT.iter().any(|kept| name.eq_ignore_ascii_case(kept))
+}
+
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
 /// The default mouse and keyboard bindings, written beside the settings on first use.
 const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
@@ -1035,12 +1040,7 @@ fn restart_args(o: &Play, exe: &Path) -> String {
 /// leftover would survive the clearing and still answer the settings'
 /// lookups.
 fn leftovers(names: impl Iterator<Item = String>) -> Vec<String> {
-    names
-        .filter(|k| {
-            k.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("VICTORY_"))
-                && !KEPT.iter().any(|kept| kept.eq_ignore_ascii_case(k))
-        })
-        .collect()
+    names.filter(|k| stale_switch(k)).collect()
 }
 
 /// After a start that went wrong in a window of its own (a double click):
@@ -1154,6 +1154,15 @@ mod tests {
             plain(r"D:\dump\game_scarlett_master.exe"),
             Path::new(r"D:\dump\game_scarlett_master.exe")
         );
+    }
+
+    #[test]
+    fn play_keeps_the_storage_paths_when_resetting_switches() {
+        for name in ["VICTORY_HOME", "VICTORY_Home", "VICTORY_CACHE_DIR", "VICTORY_DATA_DIR"] {
+            assert!(!stale_switch(name), "{name}");
+        }
+        assert!(stale_switch("VICTORY_PRELOAD"));
+        assert!(stale_switch("VICTORY_LOG_FILE"));
     }
 
     #[test]
