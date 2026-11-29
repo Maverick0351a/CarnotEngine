@@ -1429,6 +1429,95 @@ pub(crate) fn made_aside<T: Send + Sync>(
     cell.get()?.as_ref()
 }
 
+/// What to say about an in-place level: whether it places title memory in place (level 1 and up)
+/// and whether it is the combination the file calls unsupported, with submissions in the air.
+/// Values, not spellings: `inplace::level()` trims and parses a number.
+fn inplace_notes(level: u8, late: bool) -> (bool, bool) {
+    (level >= 1, level >= 2 && late)
+}
+
+/// Names the separation-relevant switches this run has set, and warns once for each combination
+/// the code documents as unsupported or as placement weakening. A run's log then says which
+/// exceptions are in force, instead of the switches being invisible unless the reader knows them.
+fn say_separation_switches() {
+    const NAMED: &[&str] = &[
+        "VICTORY_CARD_BUFFERS_MIN_KB",
+        "VICTORY_CARD_ALL",
+        "VICTORY_CARD_WINDOWS_MB",
+        "VICTORY_WINDOWS_OWN",
+        "VICTORY_WINDOWS_BAR_MB",
+        "VICTORY_SEND_BAR",
+        "VICTORY_WC_BAR",
+        "VICTORY_WC_NO_BACK",
+        "VICTORY_INPLACE",
+        "VICTORY_INPLACE_MB",
+        "VICTORY_INPLACE_PROBE",
+        "VICTORY_PORT_CONSTANTS",
+        "VICTORY_MEMORY_CARD_MB",
+        "VICTORY_MEMORY_REPORT",
+        "VICTORY_RELAY_COPY",
+        "VICTORY_FETCH_CHECK",
+        "VICTORY_LATE_WAIT",
+        "VICTORY_CARD_STEPS",
+        "VICTORY_INDIRECT_CARD_BUDGET",
+    ];
+    let value = |name: &str| std::env::var(name).ok();
+    let one = |name: &str| value(name).is_some_and(|v| v == "1");
+    let none_zero = |name: &str| value(name).is_some_and(|v| v == "0");
+    let set: Vec<String> = NAMED.iter().filter_map(|name| value(name).map(|v| format!("{name}={v}"))).collect();
+    if set.is_empty() {
+        tracing::info!("memory separation: no placement switches set, library defaults in force");
+    } else {
+        tracing::info!("memory separation: placement switches set: {}", set.join(", "));
+    }
+    let (inplace, unsupported_late) = inplace_notes(crate::inplace::level(), late_stage() > 0);
+    if inplace {
+        tracing::warn!(
+            "memory separation: VICTORY_INPLACE={} gives the GPU the title's own system memory (opt-in placement exception); a heap opened on private title pages makes the title's own VirtualFree/VirtualProtect there fail while it stands, which is why the fallback substitution is gated to copies the policy refuses and the page pool route opens a view of ours instead",
+            crate::inplace::level()
+        );
+    }
+    if unsupported_late {
+        tracing::warn!(
+            "memory separation: VICTORY_INPLACE={} with submissions in the air is the combination this file calls unsupported: nothing declares the placed copy's shader writes on the legacy levels (VICTORY_INPLACE=3 opens only the copies the policy refuses, and declares theirs)",
+            crate::inplace::level()
+        );
+    }
+    if one("VICTORY_CARD_ALL") {
+        tracing::warn!(
+            "memory separation: VICTORY_CARD_ALL gives refused copies a second system-memory side, counted with the card copies; it does not make them device-local"
+        );
+    }
+    if one("VICTORY_WINDOWS_OWN") {
+        tracing::warn!("memory separation: VICTORY_WINDOWS_OWN gives windows a second system-memory side");
+    }
+    if one("VICTORY_SEND_BAR") || one("VICTORY_WC_BAR") || value("VICTORY_WINDOWS_BAR_MB").is_some_and(|v| v.trim().parse::<u64>().is_ok_and(|mb| mb != 0)) {
+        tracing::warn!(
+            "memory separation: CPU-mapped VRAM in use (VICTORY_SEND_BAR/VICTORY_WINDOWS_BAR_MB/VICTORY_WC_BAR): the CPU writes GPU memory through the bus"
+        );
+    }
+    let view = crate::inplace::view_on();
+    if view >= 1 {
+        tracing::warn!(
+            "memory separation: VICTORY_INPLACE_VIEW={view} places page-pool windows (title buffers too at 2) over the title's own memory where the copy would stay in system memory"
+        );
+        tracing::info!(
+            "memory separation: shader writes through a placed copy are declared to the copy machinery, so the direct placements are ordered under the relay like any copy's writes"
+        );
+    }
+    if crate::inplace::level() >= 3 {
+        tracing::warn!(
+            "memory separation: VICTORY_INPLACE={} puts title memory in place for the copies the policy refuses a device-local side (no copy at all for them)",
+            crate::inplace::level()
+        );
+    }
+    if none_zero("VICTORY_INDIRECT_CARD_BUDGET") {
+        tracing::warn!(
+            "memory separation: VICTORY_INDIRECT_CARD_BUDGET=0 keeps the indirect clamp atomics in system memory instead of a device-local buffer"
+        );
+    }
+}
+
 fn create() -> anyhow::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
@@ -1627,6 +1716,7 @@ fn create() -> anyhow::Result<Host> {
         let dsv_start = dsvs.GetCPUDescriptorHandleForHeapStart().ptr;
         tracing::info!("host D3D12 device ready");
         crate::upload::reserve_early();
+        say_separation_switches();
         Ok(Host {
             device,
             queue,
@@ -13987,6 +14077,9 @@ impl Host {
         }
         match made {
             Ok(()) => {
+                if let Some(buffer) = &buffer {
+                    crate::residency::placed(buffer, size);
+                }
                 if pooled && let Some(buffer) = &buffer {
                     let full = |pool: &Vec<(u64, ID3D12Resource)>| {
                         pool.len() >= KEPT || pool.iter().map(|(kept, _)| kept).sum::<u64>() + size > KEPT_BYTES
@@ -14097,6 +14190,7 @@ impl Host {
         let buffer = buffer.ok_or_else(windows::core::Error::empty)?;
         #[cfg(feature = "diagnostics")]
         crate::book::made(&buffer, || "an upload buffer".into());
+        crate::residency::placed(&buffer, size);
         Ok((buffer, data.cast()))
     }
 
@@ -15114,6 +15208,16 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         self.each.add(&self.intervals);
         frame_times_line(&mut self.intervals);
+        {
+            // The placement ledger, every 5 seconds (see docs/memory-separation.md).
+            static LAST_PLACEMENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let now = crate::host::now_ms();
+            let last = LAST_PLACEMENT.swap(now, Ordering::Relaxed);
+            if now.saturating_sub(last) >= 5_000 {
+                crate::residency::placement_line(host().and_then(Host::video_memory_groups));
+            }
+        }
+
         self.report_budget();
         static TRACE_MEMORY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
             std::env::var_os("VICTORY_MEMORY_TRACE").is_some_and(|v| v == "1")
@@ -17010,7 +17114,11 @@ impl Host {
             crate::book::made(b, || "a shared buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let buffer = buffer?;
+                crate::residency::placed(&buffer, size);
+                Some((buffer, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
@@ -17094,7 +17202,11 @@ impl Host {
                 })
         };
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let buffer = buffer?;
+                crate::residency::placed(&buffer, size);
+                Some((buffer, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no buffer in card memory the CPU maps");
                 None
@@ -17172,7 +17284,12 @@ impl Host {
             hot(&self.device, b);
         }
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                if let Some(buffer) = &buffer {
+                    crate::residency::placed(buffer, size);
+                }
+                buffer
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no unordered-access buffer");
                 None
