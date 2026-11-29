@@ -1144,49 +1144,74 @@ fn first_upload_window_bytes() -> u64 {
 
 static FIRST_UPLOAD_WINDOW: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
 
-fn first_upload_reserve(bytes: u64, memory: Option<[u64; 4]>, reserve: u64) -> bool {
+/// First-upload window admission; a commit deferral stops the pass for retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowAdmission {
+    Admitted,
+    Full,
+    CommitDeferred,
+}
+
+fn first_upload_reserve(bytes: u64, memory: Option<[u64; 4]>, has_commit: bool) -> WindowAdmission {
     let now = crate::host::now_ms() / first_upload_window_ms();
-    let cap = first_upload_window_cap(memory, reserve);
+    let cap = first_upload_window_cap(memory);
     let mut window = FIRST_UPLOAD_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
-    first_upload_spend(&mut window, now, bytes, cap)
+    first_upload_admission(&mut window, now, bytes, cap, has_commit)
 }
 
 /// Without an explicit `VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB`, the window
 /// spends the real headroom under the hard guards, not a flat 128 MiB. Each
 /// upload is still checked against `room_for_first_upload`, so the 72% line
 /// and 80% ceiling remain the binding limits as the window drains.
-fn first_upload_window_cap(memory: Option<[u64; 4]>, reserve: u64) -> u64 {
+fn first_upload_window_cap(memory: Option<[u64; 4]>) -> u64 {
     static EXPLICIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *EXPLICIT.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB").is_some()) {
         first_upload_window_bytes()
     } else {
-        crate::resource::first_upload_headroom(memory, reserve)
+        crate::resource::first_upload_headroom(memory)
     }
 }
 
 /// The accounting in [`first_upload_reserve`], kept separate so a test can
 /// prove that small faces do not use a 64 MiB room-check floor as their cost.
-fn first_upload_spend(window: &mut (u64, u64), now: u64, bytes: u64, cap: u64) -> bool {
-    if window.0 != now || now.wrapping_sub(window.0) > 1 {
-        // A request past the cap is refused and spends nothing: the window
-        // starts empty, so the smaller faces of the same window still go.
-        // It was set to the cap whole here, and the rest of the window was
-        // starved (a defect named on issue #1496).
-        *window = (now, if bytes <= cap { bytes } else { 0 });
-        return bytes <= cap;
+fn first_upload_admission(
+    window: &mut (u64, u64),
+    now: u64,
+    bytes: u64,
+    cap: u64,
+    has_commit: bool,
+) -> WindowAdmission {
+    if window.0 != now {
+        *window = (now, 0);
     }
-    let spent = window.1.saturating_add(bytes);
-    if spent <= cap {
-        window.1 = spent;
-        true
-    } else {
-        false
+    let Some(spent) = window.1.checked_add(bytes).filter(|&spent| spent <= cap) else {
+        return WindowAdmission::Full;
+    };
+    if !has_commit {
+        return WindowAdmission::CommitDeferred;
     }
+    window.1 = spent;
+    WindowAdmission::Admitted
 }
 
 #[cfg(test)]
 mod first_upload_window_tests {
-    use super::first_upload_spend;
+    use super::{WindowAdmission, first_upload_admission};
+
+    fn first_upload_spend(window: &mut (u64, u64), now: u64, bytes: u64, cap: u64) -> bool {
+        first_upload_admission(window, now, bytes, cap, true) == WindowAdmission::Admitted
+    }
+
+    #[test]
+    fn first_upload_deferred_for_commit_preserves_the_exact_remaining_allowance() {
+        let mut window = (7, 40);
+        let admit = |w: &mut (u64, u64), bytes, commit| first_upload_admission(w, 7, bytes, 100, commit);
+        assert_eq!(admit(&mut window, 60, false), WindowAdmission::CommitDeferred);
+        assert_eq!(window, (7, 40));
+        assert_eq!(admit(&mut window, 61, true), WindowAdmission::Full);
+        assert_eq!(admit(&mut window, 60, true), WindowAdmission::Admitted);
+        assert_eq!(window, (7, 100));
+    }
 
     #[test]
     fn small_first_uploads_share_the_window_by_their_own_bytes() {
@@ -4327,14 +4352,17 @@ impl State {
                     // hard 80% ceiling that keeps the target/buffer reserves.
                     let reserve = placed_len;
                     let visible = crate::sampled::sampled_lately(index, 120).unwrap_or(true);
-                    first_upload = visible
-                        && rest(6, || crate::resource::room_for_first_upload(memory, reserve))
-                        // Both checks use the bytes this upload actually
-                        // takes. The old 64 MiB floor let only two small
-                        // faces through per window and could refuse a face
-                        // while hundreds of MiB were still under the hard
-                        // ceiling. The window bounds the total per 5 s.
-                        && first_upload_reserve(reserve, memory, reserve);
+                    if visible && rest(6, || crate::resource::room_for_first_upload(memory, reserve)) {
+                        let has_commit = rest(6, || crate::residency::admit_texture_pass(required));
+                        match first_upload_reserve(reserve, memory, has_commit) {
+                            WindowAdmission::Admitted => first_upload = true,
+                            WindowAdmission::Full => {}
+                            WindowAdmission::CommitDeferred => {
+                                served = false;
+                                break;
+                            }
+                        }
+                    }
                     if !first_upload {
                         refused += 1;
                         outcome(slot_outcome::HELD);
@@ -4374,7 +4402,7 @@ impl State {
             // Gate new host texture creation / staging on commit reserve after
             // `mapped == 0` reclamation (`texture_slot_gone`) has run, and
             // before mirroring a slot to an unuploaded texture.
-            if !rest(6, || crate::residency::admit_texture_pass(required)) {
+            if !first_upload && !rest(6, || crate::residency::admit_texture_pass(required)) {
                 served = false;
                 break;
             }

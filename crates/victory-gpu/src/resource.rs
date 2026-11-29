@@ -2277,19 +2277,16 @@ fn first_upload_decision(
 
 /// How many more bytes of first uploads the hard guards can take now: the
 /// smaller of the room under the 80% texture-copy ceiling and the room under
-/// the whole-card budget, after the upload being considered. `draw.rs` uses
+/// the whole-card budget, before charging the current upload. `draw.rs` uses
 /// this in place of a flat rate cap for its per-window admission, so a slot
 /// that [`room_for_first_upload`] allows is not held back by an arbitrary
 /// number. The guards themselves, the 72% line, and the explicit
 /// `VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB` override are unchanged.
 #[cfg(windows)]
-pub(crate) fn first_upload_headroom(memory: Option<[u64; 4]>, reserve: u64) -> u64 {
+pub(crate) fn first_upload_headroom(memory: Option<[u64; 4]>) -> u64 {
     let filled = KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total();
     let free_blocks = crate::pool::texture_room();
-    let counted = memory.map_or(0, |[_, used, ..]| {
-        used.saturating_sub(free_blocks) + crate::shadow::card_room_kept() + targets_room_kept(memory)
-    });
-    first_upload_headroom_from(memory, reserve, first_upload_allowance_mb(), filled, counted, free_blocks)
+    first_upload_headroom_from(memory, first_upload_allowance_mb(), filled, free_blocks)
 }
 
 /// The headroom calculation with every input passed in, so a test can replay
@@ -2297,25 +2294,19 @@ pub(crate) fn first_upload_headroom(memory: Option<[u64; 4]>, reserve: u64) -> u
 #[cfg(any(windows, test))]
 fn first_upload_headroom_from(
     memory: Option<[u64; 4]>,
-    reserve: u64,
     allowance_mb: u64,
     filled: u64,
-    _counted: u64,
     free_blocks: u64,
 ) -> u64 {
     let Some([budget, used, ..]) = memory else { return 0 };
     let ceiling = room_line(budget)
         .saturating_add(allowance_mb << 20)
         .min(budget / 100 * 80);
-    // The whole-card room for first uploads is what fits in the free texture
-    // blocks (no new card memory) plus any headroom under the budget for bytes
-    // that need a new block. `counted` already had the free blocks taken out,
-    // so charging `reserve` against it a second time shut the window whenever
-    // a new scene made the target reserve come back.
-    let whole_card = budget.saturating_sub(used).saturating_add(free_blocks);
-    ceiling
-        .saturating_sub(filled.saturating_add(reserve))
-        .min(whole_card.saturating_sub(reserve))
+    // first_upload_decision uses strict limits for texture bytes and any
+    // growth in card use. All existing pool space can still be reused.
+    let texture_room = ceiling.saturating_sub(filled).saturating_sub(1);
+    let new_card_room = budget.saturating_sub(used).saturating_sub(1);
+    texture_room.min(free_blocks.saturating_add(new_card_room))
 }
 
 /// Takes the first-upload decision counters for the frame-rate line.
@@ -6921,13 +6912,11 @@ float4 lit() : SV_Target { return 1.0; }
         // The window's cap is the free blocks, not zero from `budget - counted`.
         let cap = super::first_upload_headroom_from(
             Some([budget, used, 0, 0]),
-            reserve,
             128,
             filled,
-            counted,
             free_blocks,
         );
-        assert_eq!(cap, free_blocks - reserve);
+        assert_eq!(cap, free_blocks);
     }
 
     /// Issue #1496, the T+16 min line on a 16 GB card: 17,043 MiB in use
@@ -6974,13 +6963,28 @@ float4 lit() : SV_Target { return 1.0; }
         let budget = 7029 * MIB;
         let used = 6072 * MIB;
         let filled = 1831 * MIB;
-        let reserve = MIB;
         assert_eq!(
-            super::first_upload_headroom_from(Some([budget, used, 0, 0]), reserve, 128, filled, used, 0),
-            957 * MIB - reserve
+            super::first_upload_headroom_from(Some([budget, used, 0, 0]), 128, filled, 0),
+            957 * MIB - 1
         );
         // The old flat cap would have let only 128 MiB through, 87% less.
         const { assert!(128 * MIB * 7 < 957 * MIB) };
+    }
+
+    #[test]
+    fn first_upload_cost_is_counted_once_at_the_card_budget_boundary() {
+        const MIB: u64 = 1 << 20;
+        let budget = 4096 * MIB;
+        let memory = Some([budget, budget - 1, 0, 0]);
+        let free = 10 * MIB;
+        let filled = 100 * MIB;
+        let decide = |bytes, widest| {
+            super::first_upload_decision(memory, bytes, false, false, 128, filled, 0, free, widest)
+        };
+        assert_eq!(decide(free, free), super::FirstUpload::Allow);
+        assert_eq!(decide(free + 1, free), super::FirstUpload::WholeCard);
+        let cap = super::first_upload_headroom_from(memory, 128, filled, free);
+        assert_eq!(cap, free, "the pass still has to charge the accepted upload");
     }
 
     /// Each guard that can refuse a never-uploaded slot is named, so a log
