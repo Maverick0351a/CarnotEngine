@@ -553,10 +553,77 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     p.made.get().is_some_and(|made| made.is_some())
 }
 
+/// `VICTORY_PIPELINE_PREFETCH=0`: the early list's pipelines are started only
+/// when the title creates them, as before.
+fn prefetch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_PREFETCH").is_none_or(|v| v != "0"))
+}
+
+/// The early list's pipelines by key, made ready from the book of known
+/// pipelines (`known::recipes`) before the title creates them, or as the
+/// title created them first: one for each key, kept for the run.
+static PREFETCHED: Mutex<Option<std::collections::HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+
+/// The pending pipeline for a title pipeline just described: the one made
+/// ready for its key if there is one (it may be made already), else `p`.
+///
+/// Why: the title creates about 900 of the early list's pipelines only when
+/// it loads a save, seconds before the world's first frame; loaded from the
+/// library then, at 0.2 s each while the title's threads run, 150 were still
+/// queued at that frame and the world came in at 3 to 15 fps for 30 to 45 s
+/// (RTX 3060). Started from the book at the title's first pipeline, they
+/// are loaded during the logos and the menu.
+pub(crate) fn adopt(p: Pending) -> Arc<Pending> {
+    if !prefetch_on() || !super::library::wanted_early(&p.key) {
+        return Arc::new(p);
+    }
+    let mut map = PREFETCHED.lock().unwrap_or_else(|e| e.into_inner());
+    map.get_or_insert_default().entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+}
+
+/// At the title's first pipeline: the early list's pipelines are described
+/// from the book and started (once, on a thread of their own).
+fn prefetch() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if !prefetch_on() {
+        return;
+    }
+    ONCE.call_once(|| {
+        let Some(dir) = super::library::folder() else { return };
+        let _ = std::thread::Builder::new().name("victory-pipeline-prefetch".into()).spawn(move || {
+            let began = Instant::now();
+            let wanted = super::library::early_keys();
+            let recipes = super::known::recipes(&dir, &wanted);
+            let described = recipes.len();
+            let mut started = 0;
+            for (shaders, graphics) in recipes {
+                let p = adopt(Pending::new(shaders, graphics));
+                if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED && p.made.get().is_none() {
+                    started += 1;
+                }
+                early_start(&p);
+            }
+            tracing::info!(
+                wanted = wanted.len(),
+                described,
+                started,
+                ms = began.elapsed().as_millis() as u64,
+                "the early list's pipelines started from the book (VICTORY_PIPELINE_PREFETCH=0: not)"
+            );
+        });
+    });
+}
+
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it),
 /// or if it is a confirmed opening-scene / bake producer.
 pub(crate) fn early(p: &Arc<Pending>) {
+    prefetch();
+    early_start(p);
+}
+
+fn early_start(p: &Arc<Pending>) {
     if p.left_out.is_some() {
         return;
     }
@@ -966,6 +1033,20 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The title's description of an early-list pipeline made ready before it
+    /// gets the same pending pipeline; one not on the list gets its own.
+    #[test]
+    fn a_pipeline_made_ready_is_the_one_the_title_gets() {
+        let graphics = || None;
+        let first = adopt(Pending::new(Vec::new(), graphics()));
+        let again = adopt(Pending::new(Vec::new(), graphics()));
+        assert!(!Arc::ptr_eq(&first, &again), "not on the early list: each its own");
+        super::super::library::note_used(&first.key);
+        let ready = adopt(Pending::new(Vec::new(), graphics()));
+        let title = adopt(Pending::new(Vec::new(), graphics()));
+        assert!(Arc::ptr_eq(&ready, &title), "on the early list: one for its key");
+    }
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
