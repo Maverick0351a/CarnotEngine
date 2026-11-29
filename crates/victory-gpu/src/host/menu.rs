@@ -1679,7 +1679,11 @@ mod binds {
     impl Binds {
         /// The file the game was started with (VICTORY_MNK_BINDINGS), if any.
         pub(super) fn open() -> Option<Binds> {
-            let file = PathBuf::from(std::env::var_os("VICTORY_MNK_BINDINGS")?);
+            Self::read(PathBuf::from(std::env::var_os("VICTORY_MNK_BINDINGS")?))
+        }
+
+        /// The bindings in `file`, if it reads.
+        pub(super) fn read(file: PathBuf) -> Option<Binds> {
             let text = std::fs::read_to_string(&file).ok()?;
             Some(Binds { file, text, at: 0, waiting: None })
         }
@@ -1695,10 +1699,15 @@ mod binds {
         }
 
         /// `name` set to `value` (its first line replaced, others of it dropped), written.
+        /// What the list shows changes only once the file took it: the text was changed first,
+        /// so after a write that failed (a read-only file, a folder gone, a full disk) the list
+        /// showed a key the game did not use, under COULD NOT SAVE, and the next line that did
+        /// save wrote that key with it.
         pub(super) fn set(&mut self, name: &str, value: &str) -> bool {
-            self.text = with(&self.text, name, value);
-            let written = std::fs::write(&self.file, &self.text).is_ok();
+            let text = with(&self.text, name, value);
+            let written = std::fs::write(&self.file, &text).is_ok();
             if written {
+                self.text = text;
                 crate::MNK_BINDINGS_CHANGED.fetch_add(1, Relaxed);
             }
             written
@@ -2318,5 +2327,33 @@ mod tests {
         assert_eq!(Then::Play.switch(), "");
         assert_eq!(Then::Preload.switch(), "$env:VICTORY_PRELOAD='1'; ");
         assert_eq!(Then::ClearShaders.switch(), "$env:VICTORY_CLEAR_SHADERS='1'; ");
+    }
+
+    /// A key that could not be written to `bindings.ini` is not shown as the line's key, and
+    /// is not written later with another line's; one that was written is shown.
+    #[test]
+    fn a_binding_is_shown_only_once_its_file_took_it() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = std::env::temp_dir().join(format!("victory-menu-binds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("bindings.ini");
+        std::fs::write(&file, "Y = F\nSensitivity = 0.135\n").unwrap();
+        let mut b = binds::Binds::read(file.clone()).expect("reads");
+        let count = crate::MNK_BINDINGS_CHANGED.load(Relaxed);
+        // the folder is gone: nothing can be written
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!b.set("Y", "E"));
+        assert_eq!(b.value("Y"), "F", "a key that was not saved is shown");
+        assert_eq!(b.sensitivity(1), None);
+        assert_eq!(b.value(binds::SENSITIVITY), "0.135");
+        assert_eq!(crate::MNK_BINDINGS_CHANGED.load(Relaxed), count, "the game was told to read the file again");
+        // the folder is back: this line is written, without the ones that failed
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(b.set("LB", "Tab"));
+        assert_eq!((b.value("LB").as_str(), b.value("Y").as_str()), ("TAB", "F"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "Y = F\nSensitivity = 0.135\nLB = Tab\n");
+        assert_eq!(crate::MNK_BINDINGS_CHANGED.load(Relaxed), count + 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
