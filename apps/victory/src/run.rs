@@ -686,8 +686,12 @@ pub fn run(
     // generation is on (bound as before otherwise).
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
-    if execute && std::env::var_os("VICTORY_PROMPTS").is_none_or(|mode| mode == "keys") {
+    let prompts = std::env::var("VICTORY_PROMPTS").ok();
+    let controls = std::env::var("VICTORY_CONTROLS").ok();
+    if execute && key_prompts(prompts.as_deref(), controls.as_deref()) {
         show_keys_in_prompts(&image, build);
+    } else if execute && prompts.is_none() {
+        println!("prompts        gamepad pictures: CONTROLS is {} (VICTORY_PROMPTS=keys draws keys anyway)", controls.as_deref().unwrap_or("?"));
     }
     if execute {
         let size = image.info().size_of_image as usize;
@@ -821,6 +825,19 @@ pub fn run(
     #[cfg(windows)]
     victory_hle::heap_hooks::write_trace();
     Ok(())
+}
+
+/// Whether the title's prompts are drawn as keyboard keys ([`show_keys_in_prompts`]):
+/// `VICTORY_PROMPTS=keys` always, any other value never, and unset (the default)
+/// unless F1's CONTROLS is GAMEPAD or DUALSENSE. Those give the title pads only
+/// (`gameinput::pads_only`), yet the hook still drew keys over the controller's
+/// buttons: an RX 9070 XT with CONTROLS GAMEPAD, 2026-11-29, "keyboard keys: hook
+/// placed" in every log and key prompts with an Xbox pad in hand.
+fn key_prompts(prompts: Option<&str>, controls: Option<&str>) -> bool {
+    match prompts {
+        Some(mode) => mode == "keys",
+        None => !matches!(controls, Some("gamepad" | "dualsense")),
+    }
 }
 
 #[cfg(windows)]
@@ -1311,6 +1328,20 @@ mod tests {
             assert!([[1920, 1080], [1280, 720]].contains(&s.render_size([1920, 1080])), "{s:?}");
             assert_eq!(why.is_some(), s != mode, "{mode:?}");
         }
+    }
+
+    /// Keyboard keys over the prompts by default, but not where CONTROLS gives the
+    /// title pads only; VICTORY_PROMPTS decides whenever it is set.
+    #[test]
+    fn key_prompts_follow_controls_unless_asked() {
+        use super::key_prompts;
+        assert!(key_prompts(None, None));
+        assert!(key_prompts(None, Some("keyboard")));
+        assert!(!key_prompts(None, Some("gamepad")));
+        assert!(!key_prompts(None, Some("dualsense")));
+        assert!(key_prompts(Some("keys"), Some("gamepad")));
+        assert!(!key_prompts(Some("gamepad"), None));
+        assert!(!key_prompts(Some("gamepad"), Some("keyboard")));
     }
 
     #[test]
