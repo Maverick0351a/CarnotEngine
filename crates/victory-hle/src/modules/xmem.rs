@@ -608,7 +608,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
 /// Frees what [`XMemAllocDefault`] returned: a reservation it made is
 /// released (whatever attributes come with it), anything else goes back to
 /// the heap.
-pub extern "system" fn XMemFreeDefault(address: *mut c_void, _attributes: u64) {
+pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     if address.is_null() {
         return;
     }
@@ -620,6 +620,13 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, _attributes: u64) {
     // SAFETY: the address came from `XMemAllocDefault`'s heap path: a
     // header-prefixed block.
     unsafe {
+        if attributes & ALLOC_32BIT != 0 {
+            // The title's own memory, served by `XMemVirtualAlloc`: anything of ours opened on
+            // it must let go before the kernel releases it.
+            victory_gpu::title_memory_freed(address as usize, 0);
+            VirtualFree(address, 0, MEM_RELEASE);
+            return;
+        }
         let user = address.cast::<u8>();
         let header = user.sub(HEADER).cast::<AllocHeader>().read();
         victory_gpu::procmem::heap_block(header.layout.size(), false);
@@ -3567,9 +3574,12 @@ extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_
     unsafe { VirtualQuery(address, out, size) }
 }
 
-/// The title's own `VirtualProtect`, as [`title_virtual_query`].
+/// The title's own `VirtualProtect`, as [`title_virtual_query`]. A heap opened on the pages
+/// would make the call fail (the pages are pinned while it stands), so what is in place there is
+/// let go first, through the same path a mapping change uses.
 extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
     use windows_sys::Win32::System::Memory::VirtualProtect;
+    victory_gpu::title_memory_freeing(address as usize, size.max(1));
     materialize_for(address as usize, size, Touch::TitleCall);
     // SAFETY: the title's own arguments.
     let ok = unsafe { VirtualProtect(address, size, protect, old) };
@@ -3719,10 +3729,10 @@ pub(crate) fn module() -> HleModule {
     // (Asked of the environment here, not of [`soft_views`], which says what
     // it does to a log that is not open yet.)
     let soft = std::env::var_os("VICTORY_SOFT_VIEWS").is_some_and(|v| v != "0");
-    let asks = [
-        crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize },
-        crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize },
-    ];
+    // `VirtualQuery` only while views are kept in the books alone; `VirtualProtect` always: a heap
+    // opened on title pages must let go before the title protects them
+    // (VICTORY_INPLACE / VICTORY_INPLACE_VIEW runs).
+    let asks = [crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize }];
     HleModule {
         name: "xmem",
         dlls: &[
@@ -3732,8 +3742,15 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-memory-*",
             "api-ms-win-core-sysinfo-*",
         ],
-        exports: soft.then_some(asks).into_iter().flatten().chain([
+        exports: [
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
+            // Always: a heap opened on title pages must let go before the title protects them, or
+            // the kernel call fails (VICTORY_INPLACE / VICTORY_INPLACE_VIEW runs).
+            crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize },
+        ]
+        .into_iter()
+        .chain(soft.then_some(asks).into_iter().flatten())
+        .chain([
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
             hle_export!(XMemAllocDefault),

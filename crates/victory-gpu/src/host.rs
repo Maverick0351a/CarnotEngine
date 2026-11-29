@@ -1354,6 +1354,21 @@ fn say_separation_switches() {
             "memory separation: CPU-mapped VRAM in use (VICTORY_SEND_BAR/VICTORY_WINDOWS_BAR_MB/VICTORY_WC_BAR): the CPU writes GPU memory through the bus"
         );
     }
+    let view = crate::inplace::view_on();
+    if view >= 1 {
+        tracing::warn!(
+            "memory separation: VICTORY_INPLACE_VIEW={view} places page-pool windows (title buffers too at 2) over the title's own memory where the copy would stay in system memory"
+        );
+        tracing::info!(
+            "memory separation: shader writes through a placed copy are declared to the copy machinery, so the direct placements are ordered under the relay like any copy's writes"
+        );
+    }
+    if crate::inplace::level() >= 3 {
+        tracing::warn!(
+            "memory separation: VICTORY_INPLACE={} puts title memory in place for the copies the policy refuses a device-local side (no copy at all for them)",
+            crate::inplace::level()
+        );
+    }
     if none_zero("VICTORY_INDIRECT_CARD_BUDGET") {
         tracing::warn!(
             "memory separation: VICTORY_INDIRECT_CARD_BUDGET=0 keeps the indirect clamp atomics in system memory instead of a device-local buffer"

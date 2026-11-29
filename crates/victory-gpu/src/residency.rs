@@ -574,6 +574,78 @@ pub(crate) fn fallback_freed(bytes: u64, why: Fallback) {
     FALLBACK_LIVE[i][1].fetch_sub(bytes, Ordering::Relaxed);
 }
 
+/// Directly backed copies: not copies at all, but buffers placed over the title's own memory
+/// (`crate::inplace`, `crate::port`), so the GPU reads and writes the original backing bytes and
+/// no mirror, refresh, send, compare or copy-back exists for them. Counted while they live and
+/// since the start, windows and title buffers.
+const DIRECT: usize = 2;
+static DIRECT_LIVE: [[AtomicU64; 2]; DIRECT] = [const { [const { AtomicU64::new(0) }; 2] }; DIRECT];
+static DIRECT_TOTAL: [[AtomicU64; 2]; DIRECT] = [const { [const { AtomicU64::new(0) }; 2] }; DIRECT];
+
+fn direct_slot(window: bool) -> usize {
+    usize::from(!window)
+}
+
+/// A copy was placed directly over title memory: count it while it lives.
+pub(crate) fn direct_add(window: bool, bytes: u64) {
+    let slot = &DIRECT_LIVE[direct_slot(window)];
+    slot[0].fetch_add(1, Ordering::Relaxed);
+    slot[1].fetch_add(bytes, Ordering::Relaxed);
+    let slot = &DIRECT_TOTAL[direct_slot(window)];
+    slot[0].fetch_add(1, Ordering::Relaxed);
+    slot[1].fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// A directly backed copy went.
+pub(crate) fn direct_freed(window: bool, bytes: u64) {
+    let slot = &DIRECT_LIVE[direct_slot(window)];
+    slot[0].fetch_sub(1, Ordering::Relaxed);
+    slot[1].fetch_sub(bytes, Ordering::Relaxed);
+}
+
+/// Bytes of copies alive now that the GPU reaches through the title's own backing.
+pub(crate) fn direct_live_bytes() -> u64 {
+    DIRECT_LIVE.iter().map(|slot| slot[1].load(Ordering::Relaxed)).sum()
+}
+
+/// Why a copy that asked for direct backing did not get it (the copy then went the old way).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum NoDirect {
+    /// The title memory is not openable: not private memory committed whole, or view memory
+    /// that is not one contiguous run of one section (scattered, holes, unmapped).
+    NotOpenable,
+    /// The in-place byte cap (`VICTORY_INPLACE_MB`) refused it.
+    Cap,
+    /// The device or driver refused the opening or the placed resource.
+    HostRefused,
+    /// No host device, or no `ID3D12Device13` for the part-opening call.
+    HostUnavailable,
+}
+
+const NO_DIRECT: usize = 4;
+
+impl NoDirect {
+    fn index(self) -> usize {
+        match self {
+            NoDirect::NotOpenable => 0,
+            NoDirect::Cap => 1,
+            NoDirect::HostRefused => 2,
+            NoDirect::HostUnavailable => 3,
+        }
+    }
+
+}
+
+/// Direct-backing asks refused since the start, as (count, bytes), by reason.
+static NO_DIRECT_TOTAL: [[AtomicU64; 2]; NO_DIRECT] = [const { [const { AtomicU64::new(0) }; 2] }; NO_DIRECT];
+
+/// A copy asked for direct backing and was refused: count it and its bytes with the reason.
+pub(crate) fn direct_refused(bytes: u64, why: NoDirect) {
+    let slot = &NO_DIRECT_TOTAL[why.index()];
+    slot[0].fetch_add(1, Ordering::Relaxed);
+    slot[1].fetch_add(bytes, Ordering::Relaxed);
+}
+
 /// The MB figures the placement line prints for fallback bytes. Split out so a unit slip (the line
 /// once printed raw bytes as MB) has a test.
 fn fallback_mib(bytes: u64) -> u64 {
@@ -603,7 +675,10 @@ pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
     }
     let forced = asked.is_some();
     let live_bytes = fallback_live_bytes();
-    if !forced && live_bytes == 0 {
+    // Also while copies are directly backed: the line is then the measurement of how much of the
+    // copy machinery the direct path replaced (VICTORY_INPLACE / VICTORY_PORT_CONSTANTS runs).
+    let live_direct = direct_live_bytes();
+    if !forced && live_bytes == 0 && live_direct == 0 {
         return;
     }
     let (mut live_count, mut total_count, mut total_bytes) = (0u64, 0u64, 0u64);
@@ -622,6 +697,30 @@ pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
     if reasons.ends_with(", ") {
         reasons.truncate(reasons.len() - 2);
     }
+    let ((dw_n, dw_b), (db_n, db_b)) = (
+        (DIRECT_LIVE[0][0].load(Ordering::Relaxed), DIRECT_LIVE[0][1].load(Ordering::Relaxed)),
+        (DIRECT_LIVE[1][0].load(Ordering::Relaxed), DIRECT_LIVE[1][1].load(Ordering::Relaxed)),
+    );
+    let direct_total = (
+        DIRECT_TOTAL[0][0].load(Ordering::Relaxed) + DIRECT_TOTAL[1][0].load(Ordering::Relaxed),
+        DIRECT_TOTAL[0][1].load(Ordering::Relaxed) + DIRECT_TOTAL[1][1].load(Ordering::Relaxed),
+    );
+    let refused: Vec<String> = (0..NO_DIRECT)
+        .filter_map(|i| {
+            let n = NO_DIRECT_TOTAL[i][0].load(Ordering::Relaxed);
+            (n != 0).then(|| format!("{} {n}", ["not openable", "cap", "host refused", "host unavailable"][i]))
+        })
+        .collect();
+    let direct_detail = format!(
+        "; directly backed copies (title memory in place, no host copy): alive {} windows {} MB, title buffers {} MB, {} MB in all; {} made since the start, {} MB{}",
+        dw_n + db_n,
+        dw_b >> 20,
+        db_b >> 20,
+        live_direct >> 20,
+        direct_total.0,
+        direct_total.1 >> 20,
+        if refused.is_empty() { String::new() } else { format!("; no direct backing: {}", refused.join(", ")) }
+    );
     let made = |class: HeapClass| {
         let [count, bytes] = &MADE_BY_CLASS[class.index()];
         (count.load(Ordering::Relaxed), bytes.load(Ordering::Relaxed) >> 20)
@@ -645,7 +744,7 @@ pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
          device-local {dl_n} ({dl_mb} MB), CPU-visible {cv_n} ({cv_mb} MB), staging {up_n} ({up_mb} MB), \
          readback {rb_n} ({rb_mb} MB), CPU-mapped VRAM {mv_n} ({mv_mb} MB), other {ot_n} ({ot_mb} MB); copies whose \
          GPU-visible side is system memory, alive {live_count} ({live_mb} MB){detail}, {total_count} ({total_mb} MB) \
-         made since the start; DXGI local {local_used}/{local_budget} MB, shared {shared_used}/{shared_budget} MB"
+         made since the start{direct_detail}; DXGI local {local_used}/{local_budget} MB, shared {shared_used}/{shared_budget} MB"
     );
 }
 
