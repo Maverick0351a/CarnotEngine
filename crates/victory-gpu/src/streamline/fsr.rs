@@ -908,6 +908,7 @@ mod tests {
             files_missing: false,
             dlss_fg_asked: true,
             dlss_fg_supported,
+            mfg_loaded: false,
             fsr_asked: true,
             fsr_loaded,
             fsr_needs_dlss: !dlss,
