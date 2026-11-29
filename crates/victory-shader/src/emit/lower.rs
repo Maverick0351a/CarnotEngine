@@ -1788,13 +1788,6 @@ fn own_bits_on() -> bool {
 /// console's. A lane of the quad that took the other way gives what the host has for it, where
 /// the console gives its register or 0. Refusing dropped every draw with one of these programs:
 /// about a quarter of the title's shaders.
-/// Whether a quad read in divergent flow reads its lane with a wave read ([`quad_read_guarded`];
-/// `VICTORY_QUAD_WAVE_READ=0`: with the quad operation).
-pub(super) fn quad_wave_read_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_WAVE_READ").is_none_or(|v| v != "0"))
-}
-
 pub(super) fn quad_divergent_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_DIVERGENT").is_none_or(|v| v != "0"))
@@ -6576,16 +6569,7 @@ impl<'a> Lower<'a> {
         let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
         let (lo, hi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
         let ok = self.lane_bit_of(c, src, lo, hi);
-        // The host's quad operations are undefined for the whole quad in such code, not only
-        // for the lane that is not there (whole vehicles came out green, 2026-11-28): a wave
-        // read of that lane is defined wherever the lane runs (`VICTORY_QUAD_WAVE_READ=0`: the
-        // quad operation).
-        let read = if quad_wave_read_on() {
-            self.s.op(c, "waveReadLaneAt.i32", Attr::NoUnwind, i32t, 117, &[x, src])
-        } else {
-            r
-        };
-        self.s.m.select(c, ok, read, x)
+        self.s.m.select(c, ok, r, x)
     }
 
     /// `x` in the first lane of this host wave where `guard` holds, and whether it has such a
