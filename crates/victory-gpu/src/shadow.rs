@@ -24,6 +24,22 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+struct Copied {
+    /// Per page of title memory from the copy's start: the write-watch
+    /// asking after which it was last copied (0: never).
+    pages: Vec<u64>,
+    /// The latest and longest ranges taken whole, with their asking
+    /// numbers. A partly copied page cannot record that in `pages`.
+    ranges: [(usize, usize, u64); 2],
+}
+
+impl Copied {
+    /// The latest asking recorded for a range containing `[from, to)`.
+    fn ranged(&self, from: usize, to: usize) -> u64 {
+        self.ranges.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+    }
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -40,14 +56,8 @@ pub(crate) struct Shadow {
     /// Where the title buffer starts and how long it is.
     start: u64,
     len: u64,
-    /// Per page of title memory from `start`'s on: the write-watch asking
-    /// after which it was last copied (0: never).
-    copied: Mutex<Vec<u64>>,
-    /// Two ranges of title memory taken whole, the last one and the longest,
-    /// and the asking after which each was ([`Shadow::copy_stale`]). A page
-    /// a range holds in part cannot say so in `copied`. Locked inside
-    /// `copied`'s lock.
-    ranged: Mutex<[(usize, usize, u64); 2]>,
+    /// What title memory was copied, at page and range granularity.
+    copied: Mutex<Copied>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -139,6 +149,20 @@ struct Card {
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// Whether this is [`by_address`]'s copy of an arena, and where its card side lies: the bytes
+    /// of those on the card are [`ARENA_CARD_BYTES`], not the windows' [`WINDOW_CARD_BYTES`].
+    arena: Arena,
+}
+
+/// What a [`Card`] is of the ray-tracing arenas of title memory by address.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arena {
+    /// Not an arena's.
+    No,
+    /// An arena's, its card side in the card's memory.
+    OnCard,
+    /// An arena's, its card side in the PC's memory: nothing of the card's.
+    Spilled,
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -359,6 +383,7 @@ pub(crate) static CARD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 pub(crate) fn live_span_bytes() -> u64 {
     CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
+        + ARENA_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
 }
 
@@ -372,6 +397,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
     out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
+        + ARENA_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
     out[9] = CARD_BYTES[1].load(Ordering::Relaxed);
     out
@@ -491,9 +517,8 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
 /// unless a shader does declare a write to it one day.
 ///
 /// A window goes to the card while there is room under this number and
-/// while a fifth of the card's budget is free, as title buffers do
-/// (`card_for`): textures keep their room, and once they have filled the
-/// card later windows stay where they are. The CPU's side stays in the PC's
+/// while the card has room ([`crate::resource::card_copy_fits`]): textures keep their room,
+/// and once they have filled the card later windows stay where they are. The CPU's side stays in the PC's
 /// memory, so the memory shared with the card does not shrink by this
 /// alone; what moves is what shaders read.
 ///
@@ -524,6 +549,37 @@ fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
 
 /// Bytes alive of windows' card sides ([`window_card_most`]).
 static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes alive of the card sides of ray-tracing arenas of title memory by address
+/// ([`by_address`]), held to their own most, not to [`window_card_most`]: they once were added to
+/// [`WINDOW_CARD_BYTES`] and took the windows' room.
+static ARENA_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes alive of arenas whose card side is in the PC's memory instead.
+static ARENA_SPILLED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The most [`ARENA_CARD_BYTES`] may come to: 4 GiB unless `VICTORY_MEMORY_CARD_MB` says otherwise.
+fn arena_card_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        mb.unwrap_or(4096) << 20
+    })
+}
+
+/// `(on the card, in the PC's memory, at most on the card)`, in bytes, of the arenas alive.
+pub(crate) fn arena_bytes() -> (u64, u64, u64) {
+    (ARENA_CARD_BYTES.load(Ordering::Relaxed), ARENA_SPILLED_BYTES.load(Ordering::Relaxed), arena_card_most())
+}
+
+/// Adds `len` to `counter` if the sum stays within `most`; otherwise leaves it as it was.
+fn take_under(counter: &AtomicU64, len: u64, most: u64) -> bool {
+    if counter.fetch_add(len, Ordering::Relaxed) + len > most {
+        counter.fetch_sub(len, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
 
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
 /// be there ([`window_card_most`]).
@@ -607,8 +663,10 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
+    // Windows keep a fifth of the budget free, as title buffers do, and never
+    // pass the texture line either.
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && (used + size > budget / 10 * 8 || !crate::resource::card_copy_fits(budget, used, size))
     {
         return None;
     }
@@ -738,7 +796,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
             continue;
         };
         let written: std::collections::HashMap<usize, u64> = written.into_iter().collect();
-        let copied = shadow.copied.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let copied = shadow.copied.lock().unwrap_or_else(|e| e.into_inner()).pages.clone();
         for (i, &at) in copied.iter().enumerate() {
             let page = start / PAGE + i;
             if at == 0 || written.get(&page).is_some_and(|&w| w > at) {
@@ -768,21 +826,6 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
         }
     }
     done
-}
-
-/// Copies of memory (from, to, bytes: apart), on several threads if they are
-/// many.
-#[allow(dead_code)]
-pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
-    let bytes: usize = copies.iter().map(|c| c.2).sum();
-    if bytes > 4 << 20 {
-        wide(copy_jobs(copies));
-        return;
-    }
-    for (src, dst, len) in copies {
-        // SAFETY: the caller's ranges.
-        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
-    }
 }
 
 /// A title buffer copy was done on the CPU into `[dst, dst + len)`: all of it
@@ -2789,6 +2832,10 @@ fn under_wide() -> bool {
 /// shortcut: a piece with very many runs has them joined over small gaps,
 /// where the old race is left.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
+    // A size answered at the builder's call stays: the builder's own store
+    // lands frames later (`crate::dxr`).
+    let kept = crate::dxr::keep_answers(at, title, merged);
+    let merged = kept.as_deref().unwrap_or(merged);
     crate::watch::landing(at, title.len());
     if !exact_back() {
         crate::host::write_mapped(at as *mut u8, merged.as_ptr(), merged.len());
@@ -3102,7 +3149,11 @@ impl Drop for Shadow {
             CARD_BYTES[0].fetch_sub(self.width(), Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
-            if window {
+            if card.arena == Arena::OnCard {
+                ARENA_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+            } else if card.arena == Arena::Spilled {
+                ARENA_SPILLED_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+            } else if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
@@ -3381,7 +3432,7 @@ pub(crate) fn window_use() -> [u64; 8] {
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     for s in loose.values() {
         let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
+        let pages = copied.pages.iter().filter(|&&at| at != 0).count() as u64;
         out[0] += (pages * PAGE as u64).min(s.len);
         if crate::host::references(&s.buffer) > 1 {
             out[1] += 1;
@@ -3493,9 +3544,11 @@ impl Shadow {
         self.gpu + (address - self.start)
     }
 
-    /// Cached GPU virtual address of `self.buffer`.
+    /// Cached GPU virtual address shaders bind for host and card copies
+    /// (`self.buffer`'s own VA; in-place copies include their window offset).
     #[inline]
     pub(crate) fn buffer_gpu(&self) -> u64 {
+        debug_assert!(self.place.is_none(), "buffer_gpu on an in-place copy");
         self.gpu
     }
 
@@ -3586,8 +3639,7 @@ impl Shadow {
             gpu,
             start,
             len,
-            copied: Mutex::new(vec![0; pages as usize]),
-            ranged: Mutex::default(),
+            copied: Mutex::new(Copied { pages: vec![0; pages as usize], ranges: Default::default() }),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             has_pending: std::sync::atomic::AtomicBool::new(false),
@@ -4120,7 +4172,7 @@ impl Shadow {
         let base = start / PAGE;
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         busy.into_iter().any(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => !stale_pages_in(base, &copied, a, e, &written).is_empty(),
+            Some((_, written)) => !stale_pages_in(base, &copied.pages, a, e, &written).is_empty(),
             None => true,
         })
     }
@@ -4181,7 +4233,7 @@ impl Shadow {
             };
             let stale: Vec<usize> = {
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                stale_pages_in(base, &copied, a, e, &written)
+                stale_pages_in(base, &copied.pages, a, e, &written)
             };
             if stale.is_empty() {
                 continue;
@@ -4306,7 +4358,7 @@ impl Shadow {
                     // copy; else the rest of it is the refresh's, which notes
                     // only whole pages, and the page is looked at again.
                     if lo < hi && (stale[i] * PAGE).max(start) >= a && ((stale[i] + 1) * PAGE).min(end) <= e
-                        && let Some(at) = copied.get_mut(stale[i] - base)
+                        && let Some(at) = copied.pages.get_mut(stale[i] - base)
                     {
                         *at = now;
                     }
@@ -4458,7 +4510,7 @@ impl Shadow {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, copied.ranged(from, to));
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -4466,13 +4518,6 @@ impl Shadow {
             add(C::Unchanged, (to - from) as u64);
         }
         same
-    }
-
-    /// The latest asking after which a range that holds `[from, to)` was
-    /// taken whole (0: none is known). The caller holds `copied`'s lock.
-    fn ranged(&self, from: usize, to: usize) -> u64 {
-        let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-        ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
@@ -4574,7 +4619,7 @@ impl Shadow {
         // of the heap's buffer views alone two ends for each of 4,400
         // copies, every frame. A range that was taken whole, and not written
         // since, is as it was.
-        let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
+        let ranged = if crate::watch::light() { copied.ranged(from, to) } else { 0 };
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
@@ -4587,7 +4632,7 @@ impl Shadow {
                 }
                 _ => 0,
             };
-            let at = &mut copied[page - base];
+            let at = &mut copied.pages[page - base];
             let taken = (*at).max(ranged);
             if taken == 0 || write > taken {
                 // A page only partly in the range is copied in part: it
@@ -4620,7 +4665,7 @@ impl Shadow {
         let bytes = self.take_all(runs);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
-            let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+            let ranged = &mut copied.ranges;
             ranged[0] = (from, to, now);
             if to - from >= ranged[1].1 - ranged[1].0 {
                 ranged[1] = (from, to, now);
@@ -4824,6 +4869,12 @@ impl Shadow {
         self.changes_only.store(true, Ordering::Relaxed);
     }
 
+    /// Whether shaders store in it by address what is not declared
+    /// ([`Shadow::keep_stores`], a window by address).
+    pub(crate) fn stores_kept(&self) -> bool {
+        self.changes_only.load(Ordering::Relaxed)
+    }
+
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
     pub(crate) fn resend(&self, from: usize, to: usize) {
         self.card_changed(from, to);
@@ -4940,6 +4991,8 @@ impl Shadow {
         if card.before.get().is_some() {
             return false;
         }
+        // Defensive double-check lock (the sole current caller already holds `CARD_WORK`;
+        // does not add reader-side ordering beyond `OnceLock`'s acquire/release).
         let _lock = card.before_lock.lock().unwrap_or_else(|e| e.into_inner());
         if card.before.get().is_some() {
             return false;
@@ -4949,7 +5002,8 @@ impl Shadow {
         };
         // SAFETY: `buf` is a live D3D12 buffer created by `make`.
         let gpu = unsafe { buf.GetGPUVirtualAddress() };
-        let _ = card.before.set((buf, gpu));
+        let set = card.before.set((buf, gpu));
+        debug_assert!(set.is_ok());
         CARD_BYTES[1].fetch_add(card_hash_bytes(card.size), Ordering::Relaxed);
         true
     }
@@ -5171,6 +5225,7 @@ impl Shadow {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size: len.next_multiple_of(PIECE as u64),
+                arena: Arena::No,
             });
         }
         let shadow = Arc::new(shadow);
@@ -5302,7 +5357,7 @@ impl Shadow {
             return false;
         };
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(at) = copied.get_mut(page) else {
+        let Some(at) = copied.pages.get_mut(page) else {
             return false;
         };
         let held = *at != 0 && *at >= before && crate::watch::block_published(block);
@@ -5335,6 +5390,7 @@ mod land_tests {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
             size: len as u64,
+            arena: super::Arena::No,
         });
         Some(shadow)
     }
@@ -5782,6 +5838,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                     size,
+                    arena: Arena::No,
                 };
                 (on_card, Some(card))
             }
@@ -6028,30 +6085,30 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     if !cards() || !host.card_ready() {
         return None;
     }
-    // At most so much on the card's own memory (4 GiB unless
-    // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
-    // that the side shaders see is in the PC's memory.
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static USED: AtomicU64 = AtomicU64::new(0);
-    let most = *MOST.get_or_init(|| {
-        let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        mb.unwrap_or(4096) << 20
-    });
-    let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+    // At most `arena_card_most` on the card's own memory, and while the card has room for it
+    // ([`crate::resource::card_copy_fits`]); past that the side shaders see is in the PC's memory.
+    let room = host.video_memory().is_none_or(|[budget, used, ..]| crate::resource::card_copy_fits(budget, used, len));
     let (staging, data) = host.shared_buffer(len)?;
-    let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-        host.uav_buffer(len)
+    let on_card = if room && take_under(&ARENA_CARD_BYTES, len, arena_card_most()) {
+        let made = host.uav_buffer(len);
+        if made.is_none() {
+            ARENA_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+        }
+        made
     } else {
         None
     };
+    let arena = if on_card.is_some() { Arena::OnCard } else { Arena::Spilled };
+    if on_card.is_none() {
+        ARENA_SPILLED_BYTES.fetch_add(len, Ordering::Relaxed);
+    }
     let buffer = match on_card {
         Some(buffer) => buffer,
         None => host.shared_buffer(len)?.0,
     };
     crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
-    // (Counted down with the windows' on the card when it goes.)
-    WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    // (Counted down in [`ARENA_CARD_BYTES`] when it goes.)
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
@@ -6066,6 +6123,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         touched: Default::default(),
         me: std::sync::OnceLock::new(),
         size: len,
+        arena,
     });
     let shadow = Arc::new(shadow);
     carded(&shadow);
@@ -6157,6 +6215,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size: len,
+                arena: Arena::No,
             };
             (on_card, Some(card))
         }
@@ -7186,5 +7245,26 @@ mod wide_chunk_tests {
             });
             assert!(worked.iter().all(|w| w.load(Ordering::Relaxed) == 1), "n {n}, single {single}, chunk {chunk}");
         }
+    }
+}
+
+#[cfg(test)]
+mod arena_card_tests {
+    use super::take_under;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Arenas are counted in a counter of their own: they take none of the windows' room, and
+    /// what is over their most leaves their count as it was.
+    #[test]
+    fn arenas_do_not_use_the_windows_room() {
+        let windows = AtomicU64::new(0);
+        let arenas = AtomicU64::new(0);
+        assert!(take_under(&arenas, 3 << 30, 4 << 30));
+        assert_eq!(windows.load(Ordering::Relaxed), 0);
+        assert!(take_under(&windows, 1 << 30, 1 << 30), "the windows' 1024 MB is whole");
+        assert!(!take_under(&arenas, 2 << 30, 4 << 30));
+        assert_eq!(arenas.load(Ordering::Relaxed), 3 << 30);
+        assert!(take_under(&arenas, 1 << 30, 4 << 30), "exactly the most fits");
+        assert!(!take_under(&windows, 1, 1 << 30));
     }
 }

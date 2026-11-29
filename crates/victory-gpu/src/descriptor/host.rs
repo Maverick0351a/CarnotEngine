@@ -1604,7 +1604,12 @@ impl TextureQueue {
     /// Nothing to upload at slot `index` now: looked at again after 1, 2,
     /// 4, ... frames, at most `most`.
     fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
-        if let Some(e) = self.same(index, write) {
+        if let Some(pos) = self.same_pos(index, write) {
+            let e = &mut self.entries[pos];
+            if e.flags & FLAG_CHECKED != 0 {
+                e.flags &= !FLAG_CHECKED;
+                self.checked.remove(&index);
+            }
             e.due = frame + (1u64 << e.looks.min(16)).min(most.max(1));
             e.looks = e.looks.saturating_add(1);
         }
@@ -1652,6 +1657,11 @@ impl TextureQueue {
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         if let Some(pos) = self.same_pos(index, write) {
             let e = &mut self.entries[pos];
+            // A whole-upload fingerprint cannot describe a partial upload.
+            if e.flags & FLAG_CHECKED != 0 {
+                e.flags &= !FLAG_CHECKED;
+                self.checked.remove(&index);
+            }
             e.due = due;
             e.looks = 0;
             e.flags |= FLAG_MAPPED;
@@ -4940,21 +4950,18 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
 }
 
 /// The guest address where a constant buffer or buffer view starts,
-/// or the ray-tracing structure of a structure's view
-/// (no resource: the view's description holds the address, and the shader
-/// walks the structure from there itself).
+/// or the location stored in a ray-tracing acceleration-structure SRV.
 pub(crate) fn view_address(view: &View) -> Option<u64> {
     const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
-    match view {
-        View::Constant(address, _) => Some(*address),
-        View::Shader(_, Some(desc)) if desc[1] == STRUCTURE => {
-            Some(u64::from(desc[4]) | u64::from(desc[5]) << 32)
-        }
-        View::Shader(_, Some(desc)) | View::Unordered(_, _, Some(desc)) if desc[1] == 1 =>
-            buffer_range(view).map(|range| range.0),
-        View::Placed(_, resource, _) if resource[0] == 1 => buffer_range(view).map(|range| range.0),
-        _ => None,
-    }
+    let words = match view {
+        View::Constant(address, _) => return Some(*address),
+        View::Shader(_, Some(desc)) if desc[1] == STRUCTURE => &desc[..],
+        View::Placed(false, _, desc) if desc[1] == STRUCTURE => &desc[..10],
+        View::Shader(_, Some(desc)) | View::Unordered(_, _, Some(desc)) if desc[1] != 1 => return None,
+        _ => return buffer_range(view).map(|range| range.0),
+    };
+    let address = u64::from(words[4]) | u64::from(words[5]) << 32;
+    (address != 0).then_some(address)
 }
 
 /// The title memory the host slot of buffer view `view` is made on
@@ -6653,6 +6660,28 @@ mod tests {
     }
 
     #[test]
+    fn structure_views_report_their_location_as_view_address() {
+        const STRUCTURE: u32 = 11;
+        let location = 0x0000_0007_8000_1200u64;
+        let mut srv = [0u32; 10];
+        srv[1] = STRUCTURE;
+        assert_eq!(view_address(&View::Shader(0, Some(srv))), None);
+        srv[4] = location as u32;
+        srv[5] = (location >> 32) as u32;
+        assert_eq!(view_address(&View::Shader(0, Some(srv))), Some(location));
+
+        let mut placed = [0u32; 16];
+        placed[1] = STRUCTURE;
+        assert_eq!(view_address(&View::Placed(false, [0; 14], placed)), None);
+        placed[4] = location as u32;
+        placed[5] = (location >> 32) as u32;
+        assert_eq!(
+            view_address(&View::Placed(false, [0; 14], placed)),
+            Some(location)
+        );
+    }
+
+    #[test]
     fn ranges_that_touch_are_one() {
         let mut ranges = vec![(40, 50), (30, 40), (35, 40), (10, 20), (45, 60), (60, 61), (1, 1)];
         join(&mut ranges);
@@ -7701,10 +7730,13 @@ mod tests {
         assert_eq!(q.checked(10), Some((0x1000, 4096, 0xabc, 1, 5)));
         check_invariants(&q);
 
-        // `partly` after `recheck` keeps `checked` untouched (exact parity).
+        // A partial upload replaces the whole-upload recheck.
         q.partly(10, w10, 9, 8192);
         assert_eq!(q.mapped(10), 8192);
-        assert_eq!(q.checked(10), Some((0x1000, 4096, 0xabc, 1, 5)));
+        assert_eq!(q.checked(10), None);
+        let (due, known) = q.due_and_census(9).0.ordered(100);
+        let pos = due.iter().position(|&(slot, _)| slot == 10).unwrap();
+        assert_eq!(known[pos], None);
         check_invariants(&q);
 
         // In-place overwrite reuses slot position and clears both cold maps.
@@ -7720,6 +7752,10 @@ mod tests {
         let w20 = q.entry(20).unwrap().write;
         q.recheck(20, w20, 12, (0x2000, 1024), 99, 0, 5);
         assert!(q.checked(20).is_some());
+        q.later(20, w20, 12, 4);
+        assert_eq!(q.checked(20), None);
+        check_invariants(&q);
+        q.recheck(20, w20, 13, (0x2000, 1024), 99, 0, 5);
         check_invariants(&q);
         q.recheck(20, w20, 14, (0x2000, 1024), 0, 1, 5);
         assert_eq!(q.checked(20), None);

@@ -95,9 +95,14 @@ after it was given them as an unordered access view.
 | `VICTORY_BVH_FENCES=0` | no fences around the builder's buffer atomics (beloooo's 72e748ea has them too) |
 | `VICTORY_BVH_SIZES_WAIT=1` | submissions that ask for structures' sizes are waited for (off: no help, slow) |
 | `VICTORY_BVH_BOUNDS=0` | the builder's accesses are not bounded |
+| `VICTORY_BVH_TRACE=1` | logs what sizes are asked, when they came, and the copies (diagnostics); every 600 frames a line "bvh trace summary" counts, for the whole run, the copies made while the size's place held another value and the copies that land on another |
 | `VICTORY_BVH_TRACE=1` | logs what sizes are asked, when they came, and the copies (diagnostics) |
+| `VICTORY_BVH_SIZE_ANSWER=0` | leaves compacted-size slots to the builder's own late store (on by default) |
 | `VICTORY_BVH_QUARANTINE=1` | nothing it stores comes back to title memory |
+| `VICTORY_RT_FAULT_MB` | the budget for pages taken by faults (1024 MiB) |
+| `VICTORY_RT_FAULT_KEEP=0` | keep the old, once-only count of 2048 faulted pages |
 | `VICTORY_MEMORY_CARD_MB` | the most of it on the card (4096) |
+| `VICTORY_MEMORY_OWNED=0` | the kernel is asked what was written in the arenas and the directory, as before (on: `memory.rs` tells its own writes) |
 | `VICTORY_MEMORY_DUMP=<folder>` | a file `go` there writes the arenas out (diagnostics) |
 | `VICTORY_UPLOAD_LOW=0`, `VICTORY_LENT_HEAP=0` | lists' upload memory above 2^40, no view heap for lists without one, as before |
 
@@ -114,7 +119,30 @@ dispatches, faults and what came.
   slot held before, another structure's size, and the copy wrote over the
   neighbours. Waiting for a submission that asks (`VICTORY_BVH_SIZES_WAIT=1`)
   did not mend it and costs some 20 ms a frame (light-15): the title asks in
-  every frame, and what it read was as old as before. Open.
+  every frame, and what it read was as old as before. Open. With
+  `VICTORY_THIN` the title's submit calls return at once
+  (`VICTORY_ASYNC_SUBMIT`) and the title runs up to a frame ahead of our
+  submitting thread, so a wait there comes after the title has read the slot;
+  the slot is reused by the next frame's asking, and the title reads it in
+  the same frame. Holding the title at its present did not change it;
+  holding its submit of the asking list until the size had landed gave up
+  (30-150 ms): the asking submission is not sent while the title is held,
+  and it runs behind the frame before on the one host queue (runs of
+  2026-11-28, RTX 5080, the summary line of `VICTORY_BVH_TRACE`: hundreds of
+  copies landing on others right after loading and at cutscene changes, next
+  to none in a steady scene).
+- Dynamic structures could overlap each other (8 of 65 good in run light-10,
+  48 of 275 in light-15): the title asks for a new structure's compacted
+  size, reads it one or two frames later without looking whether it is there,
+  takes memory of that size and has the structure copied into it. Our
+  submissions land late, so it could read another structure's size. With
+  `VICTORY_BVH_SIZE_ANSWER` (on unless `0`), the builder's prebuild and
+  batched-build methods are watched and its own maximum size for those inputs
+  is in the slot when the title reads it. A slot that holds such an answer
+  keeps it against the builder's late store until the title asks for another
+  kind of information there. Waiting for a submission that asks
+  (`VICTORY_BVH_SIZES_WAIT=1`) did not mend it and cost some 20 ms a frame
+  (light-15).
 - What a structure that was written over says of its size sent the builder's
   copy of it through gigabytes of other structures; bounded now
   (`VICTORY_BVH_BOUNDS`). Pages touched that are not there: 2,500 a frame
@@ -130,7 +158,9 @@ dispatches, faults and what came.
   to give a table of addresses by slot). The title did not create them in any
   run so far.
 - An access to a page that is not there is lost (a read gives zero, a store is
-  dropped).
+  dropped). Pages taken by faults are now kept under a byte budget: the oldest
+  that no structure owns and no shader has looked at lately go back first, so
+  later faults can still be mapped.
 - Not publicly documented, and assumed: the instruction's rounding, the order
   of two boxes entered at the same distance, and the result for a ray exactly
   through an edge.

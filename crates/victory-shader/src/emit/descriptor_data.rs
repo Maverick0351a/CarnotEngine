@@ -99,14 +99,15 @@ impl<'a> Lower<'a> {
         {
             return false;
         }
-        let Some(index) = a.dynamic else { return true };
-        let Some(&block) = self.def_block.get(&index) else { return false };
-        self.x.p.blocks[block].insts.iter().any(|i| {
-            let Fields::Sop { dst: Some(Operand::Scalar { code, .. }), src, .. } = &i.fields else {
-                return false;
-            };
-            i.name() == "s_lshl_b32" && i.write(Reg::S(*code)) == Some(index)
-                && matches!(src.get(1), Some(Operand::Const(133..=159) | Operand::Literal(5..=31)))
+        [a.dynamic, a.dynamic2].into_iter().flatten().all(|index| {
+            let Some(&block) = self.def_block.get(&index) else { return false };
+            self.x.p.blocks[block].insts.iter().any(|i| {
+                let Fields::Sop { dst: Some(Operand::Scalar { code, .. }), src, .. } = &i.fields else {
+                    return false;
+                };
+                i.name() == "s_lshl_b32" && i.write(Reg::S(*code)) == Some(index)
+                    && matches!(src.get(1), Some(Operand::Const(133..=159) | Operand::Literal(5..=31)))
+            })
         })
     }
 

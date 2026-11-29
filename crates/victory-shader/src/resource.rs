@@ -21,8 +21,8 @@ use crate::structure::{Bool, LaneExit, Meets, Structured};
 /// An instruction: block and index in [`crate::ir::Block::insts`].
 pub type Site = (usize, usize);
 
-/// A byte address: a root parameter's, plus a constant and at most one
-/// value the program computes (an index times a stride, say).
+/// A byte address: a root parameter's, plus a constant and up to two
+/// values the program computes (a base index and an instruction offset).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Address {
     /// Index into the layout, or [`CODE`].
@@ -31,6 +31,8 @@ pub struct Address {
     /// descriptor's address).
     pub offset: u32,
     pub dynamic: Option<Value>,
+    /// Second computed term, present only when `dynamic` is present.
+    pub dynamic2: Option<Value>,
 }
 
 /// [`Address::param`] of the program's own code: a constant table the
@@ -40,10 +42,10 @@ pub const CODE: usize = usize::MAX;
 
 /// [`Address::param`] of title memory at an address no root parameter
 /// gives: one the code computes from root constants, reads out of a
-/// descriptor or loads from other memory (compute programs only: the
-/// ray-tracing structure builder and the programs that walk its
-/// structures). Offset and computed term are not used: lowering takes the
-/// 64-bit address from the instruction's operands.
+/// descriptor or loads from other memory (compute programs, and geometry
+/// shaders whose user data is not a root parameter). Offset and computed
+/// term are not used: lowering takes the 64-bit address from the
+/// instruction's operands.
 pub const MEMORY: usize = usize::MAX - 1;
 
 /// The reasons an address traces to no root parameter for which the
@@ -142,7 +144,7 @@ pub struct Resources {
     /// block, even if that VGPR is also used in ordinary vector operations.
     pub(crate) restored_lanes: std::collections::HashMap<Site, Moved>,
     /// Every scalar memory access by address (`s_load_*`, `s_store_*`), and
-    /// every global memory access (`global_*`, the dynamic term per lane).
+    /// every global memory access (`global_*`, with per-lane offsets).
     pub scalar: Vec<(Site, Address)>,
     pub descriptors: Vec<Descriptor>,
     /// Direct descriptor sources with a draw-evaluable index.
@@ -625,6 +627,9 @@ impl<'a> Tracer<'a> {
         };
         let i = scalar.binary_search_by_key(&load, |(site, _)| *site).ok()?;
         let address = scalar[i].1;
+        if address.dynamic2.is_some() {
+            return None;
+        }
         let base = self.layout.get(address.param)?;
         if base.root != RootType::Table {
             return None;
@@ -666,7 +671,7 @@ impl<'a> Tracer<'a> {
         };
         if let Some(reg) = self.inputs[v.0 as usize] {
             return match self.param_of(reg) {
-                Some((_, 0)) => Sum {
+                Some((p, 0)) if self.layout[p].root != RootType::Constants => Sum {
                     base: Some(v),
                     offset: 0,
                     dynamic: None,
@@ -886,13 +891,14 @@ impl<'a> Tracer<'a> {
 
     /// The address of an access that traces to no root parameter (`why`
     /// says how it failed): title memory at the address as it stands, in a
-    /// compute program.
+    /// compute program or a geometry shader.
     fn by_address(&self, why: &'static str) -> Result<Address, &'static str> {
-        if self.stage == HwStage::Cs && RAW.contains(&why) {
+        if matches!(self.stage, HwStage::Cs | HwStage::Gs) && RAW.contains(&why) {
             Ok(Address {
                 param: MEMORY,
                 offset: 0,
                 dynamic: None,
+                dynamic2: None,
             })
         } else {
             Err(why)
@@ -957,11 +963,15 @@ impl<'a> Tracer<'a> {
             _ => hi,
         };
         let s = self.sum(lo);
-        if s.dynamic.is_some() && extra.dynamic.is_some() {
-            return Err("an address with two computed terms");
-        }
+        let (dynamic, dynamic2) = match (s.dynamic, extra.dynamic) {
+            (Some(a), Some(b)) => (Some(a), Some(b)),
+            (a, b) => (a.or(b), None),
+        };
         let base = s.base.ok_or_else(|| self.why_no_base(s.dynamic))?;
         if let Some(pc) = self.getpc(base) {
+            if dynamic2.is_some() {
+                return Err("an address with two computed terms");
+            }
             // A table in the code: the base is the next instruction's offset.
             let high = pc.writes.get(1).map(|w| w.1);
             if !self.high_half(hi, high) && !high.is_some_and(|h| self.carried(hi, h)) {
@@ -974,7 +984,8 @@ impl<'a> Tracer<'a> {
             return Ok(Address {
                 param: CODE,
                 offset: first.wrapping_add(s.offset).wrapping_add(extra.offset),
-                dynamic: s.dynamic.or(extra.dynamic),
+                dynamic,
+                dynamic2: None,
             });
         }
         let reg = self.inputs[base.0 as usize].ok_or("an address not from a root parameter")?;
@@ -992,7 +1003,6 @@ impl<'a> Tracer<'a> {
         };
         // shortcut: with a computed term, a high half that adds anything to the
         // base's is taken as the carry of that term (offsets below 4 GB).
-        let dynamic = s.dynamic.or(extra.dynamic);
         if !self.high_half(hi, high)
             && !(dynamic.is_some() && high.is_some_and(|h| self.carried(hi, h)))
         {
@@ -1001,7 +1011,8 @@ impl<'a> Tracer<'a> {
         Ok(Address {
             param,
             offset: s.offset.wrapping_add(extra.offset),
-            dynamic: s.dynamic.or(extra.dynamic),
+            dynamic,
+            dynamic2,
         })
     }
 
@@ -1073,8 +1084,12 @@ impl<'a> Tracer<'a> {
         let Some(v) = dynamic else {
             return "a constant address";
         };
-        if self.inputs[v.0 as usize].is_some() {
-            return "an address in an SGPR that is no root parameter";
+        if let Some(reg) = self.inputs[v.0 as usize] {
+            return if self.param_of(reg).is_some() {
+                "an address from a root parameter that is no address"
+            } else {
+                "an address in an SGPR that is no root parameter"
+            };
         }
         if self
             .leaves(v)
@@ -1563,7 +1578,8 @@ impl<'a> Tracer<'a> {
         self.read_first_lane.set(true);
         let address = self.smem_address(inst, base, *offset, soffset);
         self.read_first_lane.set(false);
-        match self.origin(address.ok()?.dynamic?) {
+        let address = address.ok().filter(|a| a.dynamic2.is_none())?;
+        match self.origin(address.dynamic?) {
             Term::Value(v) if self.first_lane_source(v).is_some() => Some(v),
             _ => None,
         }
@@ -1773,7 +1789,7 @@ impl<'a> Tracer<'a> {
             self.runs(site, known)?;
             let a = address(site)?;
             let want = a0.offset.wrapping_add(4 * (first + k) as u32);
-            if (a.param, a.dynamic) != (a0.param, a0.dynamic)
+            if (a.param, a.dynamic, a.dynamic2) != (a0.param, a0.dynamic, a0.dynamic2)
                 || a.offset.wrapping_add(4 * dword as u32) != want
             {
                 return Err("a descriptor read from the first lane of loads that do not line up");
@@ -2726,7 +2742,207 @@ pub(crate) mod tests {
             param,
             offset,
             dynamic: None,
+            dynamic2: None,
         }
+    }
+
+    pub(crate) const TWO_TERM_TABLE_LOAD: [u32; 11] = [
+        0x8F06_8501, // s_lshl_b32 s6, s1, 5
+        0x8004_0600, // s_add_u32 s4, s0, s6
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x8F07_8502, // s_lshl_b32 s7, s2, 5
+        0xF408_0202,
+        0x0E00_0020, // s_load_dwordx4 s[8:11], s[4:5], s7 offset:32
+        0xE030_0000,
+        0x8002_0100, // buffer_load_dword v1, off, s[8:11], 0
+        0xD834_0000,
+        0x0000_0100, // ds_write_b32 v0, v1
+        S_ENDPGM,
+    ];
+
+    #[test]
+    fn a_root_indexed_view_needs_at_most_one_computed_term() {
+        let layout = [param(Table, 0, 1), param(Constants, 1, 2)];
+        let two = track_words(&TWO_TERM_TABLE_LOAD, &layout, HwStage::Cs);
+        let a = two.scalar[0].1;
+        assert_eq!((a.param, a.offset), (0, 32));
+        assert!(a.dynamic.is_some() && a.dynamic2.is_some());
+        assert_ne!(a.dynamic, a.dynamic2);
+        assert!(two.root_indexed_views.is_empty());
+
+        let mut one = TWO_TERM_TABLE_LOAD;
+        one[5] = 0xFA00_0020; // soffset omitted
+        let one = track_words(&one, &layout, HwStage::Cs);
+        assert_eq!(one.root_indexed_views.len(), 1);
+        assert_eq!(one.root_indexed_views[0].byte_offset, 32);
+        assert_eq!(one.root_indexed_views[0].shift, 5);
+    }
+
+    #[test]
+    fn a_first_lane_offset_does_not_prove_a_two_term_address() {
+        let layout = [param(Table, 0, 1), param(Constants, 1, 1)];
+        for (soffset, two) in [(0xFA00_0000, false), (0x0E00_0000, true)] {
+            let words = [
+                0x7E0C_0500u32, // v_readfirstlane_b32 s6, v0
+                0x8004_0600,    // s_add_u32 s4, s0, s6
+                0xBE85_0380,    // s_mov_b32 s5, 0
+                0x8F07_8501,    // s_lshl_b32 s7, s1, 5
+                0xF408_0202,
+                soffset, // s_load_dwordx4 s[8:11], s[4:5], null or s7
+                S_ENDPGM,
+            ];
+            let code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = crate::ir::build(&code, false, 256).unwrap();
+            let t = Tracer::new(&p, &layout, HwStage::Cs, None).unwrap();
+            let load = (0, 4);
+            let inst = t.inst(load);
+            let Fields::Smem {
+                base,
+                offset,
+                soffset,
+                ..
+            } = &inst.fields
+            else {
+                panic!("expected a scalar load");
+            };
+            let a = t.smem_address(inst, base, *offset, soffset).unwrap();
+            assert_eq!(a.dynamic2.is_some(), two);
+            assert_eq!(t.first_lane_offset(load).is_some(), !two);
+        }
+    }
+
+    #[test]
+    fn a_pc_relative_address_still_refuses_two_computed_terms() {
+        let words = [
+            0xBE84_1F00u32, // s_getpc_b64 s[4:5]
+            0x8F06_8200,    // s_lshl_b32 s6, s0, 2
+            0x8004_0604,    // s_add_u32 s4, s4, s6
+            0x8205_8005,    // s_addc_u32 s5, s5, 0
+            0x8F07_8201,    // s_lshl_b32 s7, s1, 2
+            0xF408_0202,
+            0x0E00_0000, // s_load_dwordx4 s[8:11], s[4:5], s7
+            S_ENDPGM,
+        ];
+        let layout = [param(Constants, 0, 2)];
+        let code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        assert!(matches!(
+            track(&p, &layout, HwStage::Cs, None),
+            Err(ShaderError::Unsupported {
+                offset: 20,
+                what: "an address with two computed terms"
+            })
+        ));
+    }
+
+    #[test]
+    fn a_scalar_load_with_no_traced_base_can_still_supply_descriptor_words() {
+        let r = track_words(
+            &[
+                0x8F04_8200, // s_lshl_b32 s4, s0, 2 (not a root address)
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0x8F07_8201, // s_lshl_b32 s7, s1, 2
+                0xF408_0202,
+                0x0E00_0000, // s_load_dwordx4 s[8:11], s[4:5], s7
+                0xE030_0000,
+                0x8002_0100, // buffer_load_dword v1, off, s[8:11], 0
+                S_ENDPGM,
+            ],
+            &[param(Constants, 0, 2)],
+            HwStage::Cs,
+        );
+        let load = (0, 3);
+        assert_eq!(r.scalar, [(load, at(MEMORY, 0))]);
+        assert_eq!(r.descriptors[0].source, Source::Loaded { load, first: 0 });
+    }
+
+    #[test]
+    fn a_merged_geometry_shaders_table_pointer_is_at_s16() {
+        // The same table in a merged ES-GS: user data starts at s16, after
+        // eight system SGPRs.
+        let r = track_words(
+            &[
+                0xBE91_0380, // s_mov_b32 s17, 0
+                0xF408_0208,
+                0xFA00_0920, // s_load_dwordx4 s[8:11], s[16:17], 0x920
+                S_ENDPGM,
+            ],
+            &[RootParam {
+                table_offset_dwords: 584,
+                base_register: 202,
+                ..param(Table, 8, 1)
+            }],
+            HwStage::Gs,
+        );
+        assert_eq!(r.scalar, [((0, 1), at(0, 0x920))]);
+    }
+
+    #[test]
+    fn a_merged_geometry_shader_keeps_a_raw_address_and_its_table() {
+        // GS_VoxelizeGeneric: the load at 0xb8 goes through s8, which in a
+        // merged ES-GS is user data 0 and not a root parameter: it is a raw
+        // address. The table the program uses is at 0x920, through s16
+        // (user data 8). The two must not be confused.
+        let r = track_words(
+            &[
+                0x8701_FF09,
+                0x0000_00FF, // s_and_b32 s1, s9, 0xff
+                0xBE80_0308, // s_mov_b32 s0, s8
+                0xF400_0000,
+                0xFA00_00B8, // s_load_dword s0, s[0:1], 0xb8
+                0xBE91_0380, // s_mov_b32 s17, 0
+                0xF408_0208,
+                0xFA00_0920, // s_load_dwordx4 s[8:11], s[16:17], 0x920
+                S_ENDPGM,
+            ],
+            &[RootParam {
+                table_offset_dwords: 584,
+                base_register: 202,
+                ..param(Table, 8, 1)
+            }],
+            HwStage::Gs,
+        );
+        assert_eq!(
+            r.scalar
+                .iter()
+                .map(|(_, a)| (a.param, a.offset))
+                .collect::<Vec<_>>(),
+            [(MEMORY, 0), (0, 0x920)]
+        );
+    }
+
+    #[test]
+    fn a_merged_geometry_shaders_root_descriptor_high_half_is_at_s17() {
+        // A merged ES-GS's user data starts at s16: a root descriptor at
+        // user data 8 has its low half at s16 and its high half at s17. The
+        // tracker must follow the merged placement, not the standalone s9.
+        let r = track_words(
+            &[
+                0x8801_FF11,
+                0x0010_0000, // s_or_b32 s1, s17, 0x100000
+                0xBE80_0310, // s_mov_b32 s0, s16
+                0xBE82_03C1, // s_mov_b32 s2, -1
+                0xBE83_03FF,
+                0x1101_4FAC, // s_mov_b32 s3, 0x11014fac
+                0xF430_0000,
+                0xFA00_0000, // s_buffer_load_dwordx16 s[0:15], s[0:3], null
+                S_ENDPGM,
+            ],
+            &[param(Descriptor, 8, 2)],
+            HwStage::Gs,
+        );
+        assert_eq!(
+            r.descriptors[0].source,
+            Source::Built {
+                address: at(0, 0),
+                bits: 0x10_0000,
+                words: [u32::MAX, 0x1101_4FAC]
+            }
+        );
+        assert_eq!(
+            r.params.iter().map(|p| (p.1, p.2)).collect::<Vec<_>>(),
+            [(0, 0), (0, 1)]
+        );
     }
 
     #[test]
@@ -4492,5 +4708,252 @@ pub(crate) mod tests {
             "guarded join should resolve the immediate sampler from the live arm: {:?}",
             r.descriptors
         );
+    }
+
+    #[test]
+    fn root_constant_zero_offsets_tables_and_root_descriptors() {
+        // RootType::Constants dword 0 (s0) as an SMEM soffset and via s_add_u32
+        // on a descriptor table base (s2).
+        let r = track_words(
+            &[
+                0xBE84_0302, // s_mov_b32 s4, s2
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202,
+                0x0000_0020, // s_load_dwordx4 s[8:11], s[4:5], s0 offset:0x20
+                0x8006_0002, // s_add_u32 s6, s2, s0
+                0xBE87_0380, // s_mov_b32 s7, 0
+                0xF408_0303,
+                0xFA00_0040, // s_load_dwordx4 s[12:15], s[6:7], 0x40
+                0xE030_1000,
+                0x8002_0100, // buffer_load_dword v1, v0, s[8:11], 0 offen
+                0xE070_1000,
+                0x8003_0100, // buffer_store_dword v1, v0, s[12:15], 0 offen
+                S_ENDPGM,
+            ],
+            &[param(Constants, 0, 2), param(Table, 2, 1)],
+            HwStage::Cs,
+        );
+        let c0 = r.params.iter().find(|p| (p.1, p.2) == (0, 0)).unwrap().0;
+        assert_eq!(
+            r.scalar,
+            [
+                (
+                    (0, 2),
+                    Address {
+                        param: 1,
+                        offset: 0x20,
+                        dynamic: Some(c0),
+                        dynamic2: None,
+                    },
+                ),
+                (
+                    (0, 5),
+                    Address {
+                        param: 1,
+                        offset: 0x40,
+                        dynamic: Some(c0),
+                        dynamic2: None,
+                    },
+                ),
+            ]
+        );
+        assert_eq!(r.descriptors.len(), 2);
+
+        // RootType::Constants dword 0 spilled through a VGPR lane and used as a
+        // table soffset.
+        let spilled = track_words(
+            &[
+                0xD761_0000,
+                0x0001_0600, // v_writelane_b32 v0, s0, 3
+                0xD760_0004,
+                0x0001_0700, // v_readlane_b32 s4, v0, 3
+                0xBE87_0380, // s_mov_b32 s7, 0
+                0xF408_0203,
+                0x0800_0000, // s_load_dwordx4 s[8:11], s[6:7], s4
+                S_ENDPGM,
+            ],
+            &[param(Constants, 0, 2), param(Table, 6, 1)],
+            HwStage::Cs,
+        );
+        let sc0 = spilled
+            .params
+            .iter()
+            .find(|p| (p.1, p.2) == (0, 0))
+            .unwrap()
+            .0;
+        assert_eq!(
+            spilled.scalar,
+            [(
+                (0, 3),
+                Address {
+                    param: 1,
+                    offset: 0,
+                    dynamic: Some(sc0),
+                    dynamic2: None,
+                },
+            )]
+        );
+
+        // RootType::Constants dword 0 as byte offset on RootType::Descriptor
+        // (s_load_dword and global_load_dword), while (dword 0, dword 1) as a
+        // 64-bit pointer still classifies as MEMORY.
+        let desc = track_words(
+            &[
+                0xF400_0101,
+                0x0000_0008, // s_load_dword s4, s[2:3], s0 offset:0x8
+                0x7E02_0200, // v_mov_b32 v1, s0
+                0xDC30_800C,
+                0x0202_0001, // global_load_dword v2, v1, s[2:3] offset:12
+                0x4A06_0290, // v_add_nc_u32 v3, 16, v1
+                0xDC30_8004,
+                0x0402_0003, // global_load_dword v4, v3, s[2:3] offset:4
+                0xF400_0180,
+                0xFA00_0000, // s_load_dword s6, s[0:1], null
+                0xDC30_8000,
+                0x0500_0000, // global_load_dword v5, v0, s[0:1]
+                S_ENDPGM,
+            ],
+            &[param(Constants, 0, 2), param(Descriptor, 2, 2)],
+            HwStage::Cs,
+        );
+        let dc0 = desc.params.iter().find(|p| (p.1, p.2) == (0, 0)).unwrap().0;
+        assert_eq!(
+            desc.scalar,
+            [
+                (
+                    (0, 0),
+                    Address {
+                        param: 1,
+                        offset: 8,
+                        dynamic: Some(dc0),
+                        dynamic2: None,
+                    },
+                ),
+                (
+                    (0, 2),
+                    Address {
+                        param: 1,
+                        offset: 12,
+                        dynamic: Some(dc0),
+                        dynamic2: None,
+                    },
+                ),
+                (
+                    (0, 4),
+                    Address {
+                        param: 1,
+                        offset: 20,
+                        dynamic: Some(dc0),
+                        dynamic2: None,
+                    },
+                ),
+                ((0, 5), at(MEMORY, 0)),
+                ((0, 6), at(MEMORY, 0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn root_constant_zero_offsets_emit_to_dxil() {
+        use crate::native::{ComputeIo, NativeProgram, ResourceType, StageIo, UsedResource};
+
+        let words: &[u32] = &[
+            0xBE86_0302, // s_mov_b32 s6, s2
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0xF408_0203,
+            0x0000_0000, // s_load_dwordx4 s[8:11], s[6:7], s0
+            0x800C_0002, // s_add_u32 s12, s2, s0
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0xF408_0306,
+            0xFA00_0020, // s_load_dwordx4 s[12:15], s[12:13], 0x20
+            0x7E02_0200, // v_mov_b32 v1, s0
+            0xDC30_8008,
+            0x0204_0001, // global_load_dword v2, v1, s[4:5] offset:8
+            0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+            0xE030_1000,
+            0x8002_0300, // buffer_load_dword v3, v0, s[8:11], 0 offen
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0x4A04_0702, // v_add_nc_u32 v2, v2, v3
+            0xE070_1000,
+            0x8003_0200, // buffer_store_dword v2, v0, s[12:15], 0 offen
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                RootParam {
+                    slot: 0,
+                    ..param(Constants, 0, 2)
+                },
+                RootParam {
+                    slot: 1,
+                    ..param(Table, 2, 1)
+                },
+                RootParam {
+                    slot: 2,
+                    ..param(Descriptor, 4, 2)
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 2,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: Table,
+                    table_offset_dwords: 8,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 2,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: Descriptor,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 2,
+                    user_data: 4,
+                    slot: 2,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 6 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let res = track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        assert!(!res.scalar.iter().any(|(_, a)| a.param == MEMORY));
+        let io = crate::io::raise(&p, &native).unwrap();
+        let bytes = crate::dxbc::build(&[]);
+        let empty = crate::Container::parse(&bytes).unwrap();
+        let shader = crate::emit::emit(&empty, &native, &p, &st, &io, &res).unwrap();
+        assert!(shader.user_data.contains(&crate::emit::UserData {
+            index: 0,
+            slot: 0,
+            root: Constants,
+            dword: 0,
+        }));
+        #[cfg(windows)]
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut shader.dxil.clone())
+                .expect("DXIL validation failed");
+        }
     }
 }
