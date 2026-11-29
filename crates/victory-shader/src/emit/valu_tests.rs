@@ -1306,6 +1306,52 @@ fn v_sin_and_v_cos_f32_reduce_large_turns() {
     });
 }
 
+/// RDNA2 ISA 12.8, opcode 12: nearest integer with ties towards +infinity.
+/// The exact-sum cases were also measured on gfx1036 by Lyrnc:
+/// https://github.com/Marvisak/VIctory/pull/605#issuecomment-7123302580
+#[test]
+fn v_cvt_rpi_i32_f32_rounds_without_an_intermediate_f32_sum() {
+    let shader = build_valu_cs(&[vop1(0x00C, 0, vgpr(1))]);
+    let cases: &[(u32, u32)] = &[
+        (0x0000_0000, 0x0000_0000), // +0
+        (0x8000_0000, 0x0000_0000), // -0
+        (0x3EFF_FFFF, 0x0000_0000), // just below 0.5; f32(x + 0.5) rounds to 1
+        (0x3F00_0000, 0x0000_0001), // 0.5
+        (0x3F00_0001, 0x0000_0001), // just above 0.5
+        (0xBEFF_FFFF, 0x0000_0000), // just above -0.5
+        (0xBF00_0000, 0x0000_0000), // -0.5
+        (0xBF00_0001, 0xFFFF_FFFF), // just below -0.5
+        (0x3F80_0000, 0x0000_0001), // 1
+        (0xBF80_0000, 0xFFFF_FFFF), // -1
+        (0x3FC0_0000, 0x0000_0002), // 1.5
+        (0xBFC0_0000, 0xFFFF_FFFF), // -1.5
+        (0x4020_0000, 0x0000_0003), // 2.5
+        (0xC020_0000, 0xFFFF_FFFE), // -2.5
+        (0x4B00_0001, 0x0080_0001), // 2^23 + 1, already integral
+        (0x4B00_0003, 0x0080_0003), // 2^23 + 3
+        (0x4B7F_FFFF, 0x00FF_FFFF), // 2^24 - 1
+        (0xCB00_0001, 0xFF7F_FFFF), // -(2^23 + 1)
+        (0xCB7F_FFFF, 0xFF00_0001), // -(2^24 - 1)
+        (0x4EFF_FFFF, 0x7FFF_FF80), // largest f32 below 2^31
+        (0x4F00_0000, 0x7FFF_FFFF), // 2^31 saturates
+        (0xCF00_0000, 0x8000_0000), // -2^31
+        (0xCF00_0001, 0x8000_0000), // below -2^31 saturates
+        (0x7F7F_FFFF, 0x7FFF_FFFF), // largest finite f32
+        (0xFF7F_FFFF, 0x8000_0000), // smallest finite f32
+        (0x7F80_0000, 0x7FFF_FFFF), // +infinity
+        (0xFF80_0000, 0x8000_0000), // -infinity
+    ];
+    let inputs: Vec<[u32; 4]> = cases.iter().map(|&(x, _)| [x, 0, 0, 0]).collect();
+    run_cases(&shader, &inputs, |backend, i, inp, got| {
+        let want = cases[i].1;
+        assert_eq!(
+            got, want,
+            "{backend}: v_cvt_rpi_i32_f32({:#010x}) = {got:#010x}, want {want:#010x}",
+            inp[0],
+        );
+    });
+}
+
 #[test]
 fn v_cvt_u16_and_i16_f16_saturate() {
     // v_mov_b32 v0, 0; v_cvt_u16_f16 / v_cvt_i16_f16 v0, v1 (VOP1 0x052 / 0x053).
