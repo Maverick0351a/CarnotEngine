@@ -201,7 +201,21 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
             Some(MeshLink::Pixel) => emit::link_pixel(c),
             Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
         };
-        emit::with_program(&hash[..16], || if masked { emit::with_pixel_mask(run) } else { run() })
+        emit::with_program(&hash[..16], || {
+            let out = if masked { emit::with_pixel_mask(run) } else { run() };
+            // (The programs still held to their header's LDS size, to find the face ones
+            // missing from the exempt list.)
+            #[cfg(feature = "diagnostics")]
+            if emit::lds_clamped() > 0 {
+                tracing::info!(
+                    shader = %&hash[..16],
+                    accesses = emit::lds_clamped(),
+                    mesh = emit::lds_clamped_mesh(),
+                    "LDS bounds kept"
+                );
+            }
+            out
+        })
         .map_err(|e| e.to_string())
     };
     let mut key = build();
