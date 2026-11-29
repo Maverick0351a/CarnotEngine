@@ -831,7 +831,7 @@ fn record(
     unsafe {
         if first {
             // What earlier lists' shaders wrote, first.
-            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            crate::barstat::rb(list, &[D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                 Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                 Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -841,17 +841,17 @@ fn record(
                 },
             }]);
         } else {
-            list.ResourceBarrier(&[transition(between, constants, dest)]);
+            crate::barstat::rb(list, &[transition(between, constants, dest)]);
         }
         for &(buffer, offset, at, len) in reads {
             list.CopyBufferRegion(between, at, buffer, offset, len);
         }
-        list.ResourceBarrier(&barriers);
+        crate::barstat::rb(list, &barriers);
         for &(buffer, offset, at, len) in writes {
             list.CopyBufferRegion(buffer, offset, between, at, len);
         }
         if !done.is_empty() {
-            list.ResourceBarrier(&done);
+            crate::barstat::rb(list, &done);
         }
     }
 }
@@ -2058,8 +2058,7 @@ mod tests {
                     a.list.CopyBufferRegion(&slow_to, 0, &slow_from, 0, 64 << 20);
                 }
                 a.list.CopyBufferRegion(&first.buffer, 4500, &upload, 0, 300);
-                a.list
-                    .ResourceBarrier(&[transition(&first.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+                crate::barstat::rb(&a.list, &[transition(&first.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
             }
             a.close();
             host.execute_own(&a);

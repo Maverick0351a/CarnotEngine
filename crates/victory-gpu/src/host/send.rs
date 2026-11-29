@@ -395,7 +395,7 @@ impl Own {
         // SAFETY: the caller's; live objects.
         unsafe {
             if !first.is_empty() {
-                list.ResourceBarrier(&first);
+                crate::barstat::rb(list, &first);
             }
             if let Some(pass) = pass(host)
                 && self.copies.iter().any(|c| c.pairs.1 > 0)
@@ -418,7 +418,7 @@ impl Own {
                 }
             }
             if !last.is_empty() {
-                list.ResourceBarrier(&last);
+                crate::barstat::rb(list, &last);
             }
         }
     }

@@ -257,7 +257,7 @@ mod tests {
                 for (dst, src, len) in [(0, 3, 13), (300, 311, 257), (600, 3, 13)] {
                     list.CopyBufferRegion(&card, dst, bounce, src, len);
                 }
-                list.ResourceBarrier(&[transition(&card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                crate::barstat::rb(&list, &[transition(&card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 list.CopyBufferRegion(&readback, 0, &card, 0, 1024);
                 list.Close().unwrap();
                 host.queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);

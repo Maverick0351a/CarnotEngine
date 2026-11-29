@@ -8301,7 +8301,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 };
 
                 harness.list.CopyBufferRegion(&src_buf, 0, &upload_src, 0, 100);
-                harness.list.ResourceBarrier(&[transition(
+                crate::barstat::rb(&harness.list, &[transition(
                     &src_buf,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -8438,7 +8438,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     }
 
                     harness.list.CopyBufferRegion(&dst_buf, 0, &upload_dst, 0, 100);
-                    harness.list.ResourceBarrier(&[transition(
+                    crate::barstat::rb(&harness.list, &[transition(
                         &dst_buf,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -8453,7 +8453,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     );
                     harness.list.Dispatch(1, 1, 1);
 
-                    harness.list.ResourceBarrier(&[
+                    crate::barstat::rb(&harness.list, &[
                         transition(
                             &out_buf,
                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -8467,7 +8467,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     ]);
                     harness.list.CopyBufferRegion(&readback, 0, &out_buf, 0, 16);
                     harness.list.CopyBufferRegion(&readback, 16, &dst_buf, 0, 100);
-                    harness.list.ResourceBarrier(&[
+                    crate::barstat::rb(&harness.list, &[
                         transition(
                             &out_buf,
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
