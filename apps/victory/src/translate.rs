@@ -416,6 +416,40 @@ fn may_hold_shaders(path: &std::path::Path) -> bool {
     }
 }
 
+/// One file at a time. A single worker cannot overlap another file here,
+/// so use the caller rather than spawning a thread and immediately joining it.
+fn for_sources<T: Sync>(jobs: &[T], threads: usize, work: impl Fn(&T) + Sync) {
+    match threads.min(jobs.len()) {
+        0 => (),
+        1 => jobs.iter().for_each(work),
+        n => {
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..n {
+                    s.spawn(|| {
+                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            work(job);
+                        }
+                    });
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn precompile_visits_each_source_once_and_singletons_stay_on_the_caller() {
+    let caller = std::thread::current().id();
+    for (n, threads) in [(0, 8), (1, 8), (7, 1), (137, 6)] {
+        let jobs: Vec<_> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+        for_sources(&jobs, threads, |seen| {
+            if n.min(threads) == 1 { assert_eq!(caller, std::thread::current().id()); }
+            seen.fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(jobs.into_iter().all(|s| s.into_inner() == 1));
+    }
+}
+
 /// Every shader found into the cache runs translate from.
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let cfg = victory_core::Config::load()?;
@@ -439,30 +473,23 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                 continue;
             };
             let jobs = sources(&data);
-            let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let Some(bytes) = job.bytes() else { continue };
-                            let hash = blake3::hash(&bytes);
-                            if !lock(&seen).insert(hash) {
-                                continue;
-                            }
-                            match victory_hle::modules::d3d12x::precompile(&bytes) {
-                                Ok(_) => {
-                                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                                    if n.is_multiple_of(1000) {
-                                        println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
-                                    }
-                                }
-                                Err(why) => {
-                                    let mut failed = lock(&failed);
-                                    failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
-                                }
-                            }
+            for_sources(&jobs, threads, |job| {
+                let Some(bytes) = job.bytes() else { return };
+                let hash = blake3::hash(&bytes);
+                if !lock(&seen).insert(hash) {
+                    return;
+                }
+                match victory_hle::modules::d3d12x::precompile(&bytes) {
+                    Ok(_) => {
+                        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n.is_multiple_of(1000) {
+                            println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
                         }
-                    });
+                    }
+                    Err(why) => {
+                        let mut failed = lock(&failed);
+                        failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
+                    }
                 }
             });
         }
