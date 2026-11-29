@@ -780,12 +780,25 @@ impl Menu {
     /// Starts the launcher again in a new console, a few seconds on, and ends this run.
     /// `preload`: the launcher makes every shader first (`VICTORY_PRELOAD=1`, for that start alone).
     fn restart(&mut self, preload: bool) {
-        let Some(play) = std::env::var_os("VICTORY_MENU_PLAY") else {
-            self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
-            return;
+        self.restart_as(preload, false);
+    }
+
+    /// [`Menu::restart`]; `own_command`: without the launcher's line (a start of victory.exe by
+    /// hand), with the command this process was started with (a save import, which must not
+    /// leave the game running; the settings' restarts keep asking for the launcher).
+    fn restart_as(&mut self, preload: bool, own_command: bool) {
+        let quoted = |s: &std::ffi::OsStr| format!("'{}'", s.to_string_lossy().replace('\'', "''"));
+        let (play, args) = match std::env::var_os("VICTORY_MENU_PLAY") {
+            Some(play) => (play.to_string_lossy().replace('\'', "''"), get("VICTORY_MENU_ARGS")),
+            None => {
+                let Some(exe) = std::env::current_exe().ok().filter(|_| own_command) else {
+                    self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
+                    return;
+                };
+                let args: Vec<String> = std::env::args_os().skip(1).map(|a| quoted(&a)).collect();
+                (exe.to_string_lossy().replace('\'', "''"), args.join(" "))
+            }
         };
-        let play = play.to_string_lossy().replace('\'', "''");
-        let args = get("VICTORY_MENU_ARGS");
         // The preload is asked by VICTORY_PRELOAD=1, which both launchers read (victory.exe's is
         // `--preload`, the script's `-Preload`: the script's flag given to victory.exe was refused,
         // and the window closed before it could be read, 2026-11-27). A launcher that fails keeps
@@ -904,10 +917,12 @@ impl Menu {
             return;
         }
         tracing::info!(name, "settings menu: save import staged; put in place at the next start");
-        if std::env::var_os("VICTORY_MENU_PLAY").is_some() {
-            self.restart(false);
-        } else {
-            self.note = "IMPORTED: CLOSE THE GAME AND START IT AGAIN".to_owned();
+        // At once, before an autosave of this run (the staged save replaces the live one at
+        // the start, so the import itself is safe either way). Back here only if it failed.
+        self.note.clear();
+        self.restart_as(false, true);
+        if !self.note.is_empty() {
+            self.note = "IMPORTED, BUT THE RESTART FAILED: CLOSE THE GAME NOW".to_owned();
         }
     }
 
