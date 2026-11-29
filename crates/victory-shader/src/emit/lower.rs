@@ -4011,11 +4011,17 @@ impl<'a> Lower<'a> {
         if !nan_scrub() {
             return f;
         }
-        // |f| >= inf, unordered: true for NaN too (an infinity alone whitened the picture).
+        self.scrub_nan_value(f)
+    }
+
+    fn scrub_nan_value(&mut self, f: V) -> V {
+        // Integer bit test so host drivers (NVIDIA fast-math) cannot fold NaN checks away.
         let c = self.cur;
-        let a = self.unary(6, f);
-        let inf = self.s.m.f32(0x7f80_0000);
-        let bad = self.s.m.cmp(c, pred::UGE, a, inf);
+        let bits = self.as_int(f);
+        let mask = self.s.m.i32(0x7FFF_FFFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mask);
+        let inf = self.s.m.i32(0x7F80_0000);
+        let bad = self.s.m.cmp(c, pred::IUGE, abs, inf);
         let zero = self.s.m.f32(0);
         self.s.m.select(c, bad, zero, f)
     }
@@ -4163,13 +4169,18 @@ impl<'a> Lower<'a> {
         if !hdr_clamp() {
             return f;
         }
+        self.clamp_hdr_value(f)
+    }
+
+    fn clamp_hdr_value(&mut self, f: V) -> V {
         let c = self.cur;
         let min = self.s.m.f32((-HDR_MAX).to_bits());
         let max = self.s.m.f32(HDR_MAX.to_bits());
+        let zero = self.s.m.f32(0);
         let lo = self.binary(35, f, min); // FMax
         let hi = self.binary(36, lo, max); // FMin
         let nan = self.is_nan_f32(f);
-        self.s.m.select(c, nan, max, hi)
+        self.s.m.select(c, nan, zero, hi)
     }
 
     /// Whether an f32 value is NaN, tested in integer arithmetic so host
