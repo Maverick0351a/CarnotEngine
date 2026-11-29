@@ -1110,9 +1110,6 @@ impl<'a> Tracer<'a> {
 
     /// `hi` adds something (with carry) to `high`: `s_addc_u32`,
     /// `s_add_u32 ... src_scc`, or `v_add_co_ci_u32` with `high` as an operand.
-    fn carried(&self, hi: Term, high: Value) -> bool {
-    /// `hi` adds something (with carry) to `high`: `s_addc_u32` or
-    /// `v_add_co_ci_u32` with `high` as an operand.
     fn carried(&self, hi: Term, high: Value, known: &[(Bool, bool)]) -> bool {
         let Term::Value(v) = hi else { return false };
         if v == high {
@@ -1155,7 +1152,7 @@ impl<'a> Tracer<'a> {
             return self.carried(self.vorigin(lane, known), high, known);
         }
         if let Some(x) = self.add_scc(v) {
-            return self.carried(x, high);
+            return self.carried(x, high, known);
         }
         if let Some((_, [a, b])) = self.sop2(v, &["s_addc_u32"]) {
             return self.carried(a, high, known) || self.carried(b, high, known);
@@ -5343,107 +5340,6 @@ pub(crate) mod tests {
             lanes(&p).as_ref(),
         )
         .unwrap_err();
-    fn a_guarded_move_is_folded_only_for_lanes_that_run_it() {
-        let words: &[u32] = &[
-            0x7E02_0280, // v_mov_b32 v1, 0
-            0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
-            0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
-            0x7E02_0284, // v_mov_b32 v1, 4
-            0xDC30_800C,
-            0x0300_0001, // global_load_dword v3, v1, s[0:1] offset:12
-            0x897E_147E, // s_xor_b32 exec_lo, exec_lo, s20
-            0xDC30_800C,
-            0x0400_0001, // global_load_dword v4, v1, s[0:1] offset:12
-            0xBEFE_0314, // s_mov_b32 exec_lo, s20
-            0x7E04_0301, // v_mov_b32 v2, v1
-            0xDC30_800C,
-            0x0500_0002, // global_load_dword v5, v2, s[0:1] offset:12
-            S_ENDPGM,
-        ];
-        let code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let p = crate::ir::build(&code, false, 6).unwrap();
-        let st = crate::structure::structure(&p).unwrap();
-        let res = track(&p, &[param(Descriptor, 0, 2)], HwStage::Cs, Some(&st)).unwrap();
-        let guarded = p.blocks[0].insts[3].write(Reg::V(1)).unwrap();
-        let dynamic = Address {
-            dynamic: Some(guarded),
-            ..at(0, 12)
-        };
-        assert_eq!(
-            res.scalar,
-            [((0, 4), at(0, 16)), ((0, 6), dynamic), ((0, 9), dynamic)]
-        );
-    }
-
-    #[test]
-    fn guarded_add_folds_inside_guard_and_stays_dynamic_after_restore() {
-        let words: &[u32] = &[
-            0x7E02_0280, // v_mov_b32 v1, 0
-            0x7E04_0280, // v_mov_b32 v2, 0
-            0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
-            0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
-            0x4A04_0284, // v_add_nc_u32 v2, 4, v1
-            0xBEFE_0314, // s_mov_b32 exec_lo, s20
-            0x4A06_0488, // v_add_nc_u32 v3, 8, v2
-            0x4A08_068C, // v_add_nc_u32 v4, 12, v3
-            0xDC30_8000,
-            0x0500_0004, // global_load_dword v5, v4, s[0:1]
-            0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
-            0xDC30_8000,
-            0x0600_0004, // global_load_dword v6, v4, s[0:1]
-            S_ENDPGM,
-        ];
-        let code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let p = crate::ir::build(&code, false, 7).unwrap();
-        let st = crate::structure::structure(&p).unwrap();
-        let res = track(&p, &[param(Descriptor, 0, 2)], HwStage::Cs, Some(&st)).unwrap();
-        let guarded = p.blocks[0].insts[4].write(Reg::V(2)).unwrap();
-        let wide = Address {
-            dynamic: Some(guarded),
-            ..at(0, 20)
-        };
-        assert_eq!(res.scalar, [((0, 8), wide), ((0, 10), at(0, 24))]);
-    }
-
-    #[test]
-    fn a_guarded_high_half_carry_requires_exec_coverage() {
-        let guarded_only: &[u32] = &[
-            0xD70F_1601,
-            0x0002_0000, // v_add_co_u32 v1, s22, s0, v0
-            0x7E04_0201, // v_mov_b32 v2, s1
-            0x7E06_0280, // v_mov_b32 v3, 0
-            0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
-            0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
-            0xD528_6A02,
-            0x005A_0601, // v_add_co_ci_u32 v2, vcc_lo, s1, v3, s22
-            0xDC30_8000,
-            0x037D_0001, // global_load_dword v3, v[1:2], off
-            S_ENDPGM,
-        ];
-        let r = track_words(guarded_only, &[param(Descriptor, 0, 2)], HwStage::Cs);
-        assert_eq!((r.scalar[0].1.param, r.scalar[0].1.offset), (0, 0));
-        assert!(r.scalar[0].1.dynamic.is_some());
-
-        let with_restored: &[u32] = &[
-            0xD70F_1601,
-            0x0002_0000, // v_add_co_u32 v1, s22, s0, v0
-            0x7E04_0201, // v_mov_b32 v2, s1
-            0x7E06_0280, // v_mov_b32 v3, 0
-            0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
-            0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
-            0xD528_6A02,
-            0x005A_0601, // v_add_co_ci_u32 v2, vcc_lo, s1, v3, s22
-            0xDC30_8000,
-            0x037D_0001, // global_load_dword v3, v[1:2], off
-            0xBEFE_0314, // s_mov_b32 exec_lo, s20
-            0xDC30_8000,
-            0x047D_0001, // global_load_dword v4, v[1:2], off
-            S_ENDPGM,
-        ];
-        let code: Vec<_> = with_restored.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let p = crate::ir::build(&code, false, 8).unwrap();
-        let st = crate::structure::structure(&p).unwrap();
-        let err = track(&p, &[param(Descriptor, 0, 2)], HwStage::Cs, Some(&st)).unwrap_err();
         assert!(
             matches!(
                 err,
@@ -5453,6 +5349,10 @@ pub(crate) mod tests {
                 }
             ),
             "{err:?}"
+        );
+    }
+
+    #[test]
     fn three_xor_swap_tracks_32bit_64bit_and_vcc_exchanges() {
         // 32-bit SGPR swap: s2 <-> s8 via s_xor_b32.
         let r32 = track_words(
@@ -5593,4 +5493,119 @@ pub(crate) mod tests {
             }
         );
     }
+
+    #[test]
+    fn a_guarded_move_is_folded_only_for_lanes_that_run_it() {
+        let words: &[u32] = &[
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+            0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
+            0x7E02_0284, // v_mov_b32 v1, 4
+            0xDC30_800C,
+            0x0300_0001, // global_load_dword v3, v1, s[0:1] offset:12
+            0x897E_147E, // s_xor_b32 exec_lo, exec_lo, s20
+            0xDC30_800C,
+            0x0400_0001, // global_load_dword v4, v1, s[0:1] offset:12
+            0xBEFE_0314, // s_mov_b32 exec_lo, s20
+            0x7E04_0301, // v_mov_b32 v2, v1
+            0xDC30_800C,
+            0x0500_0002, // global_load_dword v5, v2, s[0:1] offset:12
+            S_ENDPGM,
+        ];
+        let code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 6).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let res = track(&p, &[param(Descriptor, 0, 2)], HwStage::Cs, Some(&st)).unwrap();
+        let guarded = p.blocks[0].insts[3].write(Reg::V(1)).unwrap();
+        let dynamic = Address {
+            dynamic: Some(guarded),
+            ..at(0, 12)
+        };
+        assert_eq!(
+            res.scalar,
+            [((0, 4), at(0, 16)), ((0, 6), dynamic), ((0, 9), dynamic)]
+        );
+    }
+
+    #[test]
+    fn guarded_add_folds_inside_guard_and_stays_dynamic_after_restore() {
+        let words: &[u32] = &[
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+            0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
+            0x4A04_0284, // v_add_nc_u32 v2, 4, v1
+            0xBEFE_0314, // s_mov_b32 exec_lo, s20
+            0x4A06_0488, // v_add_nc_u32 v3, 8, v2
+            0x4A08_068C, // v_add_nc_u32 v4, 12, v3
+            0xDC30_8000,
+            0x0500_0004, // global_load_dword v5, v4, s[0:1]
+            0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
+            0xDC30_8000,
+            0x0600_0004, // global_load_dword v6, v4, s[0:1]
+            S_ENDPGM,
+        ];
+        let code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 7).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let res = track(&p, &[param(Descriptor, 0, 2)], HwStage::Cs, Some(&st)).unwrap();
+        let guarded = p.blocks[0].insts[4].write(Reg::V(2)).unwrap();
+        let wide = Address {
+            dynamic: Some(guarded),
+            ..at(0, 20)
+        };
+        assert_eq!(res.scalar, [((0, 8), wide), ((0, 10), at(0, 24))]);
+    }
+
+    #[test]
+    fn a_guarded_high_half_carry_requires_exec_coverage() {
+        let guarded_only: &[u32] = &[
+            0xD70F_1601,
+            0x0002_0000, // v_add_co_u32 v1, s22, s0, v0
+            0x7E04_0201, // v_mov_b32 v2, s1
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+            0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
+            0xD528_6A02,
+            0x005A_0601, // v_add_co_ci_u32 v2, vcc_lo, s1, v3, s22
+            0xDC30_8000,
+            0x037D_0001, // global_load_dword v3, v[1:2], off
+            S_ENDPGM,
+        ];
+        let r = track_words(guarded_only, &[param(Descriptor, 0, 2)], HwStage::Cs);
+        assert_eq!((r.scalar[0].1.param, r.scalar[0].1.offset), (0, 0));
+        assert!(r.scalar[0].1.dynamic.is_some());
+
+        let with_restored: &[u32] = &[
+            0xD70F_1601,
+            0x0002_0000, // v_add_co_u32 v1, s22, s0, v0
+            0x7E04_0201, // v_mov_b32 v2, s1
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+            0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
+            0xD528_6A02,
+            0x005A_0601, // v_add_co_ci_u32 v2, vcc_lo, s1, v3, s22
+            0xDC30_8000,
+            0x037D_0001, // global_load_dword v3, v[1:2], off
+            0xBEFE_0314, // s_mov_b32 exec_lo, s20
+            0xDC30_8000,
+            0x047D_0001, // global_load_dword v4, v[1:2], off
+            S_ENDPGM,
+        ];
+        let code: Vec<_> = with_restored.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 8).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let err = track(&p, &[param(Descriptor, 0, 2)], HwStage::Cs, Some(&st)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ShaderError::Unsupported {
+                    what: UNTRACKED_HIGH,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
 }

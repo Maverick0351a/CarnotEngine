@@ -1136,11 +1136,17 @@ fn emit_strict_prefers_exact_wave32_over_fold_and_defers_over_255_vgpr_fold() {
         "approximate-only program within 255 host regs should still fold"
     );
 
-    let mut big_native = native(&approx_words, 128, 0);
-    big_native.vgprs = 129;
-    let big_shader = translate_strict(&big_native);
-    assert_ne!(
-        big_shader.dxil, small_folded.dxil,
-        "program whose folded form exceeds 255 host regs should not eagerly fold ahead of local waves"
-    );
+    // With folding on (`VICTORY_WAVE_FOLDED=1`) a program whose folded form exceeds 255
+    // host regs is not folded ahead of local waves. With it off (the default), every
+    // program is folded before the wave-wide forms, big ones too: those forms made
+    // foliage flicker (v2026.11.29.03).
+    if crate::fold::enabled() {
+        let mut big_native = native(&approx_words, 128, 0);
+        big_native.vgprs = 129;
+        let big_shader = translate_strict(&big_native);
+        assert_ne!(
+            big_shader.dxil, small_folded.dxil,
+            "program whose folded form exceeds 255 host regs should not eagerly fold ahead of local waves"
+        );
+    }
 }
