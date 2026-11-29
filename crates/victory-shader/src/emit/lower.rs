@@ -13941,7 +13941,19 @@ impl<'a> Lower<'a> {
         // lowered they keep drawing with that zero.
         static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let strict = *STRICT.get_or_init(|| std::env::var_os("VICTORY_STRICT_JOINS").is_some());
-        let mut work: Vec<Value> = if strict {
+        // A folded program (`crate::fold`) reads its EXEC pair as a number wherever the console
+        // reads a first lane (`s_cmp_lg_u32 E.lo, 0`: which half holds the first lane). Where
+        // that pair comes through a join that only a loop header's join reads, the zero above
+        // said "no lane in the lower half" from the second iteration on: the read took the
+        // upper half's first lane, and with no lane there a stale one. A word loop's counter
+        // read so never moved (`ptfx_CS_lightAtlas_Sprite`: every wave of 32 sprites or fewer
+        // ran to the iteration limit, 60-80 ms of the card each, and its lanes left without
+        // their store). So there the joins of lane masks are read too, whatever the switch:
+        // a mask has a DXIL form, the ballot of its lanes. (18 of the title's programs come
+        // out otherwise: the particles' light atlas, the shadow masks, the water's volume
+        // light, the scattering gather and the particle updates; all 26,084 still translate.)
+        let folded = FOLDED.get();
+        let mut work: Vec<Value> = if strict || folded {
             self.read_phis.iter().copied().collect()
         } else {
             Vec::new()
@@ -13951,7 +13963,8 @@ impl<'a> Lower<'a> {
                 continue;
             };
             for &a in &p.blocks[b].phis[i].args {
-                if self.phi_at.contains_key(&a) && self.read_phis.insert(a) {
+                let taken = strict || st.masks.contains_key(&a) || st.highs.contains_key(&a);
+                if taken && self.phi_at.contains_key(&a) && self.read_phis.insert(a) {
                     work.push(a);
                 }
             }
