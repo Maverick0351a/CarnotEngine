@@ -7,6 +7,18 @@ use crate::{Console, Unimplemented};
 #[path = "native_1440p.rs"]
 mod native_1440p;
 
+#[path = "heap_budget.rs"]
+mod heap_budget;
+
+/// The image folder `images` with `suffix` added to its name, made if it is
+/// missing: an image patched further goes beside the others.
+fn image_folder_with(images: &Path, suffix: &str) -> Result<std::path::PathBuf> {
+    let name = images.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let dir = images.with_file_name(format!("{name}-{suffix}"));
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(dir)
+}
+
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
 
@@ -372,8 +384,52 @@ pub fn run(
                 cfg.cache_subdir("images")?
             }
         }
+    } else if std::env::var("VICTORY_NATIVE_4K").as_deref() == Ok("1") && matches!(console, Console::SeriesX) {
+        // The scene at the output's size with no upscaler at all: the stock
+        // path, its temporal pass at scale 1 (`prepare_native_scene`). With
+        // DLSS on, `VICTORY_DLSS_MODE=dlaa` above is the full-size scene.
+        match native_1440p::prepare_native_scene(&mut prepared) {
+            Ok(()) => {
+                println!("display        the title's output, scene at its full size through the title's own temporal pass (no upscaler)");
+                cfg.cache_subdir("images/native-scene")?
+            }
+            Err(e) => {
+                println!("display        the full-size scene was not patched in: {e:#}");
+                cfg.cache_subdir("images")?
+            }
+        }
     } else {
         cfg.cache_subdir("images")?
+    };
+    // Room for a full-size scene on Series X (`heap_budget`): the title's
+    // render-target heap and its scene pool made bigger, each in a folder of
+    // its own beside the others.
+    let series_x = matches!(console, Console::SeriesX);
+    let images = match heap_budget::rt_heap_asked().filter(|_| series_x) {
+        Some(bytes) => match heap_budget::prepare_rt_heap(&mut prepared, bytes) {
+            Ok(()) => {
+                println!("memory         render-target heap {} MB (stock 2199 MB)", bytes >> 20);
+                image_folder_with(&images, &format!("rtheap{}", bytes >> 20))?
+            }
+            Err(e) => {
+                println!("memory         the render-target heap was not made bigger: {e:#}");
+                images
+            }
+        },
+        None => images,
+    };
+    let images = match heap_budget::scene_pool_asked().filter(|_| series_x) {
+        Some(units) => match heap_budget::prepare_scene_pool(&mut prepared, units) {
+            Ok(array) => {
+                println!("memory         scene pool {} MB (stock 710 MB), its array of units in a new section at +{array:#x}", units / 16);
+                image_folder_with(&images, &format!("scenepool{}", units / 16))?
+            }
+            Err(e) => {
+                println!("memory         the scene pool was not made bigger: {e:#}");
+                images
+            }
+        },
+        None => images,
     };
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
