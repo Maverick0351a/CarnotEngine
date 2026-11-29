@@ -125,7 +125,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_BUDGET_PACK", "1"),
 ];
 
-/// Path settings a start keeps from its surroundings; every other
+/// Settings a start keeps from its surroundings; every other
 /// `VICTORY_...` variable is cleared before the settings are put in (a
 /// restart from the menu inherits the last run's).
 ///
@@ -145,6 +145,7 @@ const KEPT: &[&str] = &[
     "VICTORY_STREAMLINE_DIR",
     "VICTORY_FIDELITYFX_DIR",
     "VICTORY_LOG",
+    "VICTORY_MENU_PAD",
 ];
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
@@ -1329,6 +1330,12 @@ VICTORY_MENU_S_RES=360
         for k in ["VICTORY_HOME", "VICTORY_ADAPTER", "VICTORY_CACHE_DIR", "VICTORY_DATA_DIR"] {
             assert!(KEPT.contains(&k), "{k}");
         }
+    }
+
+    #[test]
+    fn controller_menu_mode_survives_startup_cleanup() {
+        assert!(KEPT.contains(&"VICTORY_MENU_PAD"));
+        assert!(!KEPT.contains(&"VICTORY_MENU_ARGS"));
     }
 
     #[test]
