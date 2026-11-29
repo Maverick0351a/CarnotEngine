@@ -52,6 +52,13 @@ pub(crate) struct Pending {
     /// The last title frame a draw asked for it and found it not made
     /// ([`newest`]).
     asked_frame: AtomicU64,
+    /// One build at a time: a build the memory guard put off leaves `made`
+    /// unset (so it is made again), which `OnceLock::get_or_init` alone cannot
+    /// do.
+    building: Mutex<()>,
+    /// Until when (`crate::host::now_ms`) a compile put off for the PC's low
+    /// memory is not tried again.
+    retry_at: AtomicU64,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -319,6 +326,8 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            building: Mutex::new(()),
+            retry_at: AtomicU64::new(0),
         }
     }
 
@@ -336,20 +345,68 @@ impl Pending {
     }
 
     fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
-        self.made.get_or_init(|| {
-            // A failed translation must complete this queue entry and wake its waiters:
-            // a panic left `made` empty for ever and the worker thread gone with it.
-            match catch_unwind(AssertUnwindSafe(build)) {
-                Ok(pipeline) => pipeline,
-                Err(_) => {
-                    tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
-                    None
+        {
+            let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
+            if self.made.get().is_none() {
+                crate::memguard::take_deferred();
+                // A failed translation must complete this queue entry and wake its waiters:
+                // a panic left `made` empty for ever and the worker thread gone with it.
+                let (built, deferred) = match catch_unwind(AssertUnwindSafe(build)) {
+                    Ok(pipeline) => (pipeline, crate::memguard::take_deferred()),
+                    Err(_) => {
+                        tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
+                        crate::memguard::take_deferred();
+                        (None, false)
+                    }
+                };
+                if !settle(&self.made, built, deferred) && self.made.get().is_none() {
+                    self.defer();
                 }
             }
-        });
+        }
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
+    }
+}
+
+/// How long a pipeline whose compile the memory guard put off waits before it
+/// is tried again.
+const RETRY_AFTER_MS: u64 = 1000;
+
+/// Records what a build gave in `slot`, once: true if it was recorded. A build
+/// that gave nothing because the memory guard put off its compile (`deferred`)
+/// is not recorded: the pipeline is not refused, only not made yet, and the
+/// next ask makes it. (A refusal of the host's own is recorded for the run.)
+fn settle<T>(slot: &OnceLock<Option<T>>, built: Option<T>, deferred: bool) -> bool {
+    if deferred && built.is_none() {
+        return false;
+    }
+    slot.set(built).is_ok()
+}
+
+impl Pending {
+    /// Whether a compile the memory guard put off waits for its time to be
+    /// tried again.
+    fn retry_waits(&self) -> bool {
+        let at = self.retry_at.load(Ordering::Relaxed);
+        at != 0 && crate::host::now_ms() < at
+    }
+
+    /// The build was put off for the PC's low memory: queued again by the next
+    /// ask after [`RETRY_AFTER_MS`], not recorded as refused.
+    fn defer(&self) {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 || n.is_power_of_two() {
+            tracing::warn!(
+                shaders = ?self.shaders,
+                so_far = n,
+                "host pipeline not made: the PC is short of memory (memory guard); it is tried again {RETRY_AFTER_MS} ms later, its draws are dropped until then"
+            );
+        }
+        self.retry_at.store(crate::host::now_ms() + RETRY_AFTER_MS, Ordering::Relaxed);
+        self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
     }
 }
 
@@ -452,13 +509,17 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         let frame = crate::frame::current();
         p.asked_frame.store(frame, Ordering::Relaxed);
         start(p, REQUESTED);
-        if p.graphics.is_none() && compute_waits() && compute_room(frame) {
-            // Made here, or waited for while a worker makes it.
-            let began = Instant::now();
-            p.make();
-            compute_spent(frame, began.elapsed());
-        } else {
-            wait(p, crate::frame::current());
+        // (A compile put off for memory is not waited for: nothing makes it
+        // until its pause is over.)
+        if !p.retry_waits() {
+            if p.graphics.is_none() && compute_waits() && compute_room(frame) {
+                // Made here, or waited for while a worker makes it.
+                let began = Instant::now();
+                p.make();
+                compute_spent(frame, began.elapsed());
+            } else {
+                wait(p, crate::frame::current());
+            }
         }
     }
     p.made.get()?.as_ref()
@@ -765,7 +826,7 @@ static AVAILABLE: Condvar = Condvar::new();
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
-    if p.queue_state.load(Ordering::Relaxed) >= priority {
+    if p.queue_state.load(Ordering::Relaxed) >= priority || p.retry_waits() {
         return;
     }
     if !workers() {
@@ -848,7 +909,7 @@ fn workers() -> bool {
                     loop {
                         let p = next(screens_only);
                         p.make();
-                        if p.was_slow.load(Ordering::Relaxed) {
+                        if p.was_slow.swap(false, Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
                             AVAILABLE.notify_all();
@@ -903,6 +964,76 @@ mod tests {
         assert_eq!(worker_count_for(None, 16, true), 8);
         assert_eq!(worker_count_for(None, 24, true), 8);
         assert_eq!(worker_count_for(Some(12), 8, true), 12);
+    }
+
+    /// A compile the memory guard put off is not recorded as refused: the
+    /// pipeline is made again once the pause is over and the memory is back.
+    #[test]
+    fn a_compile_put_off_for_memory_is_tried_again_not_recorded() {
+        let slot: OnceLock<Option<u32>> = OnceLock::new();
+        // Put off for memory: nothing recorded, so a later build still can be.
+        assert!(!settle(&slot, None, true));
+        assert!(slot.get().is_none());
+        // The memory is back: made, and recorded once.
+        assert!(settle(&slot, Some(7), false));
+        assert_eq!(slot.get(), Some(&Some(7)));
+        assert!(!settle(&slot, Some(8), false), "recorded once");
+        // A build that gave something is recorded even if a compile of
+        // another pipeline was put off on the thread meanwhile.
+        let other: OnceLock<Option<u32>> = OnceLock::new();
+        assert!(settle(&other, Some(1), true));
+        // The host's own refusal is recorded for the run, as before.
+        let own: OnceLock<Option<u32>> = OnceLock::new();
+        assert!(settle(&own, None, false));
+        assert_eq!(own.get(), Some(&None));
+    }
+
+    /// The same through [`Pending::make_with`]: the first build is put off for
+    /// memory and leaves the pipeline unmade and unqueued, paused; after the
+    /// pause the next build is made and recorded.
+    #[test]
+    fn a_pipeline_whose_compile_was_put_off_for_memory_is_made_later() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.make_with(|| {
+            // What the gate does on this thread when it will not start a compile.
+            let low = Some(crate::memguard::Figures { physical: 1 << 35, free_physical: 1 << 36, free_commit: 1 << 30 });
+            crate::memguard::refuse_compile("a test", crate::memguard::Verdict::Commit, low);
+            None
+        });
+        assert!(p.made.get().is_none(), "not recorded as refused");
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED, "the next ask queues it again");
+        assert!(p.retry_waits(), "but not at once");
+        assert!(!crate::memguard::deferred(), "the thread's flag is taken");
+        // Not queued during the pause, and a draw does not wait for it.
+        start(&p, REQUESTED);
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        let began = Instant::now();
+        assert!(ready(&p).is_none());
+        assert!(began.elapsed() < Duration::from_millis(400), "no budget spent waiting for a paused pipeline");
+        // The pause is over and the memory is back: the build runs again.
+        p.retry_at.store(0, Ordering::Relaxed);
+        assert!(!p.retry_waits());
+        let mut ran = false;
+        p.make_with(|| {
+            ran = true;
+            None
+        });
+        assert!(ran);
+        assert!(matches!(p.made.get(), Some(None)), "now recorded (here: the host had no pipeline for no shaders)");
+    }
+
+    /// A panic after a compile was put off on the thread is a failure of its
+    /// own, recorded, not a pause.
+    #[test]
+    fn a_panicking_build_is_recorded_even_after_a_put_off_compile() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        p.make_with(|| {
+            crate::memguard::refuse_compile("a test", crate::memguard::Verdict::Commit, None);
+            panic!("synthetic build panic after a compile was put off")
+        });
+        assert!(matches!(p.made.get(), Some(None)));
+        assert!(!p.retry_waits());
     }
 
     /// A first use queues the pipeline and, within the budget, gets the

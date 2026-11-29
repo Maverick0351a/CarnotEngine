@@ -85,6 +85,8 @@ pub mod replay;
 #[cfg(windows)]
 mod residency;
 mod fetchmem;
+mod memguard;
+mod compilemem;
 pub mod resource;
 pub mod save_share;
 pub mod root;
