@@ -467,6 +467,8 @@ pub(super) struct Panel {
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
+    /// The picture the failed buffers were for: a change of it tries again.
+    failed_at: Option<(DXGI_FORMAT, u32)>,
     /// The picture's size, as the last draw had it.
     output: (u32, u32),
     /// The graphs' samples, 0 to 1 of their scales ([`GRAPHS`]).
@@ -489,6 +491,7 @@ impl Panel {
             changed: false,
             buffers: None,
             failed: false,
+            failed_at: None,
             output: (0, 0),
             history: vec![Vec::new(); GRAPHS as usize],
             cpu: None,
@@ -569,7 +572,13 @@ impl Panel {
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
     ) {
-        if !shown().load(Ordering::Relaxed) || self.lines.is_empty() || self.failed {
+        // A failed making of the buffers gives up on this picture only: a
+        // resize (or a format change) tries again.
+        let scale = scale(height);
+        if self.failed && self.failed_at == Some((format, scale)) {
+            return;
+        }
+        if !shown().load(Ordering::Relaxed) || self.lines.is_empty() {
             return;
         }
         let began = Instant::now();
@@ -577,12 +586,12 @@ impl Panel {
         // Not the title's: the frame recorder leaves it out.
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        let scale = scale(height);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
             // (What the card may still read stays: a picture's size changes once or twice in a run.)
             std::mem::forget(self.buffers.take());
             self.buffers = Buffers::new(host, PANEL, format, scale);
             self.failed = self.buffers.is_none();
+            self.failed_at = self.failed.then_some((format, scale));
             self.changed = true;
         }
         let Some(buffers) = &mut self.buffers else { return };
