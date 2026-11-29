@@ -3569,13 +3569,30 @@ extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_
 
 /// The title's own `VirtualProtect`, as [`title_virtual_query`].
 extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
-    use windows_sys::Win32::System::Memory::VirtualProtect;
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualProtect, VirtualQuery};
     materialize_for(address as usize, size, Touch::TitleCall);
-    // SAFETY: the title's own arguments.
-    let ok = unsafe { VirtualProtect(address, size, protect, old) };
-    if ok != 0 {
-        note_gpu_protection(address as usize, size, protect);
-    }
+    // The console's GPU bits are no host CPU protection: forward the CPU part
+    // only (Windows refuses a value with them, and then the GPU change was
+    // never noted). A change with GPU bits alone leaves the CPU's as it is.
+    let cpu = protect & HOST_PROTECTION;
+    let ok = if cpu != 0 {
+        // SAFETY: the title's own arguments, without the console's bits.
+        unsafe { VirtualProtect(address, size, cpu, old) }
+    } else {
+        if !old.is_null() {
+            // SAFETY: plain data the query fills in.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: our own process and a sized structure.
+            if unsafe { VirtualQuery(address, &mut info, size_of_val(&info)) } != 0 {
+                // SAFETY: checked non-null; the protection it had stays.
+                unsafe { *old = info.Protect };
+            }
+        }
+        1
+    };
+    // The GPU part stands whether or not the CPU's changed: the console reads
+    // the bits as the memory's GPU protection.
+    note_gpu_protection(address as usize, size, protect);
     ok
 }
 
