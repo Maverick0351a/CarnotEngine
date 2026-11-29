@@ -721,7 +721,7 @@ impl Queue {
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = newest(&mut self.requested).or_else(|| unclaimed(&mut self.early));
+            p = newest(&mut self.requested).map(|p| quickest(&mut self.requested, p)).or_else(|| unclaimed(&mut self.early));
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -756,6 +756,40 @@ fn newest(list: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
     match at {
         Some(at) => list.remove(at),
         None => list.pop_front(),
+    }
+}
+
+/// `VICTORY_PIPELINE_QUICK_FIRST=1`: when the next requested pipeline is a
+/// compute one, the requested compute one the slow list says is made soonest
+/// goes instead (one not on it first; in the order asked among equals). In a
+/// cold run draws asked for 323 compute pipelines: 107 of them took the
+/// driver 20 s or more each (2,989 s in all) and the other 216 616 s in all,
+/// but in the order asked they waited behind the long ones, half of them
+/// 160 s or more, their dispatches dropped all the while. Graphics keep their
+/// order. Off: in the order asked, as before.
+fn quick_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_QUICK_FIRST").is_some_and(|v| v == "1"))
+}
+
+/// For [`quick_first`]: `p`, taken from `list`, or a quicker compute one
+/// in its place.
+fn quickest(list: &mut VecDeque<Arc<Pending>>, p: Arc<Pending>) -> Arc<Pending> {
+    if !quick_first() || p.graphics.is_some() {
+        return p;
+    }
+    quicker(list, p, super::library::slow_ms)
+}
+
+fn quicker(list: &mut VecDeque<Arc<Pending>>, p: Arc<Pending>, ms: impl Fn(&str) -> u64) -> Arc<Pending> {
+    let at = (0..list.len()).filter(|&i| list[i].graphics.is_none()).min_by_key(|&i| ms(&list[i].key));
+    match at {
+        Some(at) if ms(&list[at].key) < ms(&p.key) => {
+            let q = list.remove(at).expect("in the list");
+            list.push_front(p);
+            q
+        }
+        _ => p,
     }
 }
 
@@ -1010,6 +1044,26 @@ mod tests {
         assert!(r.is_none());
         assert!(p.made.get().is_none());
         assert!(super::super::library::wanted_early(&p.key));
+    }
+
+    #[test]
+    fn a_quicker_compute_one_goes_first() {
+        let one = |key: &str| {
+            let mut p = Pending::new(Vec::new(), None);
+            p.key = key.to_owned();
+            Arc::new(p)
+        };
+        let ms = |key: &str| match key {
+            "long" => 20_000,
+            "slow" => 3_000,
+            _ => 0,
+        };
+        let (long, slow, quick, also_quick) = (one("long"), one("slow"), one("quick"), one("also quick"));
+        let mut list: VecDeque<_> = [slow.clone(), quick.clone(), also_quick.clone()].into();
+        assert!(Arc::ptr_eq(&quicker(&mut list, long.clone(), ms), &quick));
+        assert!(Arc::ptr_eq(&list[0], &long), "the long one is next in line again");
+        assert!(Arc::ptr_eq(&quicker(&mut list, quick.clone(), ms), &quick), "none is quicker");
+        assert_eq!(list.len(), 3);
     }
 
     #[test]
