@@ -787,6 +787,10 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
+    // The mouse buttons as the loop sees them, for the poll: a press the
+    // 8 ms poll races with is not lost, and a release is the real up. The
+    // message goes on to the title's own procedure as before.
+    let _ = super::gameinput::mnk::note_button(message, wparam);
     let f1_open = victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
     match message {
         wm::WM_SETCURSOR => {
@@ -813,11 +817,13 @@ extern "system" fn window_proc(
         }
         wm::WM_KILLFOCUS => {
             MOUSE_DRAGGING.store(false, Ordering::Relaxed);
+            super::gameinput::mnk::forget_buttons();
             capture_mouse(hwnd, false);
             super::gameinput::on_window_unfocused(std::ptr::null_mut());
         }
         wm::WM_NCDESTROY => {
             MOUSE_DRAGGING.store(false, Ordering::Relaxed);
+            super::gameinput::mnk::forget_buttons();
             capture_mouse(hwnd, false);
             super::gameinput::on_window_unfocused(hwnd);
         }

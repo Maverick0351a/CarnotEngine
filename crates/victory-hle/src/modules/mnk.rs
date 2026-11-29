@@ -2,7 +2,7 @@ use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
     RIGHT_STICK, UP, VIEW, X, Y,
 };
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use victory_core::pad::PadControl;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -11,6 +11,53 @@ use windows_sys::Win32::{
     UI::{Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging as wm},
 };
 
+/// Whether `vk` names a mouse button (`Mouse1`…`Mouse5` are the Windows
+/// virtual-key codes 1, 2, 4, 5 and 6).
+fn is_mouse_button(vk: u8) -> bool {
+    matches!(vk, 1..=6)
+}
+
+/// The mouse buttons the window's message loop has seen down, one bit per
+/// key code: `WM_*BUTTONDOWN` sets a bit, `WM_*BUTTONUP` clears it. Written
+/// on the title's thread (the one that pumps), read by the 8 ms poll on the
+/// worker: a press the poll could race with is still seen, and the release
+/// is the real `WM_*BUTTONUP` rather than a queue's read progress.
+static LATCHED: AtomicU32 = AtomicU32::new(0);
+
+fn latched(vk: u8) -> bool {
+    LATCHED.load(Relaxed) & (1 << vk) != 0
+}
+
+/// Forgets every button: the focus is gone, so no `WM_*BUTTONUP` is coming.
+pub(crate) fn forget_buttons() {
+    LATCHED.store(0, Relaxed);
+}
+
+/// Records a mouse message from the window's loop (`message`, `wparam` as
+/// the hook takes them), for [`latched`]. Returns whether it was a button
+/// message at all.
+pub(crate) fn note_button(message: u32, wparam: usize) -> bool {
+    let (vk, held) = match message {
+        wm::WM_LBUTTONDOWN => (1u8, true),
+        wm::WM_LBUTTONUP => (1u8, false),
+        wm::WM_RBUTTONDOWN => (2, true),
+        wm::WM_RBUTTONUP => (2, false),
+        wm::WM_MBUTTONDOWN => (4, true),
+        wm::WM_MBUTTONUP => (4, false),
+        // `wparam`'s high word: XBUTTON1 is Mouse4, XBUTTON2 is Mouse5.
+        wm::WM_XBUTTONDOWN | wm::WM_XBUTTONUP => {
+            let which = ((wparam >> 16) & 0xffff) as u16;
+            (if which == 2 { 6 } else { 5 }, message == wm::WM_XBUTTONDOWN)
+        }
+        _ => return false,
+    };
+    if held {
+        LATCHED.fetch_or(1 << vk, Relaxed);
+    } else {
+        LATCHED.fetch_and(!(1 << vk), Relaxed);
+    }
+    true
+}
 const BUTTONS: &[(&str, u32)] = &[
     ("A", A),
     ("B", B),
@@ -417,9 +464,18 @@ pub(super) fn sample() -> Option<PadState> {
     static START: OnceLock<Instant> = OnceLock::new();
     let ms = now.duration_since(*START.get_or_init(|| now)).as_millis() as u64;
     let wheel_key = wheel().poll(ms);
+    // Mouse buttons: the message pump's own record of them, beside the
+    // asynchronous read. The poll runs on a worker that reads no messages,
+    // so a queue-based read there proves nothing; the pump runs on the
+    // title's thread and sees every down and up, so a press the 8 ms poll
+    // races with is not lost and two triggers can be held at once.
+    // Keyboard bindings keep the single read they had.
     let held = |vk: u8| match vk {
         WHEEL_UP | WHEEL_DOWN => wheel_key == Some(vk),
-        _ => (unsafe { GetAsyncKeyState(vk.into()) }) < 0,
+        _ => {
+            let down = (unsafe { GetAsyncKeyState(vk.into()) }) < 0;
+            if is_mouse_button(vk) { down || latched(vk) } else { down }
+        }
     };
     let axes = b
         .axes
