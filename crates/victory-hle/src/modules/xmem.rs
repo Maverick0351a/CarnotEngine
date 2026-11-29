@@ -197,22 +197,23 @@ pub extern "system" fn XMemVirtualAlloc(
     // (the title's 23 calls never do); replace that part of the
     // placeholder then.
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
-    if placeholder {
-        if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
-            // Still record console GPU page-protection bits (e.g.
-            // PAGE_GRAPHICS_EXECUTE_READ vs PAGE_GRAPHICS_READWRITE on split
-            // sub-regions of a shared placed buffer).
-            if !base.is_null() {
-                note_gpu_protection(base as usize, size, asked);
-            }
-            return base;
+    if placeholder && kind & MEM_REPLACE_PLACEHOLDER != 0 {
+        // Part of a placeholder the title split: it stays one.
+        // Still record console GPU page-protection bits (e.g.
+        // PAGE_GRAPHICS_EXECUTE_READ vs PAGE_GRAPHICS_READWRITE on split
+        // sub-regions of a shared placed buffer).
+        if !base.is_null() {
+            note_gpu_protection(base as usize, size, asked);
         }
-        protect = PAGE_NOACCESS;
+        return base;
     }
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
+    }
+    // VirtualAlloc2 requires PAGE_NOACCESS for both translated and explicit placeholders.
+    if kind & MEM_RESERVE_PLACEHOLDER != 0 {
+        protect = PAGE_NOACCESS;
     }
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
     parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
@@ -3980,6 +3981,37 @@ mod tests {
             // SAFETY: our own reservation.
             assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
         }
+    }
+
+    #[test]
+    fn explicit_placeholder_reserves_splits_and_replaces() {
+        use windows_sys::Win32::System::Memory::MEM_FREE;
+
+        let asked = PAGE_READWRITE | PAGE_GRAPHICS_READWRITE;
+        let base = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, GRAPHICS, asked);
+        assert!(!base.is_null(), "placeholder reserve failed: {}", io::Error::last_os_error());
+        let reserved = query(base).host;
+        assert_eq!(reserved.State, MEM_RESERVE);
+        assert_eq!(reserved.AllocationProtect, PAGE_NOACCESS);
+
+        assert_ne!(title_virtual_free(base, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0);
+        let tail = base.wrapping_byte_add(PAGE);
+        assert_eq!(query(tail).host.State, MEM_RESERVE);
+        let mapped = XMemVirtualAlloc(base, PAGE, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, GRAPHICS, asked);
+        assert_eq!(mapped, base);
+        let committed = query(mapped).host;
+        assert_eq!(committed.State, MEM_COMMIT);
+        assert_eq!(committed.Protect, PAGE_READWRITE);
+        // SAFETY: the first page has been replaced with committed, writable memory.
+        unsafe {
+            mapped.cast::<u32>().write(7);
+            assert_eq!(mapped.cast::<u32>().read(), 7);
+        }
+
+        assert_ne!(title_virtual_free(mapped, 0, MEM_RELEASE), 0);
+        assert_ne!(title_virtual_free(tail, 0, MEM_RELEASE), 0);
+        assert_eq!(query(base).host.State, MEM_FREE);
+        assert_eq!(query(tail).host.State, MEM_FREE);
     }
 
     /// The system's memory status reports the title's limit as the total,
