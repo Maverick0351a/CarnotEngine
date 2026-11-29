@@ -1089,6 +1089,16 @@ mod first_upload_window_tests {
         assert_eq!(spent, 4000 * each);
         assert!(!first_upload_spend(&mut window, 7, cap - spent + 1, cap));
     }
+
+    #[test]
+    fn placed_buffer_is_excluded_from_texture_check() {
+        let mut buf = [0u32; 14];
+        buf[0] = 1; // D3D12_RESOURCE_DIMENSION_BUFFER
+        let mut tex2d = [0u32; 14];
+        tex2d[0] = 3; // D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        assert_eq!(crate::resource::placed_bytes(&buf), None);
+        assert_ne!(buf[0], tex2d[0]);
+    }
 }
 
 /// Looks at uploaded textures picked by index that found the memory as it
@@ -3799,10 +3809,12 @@ impl State {
             let mut partly = None;
             let mut there = None;
             let mut placed_len = 1u64;
+            let mut is_texture = false;
             let mut first_upload = false;
             // The view the slot holds now, read once for the looks below.
             let held = rest(1, || heap.handle(index).and_then(crate::descriptor::view));
-            if let Some(View::Placed(false, resource, desc)) = &held {
+            if let Some(View::Placed(false, resource, desc)) = &held && resource[0] != 1 {
+                is_texture = true;
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(desc);
                 let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
@@ -3841,12 +3853,15 @@ impl State {
             // uses it, and its slots then: `descriptor::make_waiting`).
             if let Some(View::Shader(object, _)) = held
                 && crate::resource::buffer_bytes(object as This).is_none()
-                && !crate::resource::title_fills(object as This)
             {
-                outcome(slot_outcome::NOTHING);
-                HEAP_TEXTURE_NOTHING[0].fetch_add(1, Ordering::Relaxed);
-                tells.tell(index, write, Told::Done(None));
-                continue;
+                if !crate::resource::title_fills(object as This) {
+                    outcome(slot_outcome::NOTHING);
+                    HEAP_TEXTURE_NOTHING[0].fetch_add(1, Ordering::Relaxed);
+                    tells.tell(index, write, Told::Done(None));
+                    continue;
+                }
+                is_texture = true;
+                placed_len = crate::resource::texture_bytes(object as This).unwrap_or(1);
             }
             // From here on a host texture is made: not without room. The
             // slot stays due.
@@ -3861,7 +3876,7 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
-            if !room {
+            if !room && is_texture {
                 let made = rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
                 let has_its_texture = reupload_when_full() && made;
                 if !has_its_texture {
