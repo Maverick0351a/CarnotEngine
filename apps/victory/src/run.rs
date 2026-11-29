@@ -199,16 +199,23 @@ fn changed_copy(exe: &Path) -> String {
         .find(|p| std::fs::read(p).is_ok_and(|bytes| blake3::hash(&bytes).to_hex().as_str() == native_1440p::RETAIL_BUILD));
     match stock {
         Some(stock) => format!(
-            "{} is not the unchanged retail executable: it was changed in place (for example by an FPS patch). The unchanged one is {}: copy it back over the changed one, or choose the 1080p class or DLSS off. (For more than 30 fps use the launcher's frame-rate setting.)",
+            "{} is not the unchanged retail executable: it was changed in place (for example by an FPS patch). The unchanged one is {}: copy it back over the changed one. {WITHOUT_THE_1440P_PATCH} (For more than 30 fps, F1's FRAME RATE CAP needs no patch.)",
             exe.display(),
             stock.display()
         ),
         None => format!(
-            "{} is not the unchanged retail executable of version 1.0.2.1 (another build, or changed in place, for example by an FPS patch). 1440p output and DLSS need the unchanged file: restore it, or choose the 1080p class or DLSS off.",
+            "{} is not the unchanged retail executable of version 1.0.2.1 (another build, or changed in place, for example by an FPS patch): restore it. {WITHOUT_THE_1440P_PATCH}",
             exe.display()
         ),
     }
 }
+
+/// What starts with an executable the 1440p patch does not know ([`changed_copy`]): that patch
+/// is what the Series X 2560x1440 picture (`1440`, `1080to1440`) needs, with DLSS on or off,
+/// so "DLSS off", as this said before, did not help (#1300).
+const WITHOUT_THE_1440P_PATCH: &str = "The 2560x1440 picture needs that file, with DLSS on or off. Without it, \
+     set SERIES X PICTURE to 3840X2160 (`VICTORY_MENU_RES=4k` in victory-settings.txt) or CONSOLE to SERIES S: \
+     those start with this file, though DLSS may then leave the game's own upscaling in place.";
 
 fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
     if !given.is_dir() {
@@ -965,6 +972,21 @@ mod absent_tests {
 #[cfg(all(test, windows))]
 mod tests {
     use std::sync::{Arc, Mutex};
+
+    /// An executable the 1440p patch does not know is told what starts without it, the 4K
+    /// picture or the Series S profile, and not "DLSS off", which does not help (#1300).
+    #[test]
+    fn a_changed_executable_is_told_what_starts_without_the_patch() {
+        let dir = std::env::temp_dir().join(format!("victory-changed-exe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("game_scarlett_master.exe");
+        std::fs::write(&exe, b"not the retail build").unwrap();
+        let told = super::changed_copy(&exe);
+        assert!(told.contains(&exe.display().to_string()) && told.contains("restore it"), "{told}");
+        assert!(told.contains("VICTORY_MENU_RES=4k") && told.contains("SERIES S"), "{told}");
+        assert!(!told.contains("DLSS off") && !told.contains("1080p class"), "{told}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn loader_lock_is_reentrant_and_exclusive() {
