@@ -21,7 +21,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -1931,10 +1930,10 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = Scratch::zeroed(request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
-        Cow::Owned(packed)
+        Held::Scratch(packed)
     } else {
         source
     };
@@ -2042,16 +2041,188 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source(request: &Request) -> Result<Held, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(Held::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = Scratch::zeroed(size);
     read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(Held::Scratch(bytes))
+}
+
+/// A request's source bytes: the title's own memory, or a buffer.
+enum Held {
+    Borrowed(&'static [u8]),
+    Scratch(Scratch),
+}
+
+impl std::ops::Deref for Held {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Held::Borrowed(bytes) => bytes,
+            Held::Scratch(bytes) => bytes,
+        }
+    }
+}
+
+/// Buffers a worker keeps between requests (`VICTORY_DSTORAGE_BUFFERS`, on
+/// unless `0`). A request's source, its zlib intermediate and the buffer of a
+/// write to scattered pages were each `vec![0; size]`: a new allocation of
+/// the size of the read, which for megabytes Windows takes as fresh pages and
+/// gives back at the end, so that every request faulted in all its pages
+/// again. A buffer kept is already in the working set. It is zeroed again
+/// before it is used, as `vec![0; size]` was, so what a request sees is the
+/// same. Per thread, at most `SPARE_COUNT` buffers of at most `SPARE_MAX`
+/// bytes; larger reads allocate as before and keep nothing (the budget is below).
+struct Scratch {
+    bytes: Vec<u8>,
+    keep: bool,
+}
+
+const SPARE_COUNT: usize = 3;
+const SPARE_MAX: usize = 32 << 20;
+
+/// The bytes all workers together keep in spare buffers
+/// (`VICTORY_DSTORAGE_BUFFER_BUDGET`: megabytes, 256 unless set; `0`: no
+/// bound). A worker per core (16 on a PC of 31 GB) keeping three buffers of
+/// up to 32 MB is 1.5 GB held for the run, in a process the PC has little
+/// memory left for; reuse past a few hundred megabytes between them saves
+/// little (a request's buffer is faulted in again, as every buffer was before
+/// the spare ones). A buffer that does not fit is freed at the end of its
+/// request, as a larger read's is. What a request sees is the same: a buffer
+/// is zeroed before it is used either way.
+fn spare_budget() -> u64 {
+    static MB: OnceLock<u64> = OnceLock::new();
+    *MB.get_or_init(|| {
+        let mb = std::env::var("VICTORY_DSTORAGE_BUFFER_BUDGET").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256);
+        tracing::info!(mb, "dstorage: spare buffers kept by the workers, all together, at most (VICTORY_DSTORAGE_BUFFER_BUDGET; 0: no bound)");
+        mb
+    }) << 20
+}
+
+/// The bytes of spare buffers the workers keep now, and the buffers a
+/// request made that were let go for the budget (for the log).
+static KEPT: AtomicU64 = AtomicU64::new(0);
+static LET_GO: AtomicU64 = AtomicU64::new(0);
+
+/// Whether `more` bytes fit under `budget` beside `kept` (0: no bound).
+fn within(kept: u64, more: u64, budget: u64) -> bool {
+    budget == 0 || kept.saturating_add(more) <= budget
+}
+
+/// A spare buffer of `capacity` bytes may be kept if that leaves at most
+/// `budget` bytes kept in all (0: no bound). True: it is counted as kept and
+/// the caller keeps it; [`scratch_left`] is called when it leaves the spare
+/// ones.
+fn scratch_keep(kept: &AtomicU64, capacity: u64, budget: u64) -> bool {
+    let mut now = kept.load(Ordering::Relaxed);
+    loop {
+        if !within(now, capacity, budget) {
+            return false;
+        }
+        match kept.compare_exchange_weak(now, now + capacity, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(seen) => now = seen,
+        }
+    }
+}
+
+/// A spare buffer of `capacity` bytes that [`scratch_keep`] counted is not
+/// kept any more (taken for a request, or dropped with its thread).
+fn scratch_left(kept: &AtomicU64, capacity: u64) {
+    kept.fetch_sub(capacity, Ordering::Relaxed);
+}
+
+/// A worker's spare buffers; those it still holds when its thread ends are
+/// let go of in the count of the bytes kept.
+struct Spares(Vec<Vec<u8>>);
+
+impl Drop for Spares {
+    fn drop(&mut self) {
+        for b in &self.0 {
+            scratch_left(&KEPT, b.capacity() as u64);
+        }
+    }
+}
+
+thread_local! {
+    static SPARE: std::cell::RefCell<Spares> = const { std::cell::RefCell::new(Spares(Vec::new())) };
+}
+
+fn buffers_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_BUFFERS").is_none_or(|v| v != "0"))
+}
+
+impl Scratch {
+    /// `len` zero bytes.
+    fn zeroed(len: usize) -> Scratch {
+        if !buffers_on() || len > SPARE_MAX {
+            return Scratch { bytes: vec![0; len], keep: false };
+        }
+        let spare = SPARE.with_borrow_mut(|spare| {
+            let spare = &mut spare.0;
+            let best = (0..spare.len()).filter(|&i| spare[i].capacity() >= len).min_by_key(|&i| spare[i].capacity());
+            best.map(|i| spare.swap_remove(i))
+        });
+        if let Some(bytes) = &spare {
+            scratch_left(&KEPT, bytes.capacity() as u64);
+        }
+        let mut bytes = if let Some(mut bytes) = spare {
+            bytes.clear();
+            bytes
+        } else {
+            // Room for the next larger request too.
+            Vec::with_capacity(len.next_power_of_two().clamp(64 << 10, SPARE_MAX))
+        };
+        bytes.resize(len, 0);
+        Scratch { bytes, keep: true }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.bytes.truncate(len);
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl std::ops::DerefMut for Scratch {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if self.keep {
+            let bytes = std::mem::take(&mut self.bytes);
+            // A thread that is ending has nowhere to keep it: dropped.
+            let _ = SPARE.try_with(|spare| {
+                let mut spare = spare.borrow_mut();
+                if spare.0.len() < SPARE_COUNT && scratch_keep(&KEPT, bytes.capacity() as u64, spare_budget()) {
+                    spare.0.push(bytes);
+                } else if spare.0.len() < SPARE_COUNT {
+                    let n = LET_GO.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n.is_power_of_two() {
+                        tracing::info!(
+                            let_go = n,
+                            kept_mb = KEPT.load(Ordering::Relaxed) >> 20,
+                            "dstorage: a spare buffer was let go: the workers' spare buffers are at their budget (VICTORY_DSTORAGE_BUFFER_BUDGET)"
+                        );
+                    }
+                }
+            });
+        }
+    }
 }
 
 /// Nanoseconds workers spent reading files, for the debug summary.
@@ -2177,7 +2348,7 @@ fn into_pages(
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
-    let mut data = vec![0; len];
+    let mut data = Scratch::zeroed(len);
     let n = fill(&mut data)?;
     // A page the title has just made, or a view the host refuses for a moment (commit
     // or address space short while a load maps many at once), can come right a little
@@ -3344,6 +3515,80 @@ mod tests {
         void(queue, 0x10); // the reference QueryInterface took
     }
 
+    /// Spare buffers are kept while the bytes kept
+    /// stay within the budget, counted again when one leaves, and not bounded
+    /// at all with none.
+    #[test]
+    fn spare_buffers_are_kept_within_the_budget() {
+        assert!(within(0, 100, 0), "no budget: no bound");
+        assert!(within(900, 100, 1000));
+        assert!(!within(901, 100, 1000));
+        assert!(!within(u64::MAX, 100, 1000), "no wraparound");
+        let kept = AtomicU64::new(10);
+        let budget = 260;
+        assert!(scratch_keep(&kept, 100, budget));
+        assert!(scratch_keep(&kept, 100, budget));
+        assert!(!scratch_keep(&kept, 100, budget), "a third does not fit");
+        assert_eq!(kept.load(Ordering::Relaxed), 210, "and is not counted");
+        scratch_left(&kept, 100);
+        assert!(scratch_keep(&kept, 100, budget), "room again");
+        assert!(scratch_keep(&kept, 1 << 40, 0), "no budget, no bound");
+        scratch_left(&kept, 1 << 40);
+        scratch_left(&kept, 200);
+        assert_eq!(kept.load(Ordering::Relaxed), 10);
+    }
+
+    /// A buffer a request is done with is the next request's (the pages are
+    /// already in the working set), zeroed again as `vec![0; len]` was; one
+    /// larger than the spare ones is made, and one past the most a worker
+    /// keeps is not kept.
+    #[test]
+    fn a_spare_buffer_is_reused_zeroed_and_counted_while_kept() {
+        let spare = || SPARE.with_borrow(|s| s.0.len());
+        // On a thread of its own: the spare buffers are the thread's. (The
+        // total kept is shared with the other tests' workers, so it is only
+        // bounded from below here.)
+        std::thread::spawn(move || {
+            let mut first = Scratch::zeroed(100_000);
+            first.fill(0xAB);
+            let at = first.as_ptr();
+            let capacity = first.bytes.capacity();
+            drop(first);
+            assert_eq!(spare(), 1, "kept");
+            assert!(KEPT.load(Ordering::Relaxed) >= capacity as u64, "and counted");
+            let second = Scratch::zeroed(90_000);
+            assert_eq!(second.as_ptr(), at, "the same memory");
+            assert_eq!(second.len(), 90_000);
+            assert!(second.iter().all(|&b| b == 0), "zeroed again");
+            assert_eq!(spare(), 0, "in use, not spare");
+            drop(second);
+            // Larger than any spare one: another buffer, and both are kept.
+            let big = Scratch::zeroed(capacity + 1);
+            assert!(big.iter().all(|&b| b == 0));
+            drop(big);
+            assert_eq!(spare(), 2);
+            // Past the most a worker keeps: made and let go, never kept.
+            let huge = Scratch::zeroed(SPARE_MAX + 1);
+            assert!(!huge.keep);
+            drop(huge);
+            assert_eq!(spare(), 2);
+        })
+        .join()
+        .expect("the worker");
+    }
+
+    /// A worker keeps three spare buffers at most; the rest are let go at the
+    /// end of their requests (the budget's own rules are tested above).
+    #[test]
+    fn a_worker_keeps_three_spare_buffers_at_most() {
+        std::thread::spawn(|| {
+            let held: Vec<Scratch> = (0..SPARE_COUNT + 2).map(|_| Scratch::zeroed(70_000)).collect();
+            drop(held);
+            assert_eq!(SPARE.with_borrow(|s| s.0.len()), SPARE_COUNT);
+        })
+        .join()
+        .expect("the worker");
+    }
 }
 
 /// Sizes and offsets as the console lays them out.
