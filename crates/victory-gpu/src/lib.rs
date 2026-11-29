@@ -103,6 +103,8 @@ mod shadow;
 mod tiles;
 pub mod signature;
 #[cfg(windows)]
+pub mod start_notice;
+#[cfg(windows)]
 pub mod streamline;
 mod switch;
 // Also in builds with the `ab` feature alone (A/B in a release build).
