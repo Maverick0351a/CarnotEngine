@@ -765,22 +765,31 @@ fn check_shader_model() -> Result<()> {
         return Ok(());
     }
     let needed = victory_hle::streamline::SHADER_MODEL_NEEDED;
-    let Some(found) = shader_model() else { return Ok(()) };
+    // None: no device was made at all (Windows 10 22H2 with main.rs's D3D12SDKVersion and no
+    // D3D12\ beside victory.exe), so there is no shader model to answer: fetch as below 6.6.
+    let found = shader_model();
     let to = d3d12_dir()?;
     let had = to.join("D3D12Core.dll").is_file();
     let windows_10 = !had && crate::windows_build().is_some_and(|build| build < 22000);
-    if found >= needed && !windows_10 {
+    if found.is_some_and(|found| found >= needed) && !windows_10 {
         return Ok(());
     }
     if !had {
-        if found < needed {
-            println!("This PC's Direct3D 12 runs shader model {}.{}, and the game's translated shaders need 6.6.", found.0, found.1);
-            println!("Windows 10's own Direct3D 12 stops at 6.5; Microsoft's newer runtime (the D3D12 Agility SDK)");
-            println!("runs 6.6.");
-        } else {
-            println!("This is Windows 10: its own Direct3D 12 refuses root signatures the game's translated shaders");
-            println!("need, and the game would close at the start. Microsoft's newer runtime (the D3D12 Agility SDK)");
-            println!("takes them.");
+        match found {
+            Some(found) if found < needed => {
+                println!("This PC's Direct3D 12 runs shader model {}.{}, and the game's translated shaders need 6.6.", found.0, found.1);
+                println!("Windows 10's own Direct3D 12 stops at 6.5; Microsoft's newer runtime (the D3D12 Agility SDK)");
+                println!("runs 6.6.");
+            }
+            Some(_) => {
+                println!("This is Windows 10: its own Direct3D 12 refuses root signatures the game's translated shaders");
+                println!("need, and the game would close at the start. Microsoft's newer runtime (the D3D12 Agility SDK)");
+                println!("takes them.");
+            }
+            None => {
+                println!("No Direct3D 12 device could be made with this PC's own runtime, and the game's translated");
+                println!("shaders need shader model 6.6. Microsoft's newer runtime (the D3D12 Agility SDK) runs 6.6.");
+            }
         }
         println!("It is Microsoft's own, under Microsoft's licence, from nuget.org (about 22 MB, once),");
         println!("and goes into {}.", to.display());
@@ -803,22 +812,26 @@ fn check_shader_model() -> Result<()> {
                             println!("Shader model {}.{} with Microsoft's runtime. Starting the game.", now.0, now.1);
                             return Ok(());
                         }
-                        now => {
-                            let now = now.unwrap_or(found);
+                        Some(now) => {
                             println!("With Microsoft's runtime the GPU still runs shader model {}.{}.", now.0, now.1);
                         }
+                        None => println!("With Microsoft's runtime still no Direct3D 12 device could be made."),
                     }
                 }
                 Err(e) => println!("{e:#}"),
             }
         }
     }
-    if found >= needed {
+    if found.is_some_and(|found| found >= needed) {
         println!("Starting with Windows 10's own Direct3D 12: the game may close at the start.");
         println!("`victory get-d3d12` fetches Microsoft's newer runtime later.");
         return Ok(());
     }
-    let now = shader_model().unwrap_or(found);
+    // No answer either way: the start goes on, as it always did, and the host's log says why.
+    let Some(now) = shader_model().or(found) else { return Ok(()) };
+    if now >= needed {
+        return Ok(());
+    }
     anyhow::bail!(
         "this PC's Direct3D 12 runs shader model {}.{}, and the game needs 6.6: every shader would be \
          refused and the game would close at once. {}",
