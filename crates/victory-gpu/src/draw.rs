@@ -4854,38 +4854,41 @@ impl State {
         }
     }
 
-    /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
-    /// programs are one-dimensional).
-    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+    /// Records the three group counts supplied by the command list.
+    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, groups: [u32; 3]) {
         self.window = None;
+        let grid = direct_mesh_grid(groups);
+        if grid.map(|(dims, _)| dims) != Some(groups) {
+            once!(?groups, "mesh dispatch exceeds D3D12 grid limits");
+        }
         #[cfg(feature = "diagnostics")]
-        self.trace("mesh", x, 0);
-        let ran = mesh_test() != 1
+        self.trace("mesh", groups[0], 0);
+        let ran = if let Some(([x, y, z], _total)) = grid
+            && mesh_test() != 1
             && mesh_kept(self.pipeline)
             && self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
+        {
+            match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}"), false));
+                    list.note_op(|| self.op_text(format!("mesh {x}x{y}x{z}"), false));
                     self.mesh_scissor(list, true);
                     #[cfg(feature = "diagnostics")]
                     if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
-                        list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, x, &self.user);
+                        list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, _total, &self.user);
                     }
-                    // (The host takes 65,535 groups in a dimension: more is
-                    // undefined there.)
-                    if x > 65_535 {
-                        once!(x, "a mesh dispatch of more groups than the host takes: cut");
-                    }
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    // SAFETY: an open list with the pipeline bound and a grid within host limits.
+                    unsafe { l6.DispatchMesh(x, y, z) };
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
                 Err(_) => false,
-            };
+            }
+        } else {
+            false
+        };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -6635,6 +6638,16 @@ fn texspk_cap_ms(
     scaled.min(1000)
 }
 
+/// Preserve the existing per-axis clamp and check the grid before submitting it.
+fn direct_mesh_grid(groups: [u32; 3]) -> Option<([u32; 3], u32)> {
+    // DirectX-Headers d3d12.h. The pinned windows bindings omit this constant.
+    const D3D12_MS_DISPATCH_MAX_THREAD_GROUPS_PER_GRID: u64 = 0x3f_ffff;
+    let dims = groups.map(|n| n.min(D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION));
+    let [x, y, z] = dims.map(u64::from);
+    let total = x * y * z;
+    (total <= D3D12_MS_DISPATCH_MAX_THREAD_GROUPS_PER_GRID).then_some((dims, total as u32))
+}
+
 /// Per-frame texture staging byte budget scaled from the adapter's local VRAM
 /// budget (`None` keeps the 192 MiB 12 GiB baseline).
 fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
@@ -6651,6 +6664,17 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    #[test]
+    fn direct_mesh_grid_limits() {
+        use super::direct_mesh_grid;
+        assert_eq!(direct_mesh_grid([2047, 2049, 1]), Some(([2047, 2049, 1], 4_194_303)));
+        assert_eq!(direct_mesh_grid([2048, 2048, 1]), None);
+        assert_eq!(direct_mesh_grid([u32::MAX; 3]), None);
+        assert_eq!(direct_mesh_grid([65_536, 1, 1]), Some(([65_535, 1, 1], 65_535)));
+        assert_eq!(direct_mesh_grid([4, 0, 2]), Some(([4, 0, 2], 0)));
+        assert_eq!(direct_mesh_grid([4, 3, 0]), Some(([4, 3, 0], 0)));
+    }
 
     #[test]
     fn a_frames_pass_runs_share_the_texspk_cap() {
