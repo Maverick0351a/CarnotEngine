@@ -16,8 +16,9 @@
 //! The expected cost of a compile is learned. Each compile is measured by the
 //! process's private bytes (sampled four times a second while any compile
 //! runs, so the peak is seen, not the figure after the compiler has freed its
-//! scratch memory) from its start to its end, shared among the compiles that
-//! overlapped it. Until a few are measured the guess is 1 GB. The floor of
+//! scratch memory) above the baseline `max(private_at_start, private_now)`,
+//! shared among the compiles that overlapped it. Until a few are measured the
+//! guess is 1 GB. The floor of
 //! free physical memory (1024 MB) is soft: under it compiles go one at a
 //! time and none is refused for that; at least one always runs, so loading
 //! progresses. The residency state is read the same way at one point: an
@@ -34,8 +35,11 @@
 //! measured and logged).
 //!
 //! shortcut: the private bytes of the process are the process's, not the
-//! compile's: what a thread allocates for the title while a compile runs is
-//! counted in it. That errs towards a dearer compile, the safe side.
+//! compile's. Persistent allocations that stay committed when the compile
+//! ends are excluded by taking `max(private_at_start, private_now)` as the
+//! baseline; transient allocations made and freed by another thread inside
+//! the same compile window are still counted, which errs towards a dearer
+//! compile, the safe side.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, Once, OnceLock};
@@ -186,7 +190,13 @@ impl State {
         let r = self.running.swap_remove(at);
         self.finished += 1;
         let peak = r.peak_private.max(private_now);
-        let took = peak.saturating_sub(r.private_at_start) / r.overlap.max(1);
+        // Compiler scratch memory is transient and released when the driver
+        // returns, whereas concurrent persistent allocations remain committed
+        // at `private_now`. Measuring above `max(private_at_start, private_now)`
+        // isolates the transient spike without billing persistent growth or
+        // overcounting unrelated frees below `private_at_start`.
+        let baseline = r.private_at_start.max(private_now);
+        let took = peak.saturating_sub(baseline) / r.overlap.max(1);
         self.estimator.record(took);
         self.biggest.push((took, r.name));
         self.biggest.sort_by_key(|b| std::cmp::Reverse(b.0));
@@ -309,8 +319,11 @@ fn sampler() {
     loop {
         std::thread::sleep(Duration::from_millis(SAMPLE_MS));
         let g = gate();
-        let private = process_memory().private;
-        g.state.lock().unwrap_or_else(|e| e.into_inner()).sample(private);
+        let active = !g.state.lock().unwrap_or_else(|e| e.into_inner()).running.is_empty();
+        if active {
+            let private = process_memory().private;
+            g.state.lock().unwrap_or_else(|e| e.into_inner()).sample(private);
+        }
         if last_line.elapsed() >= Duration::from_millis(LINE_MS) {
             last_line = Instant::now();
             line(g);
@@ -321,8 +334,6 @@ fn sampler() {
 static LINES: AtomicU64 = AtomicU64::new(0);
 
 fn line(g: &Gate) {
-    let p = process_memory();
-    let sys = crate::memguard::figures_now();
     let text = {
         let mut s = g.state.lock().unwrap_or_else(|e| e.into_inner());
         if s.running.is_empty() && s.started_since_line == 0 {
@@ -349,6 +360,8 @@ fn line(g: &Gate) {
             if biggest.is_empty() { "none yet".to_owned() } else { biggest.join(", ") },
         )
     };
+    let p = process_memory();
+    let sys = crate::memguard::figures_now();
     let mb = |b: u64| b >> 20;
     let n = LINES.fetch_add(1, Ordering::Relaxed) + 1;
     tracing::info!(
@@ -502,17 +515,83 @@ mod tests {
         start(&mut s, "b", f, 10 * GB);
         s.sample(14 * GB);
         s.sample(12 * GB);
-        // `a` ended with the peak seen: 4 GB over the two that ran together.
+        // `a` ended with the transient peak seen: 4 GB over the two that ran together.
         let id = s.running[0].id;
-        assert_eq!(s.finish(id, 11 * GB), Some(2 * GB));
-        assert_eq!(s.finish(id, 11 * GB), None, "once");
+        assert_eq!(s.finish(id, 10 * GB), Some(2 * GB));
+        assert_eq!(s.finish(id, 10 * GB), None, "once");
         assert_eq!(s.finished, 1);
         assert_eq!(s.biggest, vec![(2 * GB, "a".to_owned())]);
-        // Alone, it is its own.
+        // Alone, it is its own transient peak.
         let mut alone = State::default();
         start(&mut alone, "c", f, GB);
+        alone.sample(2 * GB);
         let id = alone.running[0].id;
-        assert_eq!(alone.finish(id, 2 * GB), Some(GB));
+        assert_eq!(alone.finish(id, GB), Some(GB));
+    }
+
+    #[test]
+    fn concurrent_persistent_allocation_does_not_poison_estimator() {
+        let mut s = State::default();
+        let f = figures(40 * GB, 40 * GB);
+        // Learn a small baseline from 4 normal compiles (100 MB transient each).
+        for i in 0..4 {
+            start(&mut s, &format!("small{i}"), f, 10 * GB);
+            let id = s.running[0].id;
+            s.sample(10 * GB + 100 * MB);
+            assert_eq!(s.finish(id, 10 * GB), Some(100 * MB));
+        }
+        assert_eq!(s.estimator.expected(), LEAST);
+
+        // Concurrent persistent allocation burst (+7 GB) that remains committed
+        // when the compile ends must not be billed to the compile.
+        start(&mut s, "during-load", f, 10 * GB);
+        let id = s.running[0].id;
+        s.sample(17 * GB);
+        assert_eq!(s.finish(id, 17 * GB), Some(0));
+        assert_eq!(s.estimator.expected(), LEAST, "persistent growth must not poison expected");
+
+        // A genuine transient compile spike (512 MB) riding on top of a 7 GB
+        // persistent allocation is still measured accurately.
+        start(&mut s, "spike-during-load", f, 10 * GB);
+        let id = s.running[0].id;
+        s.sample(17 * GB + 512 * MB);
+        assert_eq!(s.finish(id, 17 * GB), Some(512 * MB));
+        assert_eq!(s.biggest[0], (512 * MB, "spike-during-load".to_owned()));
+    }
+
+    #[test]
+    fn fast_compile_without_sample_and_unrelated_free_below_start() {
+        let mut s = State::default();
+        let f = figures(40 * GB, 40 * GB);
+
+        // Fast compile where the sampler never fired while persistent memory grew.
+        start(&mut s, "fast", f, 10 * GB);
+        let id = s.running[0].id;
+        assert_eq!(s.finish(id, 13 * GB), Some(0));
+
+        // Unrelated free drops `private_now` below `private_at_start`: baseline
+        // stays at `private_at_start` so only the genuine spike above start is counted.
+        start(&mut s, "with-free", f, 10 * GB);
+        let id = s.running[0].id;
+        s.sample(12 * GB);
+        assert_eq!(s.finish(id, 7 * GB), Some(2 * GB));
+    }
+
+    #[test]
+    fn overlapping_compiles_with_persistent_growth_isolate_transient_spike() {
+        let mut s = State::default();
+        let f = figures(40 * GB, 40 * GB);
+        start(&mut s, "a", f, 10 * GB);
+        start(&mut s, "b", f, 10 * GB);
+        // Persistent memory grows by 6 GB (to 16 GB) while both compiles hold
+        // 1 GB of transient scratch each (total peak 18 GB).
+        s.sample(18 * GB);
+        let id_a = s.running[0].id;
+        let id_b = s.running[1].id;
+        // `a` finishes while `b` still holds 1 GB scratch (`private_now = 17 GB`).
+        assert_eq!(s.finish(id_a, 17 * GB), Some(512 * MB));
+        // `b` finishes after releasing its scratch (`private_now = 16 GB`).
+        assert_eq!(s.finish(id_b, 16 * GB), Some(GB));
     }
 
     #[test]
@@ -522,7 +601,8 @@ mod tests {
         for (i, size) in [1u64, 5, 3, 4, 2].into_iter().enumerate() {
             start(&mut s, &format!("p{i}"), f, 0);
             let id = s.running[0].id;
-            s.finish(id, size * GB);
+            s.sample(size * GB);
+            s.finish(id, 0);
         }
         let sizes: Vec<u64> = s.biggest.iter().map(|b| b.0 / GB).collect();
         assert_eq!(sizes, vec![5, 4, 3]);

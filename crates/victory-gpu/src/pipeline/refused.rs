@@ -218,13 +218,17 @@ fn key(shaders: &[std::sync::Arc<Shader>]) -> String {
 
 /// Logs a pipeline the host refused, once per key, and counts it by reason.
 /// `stage` is the part that refused it (compute, graphics, mesh, stream,
-/// root signature).
+/// root signature). A compile put off by the memory guard (`memguard::deferred`)
+/// is not a permanent refusal and is never recorded.
 pub(crate) fn failed(
     stage: &'static str,
     shaders: &[std::sync::Arc<Shader>],
     error: &windows::core::Error,
     code: &[&[u8]],
 ) {
+    if crate::memguard::deferred() {
+        return;
+    }
     let key = key(shaders);
     let hr = error.code().0 as u32;
     let host = crate::host::host();
@@ -277,6 +281,20 @@ fn retried(shaders: &[std::sync::Arc<Shader>], made: &windows::core::Result<ID3D
     }
 }
 
+fn retry_if(
+    enabled: bool,
+    shaders: &[std::sync::Arc<Shader>],
+    code: &[&[u8]],
+    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+) -> Option<ID3D12PipelineState> {
+    if crate::memguard::deferred() || !enabled || !lacks(code).is_empty() {
+        return None;
+    }
+    let made = create();
+    retried(shaders, &made);
+    made.ok()
+}
+
 /// Under `VICTORY_SHADER_CAPS=1`, a refused pipeline whose shaders ask for
 /// nothing the device lacks, made once more by `create` (straight from the driver).
 pub(crate) fn retry(
@@ -284,12 +302,7 @@ pub(crate) fn retry(
     code: &[&[u8]],
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> Option<ID3D12PipelineState> {
-    if !retry_on() || !lacks(code).is_empty() {
-        return None;
-    }
-    let made = create();
-    retried(shaders, &made);
-    made.ok()
+    retry_if(retry_on(), shaders, code, create)
 }
 
 /// A shader that does not translate, counted once by hash.
@@ -322,5 +335,89 @@ pub(crate) fn summary(always: bool) {
             "pipeline failures: {failed} host pipelines failed ({}), {untranslated} shaders do not translate",
             if reasons.is_empty() { "none" } else { &reasons }
         );
+    }
+}
+
+#[cfg(test)]
+pub(super) fn recorded(shaders: &[std::sync::Arc<Shader>]) -> bool {
+    let k = key(shaders);
+    seen(|s| s.keys.contains(&k))
+}
+
+#[cfg(test)]
+pub(super) fn forget_for_test(shaders: &[std::sync::Arc<Shader>]) {
+    let k = key(shaders);
+    seen(|s| {
+        s.keys.remove(&k);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, OnceLock};
+
+    use super::*;
+
+    fn synthetic_shader(stage: &'static str, hash: &str) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage,
+            hash: hash.to_owned(),
+            container: hash.as_bytes().to_vec(),
+            ambient: None,
+            mirror: None,
+            translated: OnceLock::new(),
+            masked: false,
+            masked_twin: OnceLock::new(),
+        })
+    }
+
+    #[test]
+    fn deferred_compile_is_not_recorded_and_does_not_invoke_retry() {
+        crate::memguard::take_deferred();
+        let shaders = [synthetic_shader("compute", "synthetic_deferred_refused_01")];
+        forget_for_test(&shaders);
+        let retried_before = seen(|s| s.retried);
+
+        crate::memguard::refuse_compile("synthetic-deferred", crate::memguard::Verdict::Commit, None);
+        assert!(crate::memguard::deferred());
+
+        failed("compute", &shaders, &crate::memguard::refusal(), &[]);
+        assert!(!recorded(&shaders), "deferred compile must not be recorded as refused");
+        assert!(crate::memguard::deferred(), "deferred flag must remain set for make.rs");
+
+        let mut create_called = false;
+        let retried_pso = retry_if(true, &shaders, &[], || {
+            create_called = true;
+            Err(crate::memguard::refusal())
+        });
+        assert!(retried_pso.is_none());
+        assert!(!create_called, "retry closure must not bypass compilemem when deferred");
+        assert_eq!(seen(|s| s.retried), retried_before);
+        assert!(crate::memguard::deferred(), "deferred flag must still be set after skipped retry");
+        assert!(crate::memguard::take_deferred(), "make.rs observes and consumes deferred");
+        assert!(!crate::memguard::deferred());
+    }
+
+    #[test]
+    fn non_deferred_failure_is_recorded_and_retry_runs_when_enabled() {
+        crate::memguard::take_deferred();
+        let shaders = [synthetic_shader("compute", "synthetic_real_refused_01")];
+        forget_for_test(&shaders);
+        let retried_before = seen(|s| s.retried);
+
+        failed("compute", &shaders, &crate::memguard::refusal(), &[]);
+        assert!(recorded(&shaders), "non-deferred failure must be recorded");
+
+        let mut create_called = false;
+        let retried_pso = retry_if(true, &shaders, &[], || {
+            create_called = true;
+            Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+        });
+        assert!(retried_pso.is_none());
+        assert!(create_called, "retry closure runs when enabled and not deferred");
+        assert_eq!(seen(|s| s.retried), retried_before + 1);
+        assert!(!crate::memguard::deferred());
+
+        forget_for_test(&shaders);
     }
 }

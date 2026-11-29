@@ -467,6 +467,30 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// Handles a failed host pipeline build: if the compile was put off by the
+/// memory guard (`memguard::deferred()`), returns `None` without recording a
+/// permanent refusal or invoking the `VICTORY_SHADER_CAPS` retry, leaving the
+/// thread-local deferred flag set for `pipeline::make` to consume via
+/// `memguard::take_deferred()`.
+fn on_pipeline_error(
+    stage: &'static str,
+    shaders: &[Arc<Shader>],
+    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY)],
+    error: &windows::core::Error,
+    retry: impl FnOnce(&[&[u8]]) -> Option<ID3D12PipelineState>,
+) -> Option<ID3D12PipelineState> {
+    if crate::memguard::deferred() {
+        return None;
+    }
+    let dxils: Vec<&[u8]> = stages
+        .iter()
+        .filter_map(|(s, _)| s.translated())
+        .map(|t| t.host.dxil.as_slice())
+        .collect();
+    super::refused::failed(stage, shaders, error, &dxils);
+    retry(&dxils)
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
@@ -645,8 +669,7 @@ impl HostPipeline {
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
-                let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
-                super::refused::failed("root signature", shaders, &e, &dxils);
+                on_pipeline_error("root signature", shaders, &stages, &e, |_| None);
                 return None;
             }
         };
@@ -686,12 +709,10 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
-                Err(e) => {
-                    let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
-                    super::refused::failed("compute", shaders, &e, &dxils);
+                Err(e) => on_pipeline_error("compute", shaders, &stages, &e, |dxils| {
                     // SAFETY: as above.
-                    super::refused::retry(shaders, &dxils, || unsafe { host.device.CreateComputePipelineState(&desc) })?
-                }
+                    super::refused::retry(shaders, dxils, || unsafe { host.device.CreateComputePipelineState(&desc) })
+                })?,
             };
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
@@ -771,11 +792,7 @@ impl HostPipeline {
             );
             let pso = match mesh_pipeline(&host.device, &root, ms, ps, g, depth_bounds, &name) {
                 Ok(pso) => pso,
-                Err(e) => {
-                    let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
-                    super::refused::failed("mesh", shaders, &e, &dxils);
-                    return None;
-                }
+                Err(e) => on_pipeline_error("mesh", shaders, &stages, &e, |_| None)?,
             };
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
@@ -877,15 +894,13 @@ impl HostPipeline {
         }
         let pso = match made {
             Ok(pso) => pso,
-            Err(e) => {
-                let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
-                super::refused::failed("graphics", shaders, &e, &dxils);
+            Err(e) => on_pipeline_error("graphics", shaders, &stages, &e, |dxils| {
                 if depth_bounds {
                     return None;
                 }
                 // SAFETY: as above.
-                super::refused::retry(shaders, &dxils, || unsafe { host.device.CreateGraphicsPipelineState(&desc) })?
-            }
+                super::refused::retry(shaders, dxils, || unsafe { host.device.CreateGraphicsPipelineState(&desc) })
+            })?,
         };
         tracing::info!(?shaders, "host pipeline");
         crate::host::name(&pso, || format!("{shaders:?}"));
@@ -3044,5 +3059,87 @@ mod tests {
             LAYOUTS,
             "warm cache must hold exactly {LAYOUTS} unique layouts across {PSOS} PSOs"
         );
+    }
+
+    #[test]
+    fn deferred_pipeline_error_is_not_recorded_and_skips_retry() {
+        crate::memguard::take_deferred();
+        let cs = synthetic_shader(
+            "compute",
+            victory_shader::HwStage::Cs,
+            "synthetic_host_deferred_cs",
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+        );
+        let ms = synthetic_shader(
+            "mesh",
+            victory_shader::HwStage::Vs,
+            "synthetic_host_deferred_ms",
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+        );
+        let vs = synthetic_shader(
+            "vertex",
+            victory_shader::HwStage::Vs,
+            "synthetic_host_deferred_vs",
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+        );
+        let cases: [(&'static str, Vec<Arc<Shader>>, D3D12_SHADER_VISIBILITY); 3] = [
+            ("compute", vec![cs], D3D12_SHADER_VISIBILITY_ALL),
+            ("mesh", vec![ms], D3D12_SHADER_VISIBILITY_MESH),
+            ("graphics", vec![vs], D3D12_SHADER_VISIBILITY_VERTEX),
+        ];
+
+        crate::memguard::refuse_compile("synthetic-host-deferred", crate::memguard::Verdict::Commit, None);
+        for (stage, shaders, vis) in &cases {
+            super::super::refused::forget_for_test(shaders);
+            let stages = [(&shaders[0], *vis)];
+            let mut retry_called = false;
+            let res = on_pipeline_error(stage, shaders, &stages, &crate::memguard::refusal(), |_| {
+                retry_called = true;
+                None
+            });
+            assert!(res.is_none());
+            assert!(!retry_called, "{stage}: deferred error must not invoke retry closure");
+            assert!(
+                !super::super::refused::recorded(shaders),
+                "{stage}: deferred error must not be recorded in pipeline::refused"
+            );
+            assert!(
+                crate::memguard::deferred(),
+                "{stage}: memguard::deferred() must remain set for make.rs::take_deferred()"
+            );
+        }
+        assert!(crate::memguard::take_deferred(), "make.rs observes deferred == true");
+        assert!(!crate::memguard::deferred());
+
+        // Non-deferred error records the failure and runs the retry closure.
+        let (stage, shaders, vis) = &cases[0];
+        let stages = [(&shaders[0], *vis)];
+        let mut retry_called = false;
+        let res = on_pipeline_error(stage, shaders, &stages, &crate::memguard::refusal(), |_| {
+            retry_called = true;
+            None
+        });
+        assert!(res.is_none());
+        assert!(retry_called, "non-deferred error must run retry closure");
+        assert!(super::super::refused::recorded(shaders), "non-deferred error must be recorded");
+        super::super::refused::forget_for_test(shaders);
     }
 }
