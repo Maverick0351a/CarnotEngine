@@ -143,6 +143,7 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_PORT_CONSTANTS` | off | the title's constants heap read in place: less CPU, but on a 12 GB card the GPU then waits (slower overall) |
 | `VICTORY_SPARE_SCALE` | off | `--set VICTORY_SPARE_SCALE=1`: below 85% use and without memory pressure, cap empty texture blocks at 1/32 of the DXGI budget in whole 64 MiB blocks, with floors for the ripe target and eight staging blocks (up to 64); `0` keeps the old limit |
 | `VICTORY_FRAME_INTERVAL_MS` | off | experimental: the title's own 30 fps setting patched to a higher rate |
+| `VICTORY_FRAME_INTERVAL_DRAWS` | off | with `VICTORY_FRAME_INTERVAL_MS` or `_US`: that rate only for frames of at least this many draws (500: the world), the title's own 30 for the opening animation, videos and menus, which are made for 30 |
 | `VICTORY_BVH_BUILDER` | off | the title's ray tracing (slow, broken) |
 
 ## How it works, and the findings
