@@ -367,6 +367,19 @@ extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     S_OK
 }
 
+/// `VICTORY_DSTORAGE_STAGING_NEXT=1` (off by default): a head read that
+/// does not fit in staging lets the next lane by weight whose head fits
+/// start instead of holding every worker back, and a request gives its
+/// staging back once its source is read, not when it is done.
+fn staging_next() -> bool {
+    static NEXT: OnceLock<bool> = OnceLock::new();
+    *NEXT.get_or_init(|| {
+        let on = std::env::var("VICTORY_DSTORAGE_STAGING_NEXT").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "dstorage: other lanes past a full staging (VICTORY_DSTORAGE_STAGING_NEXT)");
+        on
+    })
+}
+
 fn text(name: *const c_char) -> String {
     if name.is_null() {
         return String::new();
@@ -809,6 +822,8 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// [`staging_next`].
+    next: bool,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -882,6 +897,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             staged: 0,
             staging: STAGING,
             starved: false,
+            next: staging_next(),
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -1252,7 +1268,7 @@ pub(crate) mod stream_log {
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
+        let Some(mut job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -1260,7 +1276,22 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
+        // With `staging_next`, the staging goes back once the source is
+        // read; the rest of the request still runs on this worker.
+        let (staging, mut released) = (job.staging, false);
+        let result = execute(&job.request, || {
+            if staging > 0 && staging_next() {
+                let mut lanes = scheduler.lock();
+                lanes.staged -= staging;
+                if std::mem::take(&mut lanes.starved) {
+                    scheduler.work.notify_all();
+                }
+                released = true;
+            }
+        });
+        if released {
+            job.staging = 0;
+        }
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
@@ -1317,11 +1348,20 @@ impl Lanes {
     fn start(&mut self) -> Option<Job> {
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
+        let (_, _, mut id) = busy()
             .filter(|(_, l)| l.class == class)
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
+        if self.next
+            && !self.fits(id)
+            && let Some(other) = self.fitting()
+        {
+            // The head left behind is tried again at the next finish.
+            self.starved = true;
+            id = other;
+        }
         let lane = self.lanes.get_mut(&id)?;
+        let class = lane.class;
         let &(seq, Read { request, note }) = lane.reads.front()?;
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
@@ -1347,6 +1387,24 @@ impl Lanes {
             note,
             staging,
         })
+    }
+
+    /// Whether a lane's head read has room in staging.
+    fn fits(&self, id: u64) -> bool {
+        let Some((_, read)) = self.lanes.get(&id).and_then(|l| l.reads.front()) else {
+            return false;
+        };
+        self.staged == 0 || self.staged + staging_bytes(&read.request) <= self.staging
+    }
+
+    /// The lane `start` would pick among those whose head fits.
+    fn fitting(&self) -> Option<u64> {
+        self.lanes
+            .iter()
+            .filter_map(|(&id, l)| Some(((self.clock[l.class], l.class, l.clock, l.reads.front()?.0), id)))
+            .filter(|&(_, id)| self.fits(id))
+            .min()
+            .map(|(_, id)| id)
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
@@ -2100,7 +2158,8 @@ extern "system" fn query1(this: QueueRef, out: *mut u8) {
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
-fn execute(request: &Request) -> Result<(), HRESULT> {
+/// `landed` is called once the source of a decoded read is read.
+fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -2135,6 +2194,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
+    landed();
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = Scratch::zeroed(request.intermediate_size as usize);
@@ -2855,7 +2915,9 @@ mod tests {
         let mut out = vec![0u8; 64];
         let r = request(ZLIB, out.as_mut_ptr().cast(), out.len(), file, 0, 30);
         assert_eq!(source_path(&r), dir.path().join("data.bin").to_string_lossy());
-        assert_eq!(execute(&r), Err(INVALID_DATA));
+        let mut landed = false;
+        assert_eq!(execute(&r, || landed = true), Err(INVALID_DATA));
+        assert!(landed, "the source was read before zlib failed");
         let source = [0u8; 4];
         let memory = request(ZLIB | MEMORY_SOURCE, out.as_mut_ptr().cast(), out.len(), source.as_ptr().cast(), 0, 4);
         assert_eq!(source_path(&memory), "");
@@ -3259,7 +3321,7 @@ mod tests {
             protect(PAGE_READWRITE)
         });
         let r = request(0, at as *mut c_void, plain.len(), file, 0, plain.len());
-        assert_eq!(execute(&r), Ok(()));
+        assert_eq!(execute(&r, || ()), Ok(()));
         assert_ne!(opener.join().unwrap(), 0);
         // SAFETY: as above, all of it readable.
         assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, plain.len()) }, plain);
@@ -3399,6 +3461,7 @@ mod tests {
             staged: 0,
             staging,
             starved: false,
+            next: false,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -3416,6 +3479,37 @@ mod tests {
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
         lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+    }
+
+    #[test]
+    fn a_head_too_big_for_staging_lets_the_next_lane_start() {
+        for next in [false, true] {
+            let mut l = lanes(100);
+            l.next = next;
+            l.lanes.insert(0, Lane::new(1, 64));
+            l.lanes.insert(1, Lane::new(1, 64));
+            read(&mut l, 0, ZLIB, 50);
+            read(&mut l, 0, ZLIB, 80);
+            read(&mut l, 1, ZLIB, 30);
+            l.submit(0, false);
+            l.submit(1, false);
+            let first = l.start().unwrap();
+            assert_eq!((first.lane, l.staged), (0, 50));
+            // Lane 0 has started more bytes, but lane 1's clock is
+            // pushed ahead so that lane 0 stays the pick by weight.
+            l.lanes.get_mut(&1).unwrap().clock = 1000;
+            match l.start() {
+                None => assert!(!next && l.refused == 1, "50 + 80 > 100"),
+                Some(job) => {
+                    assert!(next);
+                    assert_eq!((job.lane, job.staging, l.staged, l.refused), (1, 30, 80, 0));
+                    assert!(l.starved);
+                    l.finish(&job, Ok(()));
+                }
+            }
+            l.finish(&first, Ok(()));
+            assert_eq!(l.start().unwrap().lane, 0);
+        }
     }
 
     #[test]
