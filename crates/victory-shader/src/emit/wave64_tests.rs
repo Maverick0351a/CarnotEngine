@@ -2037,7 +2037,7 @@ fn a_loop_retry_that_still_needs_64_lanes_leaves_the_widening_its_blocks() {
     let c = super::Container::parse(&bytes).expect("an empty container");
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
     lower::take_needs();
-    let widened = super::widen(&c, &native, &p, false, false, false);
+    let widened = super::widen(&c, &native, &p, false, super::WidenMode::All, false);
     lower::take_needs();
     lower::TEST_HOST_WAVE.set(was);
     let (shader, wave) = widened.expect("widened");
