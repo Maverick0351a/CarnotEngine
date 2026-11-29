@@ -64,6 +64,7 @@ windows-core = { workspace = true }
 
 [dev-dependencies]
 tempfile.workspace = true
+tracing-subscriber.workspace = true
 
 # Tests read our command line back as the host does (`CommandLineToArgvW`).
 [target.'cfg(windows)'.dev-dependencies]
