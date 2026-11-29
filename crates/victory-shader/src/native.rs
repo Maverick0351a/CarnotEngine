@@ -1652,6 +1652,7 @@ mod tests {
     }
 
     /// A 32-byte metadata record.
+    #[allow(clippy::too_many_arguments)] // a record's own fields, one each
     fn record(tag: u8, kind: u8, root: u8, offset: u32, register: u32, dwords: u8, user: u8, slot: u8) -> [u8; 32] {
         let mut r = [0u8; 32];
         r[0] = tag;

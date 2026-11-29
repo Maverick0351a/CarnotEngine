@@ -265,6 +265,9 @@ pub use watch::{
     title_memory_written, title_placeholder_reserved, use_lazy_views, use_soft_views, writing as kernel_will_write, Remapping,
 };
 
+#[doc(hidden)]
+pub use watch::set_range_lock;
+
 #[cfg(test)]
 mod world_tests {
     #[test]
@@ -276,5 +279,3 @@ mod world_tests {
         assert!(!super::world_reached(10_000, 20));
     }
 }
-#[doc(hidden)]
-pub use watch::set_range_lock;

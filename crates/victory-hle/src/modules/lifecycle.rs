@@ -1000,6 +1000,13 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+/// Whether `message` is a key, character, raw-input or mouse message (`WM_INPUT`, `WM_KEYFIRST`
+/// to `WM_KEYLAST`, `WM_MOUSEFIRST` to `WM_MOUSELAST`).
+#[cfg(windows)]
+fn keys_or_mouse(message: u32) -> bool {
+    message == 0x00FF || (0x0100..=0x0109).contains(&message) || (0x0200..=0x020E).contains(&message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1285,11 +1292,4 @@ mod tests {
             assert_eq!(close_request(message, wm::SC_CLOSE as usize, true), None);
         }
     }
-}
-
-/// Whether `message` is a key, character, raw-input or mouse message (`WM_INPUT`, `WM_KEYFIRST`
-/// to `WM_KEYLAST`, `WM_MOUSEFIRST` to `WM_MOUSELAST`).
-#[cfg(windows)]
-fn keys_or_mouse(message: u32) -> bool {
-    message == 0x00FF || (0x0100..=0x0109).contains(&message) || (0x0200..=0x020E).contains(&message)
 }

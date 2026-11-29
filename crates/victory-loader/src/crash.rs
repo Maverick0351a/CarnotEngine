@@ -801,6 +801,10 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
 /// pages and faulted, run perfil-barco 28/11). Registers that point into the
 /// copied range are moved into the copy; a frame register that points
 /// elsewhere ends the walk.
+// In a diagnostics build only: the re-export of the stacks walk it serves
+// (`lib.rs`) is gated the same way, and without the feature nothing reaches
+// here.
+#[cfg_attr(not(all(windows, feature = "diagnostics")), allow(dead_code))]
 pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mut Vec<u64>) {
     let mut aligned = Aligned16(context);
     let context = &mut aligned.0;

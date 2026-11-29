@@ -2,10 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{
-    MASK_ELSEWHERE, NEEDS, PAIR_MEETINGS, Why, has_memory_or_export_side_effect,
-    reads_mask_as_data,
-};
+use super::{MASK_ELSEWHERE, NEEDS, Why, has_memory_or_export_side_effect, reads_mask_as_data};
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::structure::{Atom, Bool, LaneExit, Structured};
@@ -464,17 +461,17 @@ pub(super) fn lane_uniform(
     // per block: a memory write of the program may have run by its end (loops come round)
     let mut wrote = vec![false; p.blocks.len()];
     let order = crate::ir::reverse_postorder(&p.blocks);
-    while loads {
-        let mut more = false;
+    // Rounds until none of the blocks' writes moved; only when there are
+    // loads to count at all (`loads` never changes here).
+    let mut more = loads;
+    while more {
+        more = false;
         for &b in &order {
             let w = p.blocks[b].preds.iter().any(|&q| wrote[q]) || p.blocks[b].insts.iter().any(writes);
             if w && !wrote[b] {
                 wrote[b] = true;
                 more = true;
             }
-        }
-        if !more {
-            break;
         }
     }
     for b in order {

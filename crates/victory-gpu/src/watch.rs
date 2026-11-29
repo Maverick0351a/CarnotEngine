@@ -1242,6 +1242,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// whole, or 0) does not hold, using a pre-snapshotted `ahead` list and
 /// [`WRITTEN_EPOCHS`]. Acquires zero locks; `false` if something would have to
 /// be asked.
+#[allow(dead_code)] // the lock-free ask, not wired into the sweep yet
 pub(crate) fn nothing_new_with(
     ahead: &[(usize, usize)],
     start: usize,

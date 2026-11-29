@@ -44,6 +44,7 @@ pub(crate) enum Kind {
     /// [`super::Host::upload_buffer`].
     Upload = 1,
     /// [`super::Host::uav_buffer`]: the card's memory.
+    #[allow(dead_code)] // the card-side of a recycle, not wired yet
     Card = 2,
 }
 
