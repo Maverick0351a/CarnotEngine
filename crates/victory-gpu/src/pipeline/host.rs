@@ -268,11 +268,17 @@ impl GraphicsState {
                 }
                 15 => {
                     self.targets = data.cast::<D3D12_RT_FORMAT_ARRAY>().read_unaligned();
-                    for f in &mut self.targets.RTFormats {
+                    let count =
+                        (self.targets.NumRenderTargets as usize).min(self.targets.RTFormats.len());
+                    self.targets.NumRenderTargets = count as u32;
+                    for f in &mut self.targets.RTFormats[..count] {
                         f.0 = crate::resource::target_format(crate::resource::pc_format(
                             f.0 as u32,
                         )) as i32;
                     }
+                    // D3D12 rejects pipelines with non-unknown formats past `NumRenderTargets`
+                    // (`E_INVALIDARG`), and `describe` hashes all 8 slots into the cache key.
+                    self.targets.RTFormats[count..].fill(DXGI_FORMAT_UNKNOWN);
                 }
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
@@ -3044,5 +3050,242 @@ mod tests {
             LAYOUTS,
             "warm cache must hold exactly {LAYOUTS} unique layouts across {PSOS} PSOs"
         );
+    }
+
+    #[repr(C, align(8))]
+    struct TargetsSub(u32, D3D12_RT_FORMAT_ARRAY);
+
+    #[repr(C, align(8))]
+    struct DepthSub(u32, D3D12_DEPTH_STENCIL_DESC);
+
+    #[repr(C, align(8))]
+    struct Depth1Sub(u32, D3D12_DEPTH_STENCIL_DESC1);
+
+    fn read_targets(raw: D3D12_RT_FORMAT_ARRAY) -> GraphicsState {
+        let mut g = GraphicsState::default();
+        let sub = TargetsSub(15, raw);
+        // SAFETY: a whole kind-15 subobject.
+        unsafe { g.read(15, std::ptr::from_ref(&sub).cast()) };
+        g
+    }
+
+    /// Unused `RTFormats` slots past `NumRenderTargets` must be cleared to
+    /// `DXGI_FORMAT_UNKNOWN`, and `NumRenderTargets` clamped to 8, so stale
+    /// formats neither fail D3D12 pipeline creation nor pollute cache keys.
+    #[test]
+    fn rt_format_array_clears_unused_slots_and_clamps_count() {
+        let mut trailing = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM]);
+        trailing.RTFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        trailing.RTFormats[7] = DXGI_FORMAT_R32_FLOAT;
+        let cleaned = read_targets(trailing);
+        let canonical = read_targets(targets(&[DXGI_FORMAT_R8G8B8A8_UNORM]));
+        assert_eq!(cleaned.targets.NumRenderTargets, 1);
+        assert_eq!(cleaned.targets.RTFormats[0], DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert!(
+            cleaned.targets.RTFormats[1..]
+                .iter()
+                .all(|&f| f == DXGI_FORMAT_UNKNOWN)
+        );
+        assert_eq!(cleaned.describe(), canonical.describe());
+
+        let mut zero_with_stale = D3D12_RT_FORMAT_ARRAY::default();
+        zero_with_stale.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let zero = read_targets(zero_with_stale);
+        assert_eq!(zero.targets.NumRenderTargets, 0);
+        assert!(
+            zero.targets
+                .RTFormats
+                .iter()
+                .all(|&f| f == DXGI_FORMAT_UNKNOWN)
+        );
+        assert_eq!(
+            zero.describe(),
+            read_targets(D3D12_RT_FORMAT_ARRAY::default()).describe()
+        );
+
+        let mut sparse = targets(&[DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R8G8B8A8_UNORM]);
+        sparse.RTFormats[2] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let sparse = read_targets(sparse);
+        assert_eq!(sparse.targets.NumRenderTargets, 2);
+        assert_eq!(sparse.targets.RTFormats[0], DXGI_FORMAT_UNKNOWN);
+        assert_eq!(sparse.targets.RTFormats[1], DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert!(
+            sparse.targets.RTFormats[2..]
+                .iter()
+                .all(|&f| f == DXGI_FORMAT_UNKNOWN)
+        );
+
+        let oversized = D3D12_RT_FORMAT_ARRAY {
+            RTFormats: [DXGI_FORMAT_R8G8B8A8_UNORM; 8],
+            NumRenderTargets: 10,
+        };
+        let clamped = read_targets(oversized);
+        assert_eq!(clamped.targets.NumRenderTargets, 8);
+        assert!(
+            clamped
+                .targets
+                .RTFormats
+                .iter()
+                .all(|&f| f == DXGI_FORMAT_R8G8B8A8_UNORM)
+        );
+    }
+
+    #[test]
+    fn host_pipeline_accepts_stream_with_trailing_rt_formats() {
+        use windows::core::Interface;
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let Some(dxc) = dxc() else {
+            eprintln!("no PC dxc.exe; skipped");
+            return;
+        };
+        let Some((root, root_blob)) = empty_root(&host.device) else {
+            return;
+        };
+        let queue = host.device.cast::<ID3D12InfoQueue>().ok();
+        if let Some(q) = &queue {
+            // SAFETY: live info queue.
+            unsafe { q.ClearStoredMessages() };
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let vs = compile(&dxc, dir.path(), VS, "vs_6_5");
+        let ps1 = compile(&dxc, dir.path(), PS, "ps_6_5");
+        let ps8_src = "struct Out {
+            float4 c0 : SV_Target0; float4 c1 : SV_Target1;
+            float4 c2 : SV_Target2; float4 c3 : SV_Target3;
+            float4 c4 : SV_Target4; float4 c5 : SV_Target5;
+            float4 c6 : SV_Target6; float4 c7 : SV_Target7;
+        };
+        Out main() {
+            Out o;
+            o.c0 = 0; o.c1 = 0; o.c2 = 0; o.c3 = 0;
+            o.c4 = 0; o.c5 = 0; o.c6 = 0; o.c7 = 0;
+            return o;
+        }";
+        let ps8 = compile(&dxc, dir.path(), ps8_src, "ps_6_5");
+
+        let make_desc = |g: &GraphicsState, ps: Option<&[u8]>| D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            // SAFETY: borrowed pointer, never released by the descriptor.
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            VS: code(&vs),
+            PS: ps.map(code).unwrap_or_default(),
+            BlendState: host_blend(&g.blend, &g.targets),
+            SampleMask: g.sample_mask,
+            RasterizerState: g.rasterizer,
+            DepthStencilState: g.depth,
+            IBStripCutValue: g.strip_cut,
+            PrimitiveTopologyType: g.topology,
+            NumRenderTargets: g.targets.NumRenderTargets,
+            RTVFormats: g.targets.RTFormats,
+            DSVFormat: g.depth_format,
+            SampleDesc: g.samples,
+            ..Default::default()
+        };
+
+        let topo = [14u32, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0 as u32];
+        let depth_off = DepthSub(11, D3D12_DEPTH_STENCIL_DESC::default());
+
+        // 1. Standard graphics PSO with a stale trailing RT format past NumRenderTargets.
+        let mut g1 = GraphicsState::default();
+        let mut rt1 = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM]);
+        rt1.RTFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let sub1 = TargetsSub(15, rt1);
+        // SAFETY: whole subobjects.
+        unsafe {
+            g1.read(14, topo.as_ptr().cast());
+            g1.read(11, std::ptr::from_ref(&depth_off).cast());
+            g1.read(15, std::ptr::from_ref(&sub1).cast());
+        }
+        let desc1 = make_desc(&g1, Some(&ps1));
+        // SAFETY: valid graphics PSO desc.
+        unsafe { host.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc1) }
+            .expect("trailing RTFormats past NumRenderTargets must not fail CreateGraphicsPipelineState");
+
+        // 2. Depth-only PSO with NumRenderTargets = 0 and a stale format in slot 0
+        // (exercises CreatePipelineState / stream path when depth bounds are supported).
+        let mut g2 = GraphicsState::default();
+        let mut rt0 = D3D12_RT_FORMAT_ARRAY::default();
+        rt0.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let sub0 = TargetsSub(15, rt0);
+        let dsv = [16u32, DXGI_FORMAT_D32_FLOAT.0 as u32];
+        let depth_bounds = Depth1Sub(
+            21,
+            D3D12_DEPTH_STENCIL_DESC1 {
+                DepthEnable: true.into(),
+                DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+                DepthFunc: D3D12_COMPARISON_FUNC_LESS,
+                DepthBoundsTestEnable: host.depth_bounds().into(),
+                ..Default::default()
+            },
+        );
+        // SAFETY: whole subobjects.
+        unsafe {
+            g2.read(14, topo.as_ptr().cast());
+            g2.read(21, std::ptr::from_ref(&depth_bounds).cast());
+            g2.read(16, dsv.as_ptr().cast());
+            g2.read(15, std::ptr::from_ref(&sub0).cast());
+        }
+        let desc2 = make_desc(&g2, None);
+        if host.depth_bounds() {
+            let name = super::super::library::name("rt0 trailing test", &root_blob, &[&vs], &g2.describe());
+            graphics_depth_bounds_pipeline(&host.device, &root, &desc2, g2.depth1(), &name)
+                .expect("stale RTFormats with NumRenderTargets = 0 must not fail stream PSO");
+        } else {
+            // SAFETY: valid graphics PSO desc.
+            unsafe { host.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc2) }
+                .expect("stale RTFormats with NumRenderTargets = 0 must not fail PSO");
+        }
+
+        // 3. Oversized NumRenderTargets > 8 clamped to 8.
+        let mut g3 = GraphicsState::default();
+        let sub8 = TargetsSub(
+            15,
+            D3D12_RT_FORMAT_ARRAY {
+                RTFormats: [DXGI_FORMAT_R8G8B8A8_UNORM; 8],
+                NumRenderTargets: 9,
+            },
+        );
+        // SAFETY: whole subobjects.
+        unsafe {
+            g3.read(14, topo.as_ptr().cast());
+            g3.read(11, std::ptr::from_ref(&depth_off).cast());
+            g3.read(15, std::ptr::from_ref(&sub8).cast());
+        }
+        let desc3 = make_desc(&g3, Some(&ps8));
+        // SAFETY: valid graphics PSO desc.
+        unsafe { host.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc3) }
+            .expect("NumRenderTargets > 8 must clamp to 8 for host pipeline creation");
+
+        if let Some(q) = &queue {
+            // SAFETY: live info queue.
+            let count = unsafe { q.GetNumStoredMessages() };
+            let mut bad = Vec::new();
+            for i in 0..count {
+                let mut len = 0usize;
+                // SAFETY: querying message size then reading into a buffer of that size.
+                unsafe {
+                    let _ = q.GetMessage(i, None, &mut len);
+                    let mut buf = vec![0u8; len];
+                    if q.GetMessage(i, Some(buf.as_mut_ptr().cast()), &mut len)
+                        .is_ok()
+                    {
+                        let m = &*buf.as_ptr().cast::<D3D12_MESSAGE>();
+                        if matches!(
+                            m.Severity,
+                            D3D12_MESSAGE_SEVERITY_CORRUPTION | D3D12_MESSAGE_SEVERITY_ERROR
+                        ) {
+                            let text = std::slice::from_raw_parts(
+                                m.pDescription.cast::<u8>(),
+                                m.DescriptionByteLength.saturating_sub(1),
+                            );
+                            bad.push(String::from_utf8_lossy(text).into_owned());
+                        }
+                    }
+                }
+            }
+            assert!(bad.is_empty(), "D3D12 debug layer errors: {bad:#?}");
+        }
     }
 }
