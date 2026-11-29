@@ -19,7 +19,7 @@
 | Your card | Frame generation | Limits |
 | --- | --- | --- |
 | GeForce RTX 40 and RTX 50 | **DLSS frame generation** | 2x on RTX 40; more than 2x (up to 6x) needs an RTX 50 |
-| GeForce RTX 20 and RTX 30 | **AMD FSR 3 frame generation** (DLSS frame generation needs an RTX 40 or later) | **2x at most**. DLSS upscaling still works on these cards, so the Series X profile is fine |
+| GeForce RTX 20 and RTX 30 | **AMD FSR 3 frame generation**, or **DLSS multi frame generation (MFG) through the [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) mod** (F1, MFG UNLOCKER; see [below](#mfg-unlocker)) | FSR 3: **2x at most**. MFG Unlocker: a third-party mod, not made or supported by NVIDIA or by this fork; NVIDIA itself offers DLSS frame generation only on RTX 40 and later. DLSS upscaling works on these cards either way, so the Series X profile is fine |
 | Other cards (no DLSS) | **AMD FSR 3 frame generation** | **2x at most, Series S profile only** (F1 menu, CONSOLE): without DLSS the game's own upscaler, which FSR 3 needs, only takes the Series S sizes. Not tested here |
 
 - **At every start the game tells you** which one your card runs, and why
@@ -63,8 +63,9 @@
   The file is checked against Microsoft's signature and the tested SHA-256.
   Windows 11 keeps using its own runtime. A `D3D12` folder that is already
   there, for example from a repack or another guide (1.618, 1.620), is used
-  at the version of its `D3D12Core.dll`. Before v2026.11.27.4 that version
-  had to be 1.614, or Windows refused Direct3D 12 with `0x887E0003`.
+  at the version of its `D3D12Core.dll`. Before v2026.11.27.6 that version
+  had to be 1.614, or Windows refused Direct3D 12 with `0x887E0003` (the
+  fix in .4 and .5 did not take effect).
 - C: drive full? Set `VICTORY_HOME` to another folder, once, in a command
   prompt: `setx VICTORY_HOME D:\victory`. Then start victory.exe from a new
   window. Settings, saves, caches, logs and the downloads all go there
@@ -78,10 +79,13 @@
   on. So the first start plays about 20 seconds, says so at the top of the
   picture, and starts the game again. It doesn't happen again for that version
   (a mark is kept in `%LOCALAPPDATA%\victory\warmed`).
-- RTX 20 and 30 cards can try DLSS frame generation with the
-  [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) mod (not ours, and
-  not tested with this fork, which was only run on an RTX 50). It is an option,
-  off by default: **F1, MFG UNLOCKER, ON**, then restart. On, the next start
+- <a id="mfg-unlocker"></a>**RTX 20 and 30 cards: DLSS multi frame generation
+  (MFG) works through the [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker)
+  mod.** The fork supports loading it, but the mod is someone else's: it is not
+  made or supported by NVIDIA (whose DLSS frame generation is for RTX 40 and
+  later) or by this fork, and we have not tested it on an RTX 20 or 30
+  ourselves. It is an option, off by default: **F1, MFG UNLOCKER, ON**, then
+  restart. On, the next start
   downloads it by itself from the mod's own GitHub release (v1.7.2, about 5 MB,
   checked against the SHA-256 its author published) into
   `%LOCALAPPDATA%\victory\mfg-unlocker`, and every start loads it. Nothing is
@@ -91,7 +95,7 @@
   menu. The start's notice says "UNLOCKED BY A MOD" and the log says it was
   loaded. If the game crashes or frame generation fails, turn it off in F1 (or
   add `VICTORY_MFG_UNLOCKER=` to `%LOCALAPPDATA%\victory\victory-settings.txt`).
-  FSR 3 frame generation (2x) is the supported way on those cards. A
+  FSR 3 frame generation (2x) is the fully supported way on those cards. A
   `winmm.dll` copy of the mod beside `victory.exe` still works too.
 
 **In the game**
@@ -193,8 +197,8 @@ speed, in the picture and in simply being able to play it:
 
 - **DLSS in place of the title's upscaler**, with its model and mode to choose.
 - **DLSS frame generation with up to six frames shown for each one rendered**,
-  switched and changed while playing, without a restart (foxhound's is 2x, set
-  at the start). By Streamline's own count it shows exactly 2, 4 and 6.
+  switched and changed while playing, without a restart, once it was on at the
+  start or made ready with `-FrameGenReady` (foxhound's is 2x, set at the start). By Streamline's own count it shows exactly 2, 4 and 6.
 - **Why frame generation showed nothing on a full 12 GB card**, found and
   fixed: the card's memory is now shared out so that it has room.
 - **The frame rate at the top left of the picture**: frames rendered a second
@@ -215,6 +219,9 @@ speed, in the picture and in simply being able to play it:
   card a frame. They are left out there: no blocks and 30 fps instead of 25
   on the first boat ride (RTX 5070), with water that is darker and bluer.
   WATER LIGHT in the menu (`VICTORY_WATER_LIGHT=1`) runs them again.
+  `--set VICTORY_WATER_VOLUME_PORTALS=1` separately enables an experimental
+  lowering for the volume-portals compute shader on 32-lane hosts. An explicit
+  `VICTORY_WAVE_WIDE` setting takes precedence.
 - **One command to play**: the launcher builds the layer the first time and
   applies what the menu saved.
 - **`Get-NVIDIA-DLSS.cmd`**: the eight NVIDIA files that are loaded, about
@@ -332,7 +339,7 @@ fork has always had; its options:
 | `-Fps 60` | a frame rate cap (30 is the title's own) |
 | `-SeriesS` | the Series S profile: 1280x720 inside, faster, softer |
 | `-Res 1080to1440` / `4k` | scene at 1080p upscaled by the title / the stock 3840x2160 output |
-| `-NoFrameGenReady` | frame generation only with `-FrameGen` (it is otherwise made ready at every start, so the menu can switch it) |
+| `-FrameGenReady` | frame generation made ready but off, so the F1 menu can switch it while playing (costs frame rate: ready, frames go through Streamline's swap chain; without it, a change in F1 takes effect at the next start) |
 | `-FgType auto` / `dlss` / `fsr` | which frame generation (see the top of this page); FSR 3's DLLs from `VICTORY_FIDELITYFX_DIR`, else `amd-sdk\FidelityFX\bin` here |
 | `-Build diag` | the diagnostics build (slower; captures, timelines, recording time in the F3 panel) |
 | `-More @{VICTORY_X='1'}` | add or override any switch |
@@ -342,6 +349,10 @@ delete that file to go back to them. Full screen: start the game, then run
 `.\scripts\fullscreen.ps1` in another window. Logs go to
 `%LOCALAPPDATA%\victory\logs`, saves to `%LOCALAPPDATA%\victory\data`.
 
+If the menu works but loading a scene closes the game, see the
+[Windows memory troubleshooting guide](docs/windows-memory.md). It shows how
+to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
+
 ## How it works, and the findings
 
 - [docs/README-foxhound.md](docs/README-foxhound.md): foxhound's own README
@@ -349,6 +360,8 @@ delete that file to go back to them. Full screen: start the game, then run
 - [docs/architecture.md](docs/architecture.md): the layer's parts.
 - [docs/findings.md](docs/findings.md): measurements behind the choices.
 - [docs/dlss.md](docs/dlss.md): DLSS and Frame Generation.
+- [docs/linux-proton.md](docs/linux-proton.md): building on Linux and first
+  runs under Proton (experimental).
 - [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md): the title's ray tracing
   and the light estimate.
 - [docs/asset-policy.md](docs/asset-policy.md): what may and may not be in this
@@ -371,6 +384,10 @@ A tree of other people's work with a little on top; the history is kept.
   and the others foxhound's README names.
 - Everyone who sent pull requests to this fork before the move; that work is
   in the history, on the branch that was `main` until then.
+- Testing save sharing (F1 > EXPORT SAVE / IMPORT SAVE) with their own saves, in
+  [discussion #520](https://github.com/trustno1-coder/VIctory-NVIDIA/discussions/520):
+  [DueTonight](https://github.com/DueTonight) and
+  [mikan123pro](https://github.com/mikan123pro).
 - NVIDIA Streamline, DLSS and Reflex are NVIDIA's; they are loaded at run time
   from a folder you supply.
 - Much of this fork's code was written with

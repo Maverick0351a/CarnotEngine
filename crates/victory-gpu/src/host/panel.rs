@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, VK_F7, VK_F8};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::font::{colours, glyph};
@@ -60,6 +60,29 @@ fn pressed() -> bool {
     // SAFETY: plain queries; room for the answer.
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
     process == std::process::id()
+}
+
+/// F8 or F7 was pressed since the last call, with one of our windows in
+/// front: the flush it asks for (`crate::resource::ask_flush`).
+fn flush_pressed() -> Option<u8> {
+    static DOWN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+    let mut asked = None;
+    let keys = [
+        (VK_F8, crate::resource::FLUSH_SOFT),
+        (VK_F7, crate::resource::FLUSH_HARD),
+    ];
+    for (was, (key, kind)) in DOWN.iter().zip(keys) {
+        // SAFETY: a plain query.
+        let down = unsafe { GetAsyncKeyState(i32::from(key)) } < 0;
+        if !was.swap(down, Ordering::Relaxed) && down {
+            asked = Some(kind);
+        }
+    }
+    let kind = asked?;
+    let mut process = 0;
+    // SAFETY: plain queries; room for the answer.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+    (process == std::process::id()).then_some(kind)
 }
 
 /// A box's characters in a line, and lines.
@@ -181,29 +204,46 @@ fn generated(fps: f64, per: u32) -> String {
     }
 }
 
+/// The upscaling line: DLSS's mode and preset, or that the title's own
+/// upscaling runs.
+fn upscaler(dlss: Option<(&str, Option<char>)>) -> String {
+    match dlss {
+        Some((mode, Some(preset))) => format!("DLSS {mode}  PRESET {preset}").to_uppercase(),
+        Some((mode, None)) => format!("DLSS {mode}").to_uppercase(),
+        None => "DLSS OFF  THE TITLE UPSCALES".to_owned(),
+    }
+}
+
 /// The text. `c`: [`Counters`] per frame, `ms` a frame's time, `worst` the
-/// longest frame's, `cost` what this takes of a frame, in microseconds.
-fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec<String> {
+/// longest frame's, `output` the picture's size.
+fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, output: (u32, u32), host: &Host) -> Vec<String> {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    let (working, private) = process_memory();
+    let (_, private) = process_memory();
     let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
     let idle = (c[1] / 1e3).min(ms);
     let fps = 1e3 / ms.max(0.001);
+    let console = match crate::console::current() {
+        crate::console::Console::SeriesS => "SERIES S",
+        crate::console::Console::SeriesX => "SERIES X",
+    };
+    let dlss = crate::streamline::upscaled_lately();
+    let size = |[w, h]: [u32; 2]| format!("{w}X{h}");
+    let picture = match dlss {
+        Some((_, scene, out, _)) => format!("SCENE {}  OUTPUT {}", size(scene), size(out)),
+        None => format!("OUTPUT {}", size([output.0, output.1])),
+    };
+    let rays = if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") { "RAY TRACING ON" } else { "RAY TRACING OFF" };
     vec![
         format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"),
+        format!("{console}  BUILD {}", env!("VICTORY_BUILD")).to_uppercase(),
+        picture,
+        upscaler(dlss.map(|(mode, _, _, preset)| (mode, preset))),
         generated(fps, crate::streamline::shown_per_frame()),
+        rays.to_owned(),
+        format!("GPU BUSY {:.1} MS  WAITS FOR GPU {:.1}", ms - idle, c[3] / 1e3),
         format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
-        format!("SUBMIT BUSY {:.1}  WAITS FOR GPU {:.1}", c[0] / 1e3, c[3] / 1e3),
-        format!("GPU BUSY {:.1}  IDLE BEHIND US {:.1}", ms - idle, c[2] / 1e3),
-        if cfg!(feature = "diagnostics") {
-            format!("RECORDING {:.0} MS  COPY BACK {:.1}", c[9] / 1e6, c[5] / 1e3)
-        } else {
-            format!("COPY BACK {:.1} MS", c[5] / 1e3)
-        },
-        format!("MB UP {:.0}  TEXTURES {:.0}  BACK {:.0}", c[7] / 1e6, c[4] / 1e6, c[6] / 1e6),
-        format!("RAM {:.1} GB  IN MEMORY {:.1}", gb(private), gb(working)),
+        format!("RAM {:.1} GB", gb(private)),
         format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
-        format!("THIS PANEL {:.0} US A FRAME", cost),
     ]
 }
 
@@ -316,6 +356,8 @@ pub(super) struct Panel {
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
+    /// The picture's size, as the last draw had it.
+    output: (u32, u32),
 }
 
 impl Panel {
@@ -332,12 +374,16 @@ impl Panel {
             changed: false,
             buffers: None,
             failed: false,
+            output: (0, 0),
         }
     }
 
     /// A frame was presented; `line`: the counters go back to 0 right behind
     /// this call. (Not shown it asks for the key's state and no more.)
     pub(super) fn frame(&mut self, line: bool) {
+        if let Some(kind) = flush_pressed() {
+            crate::resource::ask_flush(kind);
+        }
         if pressed() {
             shown().fetch_xor(true, Ordering::Relaxed);
         }
@@ -363,8 +409,7 @@ impl Panel {
         let counters = Counters::now();
         let c = counters.since(self.before, frames);
         self.before = counters;
-        let cost = self.cost.as_secs_f64() * 1e6 / frames;
-        self.lines = text(&c, elapsed.as_secs_f64() * 1e3 / frames, self.worst, cost, host);
+        self.lines = text(&c, elapsed.as_secs_f64() * 1e3 / frames, self.worst, self.output, host);
         self.changed = true;
         (self.since, self.frames, self.worst) = (now, 0, 0.0);
         self.cost = now.elapsed();
@@ -384,6 +429,7 @@ impl Panel {
             return;
         }
         let began = Instant::now();
+        self.output = (width, height);
         // Not the title's: the frame recorder leaves it out.
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
@@ -467,6 +513,204 @@ impl Notice {
     }
 }
 
+/// Whether the performance explainer is shown (`VICTORY_ADVISOR=1`; the settings menu's
+/// "WHAT LIMITS FPS" changes it).
+pub(super) fn advisor_shown() -> &'static AtomicBool {
+    static SHOWN: OnceLock<AtomicBool> = OnceLock::new();
+    SHOWN.get_or_init(|| AtomicBool::new(crate::switch::on("VICTORY_ADVISOR")))
+}
+
+/// The explainer's box: what holds the frame rate back now, and what helps.
+const ADVISOR: Shape = Shape { columns: 68, lines: 7 };
+
+/// What a half second of play said, for [`advice`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Sample {
+    fps: f64,
+    /// A frame's time, the card's busy part of it and the submitting thread's wait for the card.
+    ms: f64,
+    gpu_ms: f64,
+    wait_ms: f64,
+    /// Pipelines being made, and draws a frame skipped for want of one.
+    making: u64,
+    dropped: f64,
+    /// Video memory in use and the budget, in GB.
+    vram: f64,
+    budget: f64,
+    /// The frame rate cap (0: none), ray tracing, the upscaler's mode, frame generation's factor.
+    cap: f64,
+    rays: bool,
+    dlss: Option<&'static str>,
+    framegen: u32,
+}
+
+/// The explainer's lines for `s`: a headline, then each cause with what helps.
+fn advice(s: &Sample) -> Vec<String> {
+    let mut out = vec![format!("{:.0} FPS  ({:.1} MS PER FRAME)", s.fps, s.ms)];
+    let mut add = |what: String, help: &str| {
+        if out.len() + 2 <= ADVISOR.lines as usize {
+            out.push(what);
+            out.push(format!("  TRY: {help}"));
+        }
+    };
+    let capped = s.cap > 0.0 && s.fps >= s.cap * 0.95;
+    let gpu = s.gpu_ms >= s.ms * 0.85 || s.wait_ms >= s.ms * 0.25;
+    if capped {
+        add(format!("LIMIT: THE FRAME RATE CAP ({:.0} FPS)", s.cap), "RAISE FRAME RATE CAP IN F1");
+    } else if gpu {
+        let help = if s.rays {
+            "TURN OFF RAY TRACING IN F1, OR PICK A LOWER DLSS MODE"
+        } else if matches!(s.dlss, Some("quality" | "dlaa") | None) {
+            "SET DLSS TO BALANCED OR PERFORMANCE IN F1"
+        } else if s.framegen < 2 {
+            "TURN ON FRAME GENERATION IN F1"
+        } else {
+            "PICK A LOWER DLSS MODE OR A SMALLER RESOLUTION"
+        };
+        add(format!("LIMIT: YOUR GPU IS FULLY BUSY ({:.0} OF EVERY {:.0} MS)", s.gpu_ms, s.ms), help);
+    } else {
+        let help = if s.framegen < 2 {
+            "TURN ON FRAME GENERATION IN F1. LOWER GRAPHICS WILL NOT HELP"
+        } else {
+            "CLOSE BACKGROUND APPS. LOWER GRAPHICS WILL NOT HELP"
+        };
+        let idle = (s.ms - s.gpu_ms).max(0.0);
+        add(format!("LIMIT: YOUR CPU (THE GPU WAITS {idle:.0} OF EVERY {:.0} MS)", s.ms), help);
+    }
+    if s.budget > 0.0 && s.vram >= s.budget * 0.97 {
+        add(
+            format!("ALSO: VIDEO MEMORY IS FULL ({:.1} OF {:.1} GB)", s.vram, s.budget),
+            "A LOWER DLSS MODE, OR CLOSE APPS THAT USE THE GPU",
+        );
+    }
+    if s.making > 0 {
+        add(
+            format!("ALSO: {} SHADERS STILL COMPILING (STUTTER, MISSING OBJECTS)", s.making),
+            "WAIT, IT CLEARS BY ITSELF. RUN THE PRELOAD BEFORE PLAYING",
+        );
+    } else if s.dropped >= 1.0 {
+        add(
+            format!("NOTE: {:.0} DRAWS SKIPPED, THEIR SHADERS CANNOT BE CONVERTED YET", s.dropped),
+            "NOTHING ON YOUR SIDE. A LATER BUILD FIXES THESE",
+        );
+    }
+    out
+}
+
+/// The explainer at the top in the middle (`VICTORY_ADVISOR=1`, or F1): what limits the frame
+/// rate now (shaders being made, video memory, the card, the processor or the cap) and what
+/// helps, made again twice a second from the stats panel's counters.
+pub(super) struct Advisor {
+    since: Instant,
+    frames: u32,
+    before: Counters,
+    lines: Vec<String>,
+    changed: bool,
+    buffers: Option<Buffers>,
+    failed: bool,
+}
+
+impl Advisor {
+    pub(super) fn new() -> Advisor {
+        Advisor {
+            since: Instant::now(),
+            frames: 0,
+            before: Counters::default(),
+            lines: Vec::new(),
+            changed: false,
+            buffers: None,
+            failed: false,
+        }
+    }
+
+    /// A frame was presented.
+    pub(super) fn frame(&mut self) {
+        if !advisor_shown().load(Ordering::Relaxed) {
+            self.frames = 0;
+            return;
+        }
+        let now = Instant::now();
+        if self.frames == 0 {
+            (self.since, self.before) = (now, Counters::now());
+        }
+        self.frames += 1;
+        let elapsed = now - self.since;
+        if elapsed < EVERY || self.frames < 2 {
+            return;
+        }
+        let Some(host) = super::host() else { return };
+        let frames = f64::from(self.frames - 1);
+        let counters = Counters::now();
+        let c = counters.since(self.before, frames);
+        self.before = counters;
+        let ms = elapsed.as_secs_f64() * 1e3 / frames;
+        let [budget, used, _, _] = host.video_memory().unwrap_or_default();
+        let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+        let dlss = crate::streamline::upscaled_lately().map(|(mode, ..)| mode);
+        let dlss = dlss.and_then(|m| {
+            ["quality", "balanced", "performance", "ultraperformance", "dlaa"].into_iter().find(|k| m.eq_ignore_ascii_case(k))
+        });
+        let cap = std::env::var("VICTORY_MENU_FPS").ok().and_then(|v| v.parse::<f64>().ok()).filter(|&c| c < 1000.0);
+        let sample = Sample {
+            fps: 1e3 / ms.max(0.001),
+            ms,
+            gpu_ms: ms - (c[1] / 1e3).min(ms),
+            wait_ms: c[3] / 1e3,
+            making: crate::pipeline::making(),
+            dropped: c[8],
+            vram: gb(used),
+            budget: gb(budget),
+            cap: cap.unwrap_or(0.0),
+            rays: std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"),
+            dlss,
+            framegen: crate::streamline::shown_per_frame(),
+        };
+        self.lines = advice(&sample);
+        self.changed = true;
+        (self.since, self.frames) = (now, 1);
+    }
+
+    /// Records the copy of the box onto `back` (as [`Panel::draw`]), at the top in the middle;
+    /// not while the start's notice has that place.
+    pub(super) fn draw(
+        &mut self,
+        host: &Host,
+        list: &HostList,
+        back: &ID3D12Resource,
+        (width, height): (u32, u32),
+        format: DXGI_FORMAT,
+        notice: bool,
+    ) {
+        if notice || !advisor_shown().load(Ordering::Relaxed) || self.lines.is_empty() || self.failed {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        let _ours = crate::replay::record::unrecorded();
+        let scale = scale(height);
+        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+            std::mem::forget(self.buffers.take());
+            self.buffers = Buffers::new(host, ADVISOR, format, scale);
+            self.failed = self.buffers.is_none();
+            self.changed = true;
+        }
+        let Some(buffers) = &mut self.buffers else { return };
+        if std::mem::take(&mut self.changed) {
+            let mut lines = self.lines.clone();
+            lines.resize(ADVISOR.lines as usize, String::new());
+            buffers.write(&lines);
+        }
+        let (w, _) = size(ADVISOR, scale);
+        buffers.copy(&list.list, back, (width.saturating_sub(w) / 2, 0), (width, height));
+    }
+}
+
+impl Notice {
+    /// Whether the start's notice is still due.
+    pub(super) fn showing(&self) -> bool {
+        !self.done
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,6 +735,15 @@ mod tests {
         assert_eq!(generated(27.5, 1), "FRAME GEN OFF");
         assert_eq!(generated(27.5, 6), "FRAME GEN 6X  SHOWN 165.0 FPS");
         assert!(generated(999.9, 6).len() <= COLUMNS as usize);
+    }
+
+    /// The upscaling line names DLSS's mode and preset, and fits the box.
+    #[test]
+    fn the_upscaler_is_told() {
+        assert_eq!(upscaler(Some(("quality", Some('K')))), "DLSS QUALITY  PRESET K");
+        assert_eq!(upscaler(Some(("ultra performance", None))), "DLSS ULTRA PERFORMANCE");
+        assert_eq!(upscaler(None), "DLSS OFF  THE TITLE UPSCALES");
+        assert!(upscaler(Some(("ultra performance", Some('M')))).len() <= COLUMNS as usize);
     }
 
     #[test]
@@ -522,5 +775,36 @@ mod tests {
         (a.0[1], b.0[1]) = (50, 20);
         let c = b.since(a, 10.0);
         assert_eq!((c[0], c[1]), (2.0, 2.0));
+    }
+
+    #[test]
+    fn the_advisor_names_what_limits_the_frame_rate() {
+        let base = Sample {
+            fps: 20.0,
+            ms: 50.0,
+            gpu_ms: 46.0,
+            wait_ms: 1.0,
+            budget: 10.0,
+            vram: 6.0,
+            rays: true,
+            dlss: Some("quality"),
+            ..Sample::default()
+        };
+        let lines = advice(&base);
+        assert!(lines[1].starts_with("LIMIT: YOUR GPU"), "{lines:?}");
+        assert!(lines[2].contains("TURN OFF RAY TRACING"), "{lines:?}");
+        let cpu = advice(&Sample { gpu_ms: 20.0, ..base });
+        assert!(cpu[1].starts_with("LIMIT: YOUR CPU") && cpu[1].contains("WAITS 30"), "{cpu:?}");
+        let busy = advice(&Sample { making: 40, dropped: 12.0, vram: 10.0, ..base });
+        assert!(busy[3].starts_with("ALSO: VIDEO MEMORY") && busy[5].starts_with("ALSO: 40 SHADERS"), "{busy:?}");
+        assert_eq!(busy.len(), ADVISOR.lines as usize);
+        let skipped = advice(&Sample { dropped: 47.0, ..base });
+        assert!(skipped[3].starts_with("NOTE: 47 DRAWS SKIPPED"), "{skipped:?}");
+        let capped = advice(&Sample { fps: 60.0, ms: 16.7, cap: 60.0, ..base });
+        assert!(capped[1].contains("CAP"), "{capped:?}");
+        for line in lines.iter().chain(&cpu).chain(&busy).chain(&skipped).chain(&capped) {
+            assert!(line.len() <= ADVISOR.columns as usize, "{line}");
+            assert!(line.bytes().all(|b| b == b' ' || glyph(b) != glyph(b'~')), "{line}");
+        }
     }
 }

@@ -102,7 +102,8 @@ fn run(size: [u32; 2], frames: u32, lifecycle: bool, focus_wait: std::time::Dura
                 depth:Source::Fixed(fixture.depth.clone(),SHADER_READ),
                 motion:Source::Fixed(fixture.motion.clone(),SHADER_READ),camera,frame_ms:16.7 });
             lock(&HUD_SUBMITTED).push(Copied { id:frame,target:fixture.base.as_raw() as usize,texture:fixture.hud.clone() });
-            host.present_planes(&fixture.base, SHADER_READ, None, frame).ok_or("present/resize failed")?;
+            // (A synthetic frame, never a movie.)
+            host.present_planes(&fixture.base, SHADER_READ, None, frame, false).ok_or("present/resize failed")?;
             let presented = Instant::now();
             crate::host::settle_for_fence();
             let settled = Instant::now();
