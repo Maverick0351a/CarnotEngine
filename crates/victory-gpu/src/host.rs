@@ -12403,6 +12403,9 @@ struct Batch {
     touches: Vec<Touch>,
     front_at: ByCopy<usize>,
     front_spans: Vec<(usize, usize, usize)>,
+    /// Reusable `(span_idx, from, to)` work list for [`Batch::refresh_front`]
+    /// (indexes [`Batch::spans`] so no `Arc<Shadow>` is cloned or dropped).
+    front_dirty: Vec<(usize, usize, usize)>,
     front_given: Vec<u32>,
     gpu_writes_seen: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     declared: Vec<Declared>,
@@ -12457,22 +12460,68 @@ fn front_sift() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_FRONT_SIFT"))
 }
 
-/// [`front_sift`]: the spans that may copy something, in their order.
-fn sift_front(spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+/// [`front_sift`]: filters `(span_idx, from, to)` entries in parallel using
+/// 64-item scoped chunks and a pre-snapshotted `ahead` list (zero `Arc<Shadow>`
+/// clones and zero journal locks per span), preserving order in place.
+fn sift_indexed(
+    dirty: &mut Vec<(usize, usize, usize)>,
+    spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
+    ahead: &[(usize, usize)],
+) {
     use std::sync::atomic::AtomicBool;
-    let spans = std::sync::Arc::new(spans);
-    let keep: std::sync::Arc<Vec<AtomicBool>> = std::sync::Arc::new((0..spans.len()).map(|_| AtomicBool::new(false)).collect());
-    let (s, k) = (spans.clone(), keep.clone());
-    crate::shadow::wide_each(spans.len(), move |i| {
-        let (shadow, from, to) = &s[i];
-        if !shadow.nothing_new(*from, *to - *from) {
-            k[i].store(true, Ordering::Relaxed);
+    const SIFT_CHUNK: usize = 64;
+    let keep: Vec<AtomicBool> = (0..dirty.len()).map(|_| AtomicBool::new(false)).collect();
+    crate::shadow::wide_each_scoped(dirty.len(), SIFT_CHUNK, &|lo, hi| {
+        for i in lo..hi {
+            let (idx, from, to) = dirty[i];
+            if !spans[idx].0.nothing_new_with(ahead, from, to - from) {
+                keep[i].store(true, Ordering::Relaxed);
+            }
         }
     });
-    let spans = std::sync::Arc::try_unwrap(spans).unwrap_or_else(|a| (*a).clone());
-    let left: Vec<_> = spans.into_iter().zip(keep.iter()).filter(|(_, k)| k.load(Ordering::Relaxed)).map(|(s, _)| s).collect();
-    FLUSHES[2].fetch_add((keep.len() - left.len()) as u64, Ordering::Relaxed);
-    left
+    let all = dirty.len();
+    let mut idx = 0usize;
+    dirty.retain(|_| {
+        let keep_one = keep[idx].load(Ordering::Relaxed);
+        idx += 1;
+        keep_one
+    });
+    let skipped = (all - dirty.len()) as u64;
+    if skipped != 0 {
+        FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+    }
+}
+
+/// [`flush_sift`]: filters out unchanged spans in parallel
+/// using 64-item scoped chunks and a pre-snapshotted `ahead` list (zero
+/// journal locks per span), preserving order and reusing `spans`'s capacity.
+fn sift_spans(
+    mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    ahead: &[(usize, usize)],
+) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    use std::sync::atomic::AtomicBool;
+    const SIFT_CHUNK: usize = 64;
+    let keep: Vec<AtomicBool> = (0..spans.len()).map(|_| AtomicBool::new(false)).collect();
+    crate::shadow::wide_each_scoped(spans.len(), SIFT_CHUNK, &|lo, hi| {
+        for i in lo..hi {
+            let (shadow, from, to) = &spans[i];
+            if !shadow.nothing_new_with(ahead, *from, *to - *from) {
+                keep[i].store(true, Ordering::Relaxed);
+            }
+        }
+    });
+    let all = spans.len();
+    let mut idx = 0usize;
+    spans.retain(|_| {
+        let dirty = keep[idx].load(Ordering::Relaxed);
+        idx += 1;
+        dirty
+    });
+    let skipped = (all - spans.len()) as u64;
+    if skipped != 0 {
+        FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+    }
+    spans
 }
 
 /// Start the largest texture first in this CPU worker batch, leaving every
@@ -12731,6 +12780,7 @@ impl Batch {
         self.touches.clear();
         self.front_at.clear();
         self.front_spans.clear();
+        self.front_dirty.clear();
         self.front_given.clear();
         self.gpu_writes_seen.clear();
         self.declared.clear();
@@ -12910,53 +12960,100 @@ impl Batch {
             &mut self.front_spans,
             &mut self.front_given,
         );
-        let spans: Vec<_> = self
-            .front_spans
-            .drain(..)
-            .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
-            .collect();
+        self.refresh_front_spans(&mut due, |staging| staging.memory().1, &|staging| staging.refresh());
+    }
+
+    /// Executes the span-filtering and parallel refresh portion of
+    /// [`Batch::refresh_front`] for `self.front_spans` and `due`.
+    fn refresh_front_spans<T: Sync>(
+        &mut self,
+        due: &mut [T],
+        due_bytes: impl Fn(&T) -> usize,
+        refresh_due: &(dyn Fn(&T) + Sync),
+    ) {
+        self.front_dirty.clear();
         self.front = true;
-        for (shadow, from, to) in &spans {
-            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
-        }
-        FLUSHES[0].fetch_add(1, Ordering::Relaxed);
-        FLUSHES[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
         // Filter out spans known to copy nothing BEFORE `ask_ahead` and
-        // `wide_each` so clean buffers never inflate `GetWriteWatch` ranges,
-        // thread dispatch counts, or cross-core atomic contention on `FLUSHES[2]`.
-        let mut spans = spans;
+        // `wide_each_scoped` so clean buffers never inflate `GetWriteWatch`
+        // ranges, thread dispatch counts, `Arc<Shadow>` clones, or cross-core
+        // atomic contention on `FLUSHES[2]`.
         let batch = crate::shadow::new_batch();
         let kept = crate::watch::is_kept();
         let mut lap = std::time::Instant::now();
         // Very many are sifted on all threads with `VICTORY_FRONT_SIFT`.
         const FEW: usize = 256;
-        if front_sift() && !batch && spans.len() > FEW {
-            spans = sift_front(spans);
-        } else {
-            let all = spans.len();
-            if batch {
-                let mut same = crate::shadow::nothing_new_all(spans.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
-                spans.retain(|_| !same.next().unwrap_or(false));
-            } else {
-                spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+        let parallel_sift = front_sift() && !batch && self.front_spans.len() > FEW;
+        if !batch && !self.front_spans.is_empty() {
+            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+        }
+        let mut all = 0usize;
+        if !batch && !parallel_sift {
+            // Fast path: resolve `(key, from, to)` -> `(span_idx, from, to)`,
+            // record `self.ahead`, and filter lock-free in a single pass with
+            // zero `Arc<Shadow>` clones and zero scratch `Vec` allocations.
+            let ahead_snap = &self.ahead_snap;
+            for (key, from, to) in self.front_spans.drain(..) {
+                let Some(&span_idx) = self.spans_at.get(&key) else {
+                    continue;
+                };
+                let Some((shadow, _, _)) = self.spans.get(span_idx) else {
+                    continue;
+                };
+                all += 1;
+                self.ahead.insert(key, (from, to));
+                if !shadow.nothing_new_with(ahead_snap, from, to - from) {
+                    self.front_dirty.push((span_idx, from, to));
+                }
             }
-            let skipped = (all - spans.len()) as u64;
+            let skipped = (all - self.front_dirty.len()) as u64;
             if skipped != 0 {
                 FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
             }
+        } else {
+            for (key, from, to) in self.front_spans.drain(..) {
+                let Some(&span_idx) = self.spans_at.get(&key) else {
+                    continue;
+                };
+                if span_idx >= self.spans.len() {
+                    continue;
+                }
+                all += 1;
+                self.ahead.insert(key, (from, to));
+                self.front_dirty.push((span_idx, from, to));
+            }
+            if parallel_sift {
+                sift_indexed(&mut self.front_dirty, &self.spans, &self.ahead_snap);
+            } else {
+                let mut same = crate::shadow::nothing_new_all(
+                    self.front_dirty.iter().map(|&(idx, from, to)| (&*self.spans[idx].0, from, to)),
+                )
+                .into_iter();
+                self.front_dirty.retain(|_| !same.next().unwrap_or(false));
+                let skipped = (all - self.front_dirty.len()) as u64;
+                if skipped != 0 {
+                    FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+                }
+            }
         }
-        if spans.is_empty() && due.is_empty() {
+        FLUSHES[0].fetch_add(1, Ordering::Relaxed);
+        FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
+        if self.front_dirty.is_empty() && due.is_empty() {
             SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
             return;
         }
         FRONT[0].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         lap = std::time::Instant::now();
-        let ahead = !kept && spans.len() > 1;
+        let ahead = !kept && self.front_dirty.len() > 1;
         if ahead {
-            let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
+            let ranges: Vec<(usize, usize)> = self
+                .front_dirty
+                .iter()
+                .filter(|&&(idx, _, _)| self.spans[idx].0.asked_ahead())
+                .map(|&(_, from, to)| (from, to))
+                .collect();
             FRONT[3].fetch_add(ranges.len() as u64, Ordering::Relaxed);
             if !ranges.is_empty() {
                 crate::watch::ask_ahead(&ranges);
@@ -12964,24 +13061,27 @@ impl Batch {
         }
         FRONT[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         lap = std::time::Instant::now();
-        if due.len() > 1 && !spans.is_empty() && crate::asked_for!("VICTORY_LARGE_TEXTURE_FIRST") {
-            largest_first(&mut due, |staging| staging.memory().1);
+        if due.len() > 1 && !self.front_dirty.is_empty() && crate::asked_for!("VICTORY_LARGE_TEXTURE_FIRST") {
+            largest_first(due, due_bytes);
         }
-        if ahead {
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-        }
-        let ahead_snap = &self.ahead_snap;
-        FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        FLUSHES[3].fetch_add(self.front_dirty.len() as u64, Ordering::Relaxed);
         // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
-        crate::shadow::wide_each_scoped(spans.len() + due.len(), 1, &|lo, hi| {
-            for i in lo..hi {
-                // The textures first: they are the longer pieces.
-                let Some(i) = i.checked_sub(due.len()) else {
-                    due[i].refresh();
+        let chunk = crate::shadow::wide_chunk();
+        let dirty = &self.front_dirty;
+        let spans = &self.spans;
+        let span_chunks = dirty.len().div_ceil(chunk);
+        crate::shadow::wide_each_scoped(due.len() + span_chunks, 1, &|lo, hi| {
+            for job in lo..hi {
+                // The textures first: they are the longer pieces (one per claim).
+                let Some(ci) = job.checked_sub(due.len()) else {
+                    refresh_due(&due[job]);
                     continue;
                 };
-                let (shadow, from, to) = &spans[i];
-                Self::update(shadow, *from, *to);
+                let start = ci * chunk;
+                let end = (start + chunk).min(dirty.len());
+                for &(idx, from, to) in &dirty[start..end] {
+                    Self::update(&spans[idx].0, from, to);
+                }
             }
         });
         FRONT[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -13025,7 +13125,11 @@ impl Batch {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
         let started = std::time::Instant::now();
-        due.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+        if !due.is_empty() {
+            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+            let ahead_snap = &self.ahead_snap;
+            due.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
+        }
         if due.is_empty() {
             let ns = started.elapsed().as_nanos() as u64;
             SPLIT[6].fetch_add(ns, Ordering::Relaxed);
@@ -13033,9 +13137,10 @@ impl Batch {
             return;
         }
         let before = PREPARING[0].load(Ordering::Relaxed);
-        crate::shadow::wide_each(due.len(), move |i| {
-            let (shadow, from, to) = &due[i];
-            Self::update(shadow, *from, *to);
+        crate::shadow::wide_each_scoped(due.len(), crate::shadow::wide_chunk(), &|lo, hi| {
+            for (shadow, from, to) in &due[lo..hi] {
+                Self::update(shadow, *from, *to);
+            }
         });
         // The time counted is the time it took, not the threads' sum.
         let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
@@ -13111,30 +13216,40 @@ impl Batch {
         // and any thread woken. (Thousands of them, the heap's buffer views
         // once a frame: on the threads, below.)
         const FEW: usize = 256;
-        const MANY_CHUNK: usize = 8;
+        const MANY_CHUNK: usize = 64;
         let light = crate::watch::light();
         let batch = crate::shadow::new_batch();
         let kept = crate::watch::is_kept();
+        let mut snapped = false;
         if light && (self.refreshes.len() <= FEW || batch) {
             let started = std::time::Instant::now();
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
             let all = self.refreshes.len();
             if batch {
                 let mut same = crate::shadow::nothing_new_all(self.refreshes.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
                 self.refreshes.retain(|_| !same.next().unwrap_or(false));
             } else {
-                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+                crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+                snapped = true;
+                let ahead_snap = &self.ahead_snap;
+                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
             }
             crate::cores::log::note(crate::cores::log::COPIES, started.elapsed().as_micros() as u64);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-            FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
+            let skipped = (all - self.refreshes.len()) as u64;
+            if skipped != 0 {
+                FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+            }
         }
         let many = light && self.refreshes.len() > FEW;
         let mut lap = std::time::Instant::now();
         let sifted = many && flush_sift();
         if sifted {
             let started = std::time::Instant::now();
-            self.refreshes = sift_refreshes(std::mem::take(&mut self.refreshes));
+            if !snapped {
+                crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+                snapped = true;
+            }
+            self.refreshes = sift_spans(std::mem::take(&mut self.refreshes), &self.ahead_snap);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if many {
@@ -13155,13 +13270,17 @@ impl Batch {
             if many {
                 AMONG[3].fetch_add(ranges.len() as u64, Ordering::Relaxed);
             }
-            crate::watch::ask_ahead(&ranges);
+            if !ranges.is_empty() {
+                crate::watch::ask_ahead(&ranges);
+                snapped = false;
+            }
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if many {
             AMONG[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
             lap = std::time::Instant::now();
         }
+        let check_noop = light && self.refreshes.len() > FEW && !sifted && !batch;
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
@@ -13170,12 +13289,18 @@ impl Batch {
             let before = PREPARING[0].load(Ordering::Relaxed);
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
-                // A number to a free thread, not a job to each copy.
-                let check_noop = self.refreshes.len() > FEW && !sifted && !batch;
-                crate::shadow::wide_each_scoped(self.refreshes.len(), if check_noop { 8 } else { 1 }, &|lo, hi| {
+                // Zero-alloc scoped pass: grain 1 when no-ops were already
+                // filtered out, grain 64 when checking thousands of no-ops in
+                // parallel using the lock-free `ahead` snapshot.
+                if check_noop && !snapped {
+                    crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+                }
+                let ahead_snap = &self.ahead_snap;
+                let grain = if check_noop { MANY_CHUNK } else { crate::shadow::wide_chunk() };
+                crate::shadow::wide_each_scoped(self.refreshes.len(), grain, &|lo, hi| {
                     let mut noops = 0u64;
                     for (shadow, from, to) in &self.refreshes[lo..hi] {
-                        if check_noop && shadow.nothing_new(*from, *to - *from) {
+                        if check_noop && shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
                             noops += 1;
                             continue;
                         }
@@ -13196,6 +13321,23 @@ impl Batch {
             }
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
+        } else if check_noop {
+            if !snapped {
+                crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+            }
+            let ahead_snap = &self.ahead_snap;
+            let mut noops = 0u64;
+            for (shadow, from, to) in &self.refreshes {
+                if shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
+                    noops += 1;
+                    continue;
+                }
+                Self::update(shadow, *from, *to);
+            }
+            if noops > 0 {
+                FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
+            }
+            self.refreshes.clear();
         } else {
             for (shadow, from, to) in self.refreshes.drain(..) {
                 Self::update(&shadow, from, to);
@@ -13218,24 +13360,6 @@ impl Batch {
 fn flush_sift() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_FLUSH_SIFT"))
-}
-
-/// [`flush_sift`]: the refreshes that may copy something, in their order.
-fn sift_refreshes(refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-    use std::sync::atomic::AtomicBool;
-    let refreshes = std::sync::Arc::new(refreshes);
-    let keep: std::sync::Arc<Vec<AtomicBool>> = std::sync::Arc::new((0..refreshes.len()).map(|_| AtomicBool::new(false)).collect());
-    let (r, k) = (refreshes.clone(), keep.clone());
-    crate::shadow::wide_each(refreshes.len(), move |i| {
-        let (shadow, from, to) = &r[i];
-        if !shadow.nothing_new(*from, *to - *from) {
-            k[i].store(true, Ordering::Relaxed);
-        }
-    });
-    let refreshes = std::sync::Arc::try_unwrap(refreshes).unwrap_or_else(|a| (*a).clone());
-    let left: Vec<_> = refreshes.into_iter().zip(keep.iter()).filter(|(_, k)| k.load(Ordering::Relaxed)).map(|(r, _)| r).collect();
-    FLUSHES[2].fetch_add((keep.len() - left.len()) as u64, Ordering::Relaxed);
-    left
 }
 
 /// Copies title memory at submission. The ranges were checked against their
@@ -17614,6 +17738,340 @@ mod refresh_tests {
         );
         #[cfg(feature = "diagnostics")]
         println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
+    }
+
+    /// Snapshot-backed `Shadow::nothing_new_with`, `sift_spans`, and large
+    /// `Batch::flush` (`> 256` chunked path) agree with `Shadow::nothing_new`
+    /// across mixed watched, guarded, dirty, partial-page (`ranged`),
+    /// never-updated, and empty-clamped buffers, while reusing `Batch`
+    /// storage capacity.
+    #[test]
+    fn chunked_nothing_new_with_matches_individual() {
+        let _view = crate::watch::one_view_test();
+        let _one = one_submission();
+        const STRIDE: usize = 3 * PAGE;
+        let watched = title(4 * STRIDE, false);
+        let views = title(4 * STRIDE, true);
+        // SAFETY: fresh committed test allocations of 4 * STRIDE bytes each.
+        unsafe {
+            std::ptr::write_bytes(watched as *mut u8, 0x11, 4 * STRIDE);
+            std::ptr::write_bytes(views as *mut u8, 0x22, 4 * STRIDE);
+        }
+
+        // 0: watched clean whole-page
+        // 1: watched clean partial-page (exercises folded `ranged`)
+        // 2: watched dirty
+        // 3: watched never-updated (`watched == 0`)
+        // 4: guarded clean whole-page (`published` bits)
+        // 5: guarded clean partial-page (`published` + folded `ranged`)
+        // 6: guarded dirty
+        // 7: watched empty clamped range (`from >= to`)
+        let make = |base: usize, slot: usize| {
+            let start = base + slot * STRIDE;
+            let data = memory(STRIDE);
+            (Shadow::unbacked(start as u64, data, STRIDE as u64, false), start, data)
+        };
+        let (w_clean, w_clean_at, _) = make(watched, 0);
+        let (w_part, w_part_at, _) = make(watched, 1);
+        let (w_dirty, w_dirty_at, w_dirty_data) = make(watched, 2);
+        let (w_fresh, w_fresh_at, _) = make(watched, 3);
+        let (g_clean, g_clean_at, _) = make(views, 0);
+        let (g_part, g_part_at, _) = make(views, 1);
+        let (g_dirty, g_dirty_at, g_dirty_data) = make(views, 2);
+        let (w_empty, w_empty_at, _) = make(watched, 0);
+
+        let entries: Vec<(Arc<Shadow>, usize, usize)> = vec![
+            (w_clean.clone(), w_clean_at, w_clean_at + 2 * PAGE),
+            (w_part.clone(), w_part_at + 1234, w_part_at + 2 * PAGE + 567),
+            (w_dirty.clone(), w_dirty_at, w_dirty_at + 2 * PAGE),
+            (w_fresh.clone(), w_fresh_at, w_fresh_at + PAGE),
+            (g_clean.clone(), g_clean_at, g_clean_at + 2 * PAGE),
+            (g_part.clone(), g_part_at + 4000, g_part_at + 2 * PAGE + 123),
+            (g_dirty.clone(), g_dirty_at, g_dirty_at + 2 * PAGE),
+            (w_empty.clone(), w_empty_at + STRIDE, w_empty_at + STRIDE + 64),
+        ];
+
+        // Establish initial clean/partial/guarded states except `w_fresh`.
+        for (i, (shadow, from, to)) in entries.iter().enumerate() {
+            if i != 3 {
+                shadow.update(*from, *to - *from);
+            }
+        }
+        // Second pass on guarded copies so their pages are published after first guard.
+        for &i in &[4, 5, 6] {
+            let (shadow, from, to) = &entries[i];
+            shadow.update(*from, *to - *from);
+        }
+
+        // Dirty one watched buffer and one guarded buffer after initial copy.
+        // SAFETY: committed test memory owned by this test.
+        unsafe {
+            ((w_dirty_at + PAGE + 16) as *mut u32).write_volatile(0xCAFE_BABE);
+            ((g_dirty_at + PAGE + 32) as *mut u32).write_volatile(0xDEAD_BEEF);
+        }
+
+        let ask_ranges: Vec<(usize, usize)> = entries.iter().map(|&(_, from, to)| (from, to)).collect();
+        crate::watch::ask_once(&ask_ranges);
+
+        let expected: Vec<bool> = entries.iter().map(|(s, from, to)| s.nothing_new(*from, *to - *from)).collect();
+        assert_eq!(
+            expected,
+            [true, true, false, false, true, true, false, true],
+            "unexpected baseline nothing_new classification: {expected:?}"
+        );
+
+        let mut ahead_snap = Vec::new();
+        crate::watch::ahead_snapshot_into(&mut ahead_snap);
+        let with_snap: Vec<bool> =
+            entries.iter().map(|(s, from, to)| s.nothing_new_with(&ahead_snap, *from, *to - *from)).collect();
+        assert_eq!(with_snap, expected, "nothing_new_with diverged from Shadow::nothing_new");
+
+        // Verify `sift_spans` keeps the exact same dirty subset in order.
+        let sifted = super::sift_spans(entries.clone(), &ahead_snap);
+        let kept_ptrs: Vec<usize> = sifted.iter().map(|e| Arc::as_ptr(&e.0) as usize).collect();
+        let expected_dirty_ptrs: Vec<usize> = entries
+            .iter()
+            .zip(&expected)
+            .filter(|(_, same)| !**same)
+            .map(|(e, _)| Arc::as_ptr(&e.0) as usize)
+            .collect();
+        assert_eq!(kept_ptrs, expected_dirty_ptrs);
+
+        // Verify `Batch::flush` across > 256 items (64-item chunked path) updates
+        // both dirty buffers cleanly and keeps `self.refreshes` capacity.
+        let mut batch = Batch::default();
+        for _ in 0..40 {
+            batch.refreshes.extend(entries.iter().cloned());
+        }
+        assert!(batch.refreshes.len() > 256);
+        let cap_before = batch.refreshes.capacity();
+        batch.flush();
+        assert!(batch.refreshes.is_empty());
+        assert!(batch.refreshes.capacity() >= cap_before, "Batch::flush dropped refreshes capacity");
+
+        // SAFETY: reading host copy memory allocated for this test.
+        let got_watched = unsafe { (w_dirty_data.add(PAGE + 16) as *const u32).read() };
+        let got_guarded = unsafe { (g_dirty_data.add(PAGE + 32) as *const u32).read() };
+        assert_eq!(got_watched, 0xCAFE_BABE, "chunked flush did not update dirty watched copy");
+        assert_eq!(got_guarded, 0xDEAD_BEEF, "chunked flush did not update dirty guarded copy");
+
+        crate::watch::ask_once_end();
+    }
+
+    /// `Batch::refresh_front_spans` records every span in `self.ahead`, skips
+    /// clean spans without cloning `Arc<Shadow>`, reuses `front_dirty`
+    /// capacity, updates dirty watched/guarded buffers, and refreshes `due`
+    /// items alongside buffer copies (both empty and non-empty `due`).
+    #[test]
+    fn refresh_front_zero_arc_matches_and_runs_due() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _view = crate::watch::one_view_test();
+        let _one = one_submission();
+        const STRIDE: usize = 2 * PAGE;
+        let watched = title(4 * STRIDE, false);
+        let views = title(4 * STRIDE, true);
+        // SAFETY: fresh committed test allocations of 4 * STRIDE bytes each.
+        unsafe {
+            std::ptr::write_bytes(watched as *mut u8, 0x33, 4 * STRIDE);
+            std::ptr::write_bytes(views as *mut u8, 0x44, 4 * STRIDE);
+        }
+
+        let make = |base: usize, slot: usize| {
+            let start = base + slot * STRIDE;
+            let data = memory(STRIDE);
+            let s = Shadow::unbacked(start as u64, data, STRIDE as u64, false);
+            s.update(start, STRIDE);
+            (s, start, start + STRIDE, data)
+        };
+        let mut copies = Vec::new();
+        for slot in 0..4 {
+            copies.push(make(watched, slot));
+        }
+        for slot in 0..4 {
+            let entry = make(views, slot);
+            // Second pass publishes guarded view pages.
+            entry.0.update(entry.1, STRIDE);
+            copies.push(entry);
+        }
+
+        let mut batch = Batch::default();
+        for (i, (s, from, to, _)) in copies.iter().enumerate() {
+            let key = Arc::as_ptr(s) as usize;
+            batch.spans_at.insert(key, i);
+            batch.spans.push((s.clone(), *from, *to));
+        }
+
+        // Dirty 1 watched copy (index 1) and 1 guarded copy (index 5).
+        // SAFETY: committed test memory owned by this test.
+        unsafe {
+            ((copies[1].1 + 64) as *mut u32).write_volatile(0x1122_3344);
+            ((copies[5].1 + 96) as *mut u32).write_volatile(0x5566_7788);
+        }
+        let ask_ranges: Vec<(usize, usize)> = copies.iter().map(|&(_, from, to, _)| (from, to)).collect();
+        crate::watch::ask_once(&ask_ranges);
+
+        // Verify `sift_indexed` keeps only the 2 dirty indices.
+        let mut ahead_snap = Vec::new();
+        crate::watch::ahead_snapshot_into(&mut ahead_snap);
+        let mut indexed: Vec<(usize, usize, usize)> =
+            copies.iter().enumerate().map(|(i, &(_, from, to, _))| (i, from, to)).collect();
+        super::sift_indexed(&mut indexed, &batch.spans, &ahead_snap);
+        let dirty_indices: Vec<usize> = indexed.iter().map(|&(i, _, _)| i).collect();
+        assert_eq!(dirty_indices, [1, 5], "sift_indexed kept wrong dirty subset");
+
+        // Pass 1: empty `due`, mixed clean + dirty spans.
+        let counts_before: Vec<usize> = copies.iter().map(|(s, ..)| Arc::strong_count(s)).collect();
+        for (s, from, to, _) in &copies {
+            batch.front_spans.push((Arc::as_ptr(s) as usize, *from, *to));
+        }
+        batch.refresh_front_spans::<()>(&mut [], |_| 0, &|_| {});
+        let counts_after: Vec<usize> = copies.iter().map(|(s, ..)| Arc::strong_count(s)).collect();
+        assert_eq!(counts_after, counts_before, "refresh_front_spans leaked Arc<Shadow> references");
+        assert_eq!(batch.ahead.len(), copies.len(), "self.ahead must record clean and dirty spans alike");
+        assert_eq!(batch.front_dirty.len(), 2, "only dirty spans should enter front_dirty");
+        let dirty_cap = batch.front_dirty.capacity();
+        assert!(dirty_cap >= 2);
+        // Subsequent `Batch::add` for any span covered by `self.ahead` must be skipped.
+        for (s, from, to, _) in &copies {
+            batch.add(s, *from, *to - *from);
+        }
+        assert!(batch.refreshes.is_empty(), "Batch::add did not skip spans recorded in self.ahead");
+
+        // SAFETY: reading host copy memory owned by this test.
+        assert_eq!(unsafe { (copies[1].3.add(64) as *const u32).read() }, 0x1122_3344);
+        assert_eq!(unsafe { (copies[5].3.add(96) as *const u32).read() }, 0x5566_7788);
+        crate::watch::ask_once_end();
+
+        // Pass 2: non-empty `due` alongside dirty watched + guarded spans.
+        // SAFETY: committed test memory owned by this test.
+        unsafe {
+            ((copies[2].1 + 128) as *mut u32).write_volatile(0xAABB_CCDD);
+            ((copies[6].1 + 160) as *mut u32).write_volatile(0xEEFF_0011);
+        }
+        crate::watch::ask_once(&ask_ranges);
+        batch.ahead.clear();
+        for (s, from, to, _) in &copies {
+            batch.front_spans.push((Arc::as_ptr(s) as usize, *from, *to));
+        }
+        let mut fake_due: Vec<(usize, AtomicUsize)> =
+            (0..5).map(|i| ((i + 1) * 4096, AtomicUsize::new(0))).collect();
+        batch.refresh_front_spans(&mut fake_due, |d| d.0, &|d| {
+            d.1.fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(batch.front_dirty.capacity() >= dirty_cap, "front_dirty capacity was not reused");
+        for (i, (_, hits)) in fake_due.iter().enumerate() {
+            assert_eq!(hits.load(Ordering::Relaxed), 1, "due item {i} was not refreshed exactly once");
+        }
+        // SAFETY: reading host copy memory owned by this test.
+        assert_eq!(unsafe { (copies[2].3.add(128) as *const u32).read() }, 0xAABB_CCDD);
+        assert_eq!(unsafe { (copies[6].3.add(160) as *const u32).read() }, 0xEEFF_0011);
+
+        crate::watch::ask_once_end();
+    }
+
+    /// Synthetic `Batch::refresh_front_spans` microbenchmark: 30 submissions
+    /// per frame × 200 spans per submission (6,000 spans/frame), ~83% clean
+    /// no-op spans and ~17% dirty spans, across 40 frames (5 warmup + 35
+    /// measured).
+    #[test]
+    #[ignore]
+    fn frame_of_refresh_front() {
+        let _view = crate::watch::one_view_test();
+        let _one = one_submission();
+        let mut random = Random(0x1357_2468_9ACE_BDF1);
+        const TOTAL: usize = 1000;
+        const WATCHED: usize = 600;
+        const VIEWS: usize = TOTAL - WATCHED;
+        const EACH: usize = PAGE;
+        const SUBS: usize = 30;
+        const SPANS_PER_SUB: usize = 200;
+        const DIRTY_PER_SUB: usize = 34; // ~17% dirty, ~83% clean no-op
+        const WARMUP: usize = 5;
+        const FRAMES: usize = 40;
+
+        let watched = title(WATCHED * EACH, false);
+        let views = title(VIEWS * EACH, true);
+        // SAFETY: fresh committed test memory owned by this test.
+        unsafe {
+            std::ptr::write_bytes(watched as *mut u8, 0x11, WATCHED * EACH);
+            std::ptr::write_bytes(views as *mut u8, 0x22, VIEWS * EACH);
+        }
+
+        let mut copies: Vec<(Arc<Shadow>, usize, usize)> = Vec::with_capacity(TOTAL);
+        for i in 0..TOTAL {
+            let at = if i < WATCHED { watched + i * EACH } else { views + (i - WATCHED) * EACH };
+            let data = memory(EACH);
+            let s = Shadow::unbacked(at as u64, data, EACH as u64, false);
+            s.update(at, EACH);
+            if i >= WATCHED {
+                // Publish guarded view pages after initial guard.
+                s.update(at, EACH);
+            }
+            copies.push((s, at, at + EACH));
+        }
+
+        let mut batch = Batch::default();
+        for (i, (s, from, to)) in copies.iter().enumerate() {
+            let key = Arc::as_ptr(s) as usize;
+            batch.spans_at.insert(key, i);
+            batch.spans.push((s.clone(), *from, *to));
+        }
+        let ask_ranges: Vec<(usize, usize)> = copies.iter().map(|&(_, from, to)| (from, to)).collect();
+
+        let mut sum_ms = 0.0f64;
+        let mut best_ms = f64::MAX;
+        let mut clean_sum_ms = 0.0f64;
+        for frame in 0..FRAMES {
+            let mut frame_ms = 0.0f64;
+            let mut clean_ms = 0.0f64;
+            for sub in 0..SUBS {
+                let base = (sub * 31 + frame * 17) % TOTAL;
+                // Dirty ~17% of the submission's 200 spans.
+                for d in 0..DIRTY_PER_SUB {
+                    let idx = (base + d * 5) % TOTAL;
+                    let at = copies[idx].1 + random.below(EACH / 8) * 8;
+                    // SAFETY: committed test memory owned by this test.
+                    unsafe { (at as *mut u64).write_volatile((frame * SUBS + sub) as u64) };
+                }
+                crate::watch::ask_once(&ask_ranges);
+                batch.ahead.clear();
+                batch.front_spans.clear();
+                for k in 0..SPANS_PER_SUB {
+                    let idx = (base + k) % TOTAL;
+                    let (ref s, from, to) = copies[idx];
+                    batch.front_spans.push((Arc::as_ptr(s) as usize, from, to));
+                }
+                let t0 = std::time::Instant::now();
+                batch.refresh_front_spans::<()>(&mut [], |_| 0, &|_| {});
+                frame_ms += t0.elapsed().as_secs_f64() * 1e3;
+
+                // Pure 100%-no-op pass (all 200 spans already clean under `ask_once`).
+                batch.ahead.clear();
+                batch.front_spans.clear();
+                for k in 0..SPANS_PER_SUB {
+                    let idx = (base + k) % TOTAL;
+                    let (ref s, from, to) = copies[idx];
+                    batch.front_spans.push((Arc::as_ptr(s) as usize, from, to));
+                }
+                let t1 = std::time::Instant::now();
+                batch.refresh_front_spans::<()>(&mut [], |_| 0, &|_| {});
+                clean_ms += t1.elapsed().as_secs_f64() * 1e3;
+
+                crate::watch::ask_once_end();
+            }
+            if frame >= WARMUP {
+                sum_ms += frame_ms;
+                best_ms = best_ms.min(frame_ms);
+                clean_sum_ms += clean_ms;
+            }
+        }
+        let measured = (FRAMES - WARMUP) as f64;
+        println!(
+            "refresh_front (6000 spans/frame, 83% noop): {:.3} ms/frame mean (best {:.3} ms); 100%-noop pass: {:.3} ms/frame",
+            sum_ms / measured,
+            best_ms,
+            clean_sum_ms / measured,
+        );
     }
 }
 
