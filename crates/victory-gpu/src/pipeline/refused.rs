@@ -194,6 +194,26 @@ struct Seen {
 
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 
+/// Set when the host refused a pipeline only because it ran out of memory, and
+/// the device is still there. Such a refusal says nothing about the shader: on a
+/// card whose budget is nearly spent the title's streaming runs the process past
+/// it for a second or two, and a compile that happens to land in that second is
+/// refused, while the same compile a second later succeeds (#2520, where 157
+/// pipelines stayed refused for a whole run and dropped 30-60 % of the draws
+/// after the memory had recovered).
+static OUT_OF_MEMORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a refusal since the last call was the host running out of memory:
+/// the caller asks this after a build came back empty, and makes the pipeline
+/// again later rather than recording it as refused for the run.
+pub(crate) fn take_out_of_memory() -> bool {
+    OUT_OF_MEMORY.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The one code that means "no memory right now" rather than "this cannot be
+/// made": `E_OUTOFMEMORY`, as `0x8007000E`.
+const E_OUTOFMEMORY: u32 = 0x8007_000E;
+
 fn seen<T>(f: impl FnOnce(&mut Seen) -> T) -> T {
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     f(seen.get_or_insert_with(|| Seen {
@@ -232,6 +252,11 @@ pub(crate) fn failed(
         // SAFETY: a plain query of the device.
         .and_then(|h| unsafe { h.device.GetDeviceRemovedReason() }.err())
         .map(|e| e.code().0 as u32);
+    // Out of memory, with the device still there: the pipeline is not refused
+    // for the run, only not made yet, and `make` asks again after its wait.
+    if hr == E_OUTOFMEMORY && removed.is_none() {
+        OUT_OF_MEMORY.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let messages = host.and_then(|h| h.log_messages());
     let lacks = lacks(code);
     let reason = if !lacks.is_empty() {
