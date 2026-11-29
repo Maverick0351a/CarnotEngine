@@ -2778,10 +2778,9 @@ impl State {
             let writes = (t.stores || !write_skip())
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
             // Title memory by address: what the shader finds it by.
-            let snapshot_addresses = || {
+            let mut view_addresses = t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY).then(|| {
                 snapshot_view_addresses(&t.host.user_data, |slot, dword| self.view_address_for_shader(compute, slot, dword))
-            };
-            let mut view_addresses = t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY).then(&snapshot_addresses);
+            });
             let memory = if let Some(view_addresses) = &view_addresses {
                 // Only through a store by address: what it stores through
                 // views is declared with them.
@@ -2818,7 +2817,11 @@ impl State {
                     if let RootType::Other(kind) = u.root {
                         if (USER_VIEW_ADDRESS..=USER_VIEW_ADDRESS + 1).contains(&kind) {
                             // A shader can take a view's address without reading the page directory.
-                            let addresses = view_addresses.get_or_insert_with(&snapshot_addresses);
+                            let addresses = view_addresses.get_or_insert_with(|| {
+                                snapshot_view_addresses(&t.host.user_data, |slot, dword| {
+                                    self.view_address_for_shader(compute, slot, dword)
+                                })
+                            });
                             if let Some(&(_, address)) = addresses.iter().find(|&&(key, _)| key == (u.slot, u.dword)) {
                                 values[u.index as usize] = (address >> (32 * (kind - USER_VIEW_ADDRESS))) as u32;
                                 continue;
