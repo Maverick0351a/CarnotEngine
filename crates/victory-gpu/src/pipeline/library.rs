@@ -515,27 +515,29 @@ fn null_when_empty(bytes: &[u8]) -> *const std::ffi::c_void {
     bytes.as_ptr().cast()
 }
 
+/// A host library of `bytes`, which must outlive it.
+fn make(device: &ID3D12Device1, bytes: &[u8]) -> windows::core::Result<ID3D12PipelineLibrary1> {
+    let pointer = null_when_empty(bytes);
+    let mut library: Option<ID3D12PipelineLibrary> = None;
+    // SAFETY: the caller keeps the bytes beside the library.
+    unsafe {
+        (Interface::vtable(device).CreatePipelineLibrary)(
+            Interface::as_raw(device),
+            pointer,
+            bytes.len(),
+            &ID3D12PipelineLibrary::IID,
+            (&raw mut library).cast(),
+        )
+        .ok()?;
+    }
+    library.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))?.cast()
+}
+
 /// The library in `blob`, or an empty one if the host rejects the blob (an
 /// adapter or driver change, damage).
 fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
-    let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
-        let pointer = null_when_empty(bytes);
-        let mut library: Option<ID3D12PipelineLibrary> = None;
-        // SAFETY: the bytes outlive the library (kept beside it).
-        unsafe {
-            (Interface::vtable(device).CreatePipelineLibrary)(
-                Interface::as_raw(device),
-                pointer,
-                bytes.len(),
-                &ID3D12PipelineLibrary::IID,
-                (&raw mut library).cast(),
-            )
-            .ok()?;
-        }
-        library.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))?.cast()
-    };
     if !blob.bytes().is_empty() {
-        match make(blob.bytes()) {
+        match make(device, blob.bytes()) {
             Ok(library) => {
                 let bytes = blob.bytes().len();
                 BLOB.store(bytes as u64, Ordering::Relaxed);
@@ -560,12 +562,103 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
     // The rejected bytes are let go (a mapped file is unmapped) before the
     // empty library is made: nothing reads them any more.
     drop(blob);
-    let library = make(&[]).ok()?;
+    let library = make(device, &[]).ok()?;
     Some(Library {
         library,
         _blob: Blob::None,
         added: AtomicU64::new(0),
         saving: RwLock::new(()),
+    })
+}
+
+/// `VICTORY_LIBRARY_SHARDS=n` (2 to 16): loads spread over `n` host
+/// libraries by name, so that they do not all wait in one library object's
+/// own synchronisation. The first is the library; the others are made from
+/// its bytes when the library is loaded, read only. A name missing from its
+/// copy (stored since the start) is loaded from the library, and stores and
+/// saves only go to the library, so every load returns the pipeline the
+/// library holds. Off by default (one library, as before). Measured: 16
+/// workers in library loads of 8 to 57 s each, on about one core.
+fn shard_count() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_LIBRARY_SHARDS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|n| (2..=16).contains(n))
+            .unwrap_or(1)
+    })
+}
+
+struct Shard(ID3D12PipelineLibrary1);
+// SAFETY: as for `Library`: a free-threaded D3D12 object.
+unsafe impl Send for Shard {}
+// SAFETY: as above.
+unsafe impl Sync for Shard {}
+
+static SHARDS: OnceLock<Vec<Shard>> = OnceLock::new();
+static SHARD_LOADS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static SHARD_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// The copies of the library besides the first, made once from its bytes.
+fn shards(library: &'static Library) -> &'static [Shard] {
+    SHARDS.get_or_init(|| {
+        let n = shard_count();
+        let bytes = library._blob.bytes();
+        if n < 2 || bytes.is_empty() {
+            return Vec::new();
+        }
+        let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
+            return Vec::new();
+        };
+        let mut all = Vec::new();
+        let began = std::time::Instant::now();
+        for _ in 1..n {
+            // The library's bytes live as long as it does: for the run.
+            match make(&device, bytes) {
+                Ok(copy) => all.push(Shard(copy)),
+                Err(e) => {
+                    tracing::warn!(error = %e, made = all.len() + 1, "a copy of the host pipeline library was refused: fewer shards");
+                    break;
+                }
+            }
+        }
+        tracing::info!(
+            shards = all.len() + 1,
+            bytes = bytes.len(),
+            ms = began.elapsed().as_millis() as u64,
+            "host pipeline library shards made (VICTORY_LIBRARY_SHARDS)"
+        );
+        all
+    })
+}
+
+/// Which of the `n` libraries loads `name` (a hash in hex; 0: the library).
+fn shard_of(name: &str, n: usize) -> usize {
+    name.get(..8).and_then(|h| u32::from_str_radix(h, 16).ok()).map_or(0, |h| h as usize % n)
+}
+
+/// Loads `name` from its shard, or from the library when the shard does not
+/// have it.
+fn load_sharded(
+    library: &'static Library,
+    name: PCWSTR,
+    text: &str,
+    load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    let copies = shards(library);
+    let at = shard_of(text, copies.len() + 1);
+    let done = SHARD_LOADS[at].fetch_add(1, Ordering::Relaxed) + 1;
+    if done % 500 == 0 {
+        let per: Vec<u64> = (0..=copies.len()).map(|i| SHARD_LOADS[i].load(Ordering::Relaxed)).collect();
+        tracing::info!(?per, missed = SHARD_MISSES.load(Ordering::Relaxed), "host pipeline library shard loads");
+    }
+    if at == 0 {
+        return load(&library.library, name);
+    }
+    load(&copies[at - 1].0, name).or_else(|_| {
+        SHARD_MISSES.fetch_add(1, Ordering::Relaxed);
+        load(&library.library, name)
     })
 }
 
@@ -592,7 +685,7 @@ fn never_load() -> bool {
 /// there with the same description, else made by `create` and stored.
 pub(crate) fn pipeline(
     name: &str,
-    load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
@@ -615,7 +708,11 @@ pub(crate) fn pipeline(
             let _all = one_call();
             let _one = same_name(name);
             let _call = call("load", name);
-            load(&library.library, PCWSTR(wide.as_ptr()))
+            if shard_count() > 1 {
+                load_sharded(library, PCWSTR(wide.as_ptr()), name, load)
+            } else {
+                load(&library.library, PCWSTR(wide.as_ptr()))
+            }
         };
         // The load read the library's file (see `trim`).
         LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
@@ -1185,6 +1282,19 @@ mod tests {
     fn a_save_buffer_the_host_cannot_give_is_refused() {
         assert!(zeroed(usize::MAX / 2).is_none());
         assert_eq!(zeroed(100).as_deref(), Some(&[0u8; 100][..]));
+    }
+
+    /// Names spread over the shards by their first hex digits; a name that
+    /// is not hex, and one shard, go to the library.
+    #[test]
+    fn names_spread_over_the_shards() {
+        let mut seen = [0u32; 4];
+        for i in 0..400u32 {
+            seen[shard_of(&name("graphics", &i.to_le_bytes(), &[], ""), 4)] += 1;
+        }
+        assert!(seen.iter().all(|&n| n > 60), "{seen:?}");
+        assert_eq!(shard_of("not hex at all", 4), 0);
+        assert_eq!(shard_of("ffffffff00", 1), 0);
     }
 
     #[test]
