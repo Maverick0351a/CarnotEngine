@@ -109,11 +109,7 @@ fn build() -> [u8; 32] {
         // So are the switches that pick the form of a translation ([`KEYED`]).
         for name in KEYED {
             bytes.extend_from_slice(name.as_bytes());
-            bytes.push(b'=');
-            if let Some(value) = std::env::var_os(name) {
-                bytes.extend_from_slice(value.as_encoded_bytes());
-            }
-            bytes.push(0);
+            append_setting_value(&mut bytes, std::env::var_os(name).as_deref());
         }
         // So is whether pixel programs keep the console's early depth test
         // (`VICTORY_EARLY_DEPTH=1`): only while it is on, so that the
@@ -146,6 +142,17 @@ fn build() -> [u8; 32] {
         hash.update(&value.to_le_bytes());
     }
     *hash.finalize().as_bytes()
+}
+
+/// Unset can select a built-in policy while an explicitly empty value opts out.
+/// Encode presence separately. Environment values cannot contain a NUL.
+fn append_setting_value(bytes: &mut Vec<u8>, value: Option<&std::ffi::OsStr>) {
+    bytes.push(b'=');
+    bytes.push(u8::from(value.is_some()));
+    if let Some(value) = value {
+        bytes.extend_from_slice(value.as_encoded_bytes());
+    }
+    bytes.push(0);
 }
 
 /// What tells one set of translations from another ([`build`]).
@@ -569,6 +576,28 @@ mod tests {
                 shift: 5,
             }],
         }
+    }
+
+    #[test]
+    fn unset_and_empty_settings_do_not_reuse_a_cached_translation() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let runs = AtomicU64::new(0);
+        let mut outputs = Vec::new();
+        for setting in [Some(""), None, Some("skip-one"), None, Some("")] {
+            let mut input = b"setting".to_vec();
+            append_setting_value(&mut input, setting.map(std::ffi::OsStr::new));
+            let build = blake3::hash(&input);
+            let result = cached(&cache, build.as_bytes(), b"synthetic", |_| {
+                runs.fetch_add(1, Ordering::Relaxed);
+                let mut value = shader();
+                value.dxil.push(match setting { None => 0, Some("") => 1, _ => 2 });
+                Ok(value)
+            }).unwrap();
+            outputs.push(*result.dxil.last().unwrap());
+        }
+        assert_eq!(outputs, [1, 0, 2, 0, 1]);
+        assert_eq!(runs.load(Ordering::Relaxed), 3);
     }
 
     #[test]
