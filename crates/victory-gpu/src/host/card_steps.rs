@@ -352,11 +352,11 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                     }));
                 }
                 for &i in &flight.order {
-                    for &(_, at, [row, rows, pitch]) in &flight.lists[i].host().deferred().backs {
+                    for &(_, at, shape) in &flight.lists[i].host().deferred().backs {
                         out.push(Writer {
                             shadow: None,
                             from: at,
-                            to: at + rows.saturating_sub(1) * pitch + row,
+                            to: at + shape.guest_bytes(),
                             copy: false,
                         });
                     }
