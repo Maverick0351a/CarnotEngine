@@ -26,6 +26,8 @@
 //! that panel is: white text on a black box, copied onto the swap chain's
 //! buffer, in the middle of the picture.
 
+use std::io::{self, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -1192,11 +1194,24 @@ impl Menu {
             self.note = "NO FOLDER FOR THE SETTINGS FILE".to_owned();
             return false;
         };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let mut kept: Vec<(String, String)> = std::fs::read_to_string(&path)
-            .unwrap_or_default()
+        self.save_to(&path)
+    }
+
+    fn write_settings(&self, path: &Path) -> io::Result<()> {
+        // Preserve an existing symlink to the settings file when replacing its contents.
+        let target;
+        let path = if std::fs::symlink_metadata(path).is_ok_and(|entry| entry.is_symlink()) {
+            target = std::fs::canonicalize(path)?;
+            target.as_path()
+        } else {
+            path
+        };
+        let previous = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error),
+        };
+        let mut kept: Vec<(String, String)> = previous
             .lines()
             .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())))
             .filter(|(k, _)| k.starts_with("VICTORY_"))
@@ -1212,7 +1227,20 @@ impl Menu {
         for (k, v) in &kept {
             text.push_str(&format!("{k}={v}\r\n"));
         }
-        match std::fs::write(&path, text) {
+        let dir = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        // Publish only after the complete settings file has been written.
+        let mut pending = tempfile::NamedTempFile::new_in(dir)?;
+        pending.write_all(text.as_bytes())?;
+        pending.as_file().sync_all()?;
+        pending.persist(path).map(|_| ()).map_err(|error| error.error)
+    }
+
+    fn save_to(&mut self, path: &Path) -> bool {
+        match self.write_settings(path) {
             Ok(()) => {
                 tracing::info!(path = %path.display(), "settings menu: saved");
                 self.started = self.values.clone();
@@ -1227,7 +1255,7 @@ impl Menu {
                 true
             }
             Err(e) => {
-                tracing::warn!(error = %e, "settings menu: not saved");
+                tracing::warn!(path = %path.display(), error = %e, "settings menu: not saved");
                 self.note = "COULD NOT SAVE THE SETTINGS FILE".to_owned();
                 false
             }
@@ -1393,7 +1421,19 @@ impl Menu {
     /// Removes the settings file: the launcher's own settings at the next start.
     fn reset(&mut self) {
         if let Some(path) = settings_file() {
-            let _ = std::fs::remove_file(path);
+            self.reset_at(&path);
+        } else {
+            self.note = "NO FOLDER FOR THE SETTINGS FILE".to_owned();
+        }
+    }
+
+    fn reset_at(&mut self, path: &Path) {
+        if let Err(error) = std::fs::remove_file(path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %path.display(), %error, "settings menu: reset failed");
+            self.note = "COULD NOT RESET THE SETTINGS FILE".to_owned();
+            return;
         }
         self.note = "RESET. PLAY DEFAULTS AT THE NEXT START".to_owned();
     }
@@ -1808,6 +1848,80 @@ mod tests {
         for about in [ABOUT_SAVE_RESTART, ABOUT_SAVE_NEXT, ABOUT_RESET, ABOUT_CLOSE] {
             about.iter().for_each(|l| fits(l));
         }
+    }
+
+    fn settings_test_menu() -> Menu {
+        let started = vec![String::new(); ITEMS.len()];
+        let mut values = started.clone();
+        values[0] = "1".to_owned();
+        Menu {
+            started, values, at: 0, note: String::new(), changed: true, painted: None,
+            buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false,
+            binds: None,
+        }
+    }
+
+    #[test]
+    fn failed_settings_replace_keeps_the_previous_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("victory-settings.txt");
+        let original = b"VICTORY_EXTRA_SWITCH=keep\r\n";
+        std::fs::write(&file, original).unwrap();
+        // Allow ordinary writes. Deny deletion or replacement while this handle is open.
+        let shared = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&file)
+            .unwrap();
+
+        let mut menu = settings_test_menu();
+        assert!(!menu.save_to(&file));
+        assert_eq!(menu.note, "COULD NOT SAVE THE SETTINGS FILE");
+        assert_ne!(menu.started[0], menu.values[0]);
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        drop(shared);
+        assert!(menu.save_to(&file));
+        assert_eq!(menu.started, menu.values);
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("VICTORY_EXTRA_SWITCH=keep\r\n"));
+        assert!(saved.contains(&format!("{}=1\r\n", ITEMS[0].var)));
+    }
+
+    #[test]
+    fn failed_settings_read_keeps_the_previous_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("victory-settings.txt");
+        let original = [0xff];
+        std::fs::write(&file, original).unwrap();
+
+        let mut menu = settings_test_menu();
+        assert!(!menu.save_to(&file));
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+    }
+
+    #[test]
+    fn reset_settings_reports_errors_and_accepts_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("victory-settings.txt");
+        let mut menu = settings_test_menu();
+
+        menu.reset_at(&file);
+        assert_eq!(menu.note, "RESET. PLAY DEFAULTS AT THE NEXT START");
+
+        std::fs::write(&file, b"VICTORY_TEST=1\r\n").unwrap();
+        menu.reset_at(&file);
+        assert_eq!(menu.note, "RESET. PLAY DEFAULTS AT THE NEXT START");
+        assert!(!file.exists());
+
+        std::fs::create_dir(&file).unwrap();
+        menu.reset_at(&file);
+        assert_eq!(menu.note, "COULD NOT RESET THE SETTINGS FILE");
+        assert!(file.is_dir());
     }
 
     #[test]
