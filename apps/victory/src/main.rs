@@ -441,7 +441,11 @@ fn main() -> Result<()> {
         // (Read before `prepare` clears the `VICTORY_...` variables: the menu's restart sets it.)
         let preload = options.preload || std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
         let done = play::prepare(options).and_then(|ready| {
-            if preload {
+            // `preload` is the one asked for by a start that already named it (`--preload`, the F1
+            // menu's restart, `scripts\play-foxhound.ps1`); `ready.preload` is the first start of
+            // this victory.exe, which `prepare` decides and marks. Setting `VICTORY_PRELOAD` for
+            // it there would not work: it is read above, before `prepare` runs.
+            if preload || ready.preload {
                 play::preload(&ready.exe);
             }
             victory_core::logging::init("info");

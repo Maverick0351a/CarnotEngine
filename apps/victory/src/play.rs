@@ -844,12 +844,9 @@ fn mod_dlls(here: &Path) -> Vec<String> {
     NAMES.iter().filter(|n| here.join(n).is_file()).map(|n| (*n).to_owned()).collect()
 }
 
-/// How long the first start of a new victory.exe plays before it restarts,
-/// counted from the first frame of the game's world (100 draws or more).
-const WARMUP_SECONDS: u32 = 10;
-
-/// The file that says this victory.exe (its bytes) had its warm-up start:
-/// `%LOCALAPPDATA%\victory\warmed\<hash>`. `None`: the exe could not be read.
+/// The file that says this victory.exe (its bytes) had its first start, where
+/// every shader was made before the game ran: `%LOCALAPPDATA%\victory\warmed\<hash>`.
+/// `None`: the exe could not be read.
 fn warmup_mark(home: &Path, program: &Path) -> Option<PathBuf> {
     let bytes = std::fs::read(program).ok()?;
     let hash = blake3::hash(&bytes).to_hex();
@@ -860,6 +857,9 @@ fn warmup_mark(home: &Path, program: &Path) -> Option<PathBuf> {
 pub(crate) struct Ready {
     pub(crate) exe: PathBuf,
     pub(crate) series_s: bool,
+    /// The first start of this victory.exe: every shader is made before the
+    /// game runs (`preload`), since the driver has none of them yet.
+    pub(crate) preload: bool,
 }
 
 /// Finds the title, puts the settings into the environment and names the
@@ -938,20 +938,28 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     {
         s.insert("VICTORY_MFG_UNLOCKER_DLL".to_owned(), dll.to_string_lossy().into_owned());
     }
-    // The first start of this victory.exe (no mark for its bytes yet): the game plays a little
-    // and starts again by itself (crates\victory-gpu\src\host\menu.rs, `warmup`), since a new
-    // exe's first run stays at about 14 fps. `--set VICTORY_WARMUP_RESTART=0`: not done.
+    // The first start of this victory.exe (no mark for its bytes yet): every shader is made
+    // before the game runs (main.rs calls `preload`), so the driver has them all before the
+    // title's first frame instead of making them while the world loads.
+    // `--set VICTORY_WARMUP_RESTART=<seconds>`: the warm-up restart instead.
     // Only with DLSS Frame Generation ready or on: its swap chain (Streamline's) is what held
     // a first run at 14 fps (#515, #574); without it a first run plays at full speed.
+    // The mark is written here, not by the layer: its `warmup` only runs when
+    // VICTORY_WARMUP_RESTART is above zero, so with that off nothing would ever write it and
+    // every start would preload again.
+    let mut preload = false;
     if !s.contains_key("VICTORY_WARMUP_RESTART")
         && s.get("VICTORY_FRAMEGEN").is_some_and(|v| v == "1")
         && let Some(mark) = warmup_mark(&home, &program)
         && !mark.exists()
     {
-        println!("First start of this version of victory.exe: the game restarts by itself {WARMUP_SECONDS} seconds after it");
-        println!("loads into the game (press A at the title screen), once (a new version's first run otherwise stays at about 14 fps).");
-        s.insert("VICTORY_WARMUP_RESTART".to_owned(), WARMUP_SECONDS.to_string());
-        s.insert("VICTORY_WARMUP_MARK".to_owned(), mark.to_string_lossy().into_owned());
+        if let Some(dir) = mark.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&mark, "this victory.exe made every shader on its first start\r\n");
+        println!("First start of this version of victory.exe: every shader is made before the game starts,");
+        println!("once (this takes a while, and a new version's first run otherwise stays at about 14 fps).");
+        preload = true;
     }
     // Where the menu saves, and how it starts the title again: with this start's options.
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
@@ -984,7 +992,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
             std::env::set_var(k, v);
         }
     }
-    Ok(Ready { exe, series_s })
+    Ok(Ready { exe, series_s, preload })
 }
 
 /// A PowerShell word holding `text` as it is.

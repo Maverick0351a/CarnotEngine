@@ -360,17 +360,28 @@ static FG_SHOWN_ALL: AtomicU64 = AtomicU64::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 /// [`check`] presents from its one thread, with nothing else submitting.
 static CHECKING: AtomicBool = AtomicBool::new(false);
+/// MFG Unlocker is in this process: [`load_mod`] loaded it. Its wrapping of NVIDIA's frame
+/// generation is what may make DLSS Frame Generation run on a card the driver says has none.
+/// The launcher's variable alone proves nothing — the DLL can fail to load, and the launcher
+/// only reports that on the console.
+static MFG_LOADED: AtomicBool = AtomicBool::new(false);
+
+/// Whether MFG Unlocker actually loaded here ([`load_mod`]).
+pub fn mfg_loaded() -> bool {
+    MFG_LOADED.load(Acquire)
+}
 
 /// Loads Streamline from `asked.dir` and asks for what `asked` names; call
 /// once, before the host device is made (`crate::host::host`) and before the
 /// title's imports are bound. Fails soft: what is not there is logged and
 /// left off.
 pub fn init(asked: &Asked) -> Available {
+    let mfg_loaded = mfg_loaded();
     let mut files_missing = false;
     let available = if !asked.any() {
         Available::default()
     } else {
-        match load_and_init(asked, true) {
+        match load_and_init(asked, true, mfg_loaded) {
             Ok(available) => available,
             Err(why) => {
                 tracing::warn!(
@@ -409,6 +420,7 @@ pub fn init(asked: &Asked) -> Available {
         files_missing,
         dlss_fg_asked: asked.framegen,
         dlss_fg_supported: available.framegen,
+        mfg_loaded,
         fsr_asked: asked.fsr_framegen,
         fsr_loaded: fsr_framegen,
         fsr_needs_dlss,
@@ -425,6 +437,9 @@ struct Facts {
     files_missing: bool,
     dlss_fg_asked: bool,
     dlss_fg_supported: bool,
+    /// MFG Unlocker loaded ([`mfg_loaded`]): it answers for DLSS Frame
+    /// Generation itself, whatever the card's driver says.
+    mfg_loaded: bool,
     fsr_asked: bool,
     fsr_loaded: bool,
     /// FSR 3 frame generation was asked and stays off: DLSS upscaling is not running.
@@ -474,7 +489,11 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
     }
     // A card DLSS Frame Generation was asked of and did not run on.
     let no_dlss_fg = f.dlss_fg_asked && !f.dlss_fg_supported;
-    if no_dlss_fg {
+    // A card the driver names as having no DLSS Frame Generation (RTX 20 and 30) that runs it
+    // anyway: a mod unlocked it — MFG Unlocker, loaded here ([`mfg_loaded`]) or beside
+    // victory.exe under Windows' own name (`winmm.dll` and the like).
+    let unlocked_by_mod = f.mfg_loaded || (!f.adapter.is_empty() && !dlss_framegen_card(&f.adapter));
+    if no_dlss_fg && !f.mfg_loaded {
         lines.push(if f.files_missing {
             "DLSS FRAME GEN: NVIDIA DLSS FILES NOT FOUND"
         } else if dlss_framegen_card(&f.adapter) {
@@ -483,9 +502,9 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
             "DLSS FRAME GEN: NOT ON THIS CARD (RTX 40 AND UP)"
         }.into());
     }
-    if dlss_live && !f.adapter.is_empty() && !dlss_framegen_card(&f.adapter) {
-        // An RTX 20 or 30 with DLSS Frame Generation: a mod beside victory.exe (MFG Unlocker,
-        // as winmm.dll) answers for the card; how many frames it gives, Streamline says.
+    if dlss_live && unlocked_by_mod {
+        // An RTX 20 or 30 with DLSS Frame Generation: a mod answers for the card; how many
+        // frames it gives, Streamline says.
         lines.push("FRAME GEN: DLSS, UNLOCKED BY A MOD (F1 MENU: 2X-6X)".into());
         lines.push("NVIDIA DOES NOT SUPPORT IT: IF IT FAILS, REMOVE IT".into());
     } else if dlss_live {
@@ -518,7 +537,7 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
     lines
 }
 
-fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String> {
+fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<Available, String> {
     let path = std::path::absolute(asked.dir.join(INTERPOSER)).map_err(|e| e.to_string())?;
     if !path.is_file() {
         return Err(format!("no {INTERPOSER} in that folder (VICTORY_STREAMLINE_DIR)"));
@@ -588,15 +607,28 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
         if code == 0 { Ok(()) } else { Err(format!("{} ({code})", abi::result_name(code))) }
     };
     let dlss = asked.dlss && report("DLSS Super Resolution", abi::FEATURE_DLSS, supported(abi::FEATURE_DLSS), sl);
-    let framegen = framegen_asked
-        && report("DLSS Frame Generation", abi::FEATURE_DLSS_G, supported(abi::FEATURE_DLSS_G), sl)
-        && report("Reflex", abi::FEATURE_REFLEX, supported(abi::FEATURE_REFLEX), sl);
+    // MFG Unlocker is in: it answers for DLSS Frame Generation itself, so the card's own answer
+    // for it is not the one to go by (an RTX 20 or 30 says no, and the mod makes it run anyway).
+    // Reflex is still asked of the driver: frame generation needs its markers either way.
+    let framegen = if mfg_loaded && framegen_asked {
+        let card = supported(abi::FEATURE_DLSS_G);
+        tracing::info!(
+            card_says = card.as_ref().err().map(String::as_str).unwrap_or("supported"),
+            "MFG Unlocker is loaded: DLSS Frame Generation is asked for whatever the card answers"
+        );
+        report("Reflex", abi::FEATURE_REFLEX, supported(abi::FEATURE_REFLEX), sl)
+    } else {
+        framegen_asked
+            && report("DLSS Frame Generation", abi::FEATURE_DLSS_G, supported(abi::FEATURE_DLSS_G), sl)
+            && report("Reflex", abi::FEATURE_REFLEX, supported(abi::FEATURE_REFLEX), sl)
+    };
     tracing::info!(
         library = %path.display(),
         sdk = "2.14.16",
         adapter = adapter.as_ref().map_or("?", |a| a.0.as_str()),
         dlss,
         framegen,
+        mfg_loaded,
         mode = asked.mode.name(),
         preset = asked.preset,
         "Streamline loaded (manual hooking, no downloads)"
@@ -785,6 +817,7 @@ pub fn load_mod(what: &str, path: &Path) -> Result<(), u32> {
         tracing::warn!(dll = %path.display(), code, "{what}: did not load");
         Err(code)
     } else {
+        MFG_LOADED.store(true, Release);
         tracing::info!(dll = %path.display(), "{what}: loaded");
         Ok(())
     }
@@ -2393,7 +2426,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
     asked.dlss = true;
     // (`VICTORY_STREAMLINE_PRESENT=1` is for DLSS without frame generation.)
     asked.framegen = !asked.present_hook;
-    let available = match load_and_init(&asked, false) {
+    let available = match load_and_init(&asked, false, mfg_loaded()) {
         Ok(available) => available,
         Err(why) => return vec![format!("Streamline did not load from {}: {why}", asked.dir.display())],
     };
