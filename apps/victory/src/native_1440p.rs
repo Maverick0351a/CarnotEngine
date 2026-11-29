@@ -42,11 +42,11 @@ fn allow_modded() -> bool {
 
 /// The output size. `VICTORY_NATIVE_SIZE=WxH` asks for one (1280..=7680 by
 /// 720..=4320, multiples of 8). Otherwise it follows the shape of the main
-/// monitor: 2560x1440 on a 16:9 one (as before), and on another shape the
-/// same height (the monitor's, if lower) with the width of that shape, so
-/// the title draws a picture of the monitor's shape and nothing is stretched
-/// or boxed: 3440x1440 on 21:9, 5120x1440 on 32:9, 2304x1440 on a
-/// 2560x1600 one (1920x1200 on a 1920x1200 one).
+/// monitor: 2560x1440 on a 16:9 one (as before), and on a wider one with
+/// at least 1440 lines 1440 lines with the width of that shape, so the title
+/// draws a picture of the monitor's shape and nothing is stretched or boxed:
+/// 3440x1440 on 21:9, 5120x1440 on 32:9. Any other monitor (fewer lines,
+/// or taller than 16:9) gets 2560x1440 (see [`for_monitor`]).
 pub(super) fn size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
@@ -75,6 +75,15 @@ fn for_monitor((w, h): (u32, u32)) -> (u32, u32) {
     }
     // 16:9 within 1%: as before.
     if (u64::from(w) * 9).abs_diff(u64::from(h) * 16) * 100 <= u64::from(h) * 16 {
+        return DEFAULT;
+    }
+    // Only a wider monitor with room for 1440 lines keeps its shape. Below
+    // 1440 lines (1920x1200, 2560x1080, 3840x1080, or a scaled ultrawide:
+    // 5120x1440 at 125% reads 4096x1152) and on taller shapes (2560x1600),
+    // the title makes smaller UI targets than the 2560x1440 ones the UI pool
+    // is sized for, leaves more than 0x1FFFFF of it over and stops at its
+    // assert (`int3` at `0x247AF2D`, every start). 2560x1440 starts there.
+    if h < DEFAULT.1 || u64::from(w) * 9 < u64::from(h) * 16 {
         return DEFAULT;
     }
     let height = h.min(DEFAULT.1) / 8 * 8;
@@ -343,11 +352,18 @@ mod tests {
         assert_eq!(for_monitor((1920, 1080)), (2560, 1440));
         assert_eq!(for_monitor((3840, 2160)), (2560, 1440));
         assert_eq!(for_monitor((3440, 1440)), (3440, 1440));
-        assert_eq!(for_monitor((2560, 1080)), (2560, 1080));
         assert_eq!(for_monitor((5120, 1440)), (5120, 1440));
-        assert_eq!(for_monitor((1920, 1200)), (1920, 1200));
-        assert_eq!(for_monitor((2560, 1600)), (2304, 1440));
+        assert_eq!(for_monitor((5120, 2160)), (3408, 1440));
+        assert_eq!(for_monitor((3840, 1820)), (3032, 1440));
         assert_eq!(for_monitor((0, 0)), (2560, 1440));
+        // Below 1440 lines or taller than 16:9: 2560x1440, which starts.
+        assert_eq!(for_monitor((2560, 1080)), (2560, 1440));
+        assert_eq!(for_monitor((3840, 1080)), (2560, 1440));
+        assert_eq!(for_monitor((4096, 1152)), (2560, 1440));
+        assert_eq!(for_monitor((2752, 1152)), (2560, 1440));
+        assert_eq!(for_monitor((1920, 1200)), (2560, 1440));
+        assert_eq!(for_monitor((2560, 1600)), (2560, 1440));
+        assert_eq!(for_monitor((3840, 2400)), (2560, 1440));
     }
 
     #[test]
