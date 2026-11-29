@@ -122,11 +122,9 @@ fn untested(code: &str) -> String {
             && lines
                 .get(i + 1)
                 .is_some_and(|l| l.trim_start().starts_with("mod ") && l.ends_with('{'));
-        if open {
-            if let Some(end) = block_end(&lines[i + 1..]) {
-                i += 2 + end;
-                continue;
-            }
+        if open && let Some(end) = block_end(&lines[i + 1..]) {
+            i += 2 + end;
+            continue;
         }
         out.push_str(lines[i]);
         out.push('\n');
