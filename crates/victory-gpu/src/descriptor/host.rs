@@ -4010,23 +4010,44 @@ impl HostHeap {
     }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
-    /// returned), only if `id` matches this host heap.
+    /// returned), only if `id` matches this host heap. Retires the resources
+    /// the slots were keeping when their recorded commands cannot run again.
     ///
     /// [`dynamic`]: HostHeap::dynamic
-    pub(crate) fn release(&self, id: u64, first: u32, n: u32) {
+    pub(crate) fn release(&self, id: u64, first: u32, n: u32, retire_resources: bool) {
         if id != self.id {
             return;
         }
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
+        let mut retired = Vec::new();
+        {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let end = at.saturating_add(n).min(self.dynamic) as usize;
+            let Some(slots) = guard.1.get_mut(at as usize..end) else {
+                return;
+            };
+            let mut given = 0;
+            for (taken, kept) in slots.iter_mut().zip(&self.kept[first as usize..]) {
+                if std::mem::take(taken) {
+                    given += 1;
+                    // Take the owner before another allocation can publish a
+                    // new one in this slot.
+                    if retire_resources
+                        && let Some(resource) = kept.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    {
+                        retired.push(resource);
+                    }
+                }
+            }
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
+        }
+        // Use the normal submission retirement path with the slot locks
+        // and allocator lock released.
+        for resource in retired {
+            crate::host::retire_resource(resource);
         }
     }
 
@@ -7924,7 +7945,7 @@ mod tests {
         assert_eq!((a, b), (4, 4 + heap.dynamic - 100));
         // 40 left at the end: 50 do not fit until something is given back.
         assert_eq!(heap.dynamic(50), None);
-        heap.release(heap.id(), a, 50);
+        heap.release(heap.id(), a, 50, true);
         assert_eq!(heap.dynamic(50), Some(4));
         assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
     }
@@ -7937,14 +7958,44 @@ mod tests {
         assert_ne!(a.id(), b.id());
         let first = a.dynamic(2).unwrap();
         let after_alloc = a.free.load(std::sync::atomic::Ordering::Relaxed);
-        a.release(b.id(), first, 2);
+        a.release(b.id(), first, 2, true);
         assert_eq!(
             a.free.load(std::sync::atomic::Ordering::Relaxed),
             after_alloc,
             "releasing with another heap's identity must not free slots"
         );
-        a.release(a.id(), first, 2);
+        a.release(a.id(), first, 2, true);
         assert_eq!(a.free.load(std::sync::atomic::Ordering::Relaxed), after_alloc + 2);
+    }
+
+    #[test]
+    fn releasing_dynamic_slots_removes_only_their_resource_owners() {
+        let (Some(host), Some(heap)) = (host(), HostHeap::new(false, 4)) else {
+            eprintln!("no host descriptor heap; skipped");
+            return;
+        };
+        let (buffer, _) = host.upload_buffer(256).expect("upload buffer");
+        let first = heap.dynamic(2).expect("two dynamic slots");
+        for slot in [0, first, first + 1] {
+            heap.keep_ref(slot, Some(&buffer));
+            assert!(heap.kept_in(slot).is_some());
+        }
+
+        heap.release(heap.id().wrapping_add(1), first, 1, true);
+        assert!(heap.kept_in(first).is_some());
+        heap.release(heap.id(), first, 1, true);
+        assert!(heap.kept_in(first).is_none());
+
+        heap.release(heap.id(), first, 1, true);
+        assert!(heap.kept_in(0).is_some());
+        assert!(heap.kept_in(first + 1).is_some());
+        heap.release(heap.id(), first + 1, 1, true);
+        assert!(heap.kept_in(first + 1).is_none());
+
+        let attached = heap.dynamic(1).expect("a dynamic slot");
+        heap.keep_ref(attached, Some(&buffer));
+        heap.release(heap.id(), attached, 1, false);
+        assert!(heap.kept_in(attached).is_some());
     }
 
     #[test]
@@ -7960,17 +8011,17 @@ mod tests {
         assert_eq!((first, left, right, rest), (4, 5, 7, 9));
 
         // Reallocating the left half puts the cursor back in the middle.
-        heap.release(heap.id(), left, 2);
+        heap.release(heap.id(), left, 2, true);
         assert_eq!(heap.dynamic(2), Some(left));
-        heap.release(heap.id(), left, 2);
-        heap.release(heap.id(), right, 2);
+        heap.release(heap.id(), left, 2, true);
+        heap.release(heap.id(), right, 2, true);
         assert_eq!(heap.dynamic(4), Some(left));
         assert_eq!(heap.dynamic(1), None);
 
         // A free slot at each physical end does not form a two-slot range.
-        heap.release(heap.id(), first, 1);
+        heap.release(heap.id(), first, 1, true);
         let last = first + heap.dynamic - 1;
-        heap.release(heap.id(), last, 1);
+        heap.release(heap.id(), last, 1, true);
         assert_eq!(heap.dynamic(2), None);
     }
 
@@ -8535,7 +8586,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     );
                 }
             }
-            h.release(h.id(), slot, 2);
+            h.release(h.id(), slot, 2, true);
         }
     }
 }
@@ -8703,7 +8754,7 @@ mod zero_alloc_tests {
         assert!(heap.kept_in(s0).is_none());
         assert!(matches!(crate::host::references(&buf_b), 1 | 2));
 
-        heap.release(heap.id(), s0, 1);
+        heap.release(heap.id(), s0, 1, true);
     }
 }
 

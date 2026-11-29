@@ -241,7 +241,9 @@ pub(crate) fn tables_done(lists: &[This]) {
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
         if list.earlier.is_empty() {
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+            // An attached recording can still be submitted again. Preserve
+            // owners until the recycled slots are overwritten, as before.
+            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done(false);
         }
     }
 }
@@ -289,7 +291,8 @@ impl Detached {
     /// Releases this list's dynamic descriptor slots once its GPU submission
     /// has completed, without waiting for the full `bury_lag` allocator delay.
     pub(crate) fn release_tables(&mut self) {
-        self._state.tables_done();
+        // The submitted host recording was taken from the title list.
+        self._state.tables_done(true);
     }
 }
 
