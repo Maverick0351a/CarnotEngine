@@ -131,7 +131,7 @@ fn config() -> Option<Arc<Bindings>> {
     let mut c = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
     match &c.1 {
         None => *c = (changed, Some(load().map(Arc::new))),
-        Some(Some(_)) if c.0 != changed => {
+        Some(_) if c.0 != changed => {
             c.0 = changed;
             if let Some(b) = load() {
                 c.1 = Some(Some(Arc::new(b)));
@@ -157,7 +157,7 @@ struct Mouse {
 }
 fn mouse() -> std::sync::MutexGuard<'static, Mouse> {
     static STATE: OnceLock<Mutex<Mouse>> = OnceLock::new();
-    STATE.get_or_init(Default::default).lock().unwrap()
+    STATE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 // Sample cursor displacement on the input polling thread, independently of frame delivery.
