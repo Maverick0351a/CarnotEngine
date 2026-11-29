@@ -39,6 +39,8 @@ jobs:
               new RegExp(String.raw`\b(?:do|does|did)\s+(?:you|u|ya|any ?one|anybody|someone|somebody|you guys)\s+(?:still\s+)?(?:have|got|has)\s+(?:a\s+|the\s+|your\s+)?(?:(?:main|retail|original|xbox|console|real|game|official)\s+)+(?:game\s+)?(?:exe|executable|dump|files?)\b`, 'i'),
               // i have all the files except the exe
               new RegExp(String.raw`\bi (?:have|got) (?:all|every|the rest)\b[^.?!\n]{0,25}?\bfiles?\b[^.?!\n]{0,10}?\b(?:except|but|apart from|besides|without)\b[^.?!\n]{0,15}?\b(?:exe|executable)\b`, 'i'),
+              // a post that is only the game, its files or its exe, with filler words: "help game exe?", "game files pls"
+              new RegExp(String.raw`^\W*(?:(?:hi|hello|hey|yo|help|pls|please|plz|bro|guys|sir|any ?one|anybody|someone|need|want|i|the|a|for|me|my|main)\W+)*` + GAME + String.raw`\W*(?:(?:file|files|pls|please|plz|link|links|anyone|help|bro|guys|for me|here|\?)\W*)*$`, 'i'),
               // i need the dump
               new RegExp(String.raw`\b(?:i|we)\s+(?:need|want)\s+` + GAME, 'i'),
             ];
