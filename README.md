@@ -74,11 +74,14 @@
 - You need Windows 10 or 11, 32 GB of RAM or more, an SSD and an NVIDIA
   GeForce RTX card with a recent driver. This repository and its releases
   contain no game files.
-- **The first start of each new version restarts by itself once.** A new
-  `victory.exe` runs at about 14 fps on its first start, and normally from then
-  on. So the first start plays about 20 seconds, says so at the top of the
-  picture, and starts the game again. It doesn't happen again for that version
-  (a mark is kept in `%LOCALAPPDATA%\victory\warmed`).
+- **The first start of each new version makes every shader first.** A new
+  `victory.exe`, with DLSS frame generation on, runs at about 14 fps on its first
+  start and normally from then on. So the first start translates and builds
+  every shader before the game's first frame, says so on the console, and then
+  plays at the usual frame rate. It takes a while, and it doesn't happen again
+  for that version (a mark is kept in `%LOCALAPPDATA%\victory\warmed`). The
+  older behaviour, play ten seconds and start the game again, is still there:
+  `--set VICTORY_WARMUP_RESTART=10`.
 - <a id="mfg-unlocker"></a>**RTX 20 and 30 cards: DLSS multi frame generation
   (MFG) works through the [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker)
   mod.** The fork supports loading it, but the mod is someone else's: it is not
