@@ -2663,6 +2663,7 @@ impl Blocks {
     /// Whether every block of `[first, last)` is there (`range(first..last).count() == last - first`,
     /// a word at a time instead of a block at a time). [`guard`] asks it of every range it is given,
     /// under the guards' lock, and a frame's ranges are some 150,000 blocks.
+    #[allow(dead_code)] // the merged guard path no longer asks it (main's guard kept)
     fn all(&self, first: usize, last: usize) -> bool {
         let mut block = first;
         while block < last {

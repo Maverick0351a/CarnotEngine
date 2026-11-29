@@ -824,7 +824,10 @@ mod tests {
         let build = [7; 32];
         let container = b"synthetic shader";
         assert_eq!(cached(&cache, &build, container, |_| Ok(shader())), Ok(shader()));
-        let path = walk(dir.path()).pop().expect("published cache entry");
+        // Entries are in folders below the root; the root also holds the
+        // cache's own marker (`TOUCHED_SINCE`, for pruning).
+        let entries = || walk(dir.path()).into_iter().filter(|p| p.parent() != Some(dir.path())).collect::<Vec<_>>();
+        let path = entries().pop().expect("published cache entry");
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         let runs = AtomicU64::new(0);
@@ -834,7 +837,7 @@ mod tests {
         }), Ok(shader()));
         assert_eq!(runs.load(Ordering::Relaxed), 1);
         assert!(path.is_dir());
-        assert!(walk(dir.path()).is_empty());
+        assert!(entries().is_empty());
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
@@ -971,6 +974,8 @@ mod tests {
             "VICTORY_RDNA_FLOAT",
             // #404: keyed only when on, beside VICTORY_BVH_NO_HIT.
             "VICTORY_PORT_CBV",
+            // #2156: keyed only when set, beside the fixed part (`particle_knee`).
+            "VICTORY_PARTICLE_KNEE",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,

@@ -972,7 +972,7 @@ fn binds_only(op: u64) -> bool {
         Plain::COMPUTE_VIEW as u64,
         Plain::GRAPHICS_VIEW as u64,
         Plain::SET_PIPELINE as u64,
-        Plain::SAMPLE_MASK as u64,
+        Plain::CLEAR_STATE as u64,
         Plain::SAMPLE_MASK as u64,
         VIEWPORTS,
         SCISSORS,

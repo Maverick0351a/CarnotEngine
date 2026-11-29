@@ -912,7 +912,7 @@ impl HostPipeline {
             Ok(pso) => pso,
             Err(e) => {
                 let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
-                if super::refused::failed("graphics", shaders, &e, &dxils, driver_oom.as_deref_mut()) {
+                if super::refused::failed("graphics", shaders, &e, &dxils, driver_oom) {
                     return None;
                 }
                 if depth_bounds {

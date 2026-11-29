@@ -4777,7 +4777,8 @@ mod tests {
         neutral_look(poll(None, false, no_pads, true));
         neutral_look(poll(Some(raw_mouse), false, no_pads, true));
 
-        let physical = Some(PadState { buttons: A, left_x: -0.5, ..Default::default() });
+        let physical_pad = PadState { buttons: A, left_x: -0.5, ..Default::default() };
+        let physical = Some(physical_pad);
         let pads = std::array::from_fn(|slot| if slot == 0 { physical } else { None });
         let moved = apply_mouse_sample(&mut raw_mouse, (12, -8), 0b01, false);
         let pad = poll(Some(moved), false, pads, true);
@@ -4801,7 +4802,7 @@ mod tests {
 
         // When the client wants individual devices, a physical pad owns its slot.
         let moved = apply_mouse_sample(&mut raw_mouse, (12, -8), 0b11, false);
-        assert_eq!(poll(Some(moved), false, pads, false), physical.unwrap());
+        assert_eq!(poll(Some(moved), false, pads, false), physical_pad);
         assert_eq!(current(hub, GAMEPAD_KIND, FALLBACK), Err(DEVICE_DISCONNECTED));
     }
 

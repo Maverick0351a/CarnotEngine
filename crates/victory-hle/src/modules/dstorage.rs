@@ -496,7 +496,7 @@ impl Files {
     }
 
     /// Only Vec-owned host staging may be passed to the native bridge.
-    fn read_owned_at(&self, out: &mut Vec<u8>, done: usize, offset: u64) -> std::io::Result<usize> {
+    fn read_owned_at(&self, out: &mut [u8], done: usize, offset: u64) -> std::io::Result<usize> {
         // Match the bridge's per-request staging cap. Route larger reads
         // straight to Win32 instead of logging a native allocation failure.
         const MAX_NATIVE_REQUEST: usize = 16 * 1024 * 1024;
@@ -1471,7 +1471,7 @@ impl Lanes {
             let native_attempts = NATIVE_READ_ATTEMPTS.load(Ordering::Relaxed);
             if native_attempts != 0 {
                 static REPORT_TICKS: AtomicU64 = AtomicU64::new(0);
-                if REPORT_TICKS.fetch_add(1, Ordering::Relaxed) % 12 == 0 {
+                if REPORT_TICKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(12) {
                     tracing::info!(native_staging_attempts_total = native_attempts,
                         native_staging_successes_total = NATIVE_READ_SUCCESSES.load(Ordering::Relaxed),
                         native_staging_fallbacks_total = NATIVE_READ_FALLBACKS.load(Ordering::Relaxed),
@@ -2731,7 +2731,7 @@ static GUEST_WIN32_READS: AtomicU64 = AtomicU64::new(0);
 // Counter reads are approximate under concurrency and may include in-flight work.
 fn log_native_completion() {
     let completed = NATIVE_READ_COMPLETED.fetch_add(1, Ordering::Relaxed) + 1;
-    if matches!(completed, 1 | 16 | 64 | 256 | 1024 | 4096) || (completed >= 8192 && completed % 8192 == 0) {
+    if matches!(completed, 1 | 16 | 64 | 256 | 1024 | 4096) || (completed >= 8192 && completed.is_multiple_of(8192)) {
         tracing::info!(native_completed_total = completed,
             native_attempts_total = NATIVE_READ_ATTEMPTS.load(Ordering::Relaxed),
             native_successes_total = NATIVE_READ_SUCCESSES.load(Ordering::Relaxed),

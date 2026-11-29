@@ -2414,7 +2414,7 @@ fn queue_batch_max() -> usize {
         std::env::var("VICTORY_QUEUE_BATCH_MAX")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
-            .filter(|&n| n >= 1 && n <= 4096)
+            .filter(|n| (1..=4096).contains(n))
             .unwrap_or(64)
     })
 }

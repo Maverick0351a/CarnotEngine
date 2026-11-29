@@ -3076,9 +3076,9 @@ mod tests {
             let mut menu = blank_menu();
             let dlss_idx = ITEMS.iter().position(|i| i.var == DLSS).unwrap();
             menu.values[dlss_idx] = "off".to_owned();
-            menu.at = ITEMS.len() + 1; // SAVE FOR NEXT START
+            menu.at = ITEMS.len() + SAVE_NEXT;
             let (_, visible) = menu.visible_layout();
-            let save_slot = visible.iter().position(|&r| r == ITEMS.len() + 1).unwrap();
+            let save_slot = visible.iter().position(|&r| r == ITEMS.len() + SAVE_NEXT).unwrap();
             menu.handle_left_click(menu.hit_test(cell_center(1920, 1080, 3 + save_slot, 8)));
             let saved = std::fs::read_to_string(file).unwrap();
             assert!(saved.contains("VICTORY_MENU_DLSS=off"), "{saved}");
@@ -3116,7 +3116,7 @@ mod tests {
             // CLOSE sets SETTINGS_MENU_OPEN to false.
             menu.picking = false;
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
-            let close_row = ITEMS.len() + ACTIONS.len() - 1;
+            let close_row = ITEMS.len() + CLOSE;
             menu.at = close_row;
             let (_, visible_end) = menu.visible_layout();
             let close_slot = visible_end.iter().position(|&r| r == close_row).unwrap();
