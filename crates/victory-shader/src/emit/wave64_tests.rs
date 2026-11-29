@@ -2570,6 +2570,196 @@ fn threads_past_a_dispatch_x_count_do_nothing() {
     }
 }
 
+/// Spilled 64-thread wave64 compute program dispatched with a thread count
+/// (`USER_DISPATCH_THREADS_X`): saves EXEC with `s_or_saveexec_b64`, zeroes
+/// inactive lanes with `v_cndmask_b32`, runs a 64-lane DPP + readlane prefix
+/// sum and reads lane 63's wave total, then restores EXEC across a block
+/// boundary (so `v_cndmask_b32` lowers directly rather than collapsing into a
+/// single-block whole-wave section) and stores `(prefix, total)` per active
+/// lane. On 32-lane hosts, threads past the count stay live under
+/// `partial_active` for the two-wave exchange, so `v_cndmask_b32` must
+/// intersect saved EXEC with `partial_active` or lanes `>= count` pollute the
+/// wave total.
+#[test]
+fn cndmask_saved_exec_respects_dispatch_x_partial_active() {
+    let dpp_row_shr = |shift: u32| -> [u32; 2] {
+        [
+            0x4A0A_0AFA, // v_add_nc_u32_dpp v5, v5, v5 ...
+            0xFF08_0005 | ((0x110 + shift) << 8), // row_shr:shift row_mask:0xf bank_mask:0xf bound_ctrl:1
+        ]
+    };
+    let mut words = vec![
+        // The spilled table's descriptor-table offset (user data 16) from s[0:1] + 0.
+        0x8703_FF01,
+        0x0000_00FF, // s_and_b32 s3, s1, 0xff
+        0xBE82_0300, // s_mov_b32 s2, s0
+        0x3D << 26 | 4 << 6 | 1,
+        125 << 25,   // s_load_dword s4, s[2:3], 0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
+        125 << 25,   // s_load_dwordx4 s[8:11], s[4:5], 0
+        // Each lane starts with lane + 1 (1..=64).
+        0x4A0A_0081, // v_add_nc_u32 v5, 1, v0
+        // Enable all 64 lanes, saving entry EXEC in s[12:13], then zero inactive lanes.
+        0xBE8C_25C1, // s_or_saveexec_b64 s[12:13], -1
+        0xD501_0005,
+        0x80 | (261 << 9) | (12 << 18), // v_cndmask_b32 v5, 0, v5, s[12:13]
+    ];
+    // 16-lane row inclusive prefix sum via DPP.
+    for shift in [1u32, 2, 4, 8] {
+        words.extend_from_slice(&dpp_row_shr(shift));
+    }
+    // Propagate row totals across rows 1, 2, and 3, then read lane 63's total.
+    words.extend_from_slice(&[
+        0xD760_0006,
+        261 | ((128 + 15) << 9), // v_readlane_b32 s6, v5, 15
+        0xBE8E_03FF,
+        0xFFFF_0000, // s_mov_b32 s14, 0xffff0000
+        0xBE8F_0380, // s_mov_b32 s15, 0
+        0xD501_0006,
+        0x80 | (6 << 9) | (14 << 18), // v_cndmask_b32 v6, 0, s6, s[14:15]
+        0x4A0A_0B06,                  // v_add_nc_u32 v5, v6, v5
+        0xD760_0006,
+        261 | ((128 + 31) << 9), // v_readlane_b32 s6, v5, 31
+        0xBE8E_0380, // s_mov_b32 s14, 0
+        0xBE8F_03FF,
+        0x0000_FFFF, // s_mov_b32 s15, 0x0000ffff
+        0xD501_0006,
+        0x80 | (6 << 9) | (14 << 18), // v_cndmask_b32 v6, 0, s6, s[14:15]
+        0x4A0A_0B06,                  // v_add_nc_u32 v5, v6, v5
+        0xD760_0006,
+        261 | ((128 + 47) << 9), // v_readlane_b32 s6, v5, 47
+        0xBE8E_0380, // s_mov_b32 s14, 0
+        0xBE8F_03FF,
+        0xFFFF_0000, // s_mov_b32 s15, 0xffff0000
+        0xD501_0006,
+        0x80 | (6 << 9) | (14 << 18), // v_cndmask_b32 v6, 0, s6, s[14:15]
+        0x4A0A_0B06,                  // v_add_nc_u32 v5, v6, v5
+        0xD760_0007,
+        261 | ((128 + 63) << 9), // v_readlane_b32 s7, v5, 63
+        // Restore EXEC in a separate basic block so `v_cndmask_b32` lowers directly.
+        0xBF82_0000, // s_branch +0
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0x3402_0083, // v_lshlrev_b32 v1, 3, v0 (8 bytes a lane)
+        0x7E04_0305, // v_mov_b32 v2, v5 (inclusive prefix sum)
+        0x7E06_0207, // v_mov_b32 v3, s7 (wave total from lane 63)
+        0x38 << 26 | 0x1D << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 2 << 8 | 1, // buffer_store_dwordx2 v[2:3], v1, s[8:11], 0 offen
+        S_ENDPGM,
+    ]);
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 16,
+            slot: 0,
+        }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 16,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 2 << 1, // s[0:1]: the spilled table's pointer
+            threads: [64, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    assert!(crate::spill::is_spilled(&native));
+    let p = crate::spill::build(&native).expect("spill::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let counts = RootType::Other(super::USER_DISPATCH_THREADS_X);
+    for host_wave in [64u32, 32] {
+        let was = lower::TEST_HOST_WAVE.replace(Some(host_wave));
+        let lowered = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        });
+        lower::TEST_HOST_WAVE.set(was);
+        let lowered = lowered.unwrap_or_else(|e| panic!("lower (waves of {host_wave}): {e}"));
+        assert!(
+            lowered.user_data.iter().any(|u| u.root == counts && u.dword == 64),
+            "waves of {host_wave}: the program does not take the thread count of x"
+        );
+        let shader = HostShader {
+            stage: HwStage::Cs,
+            dxil: lowered.dxil,
+            user_data: lowered.user_data,
+            samplers: lowered.samplers,
+            static_samplers: Vec::new(),
+            root_cbvs: lowered.root_cbvs,
+            root_srvs: lowered.root_srvs,
+            root_uavs: lowered.root_uavs,
+            root_indexed_views: res.root_indexed_views.clone(),
+        };
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy)
+                .unwrap_or_else(|e| panic!("DXIL validation failed (waves of {host_wave}): {e}"));
+        }
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else { continue };
+            let Ok((root, pso)) = host.compute_pipeline(&shader) else {
+                eprintln!("{label} does not take the waves-of-{host_wave} form; not run");
+                continue;
+            };
+            for (count, active) in [(5u32, 5usize), (37, 37), (0, 64)] {
+                let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+                for u in shader.user_data.iter().filter(|u| u.root == counts && u.dword == 64) {
+                    ud[u.index as usize] = count;
+                }
+                let out = host
+                    .dispatch(
+                        &root,
+                        &pso,
+                        &Dispatch {
+                            roots: vec![(0, Root::Constants(ud))],
+                            views: &[View::RawUav(128)],
+                            samplers: &[],
+                            groups: [1, 1, 1],
+                        },
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!("dispatch failed ({label}, waves of {host_wave}, count {count}): {e}")
+                    });
+                let total = (active * (active + 1) / 2) as u32;
+                for lane in 0..64 {
+                    let got = (out[0][lane * 2], out[0][lane * 2 + 1]);
+                    let expected = if lane < active {
+                        (((lane + 1) * (lane + 2) / 2) as u32, total)
+                    } else {
+                        (0, 0)
+                    };
+                    assert_eq!(
+                        got, expected,
+                        "{label}, waves of {host_wave}, count {count}, lane {lane}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Synthetic fixed-lane broadcast into one UAV dword per thread.
 /// Every source is a nonzero base plus the thread index, not a uniform value.
 fn nv05d1_lane_read_program(
