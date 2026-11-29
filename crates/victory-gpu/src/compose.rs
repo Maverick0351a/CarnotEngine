@@ -11,7 +11,7 @@ use crate::host::Host;
 
 /// Display-space lift of dark scene pixels, before the interface is blended.
 /// Zero preserves the title's output; the largest accepted lift is 0.3.
-fn shadow_lift() -> f32 {
+pub(crate) fn shadow_lift() -> f32 {
     std::env::var("VICTORY_SHADOW_LIFT")
         .ok()
         .and_then(|s| s.parse::<f32>().ok())
@@ -70,7 +70,6 @@ pub(crate) struct Composer {
     pso: ID3D12PipelineState,
     views: Vec<ID3D12DescriptorHeap>,
     step: u32,
-    shadow_lift: f32,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Composer {}
@@ -87,13 +86,12 @@ fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
 
 impl Composer {
     pub(crate) fn new(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
-        Self::for_device(&host.device, format, shadow_lift())
+        Self::for_device(&host.device, format)
     }
 
     fn for_device(
         device: &ID3D12Device,
         format: DXGI_FORMAT,
-        shadow_lift: f32,
     ) -> windows::core::Result<Self> {
         let (vs, ps) = (
             compile(s!("vs"), s!("vs_5_1"))?,
@@ -137,7 +135,6 @@ impl Composer {
                 views: Vec::new(),
                 step: device
                     .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
-                shadow_lift,
             })
         }
     }
@@ -198,7 +195,8 @@ impl Composer {
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
             list.SetGraphicsRootDescriptorTable(0, gpu);
-            list.SetGraphicsRoot32BitConstant(1, self.shadow_lift.to_bits(), 0);
+            // Read at each composition so F1 changes affect the next recorded frame.
+            list.SetGraphicsRoot32BitConstant(1, shadow_lift().to_bits(), 0);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
@@ -265,10 +263,10 @@ mod tests {
             [0.1, 0.2, 0.3, 1.0],
             [0.0, 0.25, 0.0, 0.5],
         ];
-        for lift in [0.0f32, 0.03] {
+        for lift in [0.0f32, 0.03, 0.12, 0.3] {
             let mut gpu = WarpHarness::new().expect("a D3D12 WARP adapter");
             let format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            let composer = Composer::for_device(&gpu.device, format, lift).unwrap();
+            let composer = Composer::for_device(&gpu.device, format).unwrap();
             let (readback, mapped, _) = gpu.shared_buffer(256);
             // SAFETY: every resource and descriptor remains alive until the
             // harness fence completes; all transitions and view formats agree.
@@ -378,7 +376,7 @@ mod tests {
                 l.SetGraphicsRootSignature(&composer.root);
                 l.SetPipelineState(&composer.pso);
                 l.SetGraphicsRootDescriptorTable(0, views.GetGPUDescriptorHandleForHeapStart());
-                l.SetGraphicsRoot32BitConstant(1, composer.shadow_lift.to_bits(), 0);
+                l.SetGraphicsRoot32BitConstant(1, lift.to_bits(), 0);
                 l.IASetPrimitiveTopology(
                     windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
                 );
