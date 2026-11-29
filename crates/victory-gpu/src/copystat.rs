@@ -138,6 +138,11 @@ pub(crate) enum C {
     /// (`draw.rs` `State::root_view`, `VICTORY_ROOT_SAME`).
     RootSameHit,
     RootSameMiss,
+    /// Bytes of host copy the root SRV tables asked to be brought up to
+    /// date, and of those left out as an earlier tail of the list covered
+    /// them (`draw.rs` `refresh_tail`, `VICTORY_ROOT_TAILS`).
+    RootTailAsked,
+    RootTailCovered,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -1525,6 +1530,11 @@ pub(crate) fn log(frames: f64) {
         "  root views, per frame: {:.0} bound as the list bound them before, {:.0} looked up (VICTORY_ROOT_SAME)",
         c[C::RootSameHit as usize],
         c[C::RootSameMiss as usize]
+    );
+    tracing::info!(
+        "  root SRV tables, per frame: {:.0} bytes of host copy asked, {:.0} of them left out as an earlier tail covered them (VICTORY_ROOT_TAILS)",
+        c[C::RootTailAsked as usize],
+        c[C::RootTailCovered as usize]
     );
     let barriers = GROUP_BARRIERS.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut barriers: Vec<_> = barriers.into_iter().flatten().collect();
