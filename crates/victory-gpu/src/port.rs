@@ -73,6 +73,13 @@ const MOST: u64 = 512 << 20;
 /// and windows of title memory in the title's 32-bit graphics memory, view
 /// memory that is one stretch of a section, used in place); unset or
 /// anything else: off, everything as before.
+///
+/// Even on Ada (48 MB L2) and Blackwell (64 MB L2, RTX 5080 Laptop GPU),
+/// opening the title's 174 MB 32-bit ring buffer in place pins it in
+/// system RAM (`D3D12_MEMORY_POOL_L0`) over PCIe while shaders read ~40 GB
+/// a frame from it across 230+ lists (`cardmeter` GPU time 136-178 ms/frame
+/// with port #1 on vs. 17.7-26.7 ms/frame with its host copy in local VRAM),
+/// and `victory_hle::modules::xmem::port_on` already defaults unset to off.
 fn parse_mode(raw: Option<&str>) -> Option<bool> {
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("1" | "true" | "on") => Some(true),
@@ -81,26 +88,8 @@ fn parse_mode(raw: Option<&str>) -> Option<bool> {
     }
 }
 
-fn is_ampere_adapter_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if lower.contains("rtx 30") || lower.contains("cmp ") || lower.contains("a100") || lower.contains("a40") || lower.contains("a6000") || lower.contains("a10") {
-        return true;
-    }
-    if lower.contains("nvidia") {
-        for token in ["ga102", "ga103", "ga104", "ga106", "ga107"] {
-            if lower.contains(token) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn resolve_port_mode(raw: Option<&str>, adapter_name: Option<&str>) -> bool {
-    match parse_mode(raw) {
-        Some(explicit) => explicit,
-        None => !adapter_name.is_some_and(is_ampere_adapter_name),
-    }
+fn resolve_port_mode(raw: Option<&str>, _adapter_name: Option<&str>) -> bool {
+    parse_mode(raw).unwrap_or(false)
 }
 
 pub(crate) fn on() -> bool {
@@ -108,8 +97,7 @@ pub(crate) fn on() -> bool {
     // Read once, here: the switch of renderer port #1.
     *ON.get_or_init(|| {
         let raw = std::env::var("VICTORY_PORT_CONSTANTS").ok();
-        let adapter_name = victory_shader::emit::host::hardware_adapter().map(|(_, name, _)| name);
-        resolve_port_mode(raw.as_deref(), adapter_name.as_deref())
+        resolve_port_mode(raw.as_deref(), None)
     })
 }
 
@@ -477,11 +465,13 @@ mod tests {
     }
 
     #[test]
-    fn resolve_port_mode_disables_default_on_ampere_but_honors_explicit_override() {
+    fn resolve_port_mode_defaults_off_across_generations_and_honors_explicit_override() {
         assert!(!resolve_port_mode(None, Some("NVIDIA GeForce RTX 3090")));
-        assert!(!resolve_port_mode(Some("auto"), Some("NVIDIA GeForce RTX 3060 Ti")));
+        assert!(!resolve_port_mode(None, Some("NVIDIA GeForce RTX 4090")));
+        assert!(!resolve_port_mode(None, Some("NVIDIA GeForce RTX 5080 Laptop GPU")));
+        assert!(!resolve_port_mode(Some("auto"), Some("NVIDIA GeForce RTX 5080 Laptop GPU")));
         assert!(resolve_port_mode(Some("1"), Some("NVIDIA GeForce RTX 3090")));
+        assert!(resolve_port_mode(Some("1"), Some("NVIDIA GeForce RTX 5080 Laptop GPU")));
         assert!(!resolve_port_mode(Some("0"), Some("NVIDIA GeForce RTX 4090")));
-        assert!(resolve_port_mode(None, Some("NVIDIA GeForce RTX 4090")));
     }
 }
