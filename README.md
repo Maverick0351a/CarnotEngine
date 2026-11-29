@@ -155,8 +155,9 @@ on the `host device on the card` line in the play log to see which GPU it chose.
 
 In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save and restart to apply it. Auto keeps the mixed input behavior. Keyboard uses keyboard gamepad emulation. Mouse capture remains a separate setting for Auto and Keyboard. Gamepad accepts XInput and uses native Sony HID when XInput is unavailable. DualSense (Native) reads the original DualSense and DualSense Edge over USB or Bluetooth, even if a virtual XInput pad is present.
 
-- **F1** brings up the settings menu (arrow keys pick and change, Enter does
-  it): DLSS, frame generation, frame rate cap, `VEHICLE AUTO-CENTER`, and more.
+- **F1** brings up the settings menu (arrow keys + Enter, or mouse hover,
+  left-click `<`/`>`/actions, right-click back/close, and scroll wheel): DLSS,
+  frame generation, frame rate cap, `VEHICLE AUTO-CENTER`, and more.
 - For controller navigation in F1, set `VICTORY_MENU_PAD=menu` before
   launch. Open F1 with the keyboard or a spare controller button mapped
   to F1 in your input software. On the physical pad in slot 0, D-pad
@@ -202,7 +203,14 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
   - **Camera & menus**: raw mouse deltas drive 1:1 camera radians with native
     ADS/zoom scaling, and automatically release/restore the cursor on the Pause
     menu, Map, Shop/Modal UI, and the **F1** overlay (click back in to re-lock
-    without firing).
+    without firing or aiming).
+  - **World Map (`VICTORY_MENU_MOUSE=1` by default)**: drag with `LMB` (past
+    4 px threshold) or `MMB` for 1:1 cursor-anchored panning, `LMB` click =
+    `A` (select / waypoint), `MMB` click = `X`, `RMB` = `B` (back), wheel =
+    native cursor-pivot zoom in/out, `Mouse4`/`Mouse5` = `LB`/`RB` tabs.
+  - **In-game menus (`VICTORY_MENU_MOUSE=1` by default)**: hover mouse to
+    select menu items, `LMB` = `A` (select), `RMB` = `B` (back), scroll wheel =
+    fast D-pad `Up` / `Down`, `Mouse4`/`Mouse5` = `LB` / `RB` tabs.
   - **On foot / aircraft**: `WASD` move/pitch, `LMB` = RT (fire), `RMB` = LT
     (aim), `MMB` / `H` / `Ctrl` = R3, `Shift` / `F` = L3, `Space` / `Enter` = A,
     `R` / `Backspace` = B, `X` / `Y`, `Q` = LB, `E` = RB, `Esc` = Menu,
@@ -217,10 +225,11 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
     (look behind), and when the radial wheel is closed `RMB` = LB / `LMB` = RB.
   - **Tuning env vars**: `VICTORY_MOUSE_SENS` (default `0.0015`),
     `VICTORY_MOUSE_INVERT_Y=1`, `VICTORY_WHEEL_SENS` (default `0.008`),
-    `VICTORY_WHEEL_SCROLL_INVERT=1`, `VICTORY_VEHICLE_AUTO_CENTER=1`,
-    `VICTORY_NATIVE_MOUSE=0`. With native aiming disabled, the existing
-    **F1 > MOUSE AND KEYBOARD** mode uses the custom keys and sensitivity in
-    `bindings.ini`.
+    `VICTORY_WHEEL_SCROLL_INVERT=1`, `VICTORY_MAP_DRAG_SENS` (default `2.5`),
+    `VICTORY_MAP_DRAG_INVERT=1`, `VICTORY_MENU_MOUSE=0`,
+    `VICTORY_VEHICLE_AUTO_CENTER=1`, `VICTORY_NATIVE_MOUSE=0`. With native
+    aiming disabled, the existing **F1 > MOUSE AND KEYBOARD** mode uses the
+    custom keys and sensitivity in `bindings.ini`.
 
 **Building it yourself instead**
 
