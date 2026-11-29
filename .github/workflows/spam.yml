@@ -1,6 +1,7 @@
 # Removes scam posts: fake "GTA 6 PC port download" guides and "crash fix" downloads (malware),
 # and the made-up "no viruses, just works" replies under them. A post is scored by the rules
-# below; 3 or more is removed. The repository's owner, members and collaborators are never touched.
+# below; 3 or more is removed. A download link (file-sharing hosts, programs, other
+# repositories' release downloads, attached "fix" archives) is removed on its own. The repository's owner, members and collaborators are never touched.
 #
 # An issue is deleted when the SPAM_DELETE_TOKEN secret holds a token of an admin of this
 # repository (a classic token with the repo scope: GitHub lets only admins delete issues).
@@ -39,9 +40,38 @@ jobs:
               [1, /(mediafire|mega\.nz|gofile|pixeldrain|anonfiles)\S*\.(zip|rar|7z|exe|msi|scr|bat)\b/i],
             ];
             // RULES-END
+            // Download links are removed outright (score 3), whatever the text says: files on
+            // file-sharing hosts, programs and scripts anywhere, and release downloads from any
+            // GitHub repository but the ones this fork itself fetches from. Pictures, videos and
+            // logs stay allowed, and so are archives uploaded to GitHub itself (people attach
+            // logs as zips) unless their name sounds like a "fix" or a tool.
+            const HOSTS = /^(?:[\w-]+\.)*(dropbox\.com|dropboxusercontent\.com|cdn\.discordapp\.com|media\.discordapp\.net|mediafire\.com|mega\.nz|mega\.io|gofile\.io|pixeldrain\.com|anonfiles\.com|drive\.google\.com|drive\.usercontent\.google\.com|1drv\.ms|onedrive\.live\.com|sendspace\.com|wetransfer\.com|we\.tl|catbox\.moe|transfer\.sh|files\.fm|krakenfiles\.com|terabox\.com|workupload\.com|qiwi\.gg|buzzheavier\.com|file\.io|filebin\.net|uploadhaven\.com|zippyshare\.com|4shared\.com|box\.com|icedrive\.net|limewire\.com|bit\.ly|tinyurl\.com|cutt\.ly|shorturl\.at|rebrand\.ly|t\.me)$/i;
+            const MEDIA = /\.(png|jpe?g|gif|webp|bmp|mp4|mov|webm|mkv|avi|txt|log)$/i;
+            const PROGRAM = /\.(exe|dll|scr|msi|bat|cmd|ps1|psm1|vbs|vbe|js|jse|wsf|hta|jar|lnk|com|pif|reg|iso|img)$/i;
+            const ARCHIVE = /\.(zip|rar|7z|tar|gz|tgz|xz|cab)$/i;
+            const TOOLISH = /fix|patch|diag|check|tool|helper|unlock|crack|loader|setup|install|launcher|repair|cleaner/i;
+            const RELEASES_OK = /^\/(trustno1-coder|NVIDIA-RTX|NVIDIAGameWorks|GPUOpen-LibrariesAndSDKs|microsoft|dashdogy\/MFG-Unlocker)\//i;
+            const badLink = (text) => {
+              for (const m of text.matchAll(/https?:\/\/[^\s<>"'()\[\]]+/gi)) {
+                let u;
+                try { u = new URL(m[0]); } catch { continue; }
+                let path = u.pathname;
+                try { path = decodeURIComponent(path); } catch {}
+                const file = path.split('/').pop() || '';
+                const host = u.hostname;
+                if (PROGRAM.test(file) && !(/^(www\.)?github\.com$/i.test(host) && RELEASES_OK.test(path))) return `program link ${host}${path}`;
+                if (HOSTS.test(host) && !MEDIA.test(file)) return `file host ${host}${path}`;
+                if (/^(www\.)?github\.com$/i.test(host) && /\/releases\/download\//i.test(path) && !RELEASES_OK.test(path)) return `release download ${path}`;
+                if (/^(objects|raw)\.githubusercontent\.com$/i.test(host) && (ARCHIVE.test(file) || PROGRAM.test(file)) && !RELEASES_OK.test(path)) return `github file ${path}`;
+                if (/^(www\.)?github\.com$/i.test(host) && /^\/user-attachments\//i.test(path) && ARCHIVE.test(file) && TOOLISH.test(file)) return `attached tool ${file}`;
+              }
+              return '';
+            };
             const score = (title, body) => {
               const text = `${title || ''}\n${body || ''}`;
-              return RULES.reduce((s, [points, re]) => s + (re.test(text) ? points : 0), 0);
+              const link = badLink(text);
+              if (link) core.notice(`download link: ${link}`);
+              return RULES.reduce((s, [points, re]) => s + (re.test(text) ? points : 0), link ? 3 : 0);
             };
             const { owner, repo } = context.repo;
             const p = context.payload;
