@@ -3747,23 +3747,20 @@ pub(crate) fn unmapped_holders() -> [u64; 16] {
 /// 26,517 copies of filled textures were let go to stay under the card's
 /// line; on an 8 GB card they grew by 1.4 GB over a session (#791).
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn targets_census() -> [u64; 16] {
+pub(crate) fn targets_census(chunk: Option<usize>) -> [u64; 16] {
     use std::sync::atomic::Ordering::Relaxed;
     let mut c = [0u64; 16];
     // The newest target at each address, copied before the textures' lock is
     // taken, so that the two are never held together.
     let newest = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let all = textures();
-    for &at in all.iter() {
-        // SAFETY: as in `let_go_idle`.
-        let r = unsafe { &*(at as *const Resource) };
+    walk_textures(chunk, |at, r| {
         let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
         let Some((host, twin)) = made.as_ref() else {
-            continue;
+            return;
         };
         let copied_into = host.filled && crate::texture::host_wrote(at);
         if host.filled && !copied_into {
-            continue;
+            return;
         }
         let bytes = host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
         let mut add = |i: usize| {
@@ -3772,7 +3769,7 @@ pub(crate) fn targets_census() -> [u64; 16] {
         };
         if copied_into {
             add(8);
-            continue;
+            return;
         }
         add(0);
         let placed = r.host.placed.load(Relaxed);
@@ -3799,7 +3796,7 @@ pub(crate) fn targets_census() -> [u64; 16] {
         if !crate::texture::committed(r.data().cast_const(), 1) {
             add(14);
         }
-    }
+    });
     c
 }
 
@@ -3826,14 +3823,11 @@ fn superseded(newest: &std::collections::BTreeMap<u64, usize>, at: usize, addres
 /// estimates from every 16th such texture: asking Windows about the memory
 /// of all 16,000 takes too long.
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn census() -> [u64; 10] {
+pub(crate) fn census(chunk: Option<usize>) -> [u64; 10] {
     const EVERY: u64 = 16;
     let mut count = [0u64; 10];
     let mut placed_filled = 0u64;
-    let all = textures();
-    for &at in all.iter() {
-        // SAFETY: as in `let_go_idle`.
-        let r = unsafe { &*(at as *const Resource) };
+    walk_textures(chunk, |_, r| {
         let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
         match made.as_ref() {
             Some((host, twin)) => {
@@ -3862,8 +3856,49 @@ pub(crate) fn census() -> [u64; 10] {
                 count[3] += footprint(&r.desc).map_or(0, |f| f.size);
             }
         }
-    }
+    });
     count
+}
+
+/// Calls `each` with every title texture alive and its resource, holding the
+/// textures' lock for at most `chunk` of them at a time (`None`: for the
+/// whole walk, as the memory line did on the presenting thread before). The
+/// whole walk of 450-560k textures held the lock 22-146 ms (two play runs on
+/// an 8 GB card) while every texture made or freed waited for it. In
+/// chunks the counts are of textures alive at slightly different times,
+/// which is good enough for a memory line.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn walk_textures(chunk: Option<usize>, mut each: impl FnMut(usize, &Resource)) {
+    use std::ops::Bound::{Excluded, Unbounded};
+    let Some(chunk) = chunk.map(|c| c.max(1)) else {
+        let all = textures();
+        for &at in all.iter() {
+            // SAFETY: as in `let_go_idle`: the lock is held while `each`
+            // runs, and a texture leaves the table before it is freed.
+            each(at, unsafe { &*(at as *const Resource) });
+        }
+        return;
+    };
+    let mut after: Option<usize> = None;
+    loop {
+        let all = textures();
+        let range = match after {
+            None => all.range::<usize, _>(..),
+            Some(a) => all.range((Excluded(a), Unbounded)),
+        };
+        let mut n = 0;
+        for &at in range.take(chunk) {
+            // SAFETY: as above.
+            each(at, unsafe { &*(at as *const Resource) });
+            after = Some(at);
+            n += 1;
+        }
+        drop(all);
+        if n < chunk {
+            break;
+        }
+        std::thread::yield_now();
+    }
 }
 
 /// Host textures alive (the title's and the twins) and the bytes the host
