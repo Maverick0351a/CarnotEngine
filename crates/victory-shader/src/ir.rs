@@ -852,9 +852,14 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     // frame (dark tiles that flicker).
     // Followed here: what is known with EXEC empty where the region starts (masks saved from
     // it and narrowed from it are empty, SCC of such a narrowing is clear), along the branches
-    // that decides. If a reachable path can cycle without a proven exit, keep the original
-    // guard. A scalar loop may read the old contents of an inactive vector lane and run as
-    // far as the watchdog even if some other value would have ended it promptly.
+    // that decides; a chain of decided branches that comes back to where it was, knowing the
+    // same, never ends. A loop whose way out is not decided so ends as the program's scalars
+    // say, the same with lanes as without, unless the region brings a lane's value into the
+    // scalars (`v_readfirstlane` / `v_readlane`): an inactive lane's old contents may then
+    // keep it turning as far as the watchdog where any other value would have ended it. Only
+    // in such a region does a reachable cycle without a proven exit keep the guard. (Keeping
+    // it around every loop left the 32-lane forms of programs with ordinary loops out: the
+    // player could not swim and boats sank near the player, #1914.)
     let stalls = |b: usize, target: usize, first: usize, inside: &[bool]| -> bool {
         use std::collections::{BTreeMap, BTreeSet};
         // (dwords known to hold no lane, SCC values known)
@@ -876,7 +881,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         }
         // The states after (block, from, facts): one if the block's exit is decided (none if
         // it leaves the region), else each way on.
-        let step = |(x, from, mut facts): State| -> Vec<State> {
+        let step = |(x, from, mut facts): State| -> (bool, Vec<State>) {
             let block = &p.blocks[x];
             let at = block.preds.iter().position(|&q| q == from);
             let merged: Vec<(Value, bool, Option<bool>)> = block
@@ -938,7 +943,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             }
             let on = |t: usize, facts: Facts| (t != target && inside[t]).then_some((t, x, facts));
             match block.exit {
-                Exit::Jump(t) => on(t, facts).into_iter().collect(),
+                Exit::Jump(t) => (true, on(t, facts).into_iter().collect()),
                 Exit::Branch { taken, not_taken } => {
                     let decided = block.insts.last().and_then(|last| match last.name() {
                         "s_cbranch_execz" => empty_mask(last, &facts, EXEC).then_some(taken),
@@ -952,35 +957,83 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                         _ => None,
                     });
                     match decided {
-                        Some(t) => on(t, facts).into_iter().collect(),
-                        None => on(taken, facts.clone()).into_iter().chain(on(not_taken, facts)).collect(),
+                        Some(t) => (true, on(t, facts).into_iter().collect()),
+                        None => (
+                            false,
+                            on(taken, facts.clone()).into_iter().chain(on(not_taken, facts)).collect(),
+                        ),
                     }
                 }
-                Exit::End | Exit::Indirect => Vec::new(),
+                Exit::End | Exit::Indirect => (false, Vec::new()),
             }
         };
-        let mut visiting = HashSet::new();
-        let mut finished = HashSet::new();
-        let mut work = vec![(false, (first, b, facts))];
-        let mut budget = 20_000u32;
-        while let Some((leaving, state)) = work.pop() {
-            if leaving {
-                visiting.remove(&state);
-                finished.insert(state);
-                continue;
+        // A chain of decided branches that comes back to a state it was in.
+        let decided_cycle = |start: State| -> bool {
+            let mut seen: HashSet<State> = HashSet::new();
+            let mut work = vec![start];
+            // (states followed in all; past that the region is taken not to stall)
+            let mut budget = 20_000u32;
+            while let Some(start) = work.pop() {
+                if !seen.insert(start.clone()) {
+                    continue;
+                }
+                let mut chain = vec![start.clone()];
+                let mut at = start;
+                loop {
+                    budget -= 1;
+                    if budget == 0 {
+                        return false;
+                    }
+                    let (decided, next) = step(at);
+                    if !decided {
+                        work.extend(next);
+                        break;
+                    }
+                    let Some(next) = next.into_iter().next() else {
+                        break;
+                    };
+                    if chain.contains(&next) {
+                        return true;
+                    }
+                    if !seen.insert(next.clone()) {
+                        break;
+                    }
+                    chain.push(next.clone());
+                    at = next;
+                }
             }
-            if finished.contains(&state) {
-                continue;
+            false
+        };
+        // Any cycle reachable without a proven exit (and past the budget, taken to be one).
+        let any_cycle = |start: State| -> bool {
+            let mut visiting = HashSet::new();
+            let mut finished = HashSet::new();
+            let mut work = vec![(false, start)];
+            let mut budget = 20_000u32;
+            while let Some((leaving, state)) = work.pop() {
+                if leaving {
+                    visiting.remove(&state);
+                    finished.insert(state);
+                    continue;
+                }
+                if finished.contains(&state) {
+                    continue;
+                }
+                if budget == 0 || !visiting.insert(state.clone()) {
+                    return true;
+                }
+                budget -= 1;
+                let (_, next) = step(state.clone());
+                work.push((true, state));
+                work.extend(next.into_iter().map(|s| (false, s)));
             }
-            if budget == 0 || !visiting.insert(state.clone()) {
-                return true;
-            }
-            budget -= 1;
-            let next = step(state.clone());
-            work.push((true, state));
-            work.extend(next.into_iter().map(|s| (false, s)));
-        }
-        false
+            false
+        };
+        let reads_lanes = (0..n).filter(|&x| inside[x]).any(|x| {
+            p.blocks[x].insts.iter().any(|i| i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane"))
+        });
+        let start: State = (first, b, facts);
+        decided_cycle(start.clone()) || reads_lanes && any_cycle(start)
     };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
@@ -2003,6 +2056,22 @@ mod tests {
             assert!(without_skips(&from_inactive_lane, deep).is_none());
             // With no active lane the comparison clears VCC, so this body executes once.
             assert_eq!(skips(&without_skips(&while_any_lane, deep).expect("safe to enter")), 0);
+        }
+    }
+
+    /// A loop whose way out depends only on the program's scalars ends the same with no lane
+    /// as with lanes: its skip is left out as before #888, so the 32-lane forms of the
+    /// programs with ordinary loops stay (#1914: the player could not swim, boats sank).
+    #[test]
+    fn a_scalar_counted_loop_behind_a_skip_does_not_keep_it() {
+        let counted = skip(&[
+            0xBE86_0380, // s_mov_b32 s6, 0
+            0x8106_8106, // s_add_i32 s6, s6, 1
+            0xBF03_0006, // s_cmp_ge_i32 s6, s0
+            0xBF84_FFFD, // s_cbranch_scc0 to the increment
+        ], &[]);
+        for deep in [false, true] {
+            assert_eq!(skips(&without_skips(&counted, deep).expect("a counted loop ends")), 0);
         }
     }
 
