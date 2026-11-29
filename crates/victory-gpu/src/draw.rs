@@ -1109,6 +1109,17 @@ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
 /// (`crate::resource::room`), for the memory line.
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 
+/// Textures a pass makes from their small levels for want of room at most
+/// (`crate::resource::make_small`; 256 KiB each at most by default).
+const SMALL_PER_PASS: u32 = 512;
+
+/// Bytes (whole console layouts) of textures made small that a pass with room
+/// lets grow to their levels at most (`crate::resource::grow_small`).
+const GROW_PER_PASS: u64 = 64 << 20;
+/// Free bytes of the texture pool kept when copies made small grow there with
+/// the card short of room (`grow_small`).
+const GROW_KEEP_FREE: u64 = 512 << 20;
+
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
@@ -3980,6 +3991,9 @@ impl State {
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
+        // Textures made from their small levels this pass for want of room
+        // (`resource::make_small`), at most `SMALL_PER_PASS`.
+        let mut small_made = 0u32;
         let baking = crate::texture::BAKING.get();
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
         let frame_pass = !required && !baking && sync.is_none();
@@ -4010,6 +4024,16 @@ impl State {
             // due now (`full_card_pass`).
             if room {
                 host.texture_slots_room(frame);
+                // And the textures made small for want of room get their
+                // levels, a part each pass (their copies are made at the
+                // next pass; the queue asks for room every 32 MiB).
+                crate::resource::grow_small(GROW_PER_PASS);
+            } else if let Some(free) = crate::pool::texture_room().checked_sub(GROW_KEEP_FREE).filter(|&f| f > 0) {
+                // No room on the card, but blocks of the texture pool that
+                // are already the card's stand partly free (run lt6: 1.5 GB
+                // of 4.5 GB, for minutes): copies grown there take no more
+                // of it, and the small ones they replace go back there.
+                crate::resource::grow_small(free.min(GROW_PER_PASS));
             }
             // Slots whose texture's memory the runtime mapped, unmapped or
             // wrote since the last pass are due again.
@@ -4335,7 +4359,45 @@ impl State {
                         // while hundreds of MiB were still under the hard
                         // ceiling. The window bounds the total per 5 s.
                         && first_upload_reserve(reserve, memory, reserve);
-                    if !first_upload {
+                    // Not admitted whole: the texture is made from its small
+                    // levels instead of waiting (`resource::make_small`), so
+                    // its slot shows it, blurred, not the neutral texture or
+                    // the texture it showed before; it grows when there is
+                    // room (`resource::grow_small`).
+                    let small = !first_upload
+                        && if small_made >= SMALL_PER_PASS {
+                            crate::resource::SMALL_WHY[7].fetch_add(1, Ordering::Relaxed);
+                            false
+                        } else if !crate::resource::small_room(memory) {
+                            crate::resource::SMALL_WHY[8].fetch_add(1, Ordering::Relaxed);
+                            false
+                        } else {
+                            match held {
+                                Some(View::Shader(object, _)) => rest(1, || crate::resource::make_small(object as This)),
+                                // A texture placed in the title's heap (what
+                                // the title streams in, a face's skin among
+                                // them): its resource, as `placed_texture`
+                                // finds it.
+                                Some(View::Placed(false, resource, desc)) if resource[0] != 1 => rest(1, || {
+                                    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                                    crate::resource::texture_at(address, &resource).is_some_and(crate::resource::make_small)
+                                }),
+                                ref other => {
+                                    crate::resource::SMALL_WHY[9].fetch_add(1, Ordering::Relaxed);
+                                    let kind = match other {
+                                        None => 0,
+                                        Some(View::Placed(false, ..)) => 1,
+                                        Some(View::Unordered(..) | View::Placed(true, ..)) => 2,
+                                        Some(_) => 3,
+                                    };
+                                    crate::resource::SMALL_NO_VIEW[kind].fetch_add(1, Ordering::Relaxed);
+                                    false
+                                }
+                            }
+                        };
+                    if small {
+                        small_made += 1;
+                    } else if !first_upload {
                         refused += 1;
                         outcome(slot_outcome::HELD);
                         if full_card_pass() {
@@ -4351,8 +4413,8 @@ impl State {
                         }
                         continue;
                     }
-                    let n = HEAP_TEXTURES_FIRST_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n == 1 || n.is_multiple_of(250) {
+                    let n = if first_upload { HEAP_TEXTURES_FIRST_FULL.fetch_add(1, Ordering::Relaxed) + 1 } else { 0 };
+                    if n == 1 || n > 0 && n.is_multiple_of(250) {
                         tracing::info!(
                             so_far = n,
                             slot = index,
