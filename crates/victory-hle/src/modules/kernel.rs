@@ -962,11 +962,11 @@ fn title_affinity() -> TitleAffinity {
 }
 
 /// The host's logical processors of group 0, fastest first: by efficiency
-/// class (higher is faster), then by number. `None` if they could not be
-/// read.
+/// class (higher is faster), then by number; and how many are of the fastest
+/// kind. `None` if they could not be read.
 #[cfg(windows)]
-fn fast_first() -> Option<&'static [u8]> {
-    static ORDER: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+fn fast_first() -> Option<(&'static [u8], usize)> {
+    static ORDER: std::sync::OnceLock<Option<(Vec<u8>, usize)>> = std::sync::OnceLock::new();
     ORDER
         .get_or_init(|| {
             use windows_sys::Win32::System::SystemInformation::{
@@ -1019,9 +1019,10 @@ fn fast_first() -> Option<&'static [u8]> {
                 }
                 at += info.Size as usize;
             }
-            Some(order_fast_first(&cores))
+            Some((order_fast_first(&cores), fastest(&cores)))
         })
-        .as_deref()
+        .as_ref()
+        .map(|(order, fast)| (order.as_slice(), *fast))
 }
 
 /// Logical processor numbers ordered fastest first (stable by number), from
@@ -1030,6 +1031,125 @@ fn order_fast_first(cores: &[(u8, u8)]) -> Vec<u8> {
     let mut cores = cores.to_vec();
     cores.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     cores.into_iter().map(|c| c.0).collect()
+}
+
+/// How many of the host's logical processors are of its fastest kind (the
+/// highest efficiency class): all of them where they are alike.
+fn fastest(cores: &[(u8, u8)]) -> usize {
+    let top = cores.iter().map(|c| c.1).max();
+    cores.iter().filter(|c| Some(c.1) == top).count()
+}
+
+/// `VICTORY_TITLE_SLOW_SPREAD=1` (with the `fast` affinity): a pool of title
+/// processors that lands on slow cores may run on any slow core
+/// ([`spread_mask`]).
+///
+/// Why: the title pins its workers to pools of its processors (8-12 and 8-13,
+/// masks 0x1f00 and 0x3f00), which `fast` makes five or six slow cores. Five
+/// of those workers were runnable but put aside for 130-145 ms a second each,
+/// by our list translators that roam the slow cores at a higher priority,
+/// while the slow cores were 27-45 % idle, and the title's thread that waits
+/// for them waited 340 ms a second (kernel trace of thread switches and
+/// wakes, Core Ultra 7 265KF, 2026-11-29). With the pools on all twelve slow
+/// cores, two in-run A/B runs of 5 minutes (`VICTORY_AB=10,` this switch, the
+/// opening's house): frame time -5.3 % in the median of 20 phases against
+/// the two around each (14 of 20 faster), p90 -9 % and -16 %.
+fn title_slow_spread() -> bool {
+    #[cfg(all(windows, any(feature = "ab", feature = "diagnostics")))]
+    if let Some(on) = victory_gpu::ab_pick("VICTORY_TITLE_SLOW_SPREAD") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TITLE_SLOW_SPREAD").is_some_and(|v| v == "1"))
+}
+
+/// A/B builds: the title's threads and the processors each asked for (its
+/// own numbers), so that a change of [`title_slow_spread`] while the title
+/// runs places them again; each thread by its id, with a handle of ours.
+#[cfg(all(windows, any(feature = "ab", feature = "diagnostics")))]
+static ASKED_PROCESSORS: std::sync::Mutex<Vec<(u32, usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes that `thread` asked for `mask` (A/B builds), and hangs the placing
+/// again on the switch's changes once.
+#[cfg(all(windows, any(feature = "ab", feature = "diagnostics")))]
+fn note_asked_processors(thread: *mut c_void, mask: usize) {
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetThreadId};
+    static HUNG: std::sync::Once = std::sync::Once::new();
+    HUNG.call_once(|| victory_gpu::ab_on_change(place_again));
+    // SAFETY: the title's thread handle, as it passed it.
+    let id = unsafe { GetThreadId(thread) };
+    if id == 0 {
+        return;
+    }
+    let mut asked = ASKED_PROCESSORS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = asked.iter_mut().find(|e| e.0 == id) {
+        entry.2 = mask;
+        return;
+    }
+    let mut kept = std::ptr::null_mut();
+    // SAFETY: a duplicate of the title's handle (a real one also for the
+    // current thread's pseudo handle), kept for the run.
+    let ok = unsafe {
+        DuplicateHandle(GetCurrentProcess(), thread, GetCurrentProcess(), &mut kept, 0, 0, DUPLICATE_SAME_ACCESS)
+    } != 0;
+    if ok {
+        asked.push((id, kept as usize, mask));
+    }
+}
+
+/// [`note_asked_processors`]: on a change of `VICTORY_TITLE_SLOW_SPREAD`, each
+/// title thread is placed again as the switch now has it.
+#[cfg(all(windows, any(feature = "ab", feature = "diagnostics")))]
+fn place_again(switch: &str, spread: bool) {
+    use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
+    use windows_sys::Win32::System::Threading::SetThreadGroupAffinity as host_set;
+    if switch != "VICTORY_TITLE_SLOW_SPREAD" {
+        return;
+    }
+    let Some((order, fast)) = fast_first() else {
+        return;
+    };
+    let asked = ASKED_PROCESSORS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut placed = 0;
+    for &(_, thread, mask) in asked.iter() {
+        let mapped = if spread { spread_mask(mask, order, fast) } else { remap_mask(mask, order) };
+        if mapped == 0 {
+            continue;
+        }
+        let affinity = GROUP_AFFINITY { Mask: mapped, Group: 0, Reserved: [0; 3] };
+        // SAFETY: our duplicate of a title thread's handle, and an affinity of ours.
+        placed += usize::from(unsafe { host_set(thread as _, &affinity, std::ptr::null_mut()) } != 0);
+    }
+    tracing::info!(spread, threads = asked.len(), placed, "the title's threads placed again (VICTORY_TITLE_SLOW_SPREAD)");
+}
+
+/// [`remap_mask`], except that a pool of title processors (more than one)
+/// past the `fast` first of `order` may run on any processor past them: on
+/// the slow cores together. A thread pinned to one processor stays on its one
+/// core: the title's one at "time critical", let roam the slow cores, came
+/// with all five of the 130-140 ms a frame phases of two in-run A/B runs.
+fn spread_mask(mask: usize, order: &[u8], fast: usize) -> usize {
+    if mask.count_ones() < 2 {
+        return remap_mask(mask, order);
+    }
+    let slow = order
+        .iter()
+        .skip(fast)
+        .filter(|&&p| u32::from(p) < usize::BITS)
+        .fold(0usize, |m, &p| m | 1 << p);
+    let mut out = 0usize;
+    for i in 0..usize::BITS as usize {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        out |= if i >= fast && i < order.len() {
+            slow
+        } else {
+            remap_mask(1 << i, order)
+        };
+    }
+    out
 }
 
 /// The title's processor mask with its processor `i` taken as the `i`-th of
@@ -1075,9 +1195,26 @@ pub extern "system" fn SetThreadGroupAffinity(
     // SAFETY: the title passes a valid affinity to read.
     let mut asked = unsafe { *affinity };
     if asked.Group == 0
-        && let Some(order) = fast_first()
+        && let Some((order, fast)) = fast_first()
     {
-        let mapped = remap_mask(asked.Mask, order);
+        let mapped = if title_slow_spread() {
+            spread_mask(asked.Mask, order, fast)
+        } else {
+            remap_mask(asked.Mask, order)
+        };
+        static SAID: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.len() < 64 && !said.contains(&asked.Mask) {
+            said.push(asked.Mask);
+            tracing::info!(
+                asked = format_args!("{:#x}", asked.Mask),
+                given = format_args!("{mapped:#x}"),
+                "a title thread asks for these processors (logged once per mask)"
+            );
+        }
+        drop(said);
+        #[cfg(any(feature = "ab", feature = "diagnostics"))]
+        note_asked_processors(thread, asked.Mask);
         if mapped != 0 {
             asked.Mask = mapped;
         }
@@ -1458,6 +1595,36 @@ mod tests {
         }
         // Past the host's processors a bit stays where it is.
         assert_eq!(remap_mask(1 << 40, &order), 1 << 40);
+    }
+
+    /// With `VICTORY_TITLE_SLOW_SPREAD=1` a pool of title processors that
+    /// lands on slow cores may run on any slow core; a thread pinned to one
+    /// processor stays on its one core, the fast ones stay one to one, and
+    /// where all cores are alike nothing moves.
+    #[test]
+    fn the_titles_processors_past_the_fast_cores_may_run_on_any_slow_core() {
+        let fast = [0u8, 1, 6, 7, 8, 9, 18, 19];
+        let cores: Vec<(u8, u8)> = (0..20u8)
+            .map(|p| (p, u8::from(fast.contains(&p))))
+            .collect();
+        let order = order_fast_first(&cores);
+        let n = fastest(&cores);
+        assert_eq!(n, 8);
+        // 2-5 and 10-17.
+        let slow = 0x3_FC3C;
+        assert_eq!(spread_mask(0x1F00, &order, n), slow);
+        assert_eq!(spread_mask(0x3F00, &order, n), slow);
+        assert_eq!(spread_mask(1 << 13, &order, n), 1 << 11);
+        assert_eq!(spread_mask(1 << 2, &order, n), 1 << 6);
+        assert_eq!(spread_mask(1 << 2 | 1 << 9, &order, n), 1 << 6 | slow);
+        assert_eq!(spread_mask(0xFF, &order, n), remap_mask(0xFF, &order));
+        let alike: Vec<(u8, u8)> = (0..16u8).map(|p| (p, 0)).collect();
+        let order = order_fast_first(&alike);
+        assert_eq!(fastest(&alike), 16);
+        for mask in [0x1, 0xFF, 0x1F00, 0x2000, 0xFFFF] {
+            assert_eq!(spread_mask(mask, &order, 16), mask);
+        }
+        assert_eq!(spread_mask(1 << 40, &order, 16), 1 << 40);
     }
 
     /// A title image the host loader never saw is found by an address in it.

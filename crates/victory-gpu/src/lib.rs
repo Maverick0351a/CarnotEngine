@@ -153,6 +153,19 @@ mod hot;
 // Also in builds with the `ab` feature alone (A/B in a release build).
 #[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
 mod ab;
+
+/// Whether `switch` is on now, if `VICTORY_AB` names it (switches another
+/// crate reads, as `victory-hle` the title's processors).
+#[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
+pub fn ab_pick(switch: &str) -> Option<bool> {
+    ab::pick(switch)
+}
+
+/// `hook` is told each change of a switch `VICTORY_AB` names, after it changed.
+#[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
+pub fn ab_on_change(hook: fn(&str, bool)) {
+    ab::on_change(hook);
+}
 #[cfg(windows)]
 mod tdr;
 #[cfg(windows)]
