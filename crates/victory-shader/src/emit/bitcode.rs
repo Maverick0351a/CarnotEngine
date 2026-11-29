@@ -967,31 +967,42 @@ impl Module {
         // An empty latch (only a branch back to its loop header) is folded
         // into its one predecessor, so the exiting block is the latch as in
         // DXC's loops; the AMD driver hangs on divergent loops otherwise.
-        let mut preds = vec![Vec::new(); self.blocks.len()];
+        // Latch folding needs only the sole predecessor, if there is one.
+        // Count duplicate edges too, just as for distinct predecessors.
+        #[derive(Clone, Copy)]
+        enum Predecessors {
+            None,
+            One(usize),
+            Many,
+        }
+        let mut preds = vec![Predecessors::None; self.blocks.len()];
         let mut branches_back = vec![false; self.blocks.len()];
         for &b in &post {
             for &s in succs(b).iter() {
-                preds[s].push(b);
+                preds[s] = match preds[s] {
+                    Predecessors::None => Predecessors::One(b),
+                    _ => Predecessors::Many,
+                };
                 branches_back[b] |= pos[s] <= pos[b];
             }
         }
         let mut fold = vec![None; self.blocks.len()];
         for &b in &post {
             let blk = &self.blocks[b];
-            if let (Some(Term::Br(h)), true, [p]) = (
-                blk.term,
-                blk.phis.iter().all(|&i| !live[i as usize]) && blk.body.is_empty(),
-                &preds[b][..],
-            ) && pos[h] < pos[b]
-                && !succs(*p).contains(&h)
-                && !branches_back[*p]
+            if let (Some(Term::Br(h)), Predecessors::One(p)) = (blk.term, preds[b])
+                && pos[h] < pos[b]
+                && blk.body.is_empty()
+                && blk.phis.iter().all(|&i| !live[i as usize])
+                && !succs(p).contains(&h)
+                && !branches_back[p]
             {
-                fold[b] = Some((*p, h));
-                branches_back[*p] = true;
+                fold[b] = Some((p, h));
+                branches_back[p] = true;
             }
         }
-        let layout: Vec<usize> = post.into_iter().filter(|&b| fold[b].is_none()).collect();
-        let mut pos = vec![u64::MAX; self.blocks.len()];
+        post.retain(|&b| fold[b].is_none());
+        let layout = post;
+        pos.fill(u64::MAX);
         for (n, &b) in layout.iter().enumerate() {
             pos[b] = n as u64;
         }
@@ -1235,10 +1246,11 @@ impl Writer {
     }
 
     fn emit(&mut self, v: u64, width: u32) {
-        debug_assert!(width == 64 || v >> width == 0);
+        // At most one word can fill: each emission starts with fewer than 32 bits.
+        debug_assert!(width <= 32 && v >> width == 0);
         self.cur |= v << self.bits;
         self.bits += width;
-        while self.bits >= 32 {
+        if self.bits >= 32 {
             self.words.push(self.cur as u32);
             self.cur >>= 32;
             self.bits -= 32;
