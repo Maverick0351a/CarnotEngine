@@ -526,7 +526,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     note_hot(&written);
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
-    j.ahead = asked;
+    j.ahead = merged(asked);
     let now = j.ahead_asked;
     for (page, parts) in written {
         j.note(page, parts, now);
@@ -812,7 +812,7 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
     // (Outside the journal's lock: `published` has locks of its own.)
     let all_held = ranges.iter().all(|&(start, end)| {
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        start >= end || published(start, end) || held.iter().any(|&(a, b)| a <= first && last <= b)
+        start >= end || published(start, end) || ahead_contains(&held, first, last)
     });
     if all_held {
         return false;
@@ -830,13 +830,16 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     let mut ahead = journal().ahead.clone();
     // The ranges it asks about: those `ask_ahead` left, held until the
     // answers are in the journal.
-    let alone: Vec<(usize, usize)> = ranges
+    let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         .filter(|&&(start, end)| start < end && !published(start, end))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        .filter(|&(first, last)| !ahead.iter().any(|&(a, b)| a <= first && last <= b))
+        .filter(|&(first, last)| !ahead_contains(&ahead, first, last) && !owned(first, last))
         .collect();
-    let _held = Askings::hold_or_all(merged(alone.clone()));
+    pieces.sort_unstable();
+    pieces.dedup();
+    let alone = merged(pieces.clone());
+    let _held = Askings::hold_or_all(alone.clone());
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
     // once per flush: with one asking for the submission that was every
     // such range asked again at each of its 70 flushes (run 76: 2,300
@@ -845,14 +848,26 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // (Those held, and no others: a range's bits found since are no reason
     // to ask about a range not held.)
     let mut written = Vec::new();
+    let mut added = Vec::new();
     for (first, last) in alone {
-        if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
-            && !owned(first, last)
-            && let Some(pages) = kernel_written(first, last)
-        {
+        if let Some(pages) = kernel_written(first, last) {
             written.extend(pages);
-            ahead.push((first, last));
+            added.push((first, last));
+            continue;
         }
+        // Not one write-watched reservation: ask each piece on its own.
+        for &(a, b) in pieces.iter().filter(|&&(a, b)| first <= a && b <= last) {
+            if !added.iter().any(|&(x, y)| x <= a && b <= y)
+                && let Some(pages) = kernel_written(a, b)
+            {
+                written.extend(pages);
+                added.push((a, b));
+            }
+        }
+    }
+    if !added.is_empty() {
+        ahead.extend(added);
+        ahead = merged(ahead);
     }
     note_hot(&written);
     let mut j = journal_mut();
@@ -931,6 +946,18 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
     ask_run(b, asked, written);
 }
 
+/// Whether `[first, last)` lies inside a sorted, non-touching `ahead` slice.
+#[inline]
+fn ahead_contains(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
+    debug_assert!(ahead.windows(2).all(|w| w[0].1 < w[1].0));
+    if ahead.len() <= 8 {
+        ahead.iter().any(|&(a, b)| a <= first && last <= b)
+    } else {
+        let i = ahead.partition_point(|&(a, _)| a <= first);
+        i > 0 && ahead[i - 1].1 >= last
+    }
+}
+
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
 /// the range lies in one asked ahead ([`ask_ahead`], [`ask_once`]): the
 /// pages written since tracking began and the asking that last found each
@@ -940,7 +967,7 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
     let of = |j: &Journal| j.written.range(first..last).map(|(&p, &w)| (p, w)).collect();
-    if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if ahead_contains(&j.ahead, first, last) {
         return Some((j.ahead_asked, of(&j)));
     }
     // Its owner tells its writes: an asking of its own, with nothing asked.
@@ -962,7 +989,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
+    let ahead = |j: &Journal| ahead_contains(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
@@ -1052,7 +1079,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     }
     let known = known || owned(first, last);
     let j = journal();
-    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if !known && !ahead_contains(&j.ahead, first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
@@ -3973,6 +4000,64 @@ mod tests {
         assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// A touching unwatched or separate reservation next to a write-watched
+    /// piece must not prevent `ask_rest` from caching the watched piece.
+    #[test]
+    fn ask_rest_falls_back_per_piece_when_touching_unwatched_neighbour() {
+        // SAFETY: a fresh write-watched allocation and optional touching
+        // unwatched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        let q = unsafe {
+            VirtualAlloc((p + 2 * PAGE) as *mut _, 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as usize;
+        // Clear initial write-watch bits, then write page 1 of `p`.
+        let _ = writes(p, p + 2 * PAGE, false).expect("watched");
+        // SAFETY: committed page of `p`.
+        unsafe { ((p + PAGE) as *mut u8).write_volatile(7) };
+        let ranges = [(p, p + 2 * PAGE), (p + 2 * PAGE, p + 4 * PAGE)];
+        ask_once_end();
+        ask_rest(&ranges);
+        let got = asked(p, p + 2 * PAGE);
+        let unwatched = asked(p + 2 * PAGE, p + 4 * PAGE);
+        ask_once_end();
+        assert!(got.is_some(), "watched piece touching unwatched neighbour was not cached");
+        assert!(
+            got.unwrap().1.iter().any(|&(page, _)| page == p / PAGE + 1),
+            "write to watched piece was not recorded"
+        );
+        assert!(unwatched.is_none());
+        // SAFETY: our allocations.
+        unsafe {
+            if q != 0 {
+                VirtualFree(q as *mut _, 0, MEM_RELEASE);
+            }
+            VirtualFree(p as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// `ahead_contains` agrees between linear and binary search paths,
+    /// including empty ranges and range boundaries.
+    #[test]
+    fn ahead_contains_matches_linear_over_binary_threshold() {
+        let raw: Vec<(usize, usize)> = (0..12).map(|i| (i * 10 + 1, i * 10 + 6)).collect();
+        let ahead = merged(raw);
+        assert!(ahead.len() > 8);
+        for &(a, b) in &ahead {
+            assert!(ahead_contains(&ahead, a, b));
+            assert!(ahead_contains(&ahead, a + 1, b - 1));
+            assert!(ahead_contains(&ahead, a, a));
+            assert!(ahead_contains(&ahead, b, b));
+            assert!(!ahead_contains(&ahead, a - 1, b));
+            assert!(!ahead_contains(&ahead, a, b + 1));
+            assert!(!ahead_contains(&ahead, b + 1, b + 1));
+        }
+        assert!(!ahead_contains(&ahead, 0, 0));
+        assert!(!ahead_contains(&ahead, 1, 16));
     }
 
     /// An asking begun on the thread kept for it is made when it has been
