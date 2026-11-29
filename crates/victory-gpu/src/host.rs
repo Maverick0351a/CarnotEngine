@@ -12277,6 +12277,8 @@ impl Batch {
         self.forwards.clear();
         self.kept.clear();
         self.fills.clear();
+        self.forwards.clear();
+        self.kept.clear();
         self.ahead.clear();
         self.front = false;
         self.spans.clear();
