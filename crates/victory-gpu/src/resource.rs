@@ -2268,7 +2268,8 @@ pub(crate) fn targets_room_kept() -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(20_000)
     });
-    // Every host texture's bytes less those of the copies the title fills.
+    // Every host texture's bytes less those of the copies the title fills,
+    // plus the physical heap bytes held by aliased transient targets.
     let targets = HOST_TEXTURES[1]
         .load(Relaxed)
         .saturating_sub(KINDS[1].load(Relaxed))
