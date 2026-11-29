@@ -60,13 +60,26 @@ impl Slots {
         }
     }
 
-    /// Those that `which` says, in order.
-    fn all(&self, which: impl Fn(u32) -> bool) -> Vec<u32> {
+    /// Those selected by the word mask and predicate, in slot order.
+    fn selected(&self, mask: u64, which: impl Fn(u32) -> bool) -> Vec<u32> {
         let mut out = Vec::new();
         for (n, bits) in self.0.iter().enumerate() {
-            Self::of(n, bits.load(std::sync::atomic::Ordering::Acquire), &mut out, &which);
+            Self::of(n, bits.load(std::sync::atomic::Ordering::Acquire) & mask, &mut out, &which);
         }
         out
+    }
+
+    fn partition(&self, part: u32, parts: u32) -> Vec<u32> {
+        if parts.is_power_of_two() && parts <= 64 && part < parts {
+            // The same positions belong to this partition in every 64-slot word.
+            let mask = (part..64).step_by(parts as usize).fold(0, |bits, i| bits | (1u64 << i));
+            return self.selected(mask, |_| true);
+        }
+        self.selected(u64::MAX, |slot| slot % parts == part)
+    }
+
+    fn all(&self, which: impl Fn(u32) -> bool) -> Vec<u32> {
+        self.selected(u64::MAX, which)
     }
 
     /// All of them, and none is left.
@@ -4313,7 +4326,11 @@ impl HostHeap {
     /// Of [`HostHeap::buffer_slots`], those of one of `parts` parts: every
     /// slot is in the same part each time.
     pub(crate) fn buffer_slots_of(&self, part: u32, parts: u32) -> Vec<u32> {
-        self.buffers.all(|slot| slot % parts == part)
+        if crate::asked_for!("VICTORY_RYZEN_PREP") {
+            self.buffers.partition(part, parts)
+        } else {
+            self.buffers.all(|slot| slot % parts == part)
+        }
     }
 
     /// The title slots whose buffer view was written, or went, since the
@@ -7931,6 +7948,45 @@ mod tests {
         assert!(set.remove(64) && !set.remove(64) && !set.remove(5));
         assert_eq!(set.take(), [0, 63, 130, 199]);
         assert!(set.take().is_empty());
+    }
+
+    #[test]
+    fn masked_slot_partitions_match_the_full_scan_in_slot_order() {
+        let set = Slots::new(200);
+        for slot in [0, 1, 3, 63, 64, 65, 127, 128, 129, 199] {
+            set.put(slot);
+        }
+        for parts in [1, 2, 3, 8, 32, 64, 65, 128] {
+            for part in 0..parts {
+                assert_eq!(set.partition(part, parts), set.all(|slot| slot % parts == part));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_ryzen_slot_partitions() {
+        let set = Slots::new(1 << 20);
+        for slot in (0..1 << 20).step_by(13) {
+            set.put(slot);
+        }
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..12 {
+            for mode in [round % 2, 1 - round % 2] {
+                let start = std::time::Instant::now();
+                for part in 0..8 {
+                    let slots = if mode == 0 { set.all(|slot| slot % 8 == part) } else { set.partition(part, 8) };
+                    std::hint::black_box(slots);
+                }
+                if round > 0 {
+                    samples[mode].push(start.elapsed() / 8);
+                }
+            }
+        }
+        for (label, mut times) in ["full scan", "word mask"].into_iter().zip(samples) {
+            times.sort_unstable();
+            eprintln!("{label}: {:?} per partition (median)", times[times.len() / 2]);
+        }
     }
 
     /// A slot a draw read through a table leaves the queue; the title's
