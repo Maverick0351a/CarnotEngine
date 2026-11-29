@@ -452,6 +452,13 @@ enum Command {
         /// own: every core to translate, two thirds of them to make).
         #[arg(long)]
         jobs: Option<usize>,
+        /// Only the pipelines earlier runs drew with. This is also the
+        /// default when an earlier run has written a used-pipeline list.
+        #[arg(long, conflicts_with = "all")]
+        used: bool,
+        /// Warm every known pipeline, even when a used-pipeline list exists.
+        #[arg(long)]
+        all: bool,
     },
     /// Play: the title with this fork's settings, as a start with no
     /// command at all does (a double click on the program beside the
@@ -629,7 +636,7 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
         #[cfg(windows)]
-        Command::Preload { paths, jobs } => {
+        Command::Preload { paths, jobs, used, all } => {
             // The launcher and the F1 menu's restart pass it as a switch.
             let jobs = jobs
                 .or_else(|| std::env::var("VICTORY_PRELOAD_JOBS").ok()?.trim().parse().ok())
@@ -639,7 +646,19 @@ fn main() -> Result<()> {
             }
             play::explain_preload();
             translate::precompile(paths, jobs)?;
-            warm::run(jobs, None, false, false, None)?;
+            let recorded = warm::used_pipelines_recorded()?;
+            let used = preload_used(used, all, recorded);
+            println!(
+                "Pipeline warm-up: {}",
+                if used {
+                    "only pipelines used by earlier runs (--all warms every known pipeline)"
+                } else if recorded {
+                    "every known pipeline (--all)"
+                } else {
+                    "every known pipeline (no earlier-run list found; --used skips the full warm-up)"
+                }
+            );
+            warm::run(jobs, None, false, used, None)?;
             warm::into_library(jobs)
         }
         #[cfg(windows)]
@@ -726,6 +745,11 @@ fn show_config() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn preload_used(requested: bool, all: bool, recorded: bool) -> bool {
+    !all && (requested || recorded)
 }
 
 /// Paths given on the command line, or the configured game + test titles.
@@ -831,4 +855,23 @@ mod tests {
         let path = String::from_utf16_lossy(&buf[..len]).to_ascii_lowercase();
         assert_eq!(path, system.join("d3d12.dll").to_string_lossy().to_ascii_lowercase());
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn preload_prefers_used_pipelines_once_a_list_exists() {
+        assert!(!super::preload_used(false, false, false));
+        assert!(super::preload_used(false, false, true));
+        assert!(super::preload_used(true, false, false));
+        assert!(!super::preload_used(false, true, true));
+        assert!(!super::preload_used(true, true, true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn preload_used_and_all_are_mutually_exclusive() {
+        use clap::Parser;
+
+        assert!(super::Cli::try_parse_from(["victory", "preload", "--used", "--all"]).is_err());
+    }
+
 }

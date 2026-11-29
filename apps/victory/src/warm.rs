@@ -26,6 +26,22 @@ fn folder() -> Result<PathBuf> {
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
 }
 
+fn used_list_has_pipelines(list: &str) -> bool {
+    list.lines().any(|line| !line.trim().is_empty())
+}
+
+/// Whether an earlier run left pipelines for `preload` to select by default.
+/// A missing list is normal before the first run; other read errors are not
+/// silently turned into an expensive all-pipeline warm-up.
+pub fn used_pipelines_recorded() -> Result<bool> {
+    let file = folder()?.join("early-pipelines.txt");
+    match std::fs::read_to_string(&file) {
+        Ok(list) => Ok(used_list_has_pipelines(&list)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("reading {}", file.display())),
+    }
+}
+
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
@@ -301,5 +317,13 @@ mod tests {
         assert_eq!(library_workers(Some(64), 3), 3);
         assert_eq!(library_workers(Some(2), 9), 2);
         assert_eq!(library_workers(Some(0), 1), 1);
+    }
+
+    #[test]
+    fn used_list_ignores_empty_lines() {
+        assert!(!super::used_list_has_pipelines(""));
+        assert!(!super::used_list_has_pipelines("  \n\t\n"));
+        assert!(super::used_list_has_pipelines("0123456789abcdef\n"));
+        assert!(super::used_list_has_pipelines("\n  \n0123456789abcdef"));
     }
 }
