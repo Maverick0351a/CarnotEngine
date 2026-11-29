@@ -908,6 +908,8 @@ pub(crate) extern "system" fn create_loose_compute(
         vec![shader("compute", &container)],
         #[cfg(windows)]
         None,
+        #[cfg(windows)]
+        None,
         iid,
         out,
     )
