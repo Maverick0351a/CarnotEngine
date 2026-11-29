@@ -531,10 +531,12 @@ impl Panel {
             return;
         }
         let now = Instant::now();
-        if self.frames == 0 && now - self.last > 2 * EVERY {
-            // (Shown from here on.)
+        if self.frames == 0 {
+            // Shown from here on, whatever the hidden gap was: a window
+            // that keeps it in `since` and `last` prints the gap as a
+            // frame time (the panel re-shown within a second printed
+            // about a second a frame) and spreads the counters over it.
             (self.since, self.last, self.worst, self.before) = (now, now, 0.0, Counters::now());
-            self.frames = 0;
         }
         self.frames += 1;
         self.worst = self.worst.max((now - self.last).as_secs_f64() * 1e3);
@@ -940,6 +942,28 @@ impl Notice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A panel re-shown within a second starts its window over: the hidden
+    /// gap is not a frame time (`LONGEST` printed about a second), and the
+    /// counters are not spread over it.
+    #[test]
+    fn a_re_shown_panel_starts_its_window_over() {
+        let was = shown().load(Ordering::Relaxed);
+        shown().store(true, Ordering::Relaxed);
+        let mut p = Panel::new();
+        p.frame(false);
+        // Hidden again, its window frozen where the hide caught it.
+        shown().store(false, Ordering::Relaxed);
+        p.frame(false);
+        p.last -= Duration::from_millis(800);
+        p.since -= Duration::from_millis(800);
+        // Re-shown within the second: the window starts over.
+        shown().store(true, Ordering::Relaxed);
+        p.frame(false);
+        assert_eq!(p.worst, 0.0, "the hidden gap became a frame time");
+        assert_eq!(p.frames, 1);
+        shown().store(was, Ordering::Relaxed);
+    }
 
     /// Every character the lines use has its own picture, and no two look
     /// alike.

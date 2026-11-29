@@ -2254,11 +2254,21 @@ mod tests {
         plan(does, 2, true, &mut None).unwrap()
     }
 
+    /// The tests of the learned pages run one at a time, the registry
+    /// forgotten between them: the pages are global, and heap reuse gives
+    /// one test's leftovers to the next.
+    fn learned_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        late::reset();
+        guard
+    }
+
     /// A place written between sending and landing is learned, page by page;
     /// one left alone is not.
     #[test]
     fn places_written_after_sending_are_learned() {
-        late::reset();
+        let _guard = learned_test_lock();
         // Two pages of memory of our own, page-aligned, as title memory.
         let memory = vec![0u8; 4 * 4096];
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
@@ -2283,7 +2293,7 @@ mod tests {
     /// again before landing, is learned; one that still matches is not.
     #[test]
     fn fills_done_on_the_cpu_are_learned_too() {
-        late::reset();
+        let _guard = learned_test_lock();
         let memory = vec![0u8; 4 * 4096];
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
         late::forget_pages(page, page + 2 * 4096);
