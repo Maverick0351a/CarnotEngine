@@ -704,17 +704,44 @@ fn mfg_dll() -> Option<PathBuf> {
     Some(dll)
 }
 
-/// Loads MFG Unlocker (`VICTORY_MFG_UNLOCKER_DLL`, set by [`prepare`] with the option on) into
-/// this process, before the layer makes its device or loads Streamline: it wraps NVIDIA's frame
-/// generation from there, as it would loaded by Windows in place of `winmm.dll`. It writes its
-/// own logs and settings (`RTXMFG-...`) beside the program; Backspace opens its menu.
+/// Loads MFG Unlocker's DLL into this process, before the layer makes its device or loads
+/// Streamline: it wraps NVIDIA's frame generation from there, as it would loaded by Windows in
+/// place of `winmm.dll`. It writes its own logs and settings (`RTXMFG-...`) beside the program;
+/// Backspace opens its menu.
+fn load_mfg_dll(dll: &Path) {
+    match victory_hle::streamline::load_mod("MFG Unlocker (F1, MFG UNLOCKER)", dll) {
+        Ok(()) => println!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display()),
+        Err(code) => println!("MFG Unlocker did not load (Windows error {code}): running without it."),
+    }
+}
+
+/// Loads MFG Unlocker (`VICTORY_MFG_UNLOCKER_DLL`, set by [`prepare`] with the option on).
 pub(crate) fn load_mfg() {
     let Some(dll) = std::env::var_os("VICTORY_MFG_UNLOCKER_DLL").filter(|v| !v.is_empty()).map(PathBuf::from) else {
         return;
     };
-    match victory_hle::streamline::load_mod("MFG Unlocker (F1, MFG UNLOCKER)", &dll) {
-        Ok(()) => println!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display()),
-        Err(code) => println!("MFG Unlocker did not load (Windows error {code}): running without it."),
+    load_mfg_dll(&dll);
+}
+
+/// The same for `victory run` (what `scripts\play-foxhound.ps1` and the Steam program that runs
+/// it start): that launcher only puts the F1 menu's `VICTORY_MFG_UNLOCKER=1` into the
+/// environment and never named the DLL — that was `victory play`'s doing — so the mod was on in
+/// the settings and never loaded in a game started from the script. Loaded under the condition
+/// `victory play` uses (#955, #1089: with `VICTORY_FRAMEGEN=1`, the one thing it unlocks), and
+/// with that off it is left out and not fetched either; the reason is said in this window and in
+/// the start's log.
+pub(crate) fn load_mfg_from_menu() {
+    let on = |k: &str| std::env::var(k).is_ok_and(|v| v.trim() == "1");
+    if !on("VICTORY_MFG_UNLOCKER") {
+        return;
+    }
+    if !on("VICTORY_FRAMEGEN") {
+        println!("MFG Unlocker is on but not loaded: this start has no DLSS frame generation (off, or");
+        println!("AMD's FSR 3 picked), the one thing it unlocks. A start with it on or ready loads it.");
+        return;
+    }
+    if let Some(dll) = mfg_dll() {
+        load_mfg_dll(&dll);
     }
 }
 
