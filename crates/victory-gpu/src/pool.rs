@@ -113,6 +113,23 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_POOL").is_none_or(|v| v != "0"))
 }
 
+/// Whether textures' uploads take their memory from the staging pool
+/// (`VICTORY_STAGING_POOL`; default on, even with `VICTORY_TEXTURE_POOL=0`;
+/// `0`: as the texture pool is). With the texture pool off it was off too, and
+/// every upload made a committed upload buffer of its own in system memory and
+/// waited for it to be resident: on a 16 GB PC 157,000-175,000 residency waits
+/// (52 s) against 31,000 (25 s) in the same room, 34.6 s of making staging
+/// buffers against 0.3 s, and 18,000-21,000 hard faults a second against 2,600
+/// (runs t1, t2, t4, 2026-11-29). The staging pool's pieces are only buffers;
+/// the aliasing of textures cut from blocks stays with [`on`].
+pub(crate) fn staging_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_STAGING_POOL").as_deref() {
+        Ok("0") => on(),
+        _ => true,
+    })
+}
+
 /// How many blocks of textures are made ahead, so that one has been there
 /// for a while when its first piece is taken (`VICTORY_RIPE_BLOCKS`, 12;
 /// 0: none, and new blocks are used at once, as before).
@@ -697,7 +714,7 @@ impl Drop for StagingPiece {
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
 /// that buffer, and its mapping. `None`: not pooled.
 pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
-    if !on() {
+    if !staging_on() {
         return None;
     }
     // Copies from a buffer begin at multiples of 512.
