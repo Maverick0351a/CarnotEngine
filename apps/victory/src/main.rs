@@ -712,7 +712,7 @@ fn main() -> Result<()> {
                 } else if recorded {
                     "every known pipeline (--all)"
                 } else {
-                    "every known pipeline (no earlier-run list found; --used skips the full warm-up)"
+                    "every known pipeline (no earlier run left a list of enough pipelines; --used skips the full warm-up)"
                 }
             );
             warm::run(jobs, None, false, used, None)?;
