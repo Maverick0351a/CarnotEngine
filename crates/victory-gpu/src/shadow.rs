@@ -1003,6 +1003,33 @@ fn windows_own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_OWN").is_some_and(|v| v == "1"))
 }
 
+/// Whether a window of `size` bytes fits under `window_line` and `room_line`
+/// with `used` bytes of `budget` in use and `free_in_texture_blocks` bytes
+/// lying free inside committed texture-pool blocks (`crate::pool::texture_room`).
+///
+/// `resource::room` credits `free_in_texture_blocks` when admitting textures up
+/// to `room_line`, while guarding against allocations within 256 MiB of `budget`
+/// (`VICTORY_ROOM_REAL`). Weighing raw `used` here let textures fill the card
+/// past `window_line` as idle windows were swept, permanently locking new
+/// windows out of VRAM (`CopyVRAM` fell from 5,234 MB to 2,395 MB over 12 min
+/// on an RTX 5080 16 GB).
+fn window_fits_in_vram(
+    budget: u64,
+    used: u64,
+    free_in_texture_blocks: u64,
+    size: u64,
+    line: u64,
+    room_line: u64,
+) -> bool {
+    const REAL_MARGIN: u64 = 256 << 20;
+    let effective = if used.saturating_add(size) < budget.saturating_sub(REAL_MARGIN) {
+        used.saturating_sub(free_in_texture_blocks)
+    } else {
+        used
+    };
+    effective.saturating_add(size) <= line.min(room_line)
+}
+
 /// [`window_card_for`] in the card's own memory.
 fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     let most = window_card_most();
@@ -1016,19 +1043,19 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     // Windows stay under their line ([`window_line`]: a share of the budget by the card's
     // size, less the room kept) and never pass the texture line either.
     let memory = host.video_memory();
-    if let Some([budget, used, ..]) = memory
-        && (used + size
-            > window_line(
-                budget,
-                window_card_percent(budget),
-                card_room_kept() + crate::resource::targets_room_kept(memory),
-                crate::resource::room_line(budget),
-            )
-            || !crate::resource::card_copy_fits(budget, used, size))
-    {
-        WINDOW_ROOM_REFUSED[0].fetch_add(1, Ordering::Relaxed);
-        WINDOW_ROOM_REFUSED[1].fetch_add(size, Ordering::Relaxed);
-        return None;
+    if let Some([budget, used, ..]) = memory {
+        let room_line = crate::resource::room_line(budget);
+        let line = window_line(
+            budget,
+            window_card_percent(budget),
+            card_room_kept() + crate::resource::targets_room_kept(memory),
+            room_line,
+        );
+        if !window_fits_in_vram(budget, used, crate::pool::texture_room(), size, line, room_line) {
+            WINDOW_ROOM_REFUSED[0].fetch_add(1, Ordering::Relaxed);
+            WINDOW_ROOM_REFUSED[1].fetch_add(size, Ordering::Relaxed);
+            return None;
+        }
     }
     if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
@@ -10690,6 +10717,23 @@ mod window_tests {
         // A lower share asked for is kept to.
         assert_eq!(window_line(b, 60, 0, ANY), b / 100 * 60);
         assert_eq!(window_line(b, 60, GIB, ANY), b / 100 * 60);
+    }
+
+    #[test]
+    fn window_fits_in_vram_credits_texture_pool_until_real_budget_margin() {
+        use super::window_fits_in_vram;
+        const MIB: u64 = 1 << 20;
+        let budget = 15235 * MIB;
+        let line = 12916 * MIB;
+        let room_line = 14016 * MIB;
+        // Raw usage (13,300 MiB) is past `line` (12,916 MiB), but 417 MiB lies free
+        // inside texture pool blocks (`effective = 12,883 MiB`) and we are well
+        // below `budget - 256 MiB` (14,979 MiB): a 16 MiB window fits.
+        assert!(window_fits_in_vram(budget, 13300 * MIB, 417 * MIB, 16 * MIB, line, room_line));
+        // Without free texture-pool space, 13,300 MiB exceeds `line`.
+        assert!(!window_fits_in_vram(budget, 13300 * MIB, 0, 16 * MIB, line, room_line));
+        // Within 256 MiB of `budget`, free space in texture blocks is not credited.
+        assert!(!window_fits_in_vram(budget, 15000 * MIB, 3000 * MIB, 16 * MIB, room_line, room_line));
     }
 
     /// An ask that may take any window takes the longest that holds all of
