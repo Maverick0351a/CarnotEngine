@@ -899,7 +899,7 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
-    if handle == 0 {
+    if handle == 0 || flags & 3 == 0 {
         return;
     }
     let count = if rects.is_null() { 0 } else { count };
