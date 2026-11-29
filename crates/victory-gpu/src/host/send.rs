@@ -287,6 +287,18 @@ const RUNS_AT_A_TIME: usize = 4096;
 const COPY_TASK_BYTES: usize = 128 << 10;
 /// Minimum total long-run copy bytes to parallelize when there is no scatter work.
 const PARALLEL_COPY_MIN_BYTES: u64 = 256 << 10;
+/// Minimum number of long runs to parallelize even when each is small.
+const PARALLEL_COPY_MIN_RUNS: usize = 64;
+/// Minimum bytes for the many-small-runs path to create at least two tasks.
+const PARALLEL_COPY_SMALL_BYTES: u64 = COPY_TASK_BYTES as u64 + 1;
+
+fn parallel_copy_work(beside: bool, moves: usize, total_run_bytes: u64, scatter: bool) -> bool {
+    !beside
+        && moves > 0
+        && (scatter
+            || total_run_bytes >= PARALLEL_COPY_MIN_BYTES
+            || (moves >= PARALLEL_COPY_MIN_RUNS && total_run_bytes >= PARALLEL_COPY_SMALL_BYTES))
+}
 
 /// Slices large copy runs into [`COPY_TASK_BYTES`] pieces and packs smaller runs
 /// into contiguous task ranges `(piece_start, piece_end)` of ~[`COPY_TASK_BYTES`]
@@ -411,8 +423,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     STATS[0].fetch_add(total_run_bytes, Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     let beside = beside();
-    let parallelize_copies =
-        !beside && !moves.is_empty() && (!work.is_empty() || total_run_bytes >= PARALLEL_COPY_MIN_BYTES);
+    let parallelize_copies = parallel_copy_work(beside, moves.len(), total_run_bytes, !work.is_empty());
     let mut copying = None;
     if parallelize_copies {
         let (copy_pieces, copy_tasks) = pack_copy_tasks(&moves);
@@ -555,7 +566,35 @@ impl Own {
 
 #[cfg(test)]
 mod tests {
-    use super::{COPY_TASK_BYTES, pack_copy_tasks};
+    use super::{
+        COPY_TASK_BYTES, PARALLEL_COPY_MIN_BYTES, PARALLEL_COPY_MIN_RUNS, PARALLEL_COPY_SMALL_BYTES,
+        pack_copy_tasks, parallel_copy_work,
+    };
+
+    #[test]
+    fn parallel_copy_threshold_requires_multiple_tasks() {
+        assert!(!parallel_copy_work(
+            false,
+            PARALLEL_COPY_MIN_RUNS,
+            COPY_TASK_BYTES as u64,
+            false
+        ));
+        assert!(parallel_copy_work(
+            false,
+            PARALLEL_COPY_MIN_RUNS,
+            PARALLEL_COPY_SMALL_BYTES,
+            false
+        ));
+        assert!(!parallel_copy_work(
+            false,
+            PARALLEL_COPY_MIN_RUNS - 1,
+            PARALLEL_COPY_SMALL_BYTES,
+            false
+        ));
+        assert!(parallel_copy_work(false, 1, PARALLEL_COPY_MIN_BYTES, false));
+        assert!(parallel_copy_work(false, 1, 0, true));
+        assert!(!parallel_copy_work(true, PARALLEL_COPY_MIN_RUNS, u64::MAX, true));
+    }
 
     #[test]
     fn pack_copy_tasks_splits_large_and_groups_small() {
