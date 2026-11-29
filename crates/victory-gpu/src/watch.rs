@@ -388,6 +388,115 @@ impl PageEpochs {
         }
         true
     }
+
+    fn collect_range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
+        use std::sync::atomic::Ordering::Acquire;
+        if first >= last || last > Self::MAX_PAGES {
+            return Vec::new();
+        }
+        if last == first + 1 {
+            let l0 = first >> Self::L0_SHIFT;
+            let mid_ptr = self.0[l0].load(Acquire);
+            if mid_ptr.is_null() {
+                return Vec::new();
+            }
+            // SAFETY: non-null and permanently allocated.
+            let mid = unsafe { &*mid_ptr };
+            let leaf_ptr = mid[(first >> Self::L1_SHIFT) & (Self::L1_LEN - 1)].load(Acquire);
+            if leaf_ptr.is_null() {
+                return Vec::new();
+            }
+            // SAFETY: non-null and permanently allocated.
+            let leaf = unsafe { &*leaf_ptr };
+            let w = leaf[first & (Self::L2_LEN - 1)].load(Acquire);
+            return if w != 0 { vec![(first, w)] } else { Vec::new() };
+        }
+        let mut out = Vec::new();
+        let mut page = first;
+        while page < last {
+            let l0 = page >> Self::L0_SHIFT;
+            let mid_ptr = self.0[l0].load(Acquire);
+            if mid_ptr.is_null() {
+                page = ((l0 + 1) << Self::L0_SHIFT).min(last);
+                continue;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let mid = unsafe { &*mid_ptr };
+            let l0_end = ((l0 + 1) << Self::L0_SHIFT).min(last);
+            while page < l0_end {
+                let l1 = (page >> Self::L1_SHIFT) & (Self::L1_LEN - 1);
+                let l1_end = (((page >> Self::L1_SHIFT) + 1) << Self::L1_SHIFT).min(l0_end);
+                let leaf_ptr = mid[l1].load(Acquire);
+                if leaf_ptr.is_null() {
+                    page = l1_end;
+                    continue;
+                }
+                // SAFETY: non-null and permanently allocated.
+                let leaf = unsafe { &*leaf_ptr };
+                while page < l1_end {
+                    let w = leaf[page & (Self::L2_LEN - 1)].load(Acquire);
+                    if w != 0 {
+                        out.push((page, w));
+                    }
+                    page += 1;
+                }
+            }
+        }
+        out
+    }
+
+    fn any_after(&self, first: usize, last: usize, since: u64) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        if first >= last || last > Self::MAX_PAGES {
+            return false;
+        }
+        if last == first + 1 {
+            let l0 = first >> Self::L0_SHIFT;
+            let mid_ptr = self.0[l0].load(Acquire);
+            if mid_ptr.is_null() {
+                return false;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let mid = unsafe { &*mid_ptr };
+            let leaf_ptr = mid[(first >> Self::L1_SHIFT) & (Self::L1_LEN - 1)].load(Acquire);
+            if leaf_ptr.is_null() {
+                return false;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let leaf = unsafe { &*leaf_ptr };
+            return leaf[first & (Self::L2_LEN - 1)].load(Acquire) > since;
+        }
+        let mut page = first;
+        while page < last {
+            let l0 = page >> Self::L0_SHIFT;
+            let mid_ptr = self.0[l0].load(Acquire);
+            if mid_ptr.is_null() {
+                page = ((l0 + 1) << Self::L0_SHIFT).min(last);
+                continue;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let mid = unsafe { &*mid_ptr };
+            let l0_end = ((l0 + 1) << Self::L0_SHIFT).min(last);
+            while page < l0_end {
+                let l1 = (page >> Self::L1_SHIFT) & (Self::L1_LEN - 1);
+                let l1_end = (((page >> Self::L1_SHIFT) + 1) << Self::L1_SHIFT).min(l0_end);
+                let leaf_ptr = mid[l1].load(Acquire);
+                if leaf_ptr.is_null() {
+                    page = l1_end;
+                    continue;
+                }
+                // SAFETY: non-null and permanently allocated.
+                let leaf = unsafe { &*leaf_ptr };
+                while page < l1_end {
+                    if leaf[page & (Self::L2_LEN - 1)].load(Acquire) > since {
+                        return true;
+                    }
+                    page += 1;
+                }
+            }
+        }
+        false
+    }
 }
 
 static WRITTEN_EPOCHS: PageEpochs = PageEpochs::new();
@@ -1374,7 +1483,13 @@ fn ahead_contains(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    let of = |j: &Journal| j.written.range(first..last).map(|(&p, &w)| (p, w)).collect();
+    let of = |j: &Journal| {
+        if j.sync_epochs {
+            WRITTEN_EPOCHS.collect_range(first, last)
+        } else {
+            j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()
+        }
+    };
     if ahead_contains(&j.ahead, first, last) {
         return Some((j.ahead_asked, of(&j)));
     }
@@ -1399,20 +1514,32 @@ pub(crate) fn would_wait(start: usize, end: usize, guarded: bool) -> bool {
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
-    writes_with(start, end, guarded, |pages| pages.map(|(&p, &w)| (p, w)).collect())
+    writes_with(start, end, guarded, |j, first, last| {
+        if j.sync_epochs {
+            WRITTEN_EPOCHS.collect_range(first, last)
+        } else {
+            j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()
+        }
+    })
 }
 
 /// Asks the same journal as [`writes`] when only the presence of a newer
 /// write matters. Texture refreshes avoid collecting the page records.
 pub(crate) fn writes_since(start: usize, end: usize, guarded: bool, since: u64) -> Option<(u64, bool)> {
-    writes_with(start, end, guarded, |mut pages| pages.any(|(_, &w)| w > since))
+    writes_with(start, end, guarded, |j, first, last| {
+        if j.sync_epochs {
+            WRITTEN_EPOCHS.any_after(first, last, since)
+        } else {
+            j.written.range(first..last).any(|(_, &w)| w > since)
+        }
+    })
 }
 
 fn writes_with<T>(
     start: usize,
     end: usize,
     guarded: bool,
-    project: impl Fn(std::collections::btree_map::Range<'_, usize, u64>) -> T,
+    project: impl Fn(&Journal, usize, usize) -> T,
 ) -> Option<(u64, T)> {
     // Guarding asks Windows about the pages and protects them: a lazy view
     // is none to it yet. (Not so a view in the books alone, which is
@@ -1421,7 +1548,7 @@ fn writes_with<T>(
         materialize(start, end.saturating_sub(start));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let of = |j: &Journal| project(j.written.range(first..last));
+    let of = |j: &Journal| project(j, first, last);
     // Asked ahead with the submission's other ranges: the journal has it.
     let ahead = |j: &Journal| ahead_contains(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
