@@ -9573,9 +9573,12 @@ impl Host {
         // below; it is waited for where it was made before.
         let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| {
             batch.copy_spans(runs);
-            let ranges: Vec<(usize, usize)> = batch.spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)).collect();
+            let Batch { spans, ranges, .. } = &mut batch;
+            ranges.clear();
+            ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
+            let first_ranges = ranges.clone();
             SPLIT[8].fetch_add(ahead.so_far(), Ordering::Relaxed);
-            let first = crate::watch::ask_first(ranges);
+            let first = crate::watch::ask_first(first_ranges);
             ahead.part(0);
             first
         });
@@ -9714,10 +9717,12 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            batch.copy_spans(runs);
-            let Batch { spans, ranges, .. } = &mut batch;
-            ranges.clear();
-            ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
+            if asked_first.is_none() || own.is_some() {
+                batch.copy_spans(runs);
+                let Batch { spans, ranges, .. } = &mut batch;
+                ranges.clear();
+                ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
+            }
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             next("submit: asking the write watch");
             match asked_first {
@@ -9732,7 +9737,7 @@ impl Host {
                     if waited_for_flights || settled_for_sweep {
                         ASKED_FIRST[1].fetch_add(1, Ordering::Relaxed);
                         crate::watch::ask_once(&batch.ranges);
-                    } else if crate::watch::ask_more(&batch.ranges) {
+                    } else if own.is_some() && crate::watch::ask_more(&batch.ranges) {
                         ASKED_FIRST[2].fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -12393,7 +12398,7 @@ impl HostList {
                 Step::Run(work) | Step::Host(work, _) => {
                     batch.fill();
                     #[cfg(feature = "diagnostics")]
-                    let started = std::time::Instant::now();
+                    let run_started = std::time::Instant::now();
                     if matches!(step, Step::Run(_)) {
                         batch.title_written();
                         // (It may write anywhere, a heap's records too.)
@@ -12411,7 +12416,7 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Runs, 1);
-                        add(C::RunUs, started.elapsed().as_micros() as u64);
+                        add(C::RunUs, run_started.elapsed().as_micros() as u64);
                     }
                     continue;
                 }
@@ -12960,8 +12965,7 @@ fn refresh_front() -> bool {
 /// threads then share what copies. Without it the asking ahead takes all of
 /// them, and each is sifted beside the others' copies.
 fn front_sift() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_FRONT_SIFT"))
+    crate::toggled!("VICTORY_FRONT_SIFT")
 }
 
 /// [`front_sift`]: filters `(span_idx, from, to)` entries in parallel using
@@ -13719,6 +13723,9 @@ impl Batch {
 
     /// The textures due are brought up to date.
     fn refresh_textures(&mut self) {
+        if self.due.is_empty() {
+            return;
+        }
         if self.due.len() < 2 || !wide_textures() {
             self.due.drain(..).for_each(|staging| staging.refresh());
             return;
@@ -13783,7 +13790,7 @@ impl Batch {
         }
         let many = light && self.refreshes.len() > FEW;
         let mut lap = std::time::Instant::now();
-        let sifted = many && flush_sift();
+        let sifted = many && !batch && flush_sift();
         if sifted {
             let started = std::time::Instant::now();
             if !snapped {
@@ -13796,6 +13803,9 @@ impl Batch {
         if many {
             AMONG[0].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
             lap = std::time::Instant::now();
+        }
+        if self.refreshes.is_empty() {
+            return;
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
@@ -13896,11 +13906,10 @@ impl Batch {
 /// At a flush among the steps with very many refreshes (the heap's buffer
 /// views once a frame), those known to copy nothing are sifted out on all
 /// threads before the write watch is asked ahead, as they are with few: it
-/// is asked for those left only. Without it the asking ahead takes all of
-/// them, and each is sifted beside the others' copies.
+/// is asked for those left only. On by default (`VICTORY_FLUSH_SIFT=0` for
+/// the old behaviour where asking ahead takes all of them).
 fn flush_sift() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_FLUSH_SIFT"))
+    crate::toggled!("VICTORY_FLUSH_SIFT")
 }
 
 /// Copies title memory at submission. The ranges were checked against their
