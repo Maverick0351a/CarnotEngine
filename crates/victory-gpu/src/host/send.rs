@@ -22,7 +22,7 @@
 use super::*;
 use crate::shadow::Shadow;
 
-pub(super) fn own() -> bool {
+pub(crate) fn own() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
 }
