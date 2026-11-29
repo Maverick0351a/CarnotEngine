@@ -4450,6 +4450,7 @@ fn late_line(frames: f64) {
             constants,
         );
     }
+    place::log_narrow(frames);
     card_steps::log(frames);
     crate::port::log(frames);
     crate::picked::log(frames);
