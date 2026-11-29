@@ -82,6 +82,7 @@
 
 mod bitcode;
 mod container;
+mod cost;
 #[cfg(all(test, windows))]
 mod crosslane_tests;
 #[cfg(all(test, windows))]
