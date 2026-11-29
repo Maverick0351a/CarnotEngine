@@ -345,3 +345,7 @@ cache, 227 do not translate (198 non-graphics/compute containers, 24 wave64 prog
 wave32 lowering, 5 with a descriptor read only as data), finished in 155 s on the 9800X3D.
 `victory warm --used --jobs 8` compiled 4,010 used pipelines in 567 s (0 crashes, 6 without
 a host pipeline; median 202 ms, p90 2,977 ms, p99 10,764 ms, max 19,421 ms).
+
+## Warm once per translator (VICTORY_WARM_SHARED=1, off by default)
+
+Every new worktree re-warmed ~4,250 used pipelines (about 6.5 min) because the warm mark hashed the running victory.exe path. With VICTORY_WARM_SHARED=1, `warm --used` also stores what it makes in host-pipelines.bin, marks each pipeline done only after a save that holds it, and the mark leaves the program path out (translator, driver, samplers, card only). A second worktree on the same cache folder with the same translator then finds every mark and the library and makes nothing. Not measured yet.

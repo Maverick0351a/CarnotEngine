@@ -40,24 +40,36 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     // pipeline is not made for this one (v2026.11.27.8 made them all on an RTX
     // 5060 Ti while the runs played on the RTX 5070 beside it: black parts in
     // the picture where the 5070 had not made a pipeline yet).
+    //
+    // `VICTORY_WARM_SHARED=1` (with `--used`): the pipelines are also stored in the host
+    // pipeline library (`fill_library`), which is named by what is in a pipeline and not
+    // by program, so the mark is made without the program's path and any copy of this
+    // program with the same translator, driver, card and samplers takes it as done.
+    let shared = shared_on() && used;
     let fingerprint = {
         let program = std::env::current_exe().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
         let card = victory_shader::emit::host::hardware_adapter().map(|(_, name, _)| name).unwrap_or_default();
-        let mut h = blake3::Hasher::new();
-        h.update(known::fingerprint().as_bytes());
-        h.update(program.as_bytes());
-        h.update(card.as_bytes());
-        (h.finalize().to_hex()[..16].to_owned(), card)
+        (mark_fingerprint(&known::fingerprint(), &program, &card, shared), card)
     };
     let (fingerprint, card) = fingerprint;
+    if shared_on() && !used {
+        println!("VICTORY_WARM_SHARED applies to `warm --used` only: this warm keeps the driver's cache, as before");
+    }
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
     let keys = known::keys(&dir);
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
+    // A shared mark means "stored in the library": without the library's file it is not trusted.
+    let library_dir = library_folder(&dir, std::env::var_os("VICTORY_LIBRARY_DIR"));
+    let library_there = !shared || library_dir.join(LIBRARY_FILE).is_file();
+    if !library_there {
+        println!("VICTORY_WARM_SHARED: no {LIBRARY_FILE} in {}, earlier marks do not count", library_dir.display());
+    }
     let mut done: HashSet<&str> = HashSet::new();
     for line in listed.lines() {
         if let Some((of, key)) = line.split_once(' ')
             && of == fingerprint
+            && library_there
         {
             done.insert(key);
         }
@@ -89,6 +101,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
+    let made = Mutex::new(Vec::<usize>::new());
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
     let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
     std::thread::scope(|s| {
@@ -114,7 +127,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             // `CS_RaytracingResolve` without the structure
                             // builder) or refused: not done, so that a warm
                             // with other switches still makes it.
-                            if there {
+                            // Shared: marked once the library has it (`fill_library`).
+                            if there && shared {
+                                lock(&made).push(n);
+                            } else if there {
                                 let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
                             }
                         });
@@ -146,6 +162,112 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         at(0.99),
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
+    );
+    // Only after the workers are gone: this process is the library's one writer.
+    if shared {
+        let mut made = made.into_inner().unwrap_or_else(|e| e.into_inner());
+        made.sort_unstable();
+        if !made.is_empty() {
+            fill_library(&dir, &keys, &fingerprint, &made, &done_out)?;
+        }
+    }
+    Ok(())
+}
+
+/// The library's file in the pipelines folder (`pipeline/library.rs`).
+const LIBRARY_FILE: &str = "host-pipelines.bin";
+
+/// The folder that holds the library's file: `VICTORY_LIBRARY_DIR` when it names one (a
+/// library shared by several cache folders, as proposed upstream in #1583), else the
+/// pipelines folder. The done marks stay in the pipelines folder either way.
+fn library_folder(pipelines: &Path, shared_dir: Option<std::ffi::OsString>) -> PathBuf {
+    match shared_dir {
+        Some(d) if !d.is_empty() => PathBuf::from(d),
+        _ => pipelines.to_path_buf(),
+    }
+}
+
+/// `VICTORY_WARM_SHARED=1`: `warm --used` stores what it makes in the host pipeline library
+/// (`host-pipelines.bin`) and marks it done without the program's path (default: off).
+fn shared_on() -> bool {
+    std::env::var_os("VICTORY_WARM_SHARED").is_some_and(|v| v == "1")
+}
+
+/// What a warm's done marks are made under. `shared`: the translator, driver and samplers
+/// (`base`) and the card, not the program; the word keeps these marks apart from the ones
+/// that mean only "the driver's cache has it". Otherwise as it always was, with the
+/// program (lowercased path), since the driver keeps what it makes by program and card.
+fn mark_fingerprint(base: &str, program: &str, card: &str, shared: bool) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(base.as_bytes());
+    if shared {
+        h.update(b"shared-library");
+    } else {
+        h.update(program.as_bytes());
+    }
+    h.update(card.as_bytes());
+    h.finalize().to_hex()[..16].to_owned()
+}
+
+/// Makes the host pipelines of `made` (the workers' driver cache has them) in this process,
+/// so that each is stored in the game's host pipeline library, and saves it. Each is marked
+/// done after a save that has it, so an interrupted pass keeps its marks true.
+fn fill_library(dir: &Path, keys: &[String], fingerprint: &str, made: &[usize], done_out: &Mutex<std::fs::File>) -> Result<()> {
+    /// Threads making at once (`VICTORY_WARM_LIBRARY_THREADS`, 1 to 16).
+    const THREADS: usize = 8;
+    /// Saved (and marked) again after this many pipelines (each save is the whole file).
+    const SAVE_EVERY: usize = 1000;
+    let began = Instant::now();
+    let cfg = victory_core::Config::load()?;
+    known::use_library(cfg.cache_subdir("shaders")?);
+    let threads = std::env::var("VICTORY_WARM_LIBRARY_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(THREADS)
+        .clamp(1, 16);
+    let (count, stored) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let pending = Mutex::new(Vec::<usize>::new());
+    let flush = || {
+        // Taken before the save: everything in the list was stored before it was put there.
+        let taken = std::mem::take(&mut *lock(&pending));
+        known::keep_library();
+        let mut out = lock(done_out);
+        for n in taken {
+            let _ = writeln!(out, "{fingerprint} {}", keys[n]);
+        }
+    };
+    println!("host pipeline library: making {} pipelines on {threads} threads", made.len());
+    std::thread::scope(|s| {
+        for t in 0..threads {
+            let these: Vec<usize> = made.iter().copied().skip(t).step_by(threads).collect();
+            let (count, stored, pending, flush) = (&count, &stored, &pending, &flush);
+            s.spawn(move || {
+                let mut last = None;
+                known::make(dir, &these, |n, came| match came {
+                    None => last = Some(n),
+                    Some((_, there)) => {
+                        if there && last == Some(n) {
+                            stored.fetch_add(1, Ordering::Relaxed);
+                            lock(pending).push(n);
+                        }
+                        let c = count.fetch_add(1, Ordering::Relaxed) + 1;
+                        if c.is_multiple_of(250) {
+                            println!("{c} of {} in the library, {:.0} s", made.len(), began.elapsed().as_secs_f64());
+                        }
+                        if c.is_multiple_of(SAVE_EVERY) {
+                            flush();
+                        }
+                    }
+                });
+            });
+        }
+    });
+    flush();
+    println!(
+        "host pipeline library: {} of {} stored and marked, {:.0} s",
+        stored.load(Ordering::Relaxed),
+        made.len(),
+        began.elapsed().as_secs_f64()
     );
     Ok(())
 }
@@ -284,4 +406,49 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{library_folder, mark_fingerprint};
+    use std::path::Path;
+
+    #[test]
+    fn library_folder_follows_a_shared_folder_when_named() {
+        let here = Path::new("pipelines");
+        assert_eq!(library_folder(here, None), here);
+        assert_eq!(library_folder(here, Some("".into())), here);
+        assert_eq!(library_folder(here, Some("shared".into())), Path::new("shared"));
+    }
+
+    #[test]
+    fn shared_mark_ignores_the_program() {
+        let a = mark_fingerprint("base", r"e:\a\target\diag\victory.exe", "card", true);
+        let b = mark_fingerprint("base", r"e:\b\target\diag\victory.exe", "card", true);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn shared_mark_follows_translator_driver_and_card() {
+        let a = mark_fingerprint("base", "p", "card", true);
+        assert_ne!(a, mark_fingerprint("base2", "p", "card", true), "translator, driver, samplers");
+        assert_ne!(a, mark_fingerprint("base", "p", "card2", true), "card");
+    }
+
+    #[test]
+    fn default_mark_keeps_the_program_and_its_old_value() {
+        let a = mark_fingerprint("base", r"e:\a\victory.exe", "card", false);
+        assert_ne!(a, mark_fingerprint("base", r"e:\b\victory.exe", "card", false));
+        // The value as it was made before VICTORY_WARM_SHARED existed.
+        let mut h = blake3::Hasher::new();
+        h.update(b"base");
+        h.update(r"e:\a\victory.exe".as_bytes());
+        h.update(b"card");
+        assert_eq!(a, h.finalize().to_hex()[..16].to_owned());
+    }
+
+    #[test]
+    fn shared_and_default_marks_differ() {
+        assert_ne!(mark_fingerprint("base", "p", "card", true), mark_fingerprint("base", "p", "card", false));
+    }
 }
