@@ -991,6 +991,21 @@ fn screen_wait_once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_WAIT_ONCE").is_some_and(|v| v == "1"))
 }
 
+/// Waits for a build or a memory deferral. Returns whether the budget ran out.
+fn wait_for_pipeline(p: &Pending, started: Instant, budget: Duration) -> bool {
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while p.made.get().is_none() && !p.retry_waits() {
+        let rest = budget.saturating_sub(started.elapsed());
+        if rest.is_zero() {
+            return true;
+        }
+        let _span = crate::timeline::span("wait for demanded pipeline");
+        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    false
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.waits_as_screen();
@@ -1036,22 +1051,13 @@ fn wait(p: &Pending, frame: u64) {
     if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
         boost(p, true);
     }
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
-        let rest = left.saturating_sub(started.elapsed());
-        if rest.is_zero() {
-            break;
-        }
-        let _span = crate::timeline::span("wait for demanded pipeline");
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
-    }
-    drop(held);
+    let timed_out = wait_for_pipeline(p, started, left);
     if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
         boost(p, false);
     }
     let waited = started.elapsed().min(left);
     if screen
+        && timed_out
         && screen_wait_once()
         && p.made.get().is_none()
         && !p.ran_out.swap(true, Ordering::Relaxed)
@@ -1890,6 +1896,30 @@ mod tests {
         let own: OnceLock<Option<u32>> = OnceLock::new();
         assert!(settle(&own, None, false));
         assert_eq!(own.get(), Some(&None));
+    }
+
+    #[test]
+    fn a_deferred_compile_exits_the_wait_without_a_timeout() {
+        let p = Pending::new(Vec::new(), None);
+        assert!(wait_for_pipeline(&p, Instant::now(), Duration::ZERO));
+        std::thread::scope(|threads| {
+            let (starting, started) = std::sync::mpsc::channel();
+            let (result, finished) = std::sync::mpsc::channel();
+            let pipeline = &p;
+            threads.spawn(move || {
+                starting.send(()).unwrap();
+                let timed_out = wait_for_pipeline(pipeline, Instant::now(), Duration::from_secs(5));
+                result.send(timed_out).unwrap();
+            });
+            started.recv().unwrap();
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|error| error.into_inner());
+            p.retry_at.store(u64::MAX, Ordering::Relaxed);
+            done.notify_all();
+            drop(_held);
+            assert!(!finished.recv_timeout(Duration::from_secs(2)).expect("waiter left on deferral"));
+            assert!(p.made.get().is_none());
+        });
     }
 
     /// The same through [`Pending::make_with`]: the first build is put off for
