@@ -1357,8 +1357,33 @@ pub fn bink_movie_closed() {
 /// This is called once at the title's Present, before the present is put in
 /// the async line. The answer travels with the present: the worker, the
 /// composer fallbacks, FSR and DLSS all use the same class for that frame.
+///
+/// Only with `VICTORY_MOVIE_GATE=1` ([`movie_gate`]): in the world the title
+/// works its Bink player about once a present, so the lease never ran out and
+/// frame generation stayed off for the whole game.
 pub(crate) fn take_movie_plane(frame: u64) -> bool {
+    if !movie_gate() {
+        MOVIE_PLANE_MISSES.fetch_add(1, Relaxed);
+        return false;
+    }
     take_movie_plane_at(frame, crate::host::now_ms())
+}
+
+/// `VICTORY_MOVIE_GATE=1`: frame generation is held off for presents classed
+/// as a movie ([`take_movie_plane`]). Off by default. In the open world the
+/// title calls its Bink player about once a present (194 Bink signs in five
+/// seconds, two movies left open, RTX 5080), every call renews the lease, and
+/// "DLSS Frame Generation: 0 presents with it on" stayed so for the whole run.
+#[cfg(not(test))]
+fn movie_gate() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_MOVIE_GATE"))
+}
+
+/// (The tests below are of the lease, so with the gate on.)
+#[cfg(test)]
+fn movie_gate() -> bool {
+    true
 }
 
 /// The same decision with the clock passed in, so a test can expire the wall
