@@ -6360,6 +6360,17 @@ impl Host {
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        // With `VICTORY_COMING_AT_SUBMIT=1`, what the heap pass beside the
+        // recording finds is waited for here, ahead of the submission lock,
+        // and not at the list's close, where a recording thread waited for
+        // it with the title's Close call held. Nothing reads a list's
+        // refreshes before this (`joinable` and `will_meet` pass them over),
+        // and its descriptors are only read once it runs.
+        if coming_at_submit() {
+            for list in runs {
+                list.take_coming();
+            }
+        }
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
@@ -7263,7 +7274,9 @@ impl HostList {
         }
         self.batches_common();
         self.card_budget_out();
-        self.take_coming();
+        if !coming_at_submit() {
+            self.take_coming();
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -7290,7 +7303,8 @@ impl HostList {
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, coming));
     }
 
-    /// The refreshes that were still to come are put among the steps.
+    /// The refreshes that were still to come are put among the steps: at the
+    /// list's close, or when it is submitted with `VICTORY_COMING_AT_SUBMIT=1`.
     fn take_coming(&self) {
         let Some((at, coming)) = self.coming.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
@@ -7388,7 +7402,11 @@ impl HostList {
         self._alive.used();
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
-        *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // A list closed and never submitted: the pass may still be writing
+        // its descriptors.
+        if let Some((_, coming)) = self.coming.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            coming.wait();
+        }
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -9124,7 +9142,7 @@ fn split_line(frames: f64) {
     );
     tracing::info!(
         "the pass over the heap's views per frame: {:.1} ms looking at slots, {:.1} their copies' spans and refreshes, {:.1} textures; the \
-         first two beside the recording (VICTORY_HEAP_PASS_ASIDE), {:.1} ms waited for at the lists' close",
+         first two beside the recording (VICTORY_HEAP_PASS_ASIDE), {:.1} ms waited for at the lists' close (or submission)",
         h[0],
         h[1],
         h[2],
@@ -9139,6 +9157,14 @@ fn split_line(frames: f64) {
         r[2] / 1e6,
         if flush_sift() { "on" } else { "off" },
     );
+}
+
+/// Whether the heap pass beside a list's recording is waited for at its
+/// submission instead of its close (`VICTORY_COMING_AT_SUBMIT=1`; off by
+/// default).
+fn coming_at_submit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMING_AT_SUBMIT").is_some_and(|v| v == "1"))
 }
 
 /// Whether a submission's refreshes of host copies run on several threads,
