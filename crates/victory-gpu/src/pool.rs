@@ -93,6 +93,7 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
 /// pools: a texture block and a staging block are the PC's memory alike).
 static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+#[cfg(feature = "diagnostics")]
 pub(crate) fn let_go() -> [u64; 2] {
     [LET_GO[0].load(Ordering::Relaxed), LET_GO[1].load(Ordering::Relaxed)]
 }

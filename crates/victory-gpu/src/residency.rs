@@ -254,6 +254,6 @@ mod tests {
         assert_eq!(host_texture_idle_for(7 * GIB, 64 * GIB), Some(1_000));
         assert_eq!(host_texture_idle_for(9 * GIB, 32 * GIB), None);
         assert_eq!(host_texture_idle_for(7 * GIB, 32 * GIB), Some(1_000));
-        assert_eq!(host_texture_idle_for(1 * GIB, 0), None);
+        assert_eq!(host_texture_idle_for(GIB, 0), None);
     }
 }
