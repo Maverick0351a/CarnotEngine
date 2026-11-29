@@ -8588,6 +8588,37 @@ fn refresh_front() -> bool {
     ahead_of_writes() && (joins_asked().0 > 1 || *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_FRONT")))
 }
 
+/// Start the largest texture first in this CPU worker batch, leaving every
+/// other job in its original order. The byte count is an estimate: even a
+/// large texture may already be current. No GPU command list is reordered.
+fn largest_first<T>(jobs: &mut [T], bytes: impl Fn(&T) -> usize) {
+    let Some((first, rest)) = jobs.split_first() else { return };
+    let (mut best, mut size) = (0, bytes(first));
+    for (i, job) in rest.iter().enumerate() {
+        let n = bytes(job);
+        if n > size {
+            best = i + 1;
+            size = n;
+        }
+    }
+    jobs[..=best].rotate_right(1);
+}
+
+#[test]
+fn promote_one_refresh_preserves_ties_and_all_other_jobs() {
+    for n in 0..65 {
+        let mut jobs: Vec<_> = (0..n).map(|i| (i, (i * 13) % 7)).collect();
+        let mut expected = jobs.clone();
+        if let Some(max) = expected.iter().map(|x| x.1).max() {
+            let at = expected.iter().position(|x| x.1 == max).unwrap();
+            let first = expected.remove(at);
+            expected.insert(0, first);
+        }
+        largest_first(&mut jobs, |x| x.1);
+        assert_eq!(jobs, expected);
+    }
+}
+
 /// Per copy what is refreshed in front of a submission's steps, as
 /// [`written_spans`]'s but of all copies, up to the copy's first write by
 /// shaders in each part of the submission (`Touch::Part`: another begins).
@@ -8972,6 +9003,9 @@ impl Batch {
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
+        }
+        if due.len() > 1 && !spans.is_empty() && crate::asked_for!("VICTORY_LARGE_TEXTURE_FIRST") {
+            largest_first(&mut due, |staging| staging.memory().1);
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         crate::shadow::wide_each(spans.len() + due.len(), move |i| {
