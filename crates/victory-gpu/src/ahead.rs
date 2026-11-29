@@ -349,7 +349,7 @@ mod card_tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod retry_tests {
     use super::*;
 
     #[test]
