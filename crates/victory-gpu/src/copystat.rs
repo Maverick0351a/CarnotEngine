@@ -141,6 +141,8 @@ pub(crate) enum C {
     /// Batched clamps ended by a record shaders may have written since
     /// (`VICTORY_INDIRECT_BATCH=3`).
     BatchArgsWritten,
+    /// Full waits with nothing written since the last one (`crate::draw::State::wait_needed`).
+    WaitsQuiet,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -1406,11 +1408,12 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
          for its barriers on buffers; {:.0} indirect commands bounded (a dispatch of ours between two \
-         such waits each), {:.0} batched clamps ended by a record written since the last; barrier experiment {}",
+         such waits each), {:.0} batched clamps ended by a record written since the last; {:.0} of all these after nothing that writes; barrier experiment {}",
         c[C::WaitsForGroups as usize],
         c[C::WaitsForBuffers as usize],
         c[C::IndirectBounded as usize],
         c[C::BatchArgsWritten as usize],
+        c[C::WaitsQuiet as usize],
         barrier_test()
     );
     tracing::info!(
