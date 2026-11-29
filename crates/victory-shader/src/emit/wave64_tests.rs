@@ -2231,3 +2231,224 @@ fn nv05d1_whole_wave_readlane_refusal() {
 
     assert_eq!(refused, 7);
 }
+
+/// The shape of the ray-tracing structure builder's two 64-thread programs refused on 32-lane
+/// hosts (pipeline hashes 28918b7150a7aad5 and caa78b8ca62bc3d6): inside a per-lane skip
+/// (`s_cbranch_execz`), a per-lane loop in which each lane writes its sum to LDS and adds that
+/// of lane t ^ 32 (the other host wave), with no barrier between, as one console wave may.
+/// Lane t is inside when (t & 31) < s0 (so its partner is too) and goes round (t >> 4) + 1
+/// times; the sum starts at s1 + t and is stored to dword t. Per lane the lowering keeps
+/// 64-lane waves (refused at a 32-lane host); with the branches the lowering names taken
+/// wave-wide it gives waves of 32, and on the card the console's result.
+#[test]
+fn lds_exchange_in_a_loop_inside_a_lane_skip_needs_the_skip_wave_wide() {
+    let words = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0: this lane's LDS dword
+        0x3A06_00A0, // v_xor_b32 v3, 32, v0
+        0x3406_0682, // v_lshlrev_b32 v3, 2, v3: the partner lane's (other half)
+        0x3608_009F, // v_and_b32 v4, 31, v0
+        0x7D88_0800, // v_cmp_gt_u32 vcc, s0, v4
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0011, // s_cbranch_execz to the restore of EXEC (17 words on)
+        0x4A04_0001, // v_add_nc_u32 v2, s1, v0: the sum starts at s1 + t
+        0x2C0E_0084, // v_lshrrev_b32 v7, 4, v0
+        0x4A0E_0E81, // v_add_nc_u32 v7, 1, v7: rounds (t >> 4) + 1
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0xBE8E_047E, // s_mov_b64 s[14:15], exec
+        0xD834_0000,
+        0x0000_0201, // loop: ds_write_b32 v1, v2
+        0xD8D8_0000,
+        0x0400_0003, // ds_read_b32 v4, v3
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x4A04_0902, // v_add_nc_u32 v2, v2, v4
+        0x4A0A_0A81, // v_add_nc_u32 v5, 1, v5
+        0x7DA8_0B07, // v_cmpx_gt_u32 exec, v7, v5: the lanes with rounds left
+        0xBF89_FFF7, // s_cbranch_execnz loop
+        0xBEFE_040E, // s_mov_b64 exec, s[14:15]
+        0xE070_1000,
+        0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+    ];
+    let native = native_lds64(&words, 1);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let skip = (0..p.blocks.len())
+        .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
+        .expect("the skip");
+    // per lane: still 64 lanes (what the emitter then refuses at a 32-lane host)
+    lower::take_needs();
+    let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
+    assert_eq!(wave, Some(64), "per lane, the exchange needs the console's whole wave");
+    // the branches the lowering names, widened until it needs none ([`super::widen`]'s loop)
+    let mut wide = HashSet::new();
+    let shader = loop {
+        lower::take_needs();
+        let (wave, shader) = lowered_with_wave(&native, &p, &wide);
+        let needs = lower::take_needs();
+        if wave == Some(32) && needs.is_empty() {
+            break shader;
+        }
+        let st = structure::structure_wide(&p, &wide).expect("structure");
+        let more: Vec<usize> =
+            lower::branches_around(&st, &needs).unwrap_or_default().into_iter().filter(|b| !wide.contains(b)).collect();
+        assert!(!more.is_empty(), "stuck at wave {wave:?} with {wide:?} wave-wide");
+        wide.extend(more);
+    };
+    assert!(wide.contains(&skip), "the skip is taken wave-wide: {wide:?}");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    // the console: the wave's lanes in step, each round's writes before its reads
+    let console = |s0: u32, s1: u32| {
+        let mut out = [0u32; 64];
+        let mut lds = [0u32; 64];
+        let inside = |t: u32| (t & 31) < s0;
+        let mut sum: Vec<u32> = (0..64u32).map(|t| s1.wrapping_add(t)).collect();
+        for round in 0..4 {
+            let on: Vec<u32> = (0..64u32).filter(|&t| inside(t) && round < (t >> 4) + 1).collect();
+            for &t in &on {
+                lds[t as usize] = sum[t as usize];
+            }
+            for &t in &on {
+                sum[t as usize] = sum[t as usize].wrapping_add(lds[(t ^ 32) as usize]);
+            }
+        }
+        for t in (0..64u32).filter(|&t| inside(t)) {
+            out[t as usize] = sum[t as usize];
+        }
+        out
+    };
+    // (none inside, some lanes of each half, every lane)
+    for (s0, s1) in [(0u32, 7u32), (5, 1000), (20, 0xFFFF_FF00), (32, 3)] {
+        let Some(out) = dispatched_words(&shader, &[s0, s1], 64) else { return };
+        assert_eq!(&out[..], &console(s0, s1)[..], "s0 = {s0}, s1 = {s1:#x}");
+    }
+    eprintln!("ran on the hardware device: the exchange in the loop, as the console runs it");
+}
+
+/// The programs [`super::widen`] is tried for without `VICTORY_WAVE_WIDE`: the builder's three
+/// that 32-lane hosts refused (two in groups of 64; pipeline hash e63d22c4def9ba6a in groups of
+/// 512), each at its own group size only.
+#[test]
+fn the_structure_builders_programs_are_widened_by_default() {
+    let builder = [
+        [0xba, 0x30, 0x55, 0x38, 0xe2, 0x8d, 0x41, 0x4c, 0xaf, 0x39, 0xa5, 0x1a, 0x4b, 0xc2, 0xf3, 0x08],
+        [0xd6, 0x35, 0x3b, 0xf6, 0xdf, 0x15, 0xff, 0x8e, 0xc4, 0xaa, 0xae, 0xc1, 0x0d, 0xbf, 0x39, 0x74],
+    ];
+    for d in &builder {
+        assert!(super::wide_by_default(d, 64));
+        assert!(!super::wide_by_default(d, 128));
+        assert!(!super::wide_by_default(d, 512));
+    }
+    let of_512 = [0xcf, 0xde, 0x86, 0x1e, 0x43, 0xde, 0x13, 0x88, 0xac, 0x25, 0xea, 0x24, 0xdf, 0xce, 0xdc, 0xd8];
+    assert!(super::wide_by_default(&of_512, 512));
+    assert!(!super::wide_by_default(&of_512, 64));
+    assert!(!super::wide_by_default(&of_512, 128));
+    assert!(!super::wide_by_default(&[0; 16], 64));
+}
+/// The shape of the builder's third program refused on 32-lane hosts (pipeline hash
+/// e63d22c4def9ba6a, groups of 512): a ballot in a block every thread of the group runs, read
+/// as a number (`s_bcnt1`) inside a skip only each console wave's first lane takes. Two console
+/// waves to a group (128 threads), whose host waves meet per console wave
+/// ([`lower::with_pair_meetings`]): the ballot's exchange stands at the end of the block before
+/// the skip, lowered already, where a meeting cannot go; every thread of the group is there
+/// once, so a group barrier can. Lane t is in the mask when t < s0; console wave w stores the
+/// count of its lanes in it to dword w.
+fn first_lane_counts(wrapped: bool) -> NativeProgram {
+    let mut body = vec![
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE90_046A, // s_mov_b64 s[16:17], vcc
+        0xD765_0001,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0xD766_0001,
+        0x0002_02C1, // v_mbcnt_hi_u32_b32 v1, -1, v1: the console lane
+        0x7D84_0280, // v_cmp_eq_u32 vcc, 0, v1
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0006, // s_cbranch_execz to the restore of EXEC
+        0xBE86_1010, // s_bcnt1_i32_b64 s6, s[16:17]
+        0x7E04_0206, // v_mov_b32 v2, s6
+        0x2C06_0086, // v_lshrrev_b32 v3, 6, v0: the console wave
+        0x3406_0682, // v_lshlrev_b32 v3, 2, v3
+    ];
+    body.extend(buffer_store_uav(2, 3));
+    body.push(0xBEFE_040C); // s_mov_b64 exec, s[12:13]
+    let words = if wrapped {
+        // all of it inside `if (t < s1)`, taken by each console wave as a whole
+        let mut w = vec![
+            0x7D88_0001,                       // v_cmp_gt_u32 vcc, s1, v0
+            0xBE8E_246A,                       // s_and_saveexec_b64 s[14:15], vcc
+            0xBF88_0000 | body.len() as u32,   // s_cbranch_execz past it
+        ];
+        w.extend(body);
+        w.push(0xBEFE_040E); // s_mov_b64 exec, s[14:15]
+        w
+    } else {
+        body
+    };
+    native_of(&words, true, 128)
+}
+
+#[test]
+fn a_ballot_before_a_first_lane_skip_is_exchanged_with_the_whole_group() {
+    let native = first_lane_counts(false);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    // (the ballot's block: the entry, which every thread runs once; the skip's block: not)
+    let once = lower::once_per_thread(&st).expect("no indirect exit");
+    let skip = (0..p.blocks.len())
+        .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
+        .expect("the skip");
+    let ir::Exit::Branch { not_taken: inside, .. } = p.blocks[skip].exit else { unreachable!() };
+    assert!(once[skip] && !once[inside], "{once:?}");
+    let (wave, shader) = lower::with_pair_meetings(|| lowered_with_wave(&native, &p, &HashSet::new()));
+    assert_eq!(wave, Some(32));
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    // (the console: each wave counts its own 64 lanes; masks across both halves)
+    for s0 in [0u32, 1, 31, 32, 37, 64, 65, 100, 127, 128] {
+        let Some(out) = dispatched_words(&shader, &[s0, 0], 2) else { return };
+        let want = [s0.min(64), s0.saturating_sub(64).min(64)];
+        assert_eq!(out, want, "s0 = {s0}");
+    }
+    eprintln!("ran on the hardware device: each console wave's count of both halves' lanes");
+}
+
+/// The same inside a branch each console wave takes as a whole: one console wave may skip
+/// it while the other runs it, so a group barrier there would wait for threads that never
+/// come. Still refused.
+#[test]
+fn a_ballot_inside_a_wave_wide_branch_of_several_console_waves_stays_refused() {
+    let native = first_lane_counts(true);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let outer = (0..p.blocks.len())
+        .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
+        .expect("the outer skip");
+    let wide = HashSet::from([outer]);
+    let st = structure::structure_wide(&p, &wide).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let r = lower::with_pair_meetings(|| {
+        lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+    });
+    lower::TEST_HOST_WAVE.set(was);
+    lower::take_needs();
+    assert!(
+        matches!(&r, Err(ShaderError::Unsupported { what, .. })
+            if *what == "a lane mask exchanged after its block, in a group of several console waves"),
+        "{:?}",
+        r.map(|l| l.wave_size)
+    );
+}

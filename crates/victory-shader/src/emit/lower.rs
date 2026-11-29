@@ -421,6 +421,10 @@ struct Lower<'a> {
     /// exchange dwords ([`Self::exchange_dword`], made in the entry block).
     pair_waves: u32,
     pair_base: Option<V>,
+    /// With `pairs`: per IR block whether every thread of the group runs it, once (no lane
+    /// branch, wave-wide branch or loop between it and the entry; no loop a lane can be cut out
+    /// of). None without `pairs`, or when not known.
+    group_blocks: Option<Vec<bool>>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
@@ -569,6 +573,53 @@ fn all_lane_blocks_of(st: &Structured, group: bool) -> Option<Vec<bool>> {
         }
     }
     Some(all)
+}
+
+/// Per IR block: whatever the branches decide, a thread that runs to an end passes it exactly
+/// once – every way from the entry to an end goes through it (it post-dominates the entry) and
+/// no way leads from it back to it (it is on no cycle). None with an indirect exit.
+pub(super) fn once_per_thread(st: &Structured) -> Option<Vec<bool>> {
+    let n = st.exits.len();
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (b, e) in st.exits.iter().enumerate() {
+        match *e {
+            LaneExit::Jump(t) => succ[b].push(t),
+            LaneExit::Branch { taken, not_taken, .. } => {
+                succ[b].push(taken);
+                succ[b].push(not_taken);
+            }
+            LaneExit::End => {}
+            LaneExit::Indirect => return None,
+        }
+    }
+    // the blocks reachable from `from` (not counting `from` unless a way leads back), not
+    // going through `cut`
+    let reach = |from: usize, cut: Option<usize>| {
+        let mut seen = vec![false; n];
+        let mut stack: Vec<usize> = succ[from].clone();
+        while let Some(b) = stack.pop() {
+            if b >= n || seen[b] || Some(b) == cut {
+                continue;
+            }
+            seen[b] = true;
+            stack.extend(succ[b].iter().copied());
+        }
+        seen
+    };
+    let ends: Vec<usize> = (0..n).filter(|&b| matches!(st.exits[b], LaneExit::End)).collect();
+    Some(
+        (0..n)
+            .map(|b| {
+                let on_cycle = reach(b, None)[b];
+                // (the entry itself is passed by every thread)
+                let post_dominates = b == 0 || {
+                    let without = reach(0, Some(b));
+                    !ends.iter().any(|&e| e != b && (e == 0 || without[e]))
+                };
+                !on_cycle && post_dominates
+            })
+            .collect(),
+    )
 }
 
 /// Every per-lane branch (by its block) with its region: the blocks reachable from it that do
@@ -2376,7 +2427,9 @@ impl<'a> Lower<'a> {
         // do not run, and all of them in a program with a loop closed by a
         // plain jump (a lane still in it at the iteration limit leaves the
         // program there, `abort_block`).
-        let fence_only: HashSet<usize> = if insts().any(|i| i.name() == "s_barrier") {
+        // A loop closed by a plain jump: a lane still in it at the iteration limit leaves the
+        // program there (`abort_block`), so no block is sure to see every thread of the group.
+        let cut_short = {
             let order = crate::ir::reverse_postorder(&p.blocks);
             let mut place = vec![usize::MAX; p.blocks.len()];
             for (n, &b) in order.iter().enumerate() {
@@ -2386,12 +2439,19 @@ impl<'a> Lower<'a> {
                 let at = |b: usize| place.get(b).copied().unwrap_or(usize::MAX);
                 at(from) != usize::MAX && at(to) <= at(from)
             };
-            let cut_short = x
-                .st
-                .exits
-                .iter()
-                .enumerate()
-                .any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)));
+            x.st.exits.iter().enumerate().any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)))
+        };
+        // With console waves meeting on their own: the IR blocks every thread of the group runs
+        // once, where a group barrier waits for no one who does not come (as the title's own
+        // `s_barrier` there).
+        let group_blocks = if pairs.is_some() && !cut_short {
+            all_lane_blocks_of(x.st, true)
+                .zip(once_per_thread(x.st))
+                .map(|(all, once)| all.iter().zip(&once).map(|(&a, &o)| a && o).collect())
+        } else {
+            None
+        };
+        let fence_only: HashSet<usize> = if insts().any(|i| i.name() == "s_barrier") {
             // (with console waves meeting on their own, a branch one takes wave-wide may be
             // taken another way by the others)
             let all = all_lane_blocks_of(x.st, pairs.is_some());
@@ -2552,6 +2612,7 @@ impl<'a> Lower<'a> {
             lds_looped: lds_order.looped.clone(),
             pair_waves,
             pair_base: None,
+            group_blocks,
             flat: None,
             no_barrier,
             fence_only,
@@ -5935,11 +5996,19 @@ impl<'a> Lower<'a> {
             return Ok((lo, hi));
         }
         if self.pairs.is_some() {
-            if at != self.cur {
-                // (the meeting would split a block lowered already)
+            if at == self.cur {
+                return Ok(self.exchange_pairs(&[mine])[0]);
+            }
+            // The meeting would split a block lowered already. Where that block is one every
+            // thread of the group runs once ([`Self::group_blocks`]: e.g. a ballot in the block
+            // before a skip that only the first lane takes, read there by `s_bcnt1`), every
+            // console wave is there: the group barriers of the exchange below wait for no one
+            // who does not come, and each console wave has its own pair of dwords.
+            let ir = (0..self.tail.len()).find(|&b| self.tail[b] == Some(at));
+            let whole_group = ir.is_some_and(|b| self.group_blocks.as_ref().is_some_and(|g| g.get(b).copied().unwrap_or(false)));
+            if !whole_group {
                 return Err("a lane mask exchanged after its block, in a group of several console waves");
             }
-            return Ok(self.exchange_pairs(&[mine])[0]);
         }
         // the pair of dwords of this thread's console wave: its half's, then both
         let pair = self.exchange_pair(slot);
