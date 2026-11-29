@@ -35,6 +35,36 @@ pub(crate) struct GraphicsState {
     pub(super) samples: DXGI_SAMPLE_DESC,
 }
 
+impl Clone for GraphicsState {
+    /// A copy whose input elements name its own copies of the names.
+    fn clone(&self) -> Self {
+        let names = self.names.clone();
+        let inputs = self
+            .inputs
+            .iter()
+            .zip(&names)
+            .map(|(e, name)| D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(name.as_ptr().cast()),
+                ..*e
+            })
+            .collect();
+        GraphicsState {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            depth_bounds: self.depth_bounds,
+            inputs,
+            names,
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets: self.targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+        }
+    }
+}
+
 impl Default for GraphicsState {
     fn default() -> Self {
         let target = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -454,18 +484,7 @@ impl HostPipeline {
         }
         let host = host()?;
 
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
-        // SAFETY: the feature query writes the structure of the given size.
-        // Older runtimes may not recognize OPTIONS19; that means no support.
-        let aniso_point_mip_supported = unsafe {
-            host.device.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS19,
-                (&raw mut options).cast(),
-                size_of_val(&options) as u32,
-            )
-        }
-        .is_ok()
-            && options.AnisoFilterWithPointMipSupported.as_bool();
+        let aniso_point_mip_supported = crate::sampler::aniso_point_mip(&host.device);
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -521,7 +540,8 @@ impl HostPipeline {
                     // table of strides, the directory of title memory by
                     // address and its fault notes.
                     let ours = if uav {
-                        slot == victory_shader::emit::SLOT_FAULTS
+                        slot == victory_shader::emit::SLOT_FAULTS || slot == victory_shader::emit::SLOT_SAMPLED
+                            || slot == victory_shader::emit::SLOT_MEET
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
@@ -674,13 +694,39 @@ impl HostPipeline {
             // load from the library without one (see `mesh_pipeline`); a
             // new name keeps such entries, stored before, from being
             // looked up again.
+            let mesh_shader = &stages[0].0;
+            let linked_ms;
+            let linked_ps;
+            let mut ms = code(0);
+            let mut ps = code(1);
+            if mesh_shader.translated()?.mesh_requires_link {
+                use crate::shader_cache::{linked_shader, MeshLink};
+                linked_ps = stages
+                    .get(1)
+                    .map(|(pixel, _)| linked_shader(&pixel.container, MeshLink::Pixel))
+                    .transpose()
+                    .inspect_err(|error| tracing::warn!(%error, ?shaders, "pixel signature link failed"))
+                    .ok()?;
+                let pixel_dxil = linked_ps.as_ref().map(|pixel| pixel.dxil.as_slice());
+                linked_ms = linked_shader(&mesh_shader.container, MeshLink::Mesh(pixel_dxil))
+                    .inspect_err(|error| tracing::warn!(%error, ?shaders, "mesh signature link failed"))
+                    .ok()?;
+                let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bytes.as_ptr().cast(),
+                    BytecodeLength: bytes.len(),
+                };
+                ms = bytecode(&linked_ms.dxil);
+                if let Some(shader) = &linked_ps {
+                    ps = bytecode(&shader.dxil);
+                }
+            }
             let name = super::library::name(
                 "mesh triangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[&code_bytes(&ms), &code_bytes(&ps)],
                 &state,
             );
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, ms, ps, g, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
@@ -1237,14 +1283,15 @@ mod tests {
         let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
 
         let mut g = GraphicsState::default();
-        // Subobject 21 (`DEPTH_STENCIL1`) with `DepthBoundsTestEnable = true`,
-        // depth test itself off so only depth bounds gates the draw.
+        // Subobject 21 (`DEPTH_STENCIL1`) enables depth bounds.
+        // Keep the depth buffer active. ALWAYS and a zero write mask leave
+        // depth bounds as the only test that can reject a fragment.
         #[repr(C, align(8))]
         struct Sub21(u32, D3D12_DEPTH_STENCIL_DESC1);
         let sub = Sub21(
             21,
             D3D12_DEPTH_STENCIL_DESC1 {
-                DepthEnable: false.into(),
+                DepthEnable: true.into(),
                 DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
                 DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
                 DepthBoundsTestEnable: true.into(),

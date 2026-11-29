@@ -149,9 +149,12 @@ impl Heap {
         self.host
             .get_or_init(|| {
                 let step = u64::from(increment(self.desc.kind)?);
-                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                for i in pending.drain(..) {
-                    h.mirror(i, self.start + u64::from(i) * step, false);
+                let mut h = host::HostHeap::new(self.samplers(), self.desc.count)?;
+                {
+                    let mut batch = host::QueueFlusher::new_unpublished(&mut h);
+                    for i in pending.drain(..) {
+                        batch.mirror(i, self.start + u64::from(i) * step, false);
+                    }
                 }
                 Some(h)
             })
@@ -204,6 +207,12 @@ fn mirror(handle: u64) {
     let Some(index) = heap.index(handle) else {
         return;
     };
+    if let Some(host) = heap.host.get() {
+        if let Some(host) = host {
+            host.mirror(index, handle, false);
+        }
+        return;
+    }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),
@@ -211,6 +220,85 @@ fn mirror(handle: u64) {
             drop(pending);
             if let Some(host) = host {
                 host.mirror(index, handle, false);
+            }
+        }
+    }
+}
+
+/// Mirrors `count` consecutive descriptors of stride `step` starting at `dst`,
+/// hoisting the `SHADER_HEAPS` lookup when
+/// `count > 1` and the range lies inside a single shader-visible heap.
+#[cfg(windows)]
+fn mirror_range(dst: u64, count: u32, step: u64) {
+    if count == 0 {
+        return;
+    }
+    if count == 1 {
+        mirror(dst);
+        return;
+    }
+    let Some(len) = u64::from(count).checked_mul(step) else {
+        return;
+    };
+    let Some(range_end) = dst.checked_add(len) else {
+        return;
+    };
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut overlaps = heaps.iter().filter(|&&(start, end, _)| dst < end && start < range_end);
+    let Some(&(start, end, at)) = overlaps.next() else {
+        return;
+    };
+    if dst < start || range_end > end || overlaps.next().is_some() {
+        drop(heaps);
+        for i in 0..u64::from(count) {
+            mirror(dst + i * step);
+        }
+        return;
+    };
+    // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
+    // the `SHADER_HEAPS` lock we hold here.
+    let heap = unsafe { &*(at as *const Heap) };
+    let Some(first) = heap.index(dst) else {
+        return;
+    };
+    let Some(heap_step) = increment(heap.desc.kind).map(u64::from) else {
+        return;
+    };
+    if heap_step != step || dst - start != u64::from(first) * step {
+        drop(heaps);
+        for i in 0..u64::from(count) {
+            mirror(dst + i * step);
+        }
+        return;
+    }
+    if let Some(host) = heap.host.get() {
+        if let Some(host) = host {
+            for i in 0..count {
+                let index = first + i;
+                if index >= heap.desc.count {
+                    break;
+                }
+                host.mirror(index, dst + u64::from(i) * step, false);
+            }
+        }
+        return;
+    }
+    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+    match heap.host.get() {
+        None => {
+            let avail = heap.desc.count.saturating_sub(first).min(count);
+            pending.extend(first..first + avail);
+        }
+        Some(host) => {
+            drop(pending);
+            if let Some(host) = host {
+                for i in 0..count {
+                    let index = first + i;
+                    if index >= heap.desc.count {
+                        break;
+                    }
+                    host.mirror(index, dst + u64::from(i) * step, false);
+                }
             }
         }
     }
@@ -1231,7 +1319,7 @@ fn shape_census(shape: &Shape, count: usize) {
             set.insert(w);
         }
     }
-    if count == 1000 || (count > 0 && count % 50_000 == 0) {
+    if count == 1000 || (count > 0 && count.is_multiple_of(50_000)) {
         let distinct: Vec<String> = seen.iter().map(|s| s.len().to_string()).collect();
         let last: Vec<String> = words.iter().map(|w| format!("{w:x}")).collect();
         tracing::info!(
@@ -1483,15 +1571,18 @@ static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
 /// Textures given their host copy since [`make_waiting`] last ran.
 #[cfg(windows)]
 static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// Lock-free mirror of `!MADE_LATE.is_empty()` so [`make_waiting`] skips
+/// locking on submissions with no newly-made textures.
+#[cfg(windows)]
+static HAS_MADE_LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Title texture `resource` was given its host copy (called under that
 /// texture's own lock: nothing else is locked here).
 #[cfg(windows)]
 pub(crate) fn texture_made(resource: usize) {
-    MADE_LATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(resource);
+    let mut made = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
+    made.push(resource);
+    HAS_MADE_LATE.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// The slot at `handle` was written with a view of texture `resource`,
@@ -1509,7 +1600,22 @@ fn wait_for(resource: usize, handle: u64) {
         }
         slots.len() > MOST
     };
-    if many {
+    // A small texture written through unordered access alone may be taken
+    // from the heap by index only, by the programs that write it and those
+    // that read it: no list would ever name it, and the slot would wait for
+    // ever (`crate::resource::made_with_its_view`).
+    static UNORDERED_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = !many && crate::resource::made_with_its_view(resource as This);
+    if now {
+        let n = UNORDERED_NOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(
+                n,
+                "host copies made for small unordered-access textures when their views were written into the view heap, since the start (VICTORY_UNORDERED_NOW_KB)"
+            );
+        }
+    }
+    if many || now {
         // Makes it, and notes it made.
         let _ = crate::resource::host_copy(resource as This);
     } else if !crate::resource::host_waits(resource as This) {
@@ -1524,7 +1630,14 @@ fn wait_for(resource: usize, handle: u64) {
 /// the thread that submits: a slot is read when a list runs.
 #[cfg(windows)]
 pub(crate) fn make_waiting() {
-    let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
+    if !HAS_MADE_LATE.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let made = {
+        let mut guard = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
+        HAS_MADE_LATE.store(false, std::sync::atomic::Ordering::Release);
+        std::mem::take(&mut *guard)
+    };
     for resource in made {
         let handles = WAITING
             .lock()
@@ -1567,18 +1680,28 @@ pub(crate) fn make_waiting() {
 /// counts them). So is one any of whose slots a draw's table showed after
 /// frame `cutoff` (the second result counts them): a texture drawn through
 /// a table every frame never asks for its host copy again, so its last use
-/// is old although it is on screen.
+/// is old although it is on screen. The fourth result: with
+/// `VICTORY_SAMPLED_MARKS=1`, the textures left out for the third reason
+/// that no shader marked since `cutoff` through any of their slots, and no
+/// table showed (`crate::sampled`): those eviction could take if it trusted
+/// the marks. With `VICTORY_SAMPLED_EVICT=1` it does, for those whose
+/// other slots are all a draw's to make again: their slots picked by index
+/// come with the others, flagged (the third field), and are queued again
+/// once a shader reads them (`crate::sampled::evicted`).
 #[cfg(windows)]
 #[allow(clippy::type_complexity)]
 pub(crate) fn evictable_slots(
     raws: &std::collections::HashMap<usize, usize>,
     frame: u64,
     cutoff: u64,
-) -> (std::collections::HashMap<usize, Vec<(usize, u32)>>, u64, u64) {
+) -> (std::collections::HashMap<usize, Vec<(usize, u32, bool)>>, u64, u64, Vec<usize>) {
     let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
-    let mut by_texture: std::collections::HashMap<usize, Vec<(usize, u32)>> = std::collections::HashMap::new();
+    let mut by_texture: std::collections::HashMap<usize, Vec<(usize, u32, bool)>> = std::collections::HashMap::new();
     let mut blocked = std::collections::HashSet::new();
+    // Blocked for another reason than being picked by index.
+    let mut other = std::collections::HashSet::new();
     let mut seen = std::collections::HashSet::new();
+    let mut sampled = std::collections::HashSet::new();
     {
         // (The heaps stay while the lock is held: `mirror`.)
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -1587,24 +1710,40 @@ pub(crate) fn evictable_slots(
             let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
                 continue;
             };
-            for (index, raw, ok, lately) in host.slots_showing(&set, frame, cutoff) {
+            for (index, raw, ok, lately, indexed) in host.slots_showing(&set, frame, cutoff) {
                 if lately {
                     seen.insert(raw);
                 }
-                if ok {
-                    by_texture.entry(raw).or_default().push((at, index));
-                } else {
+                if crate::sampled::sampled_since(index, cutoff).unwrap_or(true) {
+                    sampled.insert(raw);
+                }
+                if ok || indexed {
+                    by_texture.entry(raw).or_default().push((at, index, indexed));
+                }
+                if !ok {
                     blocked.insert(raw);
+                }
+                if !ok && !indexed {
+                    other.insert(raw);
                 }
             }
         }
     }
     let kept = seen.iter().filter(|raw| !blocked.contains(raw)).count() as u64;
-    by_texture.retain(|raw, _| !blocked.contains(raw) && !seen.contains(raw));
+    let cold = blocked
+        .iter()
+        .filter(|raw| !sampled.contains(raw) && !seen.contains(raw))
+        .filter_map(|raw| raws.get(raw).copied())
+        .collect();
+    let trusted = crate::sampled::evict_on();
+    by_texture.retain(|raw, _| {
+        !seen.contains(raw) && (!blocked.contains(raw) || trusted && !other.contains(raw) && !sampled.contains(raw))
+    });
     (
         by_texture.into_iter().filter_map(|(raw, slots)| Some((*raws.get(&raw)?, slots))).collect(),
         kept,
         blocked.len() as u64,
+        cold,
     )
 }
 
@@ -1613,9 +1752,9 @@ pub(crate) fn evictable_slots(
 /// ([`make_waiting`]) or after the draw that reads them through a table.
 /// Returns how many were made. Called before the host copy is let go.
 #[cfg(windows)]
-pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32)]) -> u64 {
+pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> u64 {
     let mut n = 0;
-    for &(at, index) in slots {
+    for &(at, index, indexed) in slots {
         // (The heap stays while the lock is held: `mirror`.)
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
         if !heaps.iter().any(|&(_, _, h)| h == at) {
@@ -1628,6 +1767,9 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32)]) -> u64 {
         };
         if host.texture_slot_evicted(index) {
             drop(heaps);
+            if indexed {
+                crate::sampled::evicted(at, index);
+            }
             let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
             let handles = waiting.entry(resource).or_default();
             if !handles.contains(&handle) {
@@ -1637,6 +1779,22 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32)]) -> u64 {
         }
     }
     n
+}
+
+/// Slot `index` of heap `at`, picked by index and put back to null by slot
+/// eviction, was read by a shader since (`crate::sampled`): queued again
+/// ([`HostHeap::texture_slot_sampled_again`]) if the heap is still there.
+#[cfg(windows)]
+pub(crate) fn sampled_again(at: usize, index: u32) {
+    // (The heap stays while the lock is held: `mirror`.)
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    if !heaps.iter().any(|&(_, _, h)| h == at) {
+        return;
+    }
+    // SAFETY: a registered heap, live while the lock is held.
+    if let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() {
+        host.texture_slot_sampled_again(index);
+    }
 }
 
 fn record(handle: u64, view: View) {
@@ -1901,9 +2059,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
         };
         #[cfg(windows)]
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step);
-        }
+        mirror_range(dst, count, step);
     }
 }
 
@@ -2507,5 +2663,51 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod audit_regressions {
+    use super::*;
+    #[test]
+    fn audit_range_matches_individual_with_aliases() {
+        let memory = [0u64; 16];
+        let start = memory.as_ptr() as u64;
+        let register = |start, count| {
+            let h = Box::new(Heap {
+                object: Object::new(&FUNCTIONS),
+                desc: HeapDesc {
+                    kind: 0,
+                    count,
+                    flags: SHADER_VISIBLE,
+                    nodes: 0,
+                },
+                start,
+                memory: None,
+                host: Default::default(),
+                pending: Default::default(),
+                written: None,
+            });
+            SHADER_HEAPS.write().unwrap().push((
+                start,
+                start + u64::from(count) * 32,
+                &*h as *const Heap as usize,
+            ));
+            h
+        };
+        let earlier = register(start + 32, 1);
+        let later = register(start, 3);
+        for i in 0..3 {
+            mirror(start + i * 32);
+        }
+        let take = || {
+            (
+                std::mem::take(&mut *earlier.pending.lock().unwrap()),
+                std::mem::take(&mut *later.pending.lock().unwrap()),
+            )
+        };
+        let expected = take();
+        mirror_range(start, 3, 32);
+        assert_eq!(take(), expected);
     }
 }

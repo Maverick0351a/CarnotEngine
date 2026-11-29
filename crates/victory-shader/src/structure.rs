@@ -193,27 +193,57 @@ impl Bools {
         }
     }
 
-    fn ite(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
+    fn known_ite(&self, f: Bool, g: Bool, h: Bool) -> Option<Bool> {
         if f == Bool::TRUE || g == h {
-            return g;
+            return Some(g);
         }
         if f == Bool::FALSE {
-            return h;
+            return Some(h);
         }
         if (g, h) == (Bool::TRUE, Bool::FALSE) {
-            return f;
+            return Some(f);
         }
-        if let Some(&r) = self.memo.get(&(f, g, h)) {
-            return r;
+        self.memo.get(&(f, g, h)).copied()
+    }
+
+    fn ite(&mut self, mut f: Bool, mut g: Bool, mut h: Bool) -> Bool {
+        struct Branch {
+            key: (Bool, Bool, Bool),
+            variable: u32,
+            high: (Bool, Bool, Bool),
+            low_result: Option<Bool>,
         }
-        let top = |b: Bool| self.nodes[b.0 as usize].0;
-        let v = top(f).min(top(g)).min(top(h));
-        let ((f0, f1), (g0, g1), (h0, h1)) = (self.split(f, v), self.split(g, v), self.split(h, v));
-        let lo = self.ite(f0, g0, h0);
-        let hi = self.ite(f1, g1, h1);
-        let r = self.mk(v, lo, hi);
-        self.memo.insert((f, g, h), r);
-        r
+
+        let mut pending: Vec<Branch> = Vec::new();
+        'descend: loop {
+            let Some(mut result) = self.known_ite(f, g, h) else {
+                let top = |b: Bool| self.nodes[b.0 as usize].0;
+                let variable = top(f).min(top(g)).min(top(h));
+                let (f0, f1) = self.split(f, variable);
+                let (g0, g1) = self.split(g, variable);
+                let (h0, h1) = self.split(h, variable);
+                pending.push(Branch {
+                    key: (f, g, h),
+                    variable,
+                    high: (f1, g1, h1),
+                    low_result: None,
+                });
+                (f, g, h) = (f0, g0, h0);
+                continue;
+            };
+            while let Some(branch) = pending.last_mut() {
+                if let Some(low) = branch.low_result {
+                    result = self.mk(branch.variable, low, result);
+                    self.memo.insert(branch.key, result);
+                    pending.pop();
+                } else {
+                    branch.low_result = Some(result);
+                    (f, g, h) = branch.high;
+                    continue 'descend;
+                }
+            }
+            return result;
+        }
     }
 
     fn and(&mut self, a: Bool, b: Bool) -> Bool {
@@ -931,6 +961,19 @@ impl<'a> Lanes<'a> {
         if let Some(&m) = self.other.get(&k) {
             return (m, false);
         }
+        // A scalar pair can be parked in two VGPR lanes and restored one
+        // dword at a time. The spill pass turns these into scalar moves.
+        // Recover the original lane predicate only when the two words
+        // still come from the same known mask, in their original order.
+        if self.p.wave64 {
+            let source = (self.move_source(k.0), self.move_source(k.1));
+            if source != k
+                && let Some(&m) = self.masks.get(&source)
+            {
+                self.masks.insert(k, m);
+                return (m, true);
+            }
+        }
         let p = self.p;
         let (m, derived) = match self.join(k) {
             Some(join) => join,
@@ -971,6 +1014,20 @@ impl<'a> Lanes<'a> {
         };
         cache.insert(k, m);
         (m, derived)
+    }
+
+    fn move_source(&self, mut value: Value) -> Value {
+        while let Some(&(b, i)) = self.defs.get(&value) {
+            let inst = &self.p.blocks[b].insts[i];
+            let [(Reg::S(_), source)] = inst.reads.as_slice() else {
+                break;
+            };
+            if inst.name() != "s_mov_b32" {
+                break;
+            }
+            value = *source;
+        }
+        value
     }
 
     /// A mask joined by phis at a block entry, and whether a mask coming in
@@ -1494,6 +1551,23 @@ mod tests {
     }
 
     #[test]
+    fn selecting_lane_masks_preserves_both_branches() {
+        let mut b = Bools::new();
+        let atoms: Vec<_> = (0..8).map(|i| b.atom(Atom::Lane(Value(i)), 0)).collect();
+        let parity = atoms[..6].iter().copied().fold(Bool::FALSE, |p, a| b.xor(p, a));
+        let selected = b.ite(parity, atoms[6], atoms[7]);
+        assert_eq!(b.ite(parity, atoms[6], atoms[7]), selected);
+        for bits in 0u32..256 {
+            let mut node = selected;
+            while let Some((Atom::Lane(Value(i)), low, high)) = b.node(node) {
+                node = if bits & (1 << i) != 0 { high } else { low };
+            }
+            let output = if (bits & 63).count_ones() % 2 == 1 { 6 } else { 7 };
+            assert_eq!(node == Bool::TRUE, bits & (1 << output) != 0);
+        }
+    }
+
+    #[test]
     fn a_search_that_remembers_answers_as_one_made_anew() {
         // Functions of 12 variables put together at random, and conditions
         // of two to five of them (repeats and constants among them), under
@@ -1752,6 +1826,32 @@ mod tests {
                 Some((Atom::Lane(lo), Bool::FALSE, Bool::TRUE)),
                 "{reader:#x}: vcc_hi was zeroed after the compare"
             );
+        }
+    }
+
+    #[test]
+    fn split_scalar_copies_across_a_branch_preserve_both_words_of_a_wave64_mask() {
+        for (high, intact) in [(0xBE83_036B, true), (0xBE83_036A, false)] {
+            let p = build(
+                &[
+                    0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+                    0xBE84_046A, // s_mov_b64 s[4:5], vcc
+                    0xBF06_0100, // s_cmp_eq_u32 s0, s1
+                    0xBF85_0004, // s_cbranch_scc1 -> join at 32
+                    0xBE82_036A, // s_mov_b32 s2, vcc_lo
+                    high,        // s_mov_b32 s3, vcc_hi (or vcc_lo)
+                    0xBE84_0302, // s_mov_b32 s4, s2
+                    0xBE85_0303, // s_mov_b32 s5, s3
+                    0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+                    0x7E02_0280, // v_mov_b32 v1, 0
+                    S_ENDPGM,
+                ],
+                true,
+            );
+            let s = structure(&p).unwrap();
+            let compare = p.blocks[0].insts[0].write(Reg::S(VCC)).unwrap();
+            let restored = p.blocks[2].insts[0].write(Reg::S(EXEC)).unwrap();
+            assert_eq!(s.masks[&restored] == s.masks[&compare], intact);
         }
     }
 

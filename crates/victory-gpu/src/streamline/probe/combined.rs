@@ -63,7 +63,17 @@ impl Combined {
             "optimal settings failed: code={code}, render={render:?}"
         ));
     }
-    calls().optimal.push((output, mode, Some(render)));
+    // As `streamline` records an answer: the optimal render size, then the
+    // mode's minimum and maximum.
+    calls().optimal.push((
+        output,
+        mode,
+        Some([
+            render,
+            [settings.render_width_min, settings.render_height_min],
+            [settings.render_width_max, settings.render_height_max],
+        ]),
+    ));
     let d = &host.device;
     let colour = texture(
         d,

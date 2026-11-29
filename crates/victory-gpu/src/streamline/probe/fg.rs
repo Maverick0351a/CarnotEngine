@@ -149,7 +149,7 @@ fn run(size: [u32; 2], frames: u32, lifecycle: bool, focus_wait: std::time::Dura
                 *lock(&SUBMITTED) = Some(Noted { id:token.unwrap_or_else(||NEXT_ID.fetch_add(1,Relaxed)+1),
                     depth:Source::Fixed(s.depth.clone(),SHADER_READ),
                     motion:Source::Fixed(s.motion.clone(),SHADER_READ),camera:s.camera,frame_ms:16.7 });
-                host.present_planes(&s.out, SHADER_READ, Some((&s.overlay, SHADER_READ)), frame)
+                host.present_planes(&s.out, SHADER_READ, Some((&s.overlay, SHADER_READ)), frame, false)
                     .ok_or("combined present/resize failed")?;
             } else if let Some(fixture) = &fixture {
             let camera = plan::Camera { jitter:[0.0;2], motion_scale:[1.0;2], render:output, output,
@@ -158,7 +158,8 @@ fn run(size: [u32; 2], frames: u32, lifecycle: bool, focus_wait: std::time::Dura
                 depth:Source::Fixed(fixture.depth.clone(),SHADER_READ),
                 motion:Source::Fixed(fixture.motion.clone(),SHADER_READ),camera,frame_ms:16.7 });
             lock(&HUD_SUBMITTED).push(Copied { id:frame,target:fixture.base.as_raw() as usize,texture:fixture.hud.clone() });
-            host.present_planes(&fixture.base, SHADER_READ, None, frame).ok_or("present/resize failed")?;
+            // (A synthetic frame, never a movie.)
+            host.present_planes(&fixture.base, SHADER_READ, None, frame, false).ok_or("present/resize failed")?;
             }
             let presented = Instant::now();
             crate::host::settle_for_fence();
