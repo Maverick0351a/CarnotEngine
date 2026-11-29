@@ -410,29 +410,36 @@ void gather(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
-    float whole = 0;
-    float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
-    for (uint i = 0; i < CELLS; i++) {
-        float4 c = cells[CELLS + 1 + i];
-        float3 L = cells[i].rgb;
-        float3 d = c.xyz - p;
-        float dd = dot(d, d);
-        float w = c.w / (dd + r2);
-        float3 dir = d / sqrt(dd + 0.25 * r2);
-        whole += w;
-        toward += w * dir;
-        light += w * L;
-        red += w * L.r * dir;
-        green += w * L.g * dir;
-        blue += w * L.b * dir;
+    // Share the weighted direction between the three colour moments; each
+    // fourth component accumulates the corresponding scalar weight.
+    float4 direction = 0, red = 0, green = 0, blue = 0;
+    [loop]
+    for (uint pair = 0; pair < CELLS; pair += 2) {
+        [unroll]
+        for (uint lane = 0; lane < 2; lane++) {
+            uint i = pair + lane;
+            float4 c = cells[CELLS + 1 + i];
+            float3 L = cells[i].rgb;
+            float3 d = c.xyz - p;
+            float dd = dot(d, d);
+            float w = c.w / (dd + r2);
+            float3 weighted_dir = (w * rsqrt(dd + 0.25 * r2)) * d;
+            float4 contribution = float4(weighted_dir, w);
+            direction += contribution;
+            red += contribution * L.r;
+            green += contribution * L.g;
+            blue += contribution * L.b;
+        }
     }
-    whole = max(whole, 1e-6);
-    light /= whole;
-    toward /= whole;
+    float whole = max(direction.w, 1e-6);
+    float3 toward = direction.xyz / whole;
+    red /= whole;
+    green /= whole;
+    blue /= whole;
     uint at0 = (at.y * PX + at.x) * 3;
-    points[at0] = float4(red / whole - light.r * toward, light.r);
-    points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
-    points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+    points[at0] = float4(red.xyz - red.w * toward, red.w);
+    points[at0 + 1] = float4(green.xyz - green.w * toward, green.w);
+    points[at0 + 2] = float4(blue.xyz - blue.w * toward, blue.w);
 }
 #endif
 
@@ -1502,6 +1509,115 @@ mod tests {
             return;
         };
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+    }
+
+    #[test]
+    fn gather_preserves_weighted_light_and_directions_across_the_grid() {
+        use crate::indirect::tests::WarpHarness;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_SAMPLE_DESC};
+
+        let Some(mut gpu) = WarpHarness::new() else { return };
+        let (cells, cell_data, _) = gpu.shared_buffer(CELL_BYTES);
+        let (points, point_data, _) = gpu.shared_buffer(POINT_BYTES);
+        let pass = make(&gpu.device, |size| match size {
+            CELL_BYTES => Some(cells.clone()),
+            POINT_BYTES => Some(points.clone()),
+            _ => None,
+        }).expect("ambient passes");
+        let (upload, depth_data, _) = gpu.upload_buffer(256);
+        let positions = [-1.0f32, 2.0];
+        let lights = [[0.2f32, 0.4, 0.6], [0.8, 0.1, 0.3]];
+
+        // SAFETY: the mappings, descriptor heap and depth texture belong to
+        // this test and stay alive through the fenced dispatch.
+        unsafe {
+            cell_data.write_bytes(0, CELL_BYTES as usize);
+            point_data.write_bytes(0xff, POINT_BYTES as usize);
+            let cells = cell_data.cast::<[f32; 4]>();
+            // Two nonzero cells at opposite ends exercise both iterations
+            // of the pair loop and its first and last pairs.
+            for (sample, i) in [0, CELLS as usize - 1].into_iter().enumerate() {
+                let [r, g, b] = lights[sample];
+                cells.add(i).write([r, g, b, 1.0]);
+                cells.add(CELLS as usize + 1 + i).write([positions[sample], 0.0, 1.0, 1.0]);
+            }
+            depth_data.cast::<f32>().write(0.1);
+            let mut depth: Option<ID3D12Resource> = None;
+            gpu.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 1, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                    Format: DXGI_FORMAT_R32_FLOAT,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COPY_DEST, None, &mut depth,
+            ).unwrap();
+            let depth = depth.unwrap();
+            let source = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&upload),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R32_FLOAT, Width: 1, Height: 1, Depth: 1, RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            let target = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&depth),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let views: ID3D12DescriptorHeap = gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                ..Default::default()
+            }).unwrap();
+            gpu.device.CreateShaderResourceView(&depth, None, views.GetCPUDescriptorHandleForHeapStart());
+            let list = &gpu.list;
+            list.CopyTextureRegion(&target, 0, 0, 0, &source, None);
+            list.ResourceBarrier(&[crate::host::transition(
+                &depth, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )]);
+            list.SetDescriptorHeaps(&[Some(views.clone())]);
+            list.SetComputeRootSignature(&pass.root);
+            list.SetPipelineState(&pass.gather);
+            let constants = [0, 0, 0, 0, 0.1f32.to_bits(), 0.65f32.to_bits(), 1, 1, 0, 0, 0, 0, 0, 0];
+            list.SetComputeRoot32BitConstants(0, 14, constants.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, views.GetGPUDescriptorHandleForHeapStart());
+            list.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+            list.Dispatch(20, 45, 1);
+            gpu.submit_and_wait();
+        }
+
+        // One depth texel places every probe at (0, 0, 1). The other cells'
+        // zero weights leave just the two active cells' terms.
+        let r2 = 0.2525f64;
+        let x = positions.map(f64::from);
+        let weights = x.map(|x| 1.0 / (x * x + r2));
+        let dirs = x.map(|x| x / (x * x + 0.25 * r2).sqrt());
+        let whole = weights[0] + weights[1];
+        let mean = |values: [f64; 2]| (weights[0] * values[0] + weights[1] * values[1]) / whole;
+        let toward = mean(dirs);
+        let expected: [[f64; 4]; 3] = std::array::from_fn(|c| {
+            let light = lights.map(|rgb| f64::from(rgb[c]));
+            let average = mean(light);
+            [mean([light[0] * dirs[0], light[1] * dirs[1]]) - average * toward, 0.0, 0.0, average]
+        });
+        // SAFETY: the fenced dispatch has finished writing this mapping.
+        let actual = unsafe { std::slice::from_raw_parts(point_data.cast::<[[f32; 4]; 3]>(), POINT_BYTES as usize / 48) };
+        for (i, point) in actual.iter().enumerate() {
+            for (c, (actual, expected)) in point.iter().flatten().zip(expected.iter().flatten()).enumerate() {
+                assert!((f64::from(*actual) - expected).abs() < 1e-5, "point {i}, component {c}: {actual} != {expected}");
+            }
+        }
     }
 
     fn pack_rgb9e5(c: [f32; 3]) -> u32 {
