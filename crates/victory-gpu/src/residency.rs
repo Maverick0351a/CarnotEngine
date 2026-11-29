@@ -17,8 +17,9 @@ pub(crate) fn memory_status() -> Option<MEMORYSTATUSEX> {
 
 /// What is left to commit, as the layer's decisions count it: what is left
 /// under the system's commit limit now, plus what its pagefiles may still
-/// grow by ([`commit_growth`]).
-fn available_commit(status: &MEMORYSTATUSEX) -> u64 {
+/// grow by ([`commit_growth`]). The memory guard (`crate::memguard`) counts
+/// the same.
+pub(crate) fn available_commit(status: &MEMORYSTATUSEX) -> u64 {
     status.ullAvailPageFile.saturating_add(commit_growth(status))
 }
 
