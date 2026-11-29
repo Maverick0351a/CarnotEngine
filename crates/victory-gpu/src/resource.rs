@@ -3974,6 +3974,20 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
     footprint(&d).map(|f| f.size)
 }
 
+/// The bytes of title memory a texture resource takes; `None` for a buffer,
+/// a null handle, or a description without a size.
+#[cfg(windows)]
+pub(crate) fn texture_bytes(this: This) -> Option<u64> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    footprint(&r.desc).map(|f| f.size)
+}
+
 /// The resource [`texture_at`] made for a texture placed at `address` with
 /// the description `desc`, if it has made one: never made here (for the
 /// frame listing, which must not count as a use).
@@ -6030,5 +6044,31 @@ float4 lit() : SV_Target { return 1.0; }
         resource_release(newer);
         resource_release(older);
         assert!(TARGET_TEXTURES[1].load(Relaxed) >= released + 2);
+    }
+
+    #[test]
+    fn texture_bytes_sizes_textures_and_skips_buffers_and_null() {
+        let null = std::ptr::null();
+        assert_eq!(texture_bytes(null), None, "null resource has no texture footprint");
+
+        let tex_desc = texture(64, 64, 28, 1);
+        let expected = footprint(&tex_desc).map(|f| f.size);
+        assert!(expected.is_some_and(|n| n >= 64 * 64 * 4));
+        let mut tex = null;
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &tex_desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut tex),
+            S_OK
+        );
+        assert_eq!(texture_bytes(tex), expected);
+        resource_release(tex);
+
+        let buf_desc = ResourceDesc { dimension: BUFFER, width: 4096, height: 1, depth_or_array_size: 1, mip_levels: 1, ..tex_desc };
+        let mut buf = null;
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &buf_desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut buf),
+            S_OK
+        );
+        assert_eq!(texture_bytes(buf), None, "buffers must not report a texture footprint");
+        resource_release(buf);
     }
 }
