@@ -174,6 +174,15 @@ pub(crate) enum C {
     /// Full waits of the title left out for following one with only
     /// bindings since (`VICTORY_WAIT_SHARE`).
     WaitsLeftOut,
+    /// The title's own unordered access barriers (in `list::barrier`), on
+    /// every resource and on one; of them, and of the waits for buffers
+    /// with them, those a wait for every resource in the same call covers,
+    /// and those after nothing that writes since our last full wait
+    /// (`VICTORY_UAV_FOLD`).
+    UavGlobals,
+    UavOnResources,
+    UavFolded,
+    UavQuiet,
 }
 // (Raised from 80 when the PR wave took the counters past it.)
 const COUNTERS: usize = 128;
@@ -1908,6 +1917,15 @@ pub(crate) fn log(frames: f64) {
          slots",
         c[C::FreshSameUsed as usize],
         c[C::FreshSameUsedSlots as usize]
+    );
+    tracing::info!(
+        "  the title's own unordered access barriers, per frame: {:.0} on every resource, {:.0} on one; \
+         {:.0} covered by another in the same call, {:.0} after nothing that writes (VICTORY_UAV_FOLD {})",
+        c[C::UavGlobals as usize],
+        c[C::UavOnResources as usize],
+        c[C::UavFolded as usize],
+        c[C::UavQuiet as usize],
+        if crate::list::uav_fold() { "on" } else { "off" }
     );
     let barriers = GROUP_BARRIERS.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut barriers: Vec<_> = barriers.into_iter().flatten().collect();
