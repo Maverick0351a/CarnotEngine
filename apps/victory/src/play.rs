@@ -1366,6 +1366,29 @@ fn keep_ram() {
     }
 }
 
+/// What a plain `victory play` puts into the environment, for `shaders`, `warm` and
+/// `preload` run on their own: several of these switches are part of the shader cache
+/// key, so translations and pipelines made without them are not the ones a start looks for.
+/// A variable already set stays as it is, and a start's `--set` is not known here (as a
+/// `preload` that `play` runs gets those through the environment it already has).
+pub(crate) fn apply_defaults() {
+    #[derive(clap::Parser)]
+    struct Plain {
+        #[command(flatten)]
+        play: Play,
+    }
+    use clap::Parser;
+    let Ok(home) = home() else { return };
+    let menu = parse_menu(&std::fs::read_to_string(home.join("victory-settings.txt")).unwrap_or_default());
+    let (s, _) = settings(&Plain::parse_from(["play"]).play, &menu, None);
+    // SAFETY: before anything else is set up: no other thread of ours runs yet.
+    unsafe {
+        for (k, v) in s.iter().filter(|(k, _)| std::env::var_os(k).is_none()) {
+            std::env::set_var(k, v);
+        }
+    }
+}
+
 /// A PowerShell word holding `text` as it is.
 fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
