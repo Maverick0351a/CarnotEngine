@@ -6981,6 +6981,13 @@ impl<'a> Lower<'a> {
                     .op(c, "unary.i32", Attr::ReadNone, self.s.t.i32, 30, &[a]);
                 (r, None)
             }
+            "s_sext_i32_i8" | "s_sext_i32_i16" => {
+                // Shift the byte or half to the top, then back arithmetically.
+                let a = src32(self, 0)?;
+                let k = self.s.m.i32(if name == "s_sext_i32_i8" { 24 } else { 16 });
+                let a = self.s.m.bin(c, Bin::Shl, a, k);
+                (self.s.m.bin(c, Bin::AShr, a, k), None)
+            }
             "s_not_b32" => {
                 let a = src32(self, 0)?;
                 let ones = self.s.m.i32(u32::MAX);
@@ -7135,6 +7142,18 @@ impl<'a> Lower<'a> {
                     let nb = self.s.m.bin(c, Bin::Xor, bit, ones);
                     (self.s.m.bin(c, Bin::And, old, nb), None)
                 }
+            }
+            "s_absdiff_i32" => {
+                // As the ISA defines it: D = S0 - S1 (wrapping), then
+                // D = -D if D is negative; SCC: the result is not 0. With
+                // an overflowing difference this is not the mathematical
+                // |a - b| (i32::MIN - 1 gives 0x7fffffff).
+                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                let d = self.s.m.bin(c, Bin::Sub, a, b);
+                let z = self.s.m.i32(0);
+                let negative = self.s.m.cmp(c, pred::SLT, d, z);
+                let flipped = self.s.m.bin(c, Bin::Sub, z, d);
+                (self.s.m.select(c, negative, flipped, d), None)
             }
             "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
                 // Two 16-bit halves in one dword, the first operand's in the
@@ -9522,6 +9541,38 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.cast(c, op, a, self.s.t.f32);
                 float(self, r)
             }
+            "v_ldexp_f32" => {
+                // a times 2^n. DXIL has no ldexp, so n (clamped to +-300,
+                // past which every finite a saturates to 0 or infinity
+                // anyway) is applied as three exact power-of-two factors,
+                // n/3, n/3 and the rest (at most 101 in size), each built
+                // from its exponent bits, so every factor is a normal f32.
+                // The running product moves monotonically from a towards
+                // the result, so it overflows or underflows only where the
+                // result itself does.
+                let (a, n) = (f(self, 0)?, s(self, 1)?);
+                let (lo, hi) = (self.s.m.i32(-300i32 as u32), self.s.m.i32(300));
+                let i32t = self.s.t.i32;
+                let n = self
+                    .s
+                    .op(c, "binary.i32", Attr::ReadNone, i32t, 37, &[n, lo]);
+                let n = self
+                    .s
+                    .op(c, "binary.i32", Attr::ReadNone, i32t, 38, &[n, hi]);
+                let three = self.s.m.i32(3);
+                let third = self.s.m.bin(c, Bin::SDiv, n, three);
+                let two_thirds = self.s.m.bin(c, Bin::Add, third, third);
+                let rest = self.s.m.bin(c, Bin::Sub, n, two_thirds);
+                let (bias, shift) = (self.s.m.i32(127), self.s.m.i32(23));
+                let mut r = a;
+                for e in [third, third, rest] {
+                    let e = self.s.m.bin(c, Bin::Add, e, bias);
+                    let bits = self.s.m.bin(c, Bin::Shl, e, shift);
+                    let factor = self.s.m.cast(c, Cast::Bitcast, bits, self.s.t.f32);
+                    r = self.s.m.bin(c, Bin::Mul, r, factor);
+                }
+                float(self, r)
+            }
             "v_cvt_off_f32_i4" => {
                 // The low nibble as a signed 4-bit integer, over 16.
                 let a = s(self, 0)?;
@@ -11059,6 +11110,23 @@ impl<'a> Lower<'a> {
                 let a = self.s.m.bin(c, op, a, sh);
                 let b = self.s.m.bin(c, Bin::Shl, b, sh);
                 let b = self.s.m.bin(c, op, b, sh);
+                let m = self.s.m.bin(c, Bin::Mul, a, b);
+                self.s.m.bin(c, Bin::Add, m, d)
+            }
+            "v_mad_u32_u16" | "v_mad_i32_i16" => {
+                // 16-bit multiplicands (op_sel picks their halves), a 32-bit
+                // addend.
+                let (a, b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
+                let d = s(self, 2)?;
+                let (a, b) = if name == "v_mad_i32_i16" {
+                    let k16 = k(self, 16);
+                    let a = self.s.m.bin(c, Bin::Shl, a, k16);
+                    let a = self.s.m.bin(c, Bin::AShr, a, k16);
+                    let b = self.s.m.bin(c, Bin::Shl, b, k16);
+                    (a, self.s.m.bin(c, Bin::AShr, b, k16))
+                } else {
+                    (a, b)
+                };
                 let m = self.s.m.bin(c, Bin::Mul, a, b);
                 self.s.m.bin(c, Bin::Add, m, d)
             }
