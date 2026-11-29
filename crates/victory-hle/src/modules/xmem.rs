@@ -147,6 +147,105 @@ const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// panels and faces (#218). Kept here: this crate does not depend on the shader crate.
 const TITLE_TOP_BITS: u32 = 37;
 
+/// Address space kept free for the title in [4 GiB, 2^37) from the start
+/// (`VICTORY_TITLE_SPARE_MB`, 8,192 by default, 0: none). On some PCs the
+/// window is full by the time the title asks for its 6.5 GB heap
+/// (`XMemVirtualAlloc refused size=6538919936 ... os error 8`, then the
+/// crash at +0x1e6c284): reservations made after ours take it. The spare
+/// is given back and the title's request is tried again.
+static TITLE_SPARE: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+
+/// Reserves [`TITLE_SPARE`] (address space only); call it first thing.
+pub fn reserve_title_spare() {
+    const MEM_TOP_DOWN: u32 = 0x10_0000;
+    let mb = std::env::var("VICTORY_TITLE_SPARE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(8192);
+    if mb == 0 {
+        return;
+    }
+    let (lowest, highest) = address_range(0);
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: lowest as *mut c_void,
+        HighestEndingAddress: highest as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: a fresh reservation; the parameter points at `requirements`,
+    // which outlives the call.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            mb << 20,
+            MEM_RESERVE | MEM_TOP_DOWN,
+            PAGE_NOACCESS,
+            &mut parameter,
+            1,
+        )
+    };
+    if at.is_null() {
+        tracing::warn!(mb, error = %std::io::Error::last_os_error(), "title spare not reserved");
+        return;
+    }
+    *TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner()) = at as usize;
+    tracing::info!(mb, at = format_args!("{at:p}"), "address space kept for the title (VICTORY_TITLE_SPARE_MB)");
+}
+
+/// Gives [`TITLE_SPARE`] back: whether there was one.
+fn release_title_spare() -> bool {
+    let mut spare = TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    if *spare == 0 {
+        return false;
+    }
+    // SAFETY: our own reservation, nothing in it.
+    let freed = unsafe { VirtualFree(*spare as *mut c_void, 0, MEM_RELEASE) } != 0;
+    *spare = 0;
+    freed
+}
+
+/// The largest free run of addresses in [`lowest`, `highest`], and how many
+/// free runs there are: said when a reservation there is refused.
+fn largest_free_gap(lowest: usize, highest: usize) -> (usize, usize) {
+    const MEM_FREE: u32 = 0x1_0000;
+    let (mut at, mut best, mut runs) = (lowest, 0usize, 0usize);
+    while at < highest {
+        // SAFETY: plain data, filled by the call.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is an out-parameter of the right size.
+        let n = unsafe {
+            VirtualQueryEx(GetCurrentProcess(), at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
+        };
+        if n == 0 || info.RegionSize == 0 {
+            break;
+        }
+        let end = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(highest);
+        if info.State == MEM_FREE {
+            runs += 1;
+            best = best.max(end - at);
+        }
+        at = end;
+    }
+    (best, runs)
+}
+
+/// For tests: `VICTORY_TEST_REFUSE_MB=<n>` acts as if Windows refused the
+/// title's first reservation of `n` MiB (rounded down) at an address of our
+/// choice: 6236 for its 6.5 GB heap.
+fn refuse_for_test(size: usize) -> bool {
+    static AT_LEAST: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(at_least) = *AT_LEAST.get_or_init(|| {
+        std::env::var("VICTORY_TEST_REFUSE_MB").ok()?.trim().parse::<usize>().ok().map(|mb| mb << 20)
+    }) else {
+        return false;
+    };
+    size >> 20 == at_least >> 20 && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
 /// title's big pools would otherwise crowd out) up to 46 down to 40 bits
@@ -249,7 +348,26 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
-    let mut at = allocate(kind);
+    let mut at = if constrained && refuse_for_test(size) { std::ptr::null_mut() } else { allocate(kind) };
+    if at.is_null() && constrained {
+        let error = std::io::Error::last_os_error();
+        let (gap, runs) = largest_free_gap(lowest, highest);
+        let spare = release_title_spare();
+        if spare {
+            at = allocate(kind);
+        }
+        tracing::warn!(
+            size,
+            kind = format_args!("{kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            %error,
+            largest_free_mb = gap >> 20,
+            free_runs = runs,
+            spare_given_back = spare,
+            at = format_args!("{at:p}"),
+            "XMemVirtualAlloc: no room at first in the title's window"
+        );
+    }
     if at.is_null() && watch_placement {
         // Keep the title's placement usable if the host refuses to watch it.
         kind &= !MEM_WRITE_WATCH;

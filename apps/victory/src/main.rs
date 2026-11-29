@@ -599,6 +599,8 @@ fn main() -> Result<()> {
     // Before anything else can take the address space it needs.
     #[cfg(windows)]
     victory_hle::reserve_upload_space();
+    #[cfg(windows)]
+    victory_hle::modules::xmem::reserve_title_spare();
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if std::env::var_os("VICTORY_AUDIO_CAPTURE").is_some() {
