@@ -2100,8 +2100,8 @@ impl State {
         self.targets_synced = false;
         self.last_depth_state = 0;
         self.targets.clear();
-        let mut views = Vec::with_capacity(handles.len());
-        let mut keys = Vec::with_capacity(handles.len());
+        let mut views = Few::<_, 8>::default();
+        let mut keys = Few::<_, 8>::default();
         for &h in handles {
             let Some(record) = crate::descriptor::rtv_record(h) else {
                 once!(
@@ -2146,10 +2146,12 @@ impl State {
             crate::capture::note_target(record.resource);
             Some((texture, record.key(), desc))
         });
-        let now = (keys, dsv.as_ref().map(|&(texture, key, _)| (texture.as_raw() as usize, key)));
+        let depth_key = dsv.as_ref().map(|&(texture, key, _)| (texture.as_raw() as usize, key));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
-            && self.host_targets.as_ref().is_some_and(|bound| bound.keys == now)
+            && self.host_targets.as_ref().is_some_and(|bound| {
+                bound.keys.0.as_slice() == &*keys && bound.keys.1 == depth_key
+            })
         {
             return;
         }
@@ -2160,7 +2162,7 @@ impl State {
                 None => (w, h),
             });
         };
-        for &(texture, ref desc) in &views {
+        for &(texture, ref desc) in views.iter() {
             if let Some(t) = texture
                 && let Some(b) = rtv_bounds(t, desc.as_ref())
             {
@@ -2173,8 +2175,8 @@ impl State {
         let bounds_changed = self.target_bounds != bounds;
         self.target_bounds = bounds;
         let bound = BoundTargets {
-            keys: now,
-            colour: views.into_iter().map(|(texture, desc)| (texture.cloned(), desc)).collect(),
+            keys: (keys.to_vec(), depth_key),
+            colour: views.iter().map(|&(texture, desc)| (texture.cloned(), desc)).collect(),
             depth: dsv.map(|(texture, _, desc)| (texture.clone(), desc)),
         };
         bound.restore(list, host);
