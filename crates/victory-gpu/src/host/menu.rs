@@ -898,8 +898,10 @@ impl Buffers {
 pub(super) struct Menu {
     /// The values chosen, by item (as at start until changed).
     values: Vec<String>,
-    /// The values at start.
+    /// The values at start, then at the last save: [`Menu::save`] writes what differs.
     started: Vec<String>,
+    /// The values at start, never changed: one the list lacks stays in [`Menu::change`]'s cycle.
+    launched: Vec<String>,
     /// The line picked: an item, or an action after them.
     at: usize,
     note: String,
@@ -936,7 +938,7 @@ impl Menu {
                 }
             })
             .collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
+        Menu { started: values.clone(), launched: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
     }
 
     fn open() -> bool {
@@ -1115,17 +1117,23 @@ impl Menu {
         out
     }
 
-    /// Changes item `i` by `step` (+1 / -1) through its values.
+    /// Changes item `i` by `step` (+1 / -1) through its values, and the one it started with if
+    /// the list lacks it (set by hand, as `VICTORY_AMBIENT=1.5`): after the last one.
     fn change(&mut self, i: usize, step: isize) {
         let item = &ITEMS[i];
-        let n = item.values().len() as isize;
-        let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
+        let listed = item.values();
+        let own = self.launched.get(i).filter(|v| index_of(item, v).is_none());
+        let n = (listed.len() + usize::from(own.is_some())) as isize;
+        let now = index_of(item, &self.values[i])
+            .or_else(|| (own == Some(&self.values[i])).then_some(listed.len()))
+            .map_or(-1, |x| x as isize);
         let mut next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
         // No DLAA on Series S (`S_MODES`): the DLSS line goes past it.
-        if item.var == DLSS && item.values()[next as usize].0 == "dlaa" && self.value(CONSOLE) == "series-s" {
+        if item.var == DLSS && listed.get(next as usize).is_some_and(|(v, _)| *v == "dlaa") && self.value(CONSOLE) == "series-s" {
             next = (next + step.signum()).rem_euclid(n);
         }
-        self.values[i] = item.values()[next as usize].0.to_owned();
+        // Past the list: `own`, the only value there.
+        self.values[i] = listed.get(next as usize).map_or_else(|| own.cloned().unwrap_or_default(), |(v, _)| (*v).to_owned());
         if live(item) {
             self.apply_live(i);
         }
@@ -1206,7 +1214,13 @@ impl Menu {
                 continue;
             }
             kept.retain(|(k, _)| k != item.var);
-            kept.push((item.var.to_owned(), self.values[i].clone()));
+            // A launcher's choice back to NOT SET: no line. An empty one would override the
+            // launcher's own option (`VICTORY_MENU_CONSOLE=` reads as Series X).
+            let value = &self.values[i];
+            if value.is_empty() && item.var.starts_with("VICTORY_MENU_") && index_of(item, value).is_none() {
+                continue;
+            }
+            kept.push((item.var.to_owned(), value.clone()));
         }
         let mut text = String::from("# Saved by the F1 menu; applied over the play settings at every start (an empty value: unset).\r\n");
         for (k, v) in &kept {
@@ -1787,6 +1801,9 @@ mod binds {
 mod tests {
     use super::*;
 
+    /// Held by the tests that set where [`settings_file`] points: they run in one process.
+    static SETTINGS_FILE_ENV: Mutex<()> = Mutex::new(());
+
     /// Every setting says what it does under the list, in lines that fit the box and that the
     /// menu's letters can draw.
     #[test]
@@ -1826,6 +1843,8 @@ mod tests {
                 }
             }
         }
+        // Declared before `_restore`: the variables are put back while it is still held.
+        let _env = SETTINGS_FILE_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let _restore = Restore(["VICTORY_MENU_FILE", "VICTORY_SHADOW_LIFT"].map(|key| (key, std::env::var_os(key))).into());
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("victory-settings.txt");
@@ -1836,7 +1855,7 @@ mod tests {
         }
         let row = ITEMS.iter().position(|i| i.var == "VICTORY_SHADOW_LIFT").unwrap();
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        let mut menu = Menu { started: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { started: values.clone(), launched: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         assert_eq!(shown_value(&ITEMS[row], ""), "0% (OFF)");
         assert!(live(&ITEMS[row]));
         for percent in 1..=10 {
@@ -1943,12 +1962,13 @@ mod tests {
     fn a_change_is_saved_at_once_however_the_game_was_started() {
         let home = std::env::temp_dir().join(format!("victory-menu-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        // SAFETY: no other test in this crate reads these two.
+        let _env = SETTINGS_FILE_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the other test that sets one of these two takes the same lock.
         unsafe {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
@@ -1966,6 +1986,25 @@ mod tests {
         assert!(text.lines().any(|line| line == "VICTORY_MENU_DLSS=quality"));
         assert!(text.lines().any(|line| line == "VICTORY_MENU_FPS=60"));
 
+        // A value set by hand, picked again after a save, is written again as it was.
+        let ambient = ITEMS.iter().position(|i| i.var == "VICTORY_AMBIENT").expect("in the menu");
+        menu.values[ambient] = "constant:0.25".to_owned();
+        menu.launched = menu.values.clone();
+        menu.started = menu.values.clone();
+        menu.change_and_save(ambient, 1);
+        menu.change_and_save(ambient, -1);
+        let text = std::fs::read_to_string(home.join("victory-settings.txt")).unwrap();
+        assert!(text.lines().any(|line| line == "VICTORY_AMBIENT=constant:0.25"), "{text}");
+        // A launcher's choice back to NOT SET leaves no line of its own.
+        let console = ITEMS.iter().position(|i| i.var == CONSOLE).expect("in the menu");
+        menu.values[console].clear();
+        menu.launched = menu.values.clone();
+        menu.started = menu.values.clone();
+        menu.change_and_save(console, 1);
+        menu.change_and_save(console, -1);
+        let text = std::fs::read_to_string(home.join("victory-settings.txt")).unwrap();
+        assert!(!text.contains(CONSOLE), "{text}");
+
         // Every note fits the box and has its letters.
         for note in [menu.note.as_str(), "SAVED. ON NOW", "SAVED. APPLIES AT THE NEXT START", "NO FOLDER FOR THE SETTINGS FILE"] {
             assert!(note.len() <= COLUMNS as usize, "{note}");
@@ -1976,7 +2015,7 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         for at in 0..ITEMS.len() + ACTIONS.len() {
             menu.at = at;
@@ -1991,7 +2030,7 @@ mod tests {
 
     #[test]
     fn the_link_is_always_right_under_the_note() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         for note in ["", "SAVED"] {
             menu.note = note.to_owned();
@@ -2091,7 +2130,7 @@ mod tests {
 
     #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
@@ -2155,7 +2194,7 @@ mod tests {
         let b = binds::Binds::of(&edited);
         assert_eq!((b.value("rt").as_str(), b.value("Y").as_str(), b.value("LB").as_str()), ("MOUSE1", "E", ""));
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
         menu.started = menu.values.clone();
         let mut fixed = [BINDS_TITLE, BINDS_HELP, BINDS_BACK, BINDS_OFF, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
         fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
@@ -2177,7 +2216,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {
@@ -2186,6 +2225,30 @@ mod tests {
         assert_eq!(menu.values[0], ITEMS[0].values[0].0);
         menu.change(0, -1);
         assert_eq!(menu.values[0], ITEMS[0].values[n - 1].0);
+    }
+
+    #[test]
+    fn a_value_set_by_hand_stays_in_the_cycle_both_ways() {
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let ambient = ITEMS.iter().position(|i| i.var == "VICTORY_AMBIENT").expect("in the menu");
+        let listed = ITEMS[ambient].values;
+        for own in ["1.5", "constant:0.25"] {
+            own.clone_into(&mut menu.values[ambient]);
+            menu.launched = menu.values.clone();
+            for step in [1, -1] {
+                let mut seen = Vec::new();
+                for _ in 0..=listed.len() {
+                    menu.change(ambient, step);
+                    seen.push(menu.values[ambient].clone());
+                }
+                let mut round: Vec<&str> = listed.iter().map(|(v, _)| *v).collect();
+                if step < 0 {
+                    round.reverse();
+                }
+                round.push(own);
+                assert_eq!(seen, round, "step {step}");
+            }
+        }
     }
 
     #[test]
@@ -2212,7 +2275,7 @@ mod tests {
     #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
         let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "Jason's boat ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {
             let lines = menu.lines();
