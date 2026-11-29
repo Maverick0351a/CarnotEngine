@@ -265,14 +265,7 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
     } else {
         crate::shader_cache::host_shader(container)?
     };
-    let (stores, stores_by_address) = if programs.is_empty() {
-        (true, true)
-    } else {
-        programs.iter().fold((false, false), |(s, sa), prog| {
-            let (ps, psa) = classify_stores(prog);
-            (s || ps, sa || psa)
-        })
-    };
+    let (stores, stores_by_address) = store_kinds(&programs);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
         _ => None,
@@ -436,6 +429,24 @@ pub(crate) fn builder_runs() -> bool {
     true
 }
 
+/// Whether the programs can store to buffer memory and through raw addresses
+/// (`crate::memory`). Empty programs are conservative for both answers.
+#[cfg(windows)]
+fn store_kinds(programs: &[victory_shader::NativeProgram]) -> (bool, bool) {
+    if programs.is_empty() {
+        return (true, true);
+    }
+    let mut out = (false, false);
+    for program in programs {
+        let (stores, stores_by_address) = classify_stores(program);
+        out = (out.0 || stores, out.1 || stores_by_address);
+        if out.0 && out.1 {
+            break;
+        }
+    }
+    out
+}
+
 /// Classifies a console program's store capabilities in a single decode
 /// pass, returning `(stores, stores_by_address)`.
 ///
@@ -451,42 +462,36 @@ fn classify_stores(program: &victory_shader::NativeProgram) -> (bool, bool) {
     let Ok(code) = decode(&program.code) else {
         return (true, true);
     };
-    let (mut stores, mut by_addr) = (false, false);
-    for i in code.iter() {
-        if !stores {
-            let name = i.name();
-            match i.encoding {
-                Encoding::Mubuf
-                | Encoding::Mtbuf
-                | Encoding::Smem
-                | Encoding::Flat
-                | Encoding::Global => {
-                    if name.is_none_or(|n| {
-                        (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-                    }) {
-                        stores = true;
+    let mut out = (false, false);
+    for instruction in code {
+        let name = instruction.name();
+        match instruction.encoding {
+            Encoding::Mubuf
+            | Encoding::Mtbuf
+            | Encoding::Smem
+            | Encoding::Flat
+            | Encoding::Global => {
+                if name.is_none_or(|n| {
+                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                }) {
+                    out.0 = true;
+                    if matches!(instruction.encoding, Encoding::Flat | Encoding::Global) {
+                        out.1 = true;
                     }
                 }
-                Encoding::Sop1 => {
-                    if name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")) {
-                        stores = true;
-                    }
-                }
-                _ => {}
             }
+            Encoding::Sop1 => {
+                if name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")) {
+                    out.0 = true;
+                }
+            }
+            _ => {}
         }
-        if !by_addr
-            && matches!(i.encoding, Encoding::Flat | Encoding::Global)
-            && i.name()
-                .is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
-        {
-            by_addr = true;
-        }
-        if stores && by_addr {
+        if out.0 && out.1 {
             break;
         }
     }
-    (stores, by_addr)
+    out
 }
 
 /// Whether a console program can store to a texture (an image store or
@@ -1316,6 +1321,62 @@ mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
+
+    #[cfg(windows)]
+    fn program(words: &[u32]) -> victory_shader::NativeProgram {
+        victory_shader::NativeProgram {
+            stage: victory_shader::HwStage::Cs,
+            wave64: false,
+            vgprs: 0,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: victory_shader::native::StageIo::None,
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    /// The two store answers come from one decode of each program, and keep
+    /// the conservative answers for empty and undecodable code.
+    #[cfg(windows)]
+    #[test]
+    fn store_classification_keeps_both_kinds() {
+        const ENDPGM: u32 = 0xBF81_0000;
+        let classification = |words: &[u32]| classify_stores(&program(words));
+        assert_eq!(classification(&[ENDPGM]), (false, false));
+        assert_eq!(
+            classification(&[0xE070_0000, 0, ENDPGM]),
+            (true, false),
+            "buffer_store_dword"
+        );
+        assert_eq!(
+            classification(&[0xDC70_0000, 0, ENDPGM]),
+            (true, true),
+            "flat_store_dword"
+        );
+        assert_eq!(
+            classification(&[0xDC70_8000, 0, ENDPGM]),
+            (true, true),
+            "global_store_dword"
+        );
+        assert_eq!(
+            classification(&[0xDC70_4000, 0, ENDPGM]),
+            (false, false),
+            "scratch_store_dword"
+        );
+
+        assert_eq!(store_kinds(&[]), (true, true));
+        assert_eq!(
+            store_kinds(&[
+                program(&[0xE070_0000, 0, ENDPGM]),
+                program(&[ENDPGM]),
+                program(&[0xDC70_0000, 0, ENDPGM]),
+            ]),
+            (true, true)
+        );
+        let mut undecodable = program(&[ENDPGM]);
+        undecodable.code.push(0);
+        assert_eq!(store_kinds(&[undecodable]), (true, true));
+    }
 
     /// The parts of a `VICTORY_DUMP_PSO` file: the 128-byte description, then
     /// each (address, size, bytes).
