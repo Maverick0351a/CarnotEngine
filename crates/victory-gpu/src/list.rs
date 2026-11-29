@@ -1146,7 +1146,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 crate::host::place::NARROW_STATS[5].fetch_add(narrowed, Relaxed);
             }
             if !enhanced_bufs.is_empty() {
-                let emitted = if let Ok(list7) = list.list.cast::<ID3D12GraphicsCommandList7>() {
+                let emitted = if let Some(list7) = list.list7() {
                     let group = [D3D12_BARRIER_GROUP {
                         Type: D3D12_BARRIER_TYPE_BUFFER,
                         NumBarriers: enhanced_bufs.len() as u32,
@@ -3436,6 +3436,94 @@ pub(crate) fn pack_barrier_groups(count: u32, groups: *const u8) -> PackedGroups
     }
 }
 
+/// The vectors one [`replay_narrow_barrier_groups`] call fills, kept from call
+/// to call on the recording thread: a frame makes 653-816 such calls, and four
+/// `Vec::new()` each was some three thousand allocations.
+///
+/// `D3D12_BUFFER_BARRIER::pResource` is a `ManuallyDrop` the API needs, so
+/// `Vec::clear` alone would leak the reference it holds: [`BarScratch::clear`]
+/// drops those and keeps the capacity.
+#[cfg(windows)]
+mod bar_scratch {
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    use super::{Barrier, This};
+
+    #[derive(Default)]
+    pub(super) struct BarScratch {
+        pub(super) globals: Vec<D3D12_GLOBAL_BARRIER>,
+        pub(super) buffers: Vec<D3D12_BUFFER_BARRIER>,
+        pub(super) kept: Vec<ID3D12Resource>,
+        pub(super) seen: Vec<(This, u32, u32)>,
+        pub(super) uavs: Vec<Barrier>,
+        pub(super) groups: Vec<D3D12_BARRIER_GROUP>,
+    }
+
+    impl Drop for BarScratch {
+        fn drop(&mut self) {
+            self.clear();
+        }
+    }
+
+    impl BarScratch {
+        /// Empties every vector, dropping what `pResource` holds, and keeps the
+        /// capacity.
+        pub(super) fn clear(&mut self) {
+            for b in &mut self.buffers {
+                // SAFETY: each entry was made with `ManuallyDrop::new(Some(clone))` once.
+                unsafe { std::mem::ManuallyDrop::drop(&mut b.pResource) };
+            }
+            self.buffers.clear();
+            self.globals.clear();
+            self.kept.clear();
+            self.seen.clear();
+            self.uavs.clear();
+            self.groups.clear();
+        }
+    }
+
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<BarScratch> = std::cell::RefCell::new(BarScratch::default());
+    }
+
+    /// The scratch of this thread, empty: it is taken out of the thread-local
+    /// and put back, emptied, when it goes, so a panic in the caller holds
+    /// nothing.
+    pub(super) struct Guard {
+        scratch: BarScratch,
+    }
+
+    impl std::ops::Deref for Guard {
+        type Target = BarScratch;
+        fn deref(&self) -> &BarScratch {
+            &self.scratch
+        }
+    }
+
+    impl std::ops::DerefMut for Guard {
+        fn deref_mut(&mut self) -> &mut BarScratch {
+            &mut self.scratch
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.scratch.clear();
+            let scratch = std::mem::take(&mut self.scratch);
+            let _ = SCRATCH.try_with(|cell| {
+                if let Ok(mut cell) = cell.try_borrow_mut() {
+                    *cell = scratch;
+                }
+            });
+        }
+    }
+
+    /// The thread's scratch, empty.
+    pub(super) fn take() -> Guard {
+        Guard { scratch: SCRATCH.with(|cell| cell.replace(BarScratch::default())) }
+    }
+}
+
 /// Replays compact narrowed enhanced barriers on `this`.
 #[cfg(windows)]
 pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *const CompactBarrier) {
@@ -3452,16 +3540,13 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
     // SAFETY: caller passes `count` valid `CompactBarrier` records from the thin tape or stack.
     let slice = unsafe { std::slice::from_raw_parts(items, count) };
     let enhanced = crate::host::host().is_some_and(crate::host::place::enhanced_barriers);
-    let mut globals: Vec<D3D12_GLOBAL_BARRIER> = Vec::new();
-    let mut buffers: Vec<D3D12_BUFFER_BARRIER> = Vec::new();
-    let mut seen_bufs: Vec<(This, u32, u32)> = Vec::new();
-    let mut legacy_uavs: Vec<Barrier> = Vec::new();
+    let mut g = bar_scratch::take();
     let mut need_global_uav = false;
     for &b in slice {
         match b.kind {
             0 => {
                 if enhanced {
-                    globals.push(D3D12_GLOBAL_BARRIER {
+                    g.globals.push(D3D12_GLOBAL_BARRIER {
                         SyncBefore: D3D12_BARRIER_SYNC(b.sync_before as i32),
                         SyncAfter: D3D12_BARRIER_SYNC(b.sync_after as i32),
                         AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
@@ -3476,8 +3561,8 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
                     if enhanced {
                         let sb = D3D12_BARRIER_SYNC(b.sync_before as i32);
                         let sa = D3D12_BARRIER_SYNC(b.sync_after as i32);
-                        if !globals.iter().any(|g| g.SyncBefore == sb && g.SyncAfter == sa) {
-                            globals.push(D3D12_GLOBAL_BARRIER {
+                        if !g.globals.iter().any(|b| b.SyncBefore == sb && b.SyncAfter == sa) {
+                            g.globals.push(D3D12_GLOBAL_BARRIER {
                                 SyncBefore: sb,
                                 SyncAfter: sa,
                                 AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
@@ -3493,9 +3578,9 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
                     .or_else(|| crate::resource::host_resource(b.resource));
                 if let Some(tex) = target {
                     let raw = tex.as_raw().cast_const().cast();
-                    if !legacy_uavs.iter().any(|h| h.first == raw) {
+                    if !g.uavs.iter().any(|h| h.first == raw) {
                         list.keep(tex);
-                        legacy_uavs.push(Barrier {
+                        g.uavs.push(Barrier {
                             kind: 2,
                             flags: 0,
                             first: raw,
@@ -3508,29 +3593,41 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
                 }
             }
             2 => {
-                let shadows = crate::resource::buffer_bytes(b.resource)
-                    .map(|(data, size)| crate::shadow::peek_overlapping(data as u64, size))
-                    .unwrap_or_default();
-                if !shadows.is_empty() {
-                    for shadow in shadows {
-                        let raw = shadow.buffer.as_raw().cast_const().cast();
-                        list.keep(&shadow.buffer);
+                let Some((data, size)) = crate::resource::buffer_bytes(b.resource) else {
+                    need_global_uav = true;
+                    continue;
+                };
+                // The shadow tables' read locks are held here: only a clone of a
+                // resource (an AddRef) is taken, never a host list's lock.
+                crate::shadow::for_each_overlapping(data as u64, size, |shadow| {
+                    let raw = shadow.buffer.as_raw();
+                    if !g.kept.iter().any(|r| r.as_raw() == raw) {
+                        g.kept.push(shadow.buffer.clone());
+                    }
+                });
+                if g.kept.is_empty() {
+                    need_global_uav = true;
+                } else {
+                    let bar_scratch::BarScratch { kept, buffers, seen, uavs, .. } = &mut *g;
+                    for res in kept.drain(..) {
+                        let raw = res.as_raw().cast_const().cast();
+                        list.keep(&res);
                         if enhanced {
                             let key = (raw, b.sync_before, b.sync_after);
-                            if !seen_bufs.contains(&key) {
-                                seen_bufs.push(key);
+                            if !seen.contains(&key) {
+                                seen.push(key);
                                 buffers.push(D3D12_BUFFER_BARRIER {
                                     SyncBefore: D3D12_BARRIER_SYNC(b.sync_before as i32),
                                     SyncAfter: D3D12_BARRIER_SYNC(b.sync_after as i32),
                                     AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
                                     AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-                                    pResource: std::mem::ManuallyDrop::new(Some(shadow.buffer.clone())),
+                                    pResource: std::mem::ManuallyDrop::new(Some(res)),
                                     Offset: 0,
                                     Size: u64::MAX,
                                 });
                             }
-                        } else if !legacy_uavs.iter().any(|h| h.first == raw) {
-                            legacy_uavs.push(Barrier {
+                        } else if !uavs.iter().any(|h| h.first == raw) {
+                            uavs.push(Barrier {
                                 kind: 2,
                                 flags: 0,
                                 first: raw,
@@ -3539,8 +3636,6 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
                             });
                         }
                     }
-                } else {
-                    need_global_uav = true;
                 }
             }
             _ => need_global_uav = true,
@@ -3550,10 +3645,6 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
         }
     }
     if need_global_uav {
-        for b in &mut buffers {
-            // SAFETY: each entry was created with `ManuallyDrop::new(Some(clone))` once.
-            unsafe { std::mem::ManuallyDrop::drop(&mut b.pResource) };
-        }
         crate::host::place::NARROW_STATS[3].fetch_add(1, Relaxed);
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
@@ -3562,37 +3653,33 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
         return;
     }
     let mut emitted_enhanced = false;
-    if (!globals.is_empty() || !buffers.is_empty())
-        && let Ok(list7) = list.list.cast::<ID3D12GraphicsCommandList7>()
+    if (!g.globals.is_empty() || !g.buffers.is_empty())
+        && let Some(list7) = list.list7()
     {
-        let mut groups = Vec::with_capacity(2);
-        if !globals.is_empty() {
-            groups.push(D3D12_BARRIER_GROUP {
+        g.groups.clear();
+        if !g.globals.is_empty() {
+            g.groups.push(D3D12_BARRIER_GROUP {
                 Type: D3D12_BARRIER_TYPE_GLOBAL,
-                NumBarriers: globals.len() as u32,
+                NumBarriers: g.globals.len() as u32,
                 Anonymous: D3D12_BARRIER_GROUP_0 {
-                    pGlobalBarriers: globals.as_ptr(),
+                    pGlobalBarriers: g.globals.as_ptr(),
                 },
             });
         }
-        if !buffers.is_empty() {
-            groups.push(D3D12_BARRIER_GROUP {
+        if !g.buffers.is_empty() {
+            g.groups.push(D3D12_BARRIER_GROUP {
                 Type: D3D12_BARRIER_TYPE_BUFFER,
-                NumBarriers: buffers.len() as u32,
+                NumBarriers: g.buffers.len() as u32,
                 Anonymous: D3D12_BARRIER_GROUP_0 {
-                    pBufferBarriers: buffers.as_ptr(),
+                    pBufferBarriers: g.buffers.as_ptr(),
                 },
             });
         }
         // SAFETY: open list; all buffer resources are kept alive on `list` and in `buffers`.
-        unsafe { list7.Barrier(&groups) };
+        unsafe { list7.Barrier(&g.groups) };
         emitted_enhanced = true;
     }
-    for b in &mut buffers {
-        // SAFETY: each entry was created with `ManuallyDrop::new(Some(clone))` once.
-        unsafe { std::mem::ManuallyDrop::drop(&mut b.pResource) };
-    }
-    if !emitted_enhanced && (!globals.is_empty() || !buffers.is_empty()) {
+    if !emitted_enhanced && (!g.globals.is_empty() || !g.buffers.is_empty()) {
         crate::host::place::NARROW_STATS[3].fetch_add(1, Relaxed);
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
@@ -3600,13 +3687,10 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
         unsafe { list.list.ResourceBarrier(&[barrier]) };
         return;
     }
-    if !legacy_uavs.is_empty() {
+    if !g.uavs.is_empty() {
         // SAFETY: same layout as `D3D12_RESOURCE_BARRIER`; resources kept alive on `list`.
         let host = unsafe {
-            std::slice::from_raw_parts(
-                legacy_uavs.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                legacy_uavs.len(),
-            )
+            std::slice::from_raw_parts(g.uavs.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), g.uavs.len())
         };
         // SAFETY: open list and live resources.
         unsafe { list.list.ResourceBarrier(host) };
@@ -4392,5 +4476,55 @@ mod tests {
         // Split sync flag is stripped; unknown bits fall back to SYNC_ALL (1).
         assert_eq!(safe_sync(0x80 | 0x8000_0000), 0x80);
         assert_eq!(safe_sync(0x0001_0000), 1);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod bar_scratch_tests {
+    use super::bar_scratch::{self, BarScratch};
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    fn buffer_barrier() -> D3D12_BUFFER_BARRIER {
+        D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            pResource: std::mem::ManuallyDrop::new(None),
+            Offset: 0,
+            Size: u64::MAX,
+        }
+    }
+
+    /// The vectors are emptied, their capacity is kept, and a barrier's resource
+    /// is dropped once: no leak, no second drop.
+    #[test]
+    fn the_scratch_is_emptied_and_keeps_its_capacity() {
+        let mut s = BarScratch::default();
+        s.buffers.push(buffer_barrier());
+        s.globals.push(D3D12_GLOBAL_BARRIER::default());
+        let cap = s.buffers.capacity();
+        s.clear();
+        assert!(s.buffers.is_empty() && s.globals.is_empty() && s.kept.is_empty());
+        assert_eq!(s.buffers.capacity(), cap);
+        s.buffers.push(buffer_barrier());
+        s.clear();
+        assert!(s.buffers.is_empty());
+    }
+
+    /// A panic in the caller leaves the scratch empty and reusable: the guard
+    /// drops what the vectors hold on the way out.
+    #[test]
+    fn a_panic_empties_the_scratch_too() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut g = bar_scratch::take();
+            g.buffers.push(buffer_barrier());
+            g.globals.push(D3D12_GLOBAL_BARRIER::default());
+            panic!("a barrier that failed");
+        }));
+        let mut g = bar_scratch::take();
+        assert!(g.buffers.is_empty() && g.globals.is_empty() && g.uavs.is_empty());
+        g.buffers.push(buffer_barrier());
+        g.clear();
     }
 }
