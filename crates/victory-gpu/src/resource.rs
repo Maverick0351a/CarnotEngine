@@ -3041,43 +3041,64 @@ pub(crate) fn let_go_idle() {
         }
         FROM.store(if looked == PART { next } else { 0 }, Relaxed);
     }
-    // With a limit, the longest idle first.
-    let mut by_age: Vec<(u64, usize)> = Vec::new();
-    if most != u64::MAX {
-        for &at in all.iter() {
-            // SAFETY: as below.
-            let r = unsafe { &*(at as *const Resource) };
-            let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                by_age.push((used & 0xffff_ffff, at));
-            }
-        }
-        by_age.sort_unstable();
-    }
-    // Without one, while textures are kept for minutes, a part of them at
-    // each look, the next one at the next: a play has over 100,000
-    // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
+    let began = std::time::Instant::now();
     const PART: usize = 8192;
+    const MAX_SWEEP_US: u128 = 4_000;
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
+    let full_scan = flush != 0 || whole;
+    let from = if full_scan { 0 } else { FROM.load(Relaxed) };
+    // With a limit, the longest idle first (bounded by `PART` unless forced/whole).
+    let mut by_age: Vec<(u64, usize)> = Vec::new();
+    if most != u64::MAX {
+        if full_scan {
+            for &at in all.iter() {
+                // SAFETY: as below.
+                let r = unsafe { &*(at as *const Resource) };
+                let used = r.host.used.load(Relaxed);
+                if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+                    by_age.push((used & 0xffff_ffff, at));
+                }
+            }
+        } else {
+            let (mut scanned, mut last_at) = (0usize, 0usize);
+            for &at in all.range(from..).take(PART) {
+                scanned += 1;
+                last_at = at;
+                // SAFETY: as below.
+                let r = unsafe { &*(at as *const Resource) };
+                let used = r.host.used.load(Relaxed);
+                if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+                    by_age.push((used & 0xffff_ffff, at));
+                }
+            }
+            FROM.store(if scanned == PART { last_at + 1 } else { 0 }, Relaxed);
+        }
+        by_age.sort_unstable();
+    }
+    // Without one, a bounded slice of textures at each look (`VICTORY_TEXTURE_SWEEP=whole`: all).
     let part = if most != u64::MAX {
         0
-    } else if flush != 0 || whole || (idle_ms < 60_000 && !unmapped_only) {
+    } else if full_scan {
         usize::MAX
     } else {
         PART
     };
-    let from = if part == PART { FROM.load(Relaxed) } else { 0 };
-    let mut looked = 0;
-    let began = std::time::Instant::now();
+    let mut looked = 0usize;
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;
         }
         looked += 1;
-        if part == PART {
+        if !full_scan && most == u64::MAX {
             FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+        }
+        if !full_scan && (looked & 255) == 0 && began.elapsed().as_micros() >= MAX_SWEEP_US {
+            if most == u64::MAX {
+                FROM.store(at + 1, Relaxed);
+            }
+            break;
         }
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
@@ -3453,11 +3474,25 @@ fn oldest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> 
 ///
 /// shortcut: as the sweep's, a thread that took a view of the copy and has
 /// not yet recorded its use is protected by the idle time alone.
+/// Milliseconds to wait before running [`slot_evict`] again after a pass.
+/// Empty passes (when bindless textures block eviction) back off for 15 s so
+/// descriptor-heap scans do not stall every second for zero gain.
+fn slot_evict_backoff_ms(evicted: u64, over_budget: bool) -> u64 {
+    if evicted == 0 {
+        15_000
+    } else if over_budget {
+        2_000
+    } else {
+        5_000
+    }
+}
+
 /// Called by the sweep with the table of textures let go; holds it itself.
 #[cfg(windows)]
 fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     let forced = flush != 0;
+    static NEXT_SLOT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static RING: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>> =
         std::sync::Mutex::new(std::collections::VecDeque::new());
     let now_ms = crate::host::now_ms();
@@ -3509,6 +3544,9 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let Some(cutoff) = cutoff else {
         return (0, 0);
     };
+    if !forced && now_ms < NEXT_SLOT_MS.load(Relaxed) {
+        return (0, 0);
+    }
     // Held to the end: a texture leaves the table before it is freed, under
     // this lock (`Drop for Resource`).
     let all = textures();
@@ -3539,6 +3577,9 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     }
     drop(all);
     if copies.is_empty() {
+        if !forced {
+            NEXT_SLOT_MS.store(now_ms.saturating_add(slot_evict_backoff_ms(0, over_budget)), Relaxed);
+        }
         return (0, 0);
     }
     let (slots, kept, blocked, cold) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
@@ -3607,6 +3648,9 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             }
             None => {}
         }
+    }
+    if !forced {
+        NEXT_SLOT_MS.store(now_ms.saturating_add(slot_evict_backoff_ms(n, over_budget)), Relaxed);
     }
     if n > 0 {
         crate::host::trail(|| format!("sweep: {n} host copies let go with their slots under pressure ({} KiB)", bytes >> 10));
@@ -7272,5 +7316,13 @@ float4 lit() : SV_Target { return 1.0; }
             crate::tiles::Tiled::make(&host.device, &reserved, u32::from(LEVELS)).is_some(),
             "the card cuts a reserved texture into tiles; one placed in a block has none"
         );
+    }
+
+    #[test]
+    fn slot_evict_backoff_slows_empty_passes() {
+        assert_eq!(slot_evict_backoff_ms(0, false), 15_000);
+        assert_eq!(slot_evict_backoff_ms(0, true), 15_000);
+        assert_eq!(slot_evict_backoff_ms(10, true), 2_000);
+        assert_eq!(slot_evict_backoff_ms(10, false), 5_000);
     }
 }
