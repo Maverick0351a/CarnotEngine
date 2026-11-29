@@ -543,6 +543,13 @@ pub(crate) fn cut_list(this: This) -> bool {
 #[cfg(windows)]
 pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 
+#[cfg(windows)]
+type ListMap<T> = std::collections::HashMap<
+    This,
+    T,
+    std::hash::BuildHasherDefault<crate::host::AddressHash>,
+>;
+
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
 /// and leaves each list a new, closed host list for its next reset, as
 /// [`detach`] does. What comes back is in the order the queue runs it: a
@@ -558,12 +565,13 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
     // The lists taken: where its one host list is (entry, place), or none
     // for a list of several parts.
-    let mut seen: Vec<(This, Option<(usize, usize)>)> = Vec::new();
+    let mut seen: ListMap<Option<(usize, usize)>> =
+        ListMap::with_capacity_and_hasher(lists.len(), Default::default());
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some(&(_, at)) = seen.iter().find(|(t, _)| *t == this) {
+        if let Some(&at) = seen.get(&this) {
             match at {
                 Some((entry, place)) if entry + 1 == parts.len() => parts[entry].2.push(place),
                 _ => {
@@ -632,7 +640,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             taken.push(detached);
             last = Some((entry, place));
         }
-        seen.push((this, if single { last } else { None }));
+        seen.insert(this, if single { last } else { None });
     }
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
@@ -645,12 +653,13 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 #[cfg(windows)]
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     let mut taken: Vec<(This, Detached)> = Vec::new();
+    let mut at: ListMap<usize> = ListMap::with_capacity_and_hasher(lists.len(), Default::default());
     let mut order = Vec::new();
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some(i) = taken.iter().position(|(t, _)| *t == this) {
+        if let Some(&i) = at.get(&this) {
             order.push(i);
             continue;
         }
@@ -680,7 +689,9 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
                 std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
             (host, uploads, state)
         };
-        order.push(taken.len());
+        let place = taken.len();
+        at.insert(this, place);
+        order.push(place);
         taken.push((
             this,
             Detached {
