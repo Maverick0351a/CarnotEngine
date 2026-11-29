@@ -388,12 +388,13 @@ fn release_at_present(this: This) {
     if !forces() {
         return;
     }
-    let presenting = !this.is_null() && !lock(&queue(this).held).is_empty();
+    let presenting = !this.is_null() && !lock(&queue(this).held.commands).is_empty();
     if presenting {
         release_held(true);
     } else {
         let before = lock(&AT_PRESENT).take().unwrap_or_default();
-        let stuck = stuck_since(&before, &lock(&WAITING), progress);
+        let waiting: Vec<usize> = lock(&WAITING).iter().map(|(q, _)| *q).collect();
+        let stuck = stuck_since(&before, &waiting, progress);
         if !stuck.is_empty() {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -405,7 +406,7 @@ fn release_at_present(this: This) {
             release_where(&|q| stuck.contains(&q));
         }
     }
-    let now = lock(&WAITING).iter().map(|&q| (q, progress(q))).collect();
+    let now = lock(&WAITING).iter().map(|&(q, _)| (q, progress(q))).collect();
     *lock(&AT_PRESENT) = Some(now);
 }
 
