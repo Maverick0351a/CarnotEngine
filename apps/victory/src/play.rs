@@ -154,6 +154,7 @@ const KEPT: &[&str] = &[
     "VICTORY_WHEEL_SENS",
     "VICTORY_WHEEL_SCROLL_INVERT",
     "VICTORY_VEHICLE_AUTO_CENTER",
+    "VICTORY_PROMPTS",
 ];
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];

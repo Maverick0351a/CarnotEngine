@@ -224,7 +224,7 @@ pub fn run(
             println!("display        VICTORY_RENDER_1080P is left out: VICTORY_DLSS_MODE sets the scene's size");
         }
         let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())
-            .map_err(|e| if victory_game::identify(&hash).is_some() { e } else { e.context(changed_copy(exe)) })?;
+            .map_err(|e| if build.is_some() { e } else { e.context(changed_copy(exe)) })?;
         // The display mode reported to the title stays the 3840x2160 default
         // (`dxgi::display_size`), as on Series S: the output is 1440p from the
         // title's own settings (`native_1440p::prepare`).
@@ -394,6 +394,9 @@ pub fn run(
     // generation is on (bound as before otherwise).
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
+    if execute && std::env::var_os("VICTORY_PROMPTS").is_none_or(|mode| mode == "keys") {
+        show_keys_in_prompts(&image, build);
+    }
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
@@ -471,6 +474,27 @@ pub fn run(
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(())
+}
+
+#[cfg(windows)]
+fn show_keys_in_prompts(
+    image: &victory_loader::LoadedImage,
+    build: Option<&victory_game::KnownBuild>,
+) {
+    let Some(build) = build else {
+        println!("prompts        gamepad pictures: keyboard prompts require a known build");
+        return;
+    };
+    if std::env::var_os("VICTORY_MNK_BINDINGS").is_some() {
+        println!("prompts        gamepad pictures: keyboard prompts use the stock Victory bindings");
+        return;
+    }
+    // SAFETY: the original executable's hash matched this build. The mapped
+    // image is bound and no title thread is running yet.
+    match unsafe { victory_game::prompts::hook::install(image, build.key_prompts) } {
+        Ok(()) => println!("prompts        keyboard keys: hook placed"),
+        Err(refused) => println!("prompts        gamepad pictures: {refused}"),
+    }
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and

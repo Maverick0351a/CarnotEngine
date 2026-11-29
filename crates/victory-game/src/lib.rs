@@ -3,6 +3,7 @@
 //! offsets or byte-pattern signatures). What may and may not be stored here
 //! is defined in docs/asset-policy.md.
 
+pub mod prompts;
 pub mod sgd5;
 
 /// A specific build of the title executable we know how to run.
@@ -14,6 +15,8 @@ pub struct KnownBuild {
     pub blake3: &'static str,
     /// Changes to its code made before it is mapped.
     pub patches: &'static [CodePatch],
+    /// Checked offsets for the keyboard prompt hook.
+    pub key_prompts: prompts::HookOffsets,
 }
 
 /// A change to title code: at `rva`, the bytes `expect` (a short signature
@@ -60,6 +63,10 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             write: UPSCALER_6,
         },
     ],
+    key_prompts: prompts::HookOffsets {
+        movie_address_builder: prompts::PointerOffset(0x62f_3388),
+        string_assign: prompts::CodeOffset(0xeb_ba60),
+    },
 }];
 
 /// Looks up a build by the BLAKE3 hash of its executable.

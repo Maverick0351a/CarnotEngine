@@ -19,6 +19,8 @@ use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
+use victory_core::pad::{PadControl, fallback_key};
+
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
@@ -90,20 +92,20 @@ const POLL: Duration = Duration::from_millis(8);
 /// fingers on every layout (Z/Q/S/D on AZERTY).
 /// Extra shooter bindings append Space (A), R (B), LShift/RShift (L3), LCtrl/RCtrl (R3).
 const FALLBACK_BUTTONS: [(u8, u32); 20] = [
-    (0x1B, MENU), // Esc
-    (0x09, VIEW), // Tab
-    (0x0D, A),    // Enter
-    (0x08, B),    // Backspace
-    (b'X', X),
-    (b'Y', Y),
-    (0x26, UP), // arrows
-    (0x28, DOWN),
-    (0x25, LEFT),
-    (0x27, RIGHT),
-    (b'Q', LEFT_SHOULDER),
-    (b'E', RIGHT_SHOULDER),
-    (b'F', LEFT_STICK),
-    (b'H', RIGHT_STICK),
+    (fallback_key(PadControl::Menu), MENU),
+    (fallback_key(PadControl::View), VIEW),
+    (fallback_key(PadControl::A), A),
+    (fallback_key(PadControl::B), B),
+    (fallback_key(PadControl::X), X),
+    (fallback_key(PadControl::Y), Y),
+    (fallback_key(PadControl::Up), UP),
+    (fallback_key(PadControl::Down), DOWN),
+    (fallback_key(PadControl::Left), LEFT),
+    (fallback_key(PadControl::Right), RIGHT),
+    (fallback_key(PadControl::LeftShoulder), LEFT_SHOULDER),
+    (fallback_key(PadControl::RightShoulder), RIGHT_SHOULDER),
+    (fallback_key(PadControl::LeftStick), LEFT_STICK),
+    (fallback_key(PadControl::RightStick), RIGHT_STICK),
     (0x20, A),           // Space
     (b'R', B),           // Reload / Back
     (0xA0, LEFT_STICK),  // LShift
@@ -257,37 +259,42 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     if !native_mouse_enabled() && let Some(state) = mnk::sample() {
         return state;
     }
-    let on = |vk: u8| -> f32 {
+    let on_key = |vk: u8| {
         if keys.iter().any(|k| pad_key(k) == vk) {
             1.0
         } else {
             0.0
         }
     };
+    let on = |control| on_key(fallback_key(control));
     let driving = seat == VehicleSeat::Driver;
     let buttons = FALLBACK_BUTTONS
         .iter()
         .filter(|&&(vk, _)| {
-            !(driving && matches!(vk, 0xA0..=0xA3)) && on(vk) != 0.0
+            !(driving && matches!(vk, 0xA0..=0xA3)) && on_key(vk) != 0.0
         })
         .fold(0, |all, (_, bit)| all | bit);
     let (left_trigger, right_trigger, left_y) = if driving {
         (
-            on(b'Z').max(on(b'S')),
-            on(b'C').max(on(b'W')),
-            on(0xA0) - on(0xA2),
+            on(PadControl::LeftTrigger).max(on(PadControl::LeftStickDown)),
+            on(PadControl::RightTrigger).max(on(PadControl::LeftStickUp)),
+            on_key(0xA0) - on_key(0xA2),
         )
     } else {
-        (on(b'Z'), on(b'C'), on(b'W') - on(b'S'))
+        (
+            on(PadControl::LeftTrigger),
+            on(PadControl::RightTrigger),
+            on(PadControl::LeftStickUp) - on(PadControl::LeftStickDown),
+        )
     };
     PadState {
         buttons,
         left_trigger,
         right_trigger,
-        left_x: on(b'D') - on(b'A'),
+        left_x: on(PadControl::LeftStickRight) - on(PadControl::LeftStickLeft),
         left_y,
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
+        right_x: on(PadControl::RightStickRight) - on(PadControl::RightStickLeft),
+        right_y: on(PadControl::RightStickUp) - on(PadControl::RightStickDown),
     }
 }
 
