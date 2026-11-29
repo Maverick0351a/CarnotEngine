@@ -7762,17 +7762,11 @@ pub(crate) enum RootCbv {
 }
 
 /// Bytes remaining from `address` to the end of the unsized loose window that
-/// `loose(address, address + 1, true, false)` would return under the given
-/// `reach` and `grow` settings (without allocating a window).
-fn unsized_window_left(address: u64, reach: u64, grow: bool) -> u64 {
+/// `loose(address, address + 1, true, false)` would return when `!grow()`
+/// (without allocating a window).
+fn unsized_window_left(address: u64, reach: u64) -> u64 {
     let (start, len) = unsized_window(address, reach);
-    let end = start.saturating_add(len);
-    let end = if grow {
-        end.checked_next_multiple_of(GROW_STEP).unwrap_or(u64::MAX)
-    } else {
-        end
-    };
-    end.saturating_sub(address)
+    start.saturating_add(len).saturating_sub(address)
 }
 
 /// Looks up host backing for a root constant buffer view at `address`.
@@ -7784,19 +7778,22 @@ fn unsized_window_left(address: u64, reach: u64, grow: bool) -> u64 {
 /// 256-byte aligned).
 ///
 /// Outside registered title buffers:
-/// - If `!address.is_multiple_of(256)`, returns [`RootCbv::Scratch`] with the
-///   exact byte count `unsized_window_left(...).min(ROOT_CBV_LEN)` without
-///   touching [`LOOSE`].
-/// - If `address.is_multiple_of(256)`, uses the existing unsized loose lookup
+/// - If `!address.is_multiple_of(256)` and `!grow()`, returns
+///   [`RootCbv::Scratch`] with the exact byte count
+///   `unsized_window_left(address, reach()).min(ROOT_CBV_LEN)` without touching
+///   [`LOOSE`].
+/// - Otherwise (256-byte-aligned loose addresses, or `VICTORY_WINDOW_GROW=1`,
+///   where a previously grown window in the cell can extend further than a
+///   fresh unsized cell), uses the existing unsized loose lookup
 ///   (`loose(address, address + 1, true, false)`) so aligned loose root CBVs
 ///   keep the exact same window identity and GPU-write coherence as root UAVs
-///   and root SRVs.
+///   and root SRVs and grown windows keep their exact `shadow.left(address)`.
 pub(crate) fn find_root_cbv(address: u64) -> Option<RootCbv> {
     match lookup_buffer(address, 1) {
         BufferHit::Found(shadow) => shadow.map(RootCbv::Shadow),
         BufferHit::Miss => {
-            if !address.is_multiple_of(256) {
-                let len = unsized_window_left(address, reach(), grow()).min(ROOT_CBV_LEN);
+            if !address.is_multiple_of(256) && !grow() {
+                let len = unsized_window_left(address, reach()).min(ROOT_CBV_LEN);
                 return Some(RootCbv::Scratch(len));
             }
             let end = address.checked_add(1)?;
@@ -7815,10 +7812,10 @@ pub(crate) fn loose_covering(address: u64) -> Option<(u64, u64)> {
 }
 
 /// Expected scratch length for an unaligned loose root CBV at `address` under
-/// the process's active `reach()` and `grow()` settings.
+/// the process's active `reach()` setting when `!grow()`.
 #[cfg(test)]
 pub(crate) fn expected_root_cbv_scratch_len(address: u64) -> u64 {
-    unsized_window_left(address, reach(), grow()).min(ROOT_CBV_LEN)
+    unsized_window_left(address, reach()).min(ROOT_CBV_LEN)
 }
 
 /// Removes a test-created loose window from [`LOOSE`].
@@ -7830,6 +7827,12 @@ pub(crate) fn remove_loose_for_test(start: u64, len: u64) {
 /// Exposed window cell size (`4 MiB`) for isolated test address layout.
 #[cfg(test)]
 pub(crate) const TEST_WINDOW: u64 = WINDOW;
+
+/// Whether `VICTORY_WINDOW_GROW=1` is active (for test assertions).
+#[cfg(test)]
+pub(crate) fn is_grow_for_test() -> bool {
+    grow()
+}
 
 /// Result of looking up `[address, address + len.max(1))` in [`BUFFERS`] only.
 enum BufferHit {
@@ -9994,55 +9997,53 @@ mod root_cbv_tests {
     };
 
     use super::{
-        GROW_STEP, ROOT_CBV_LEN, RootCbv, WINDOW, expected_root_cbv_scratch_len, find,
-        find_root_cbv, loose_covering, register, remove_loose_for_test, unregister,
-        unsized_window_left,
+        ROOT_CBV_LEN, RootCbv, WINDOW, expected_root_cbv_scratch_len, find, find_root_cbv, grow,
+        loose_covering, register, remove_loose_for_test, unregister, unsized_window_left,
     };
 
     /// Pure length check: `unsized_window_left` preserves the exact remaining
     /// byte count `shadow.left(address).min(ROOT_CBV_LEN)` that an unsized
-    /// loose window would have provided, including near a 4 MiB cell boundary
-    /// when `VICTORY_WINDOW_REACH_KB=0` (`reach == 0`).
+    /// loose window would have provided when `!grow()`, including near a 4 MiB
+    /// cell boundary when `VICTORY_WINDOW_REACH_KB=0` (`reach == 0`).
     #[test]
-    fn unsized_window_left_matches_unsized_window_across_reach_and_grow_modes() {
+    fn unsized_window_left_matches_unsized_window_across_reach_modes() {
         let cell = 0xd_1200_0000u64;
         let reach_default = 2 << 20;
 
         // Default 2 MiB reach: every address inside the cell has >= 2 MiB left.
-        assert_eq!(unsized_window_left(cell + 0x10, reach_default, false).min(ROOT_CBV_LEN), ROOT_CBV_LEN);
+        assert_eq!(unsized_window_left(cell + 0x10, reach_default).min(ROOT_CBV_LEN), ROOT_CBV_LEN);
         assert_eq!(
-            unsized_window_left(cell + WINDOW - 0x100 + 0x10, reach_default, false).min(ROOT_CBV_LEN),
+            unsized_window_left(cell + WINDOW - 0x100 + 0x10, reach_default).min(ROOT_CBV_LEN),
             ROOT_CBV_LEN
         );
         assert_eq!(
-            unsized_window_left(cell + WINDOW - 16, reach_default, false).min(ROOT_CBV_LEN),
+            unsized_window_left(cell + WINDOW - 16, reach_default).min(ROOT_CBV_LEN),
             ROOT_CBV_LEN
         );
 
         // VICTORY_WINDOW_REACH_KB=0 (`reach == 0`): clamps at the 4 MiB cell boundary.
-        assert_eq!(unsized_window_left(cell + 0x1010, 0, false).min(ROOT_CBV_LEN), ROOT_CBV_LEN);
+        assert_eq!(unsized_window_left(cell + 0x1010, 0).min(ROOT_CBV_LEN), ROOT_CBV_LEN);
         assert_eq!(
-            unsized_window_left(cell + WINDOW - 4096 + 0x10, 0, false).min(ROOT_CBV_LEN),
+            unsized_window_left(cell + WINDOW - 4096 + 0x10, 0).min(ROOT_CBV_LEN),
             4096 - 0x10
         );
-        assert_eq!(unsized_window_left(cell + WINDOW - 16, 0, false).min(ROOT_CBV_LEN), 16);
-        assert_eq!(unsized_window_left(cell + WINDOW - 4096 + 0x10, 0, true).min(ROOT_CBV_LEN), 4096 - 0x10);
+        assert_eq!(unsized_window_left(cell + WINDOW - 17, 0).min(ROOT_CBV_LEN), 17);
+        assert_eq!(unsized_window_left(cell + WINDOW - 16, 0).min(ROOT_CBV_LEN), 16);
 
-        // Non-zero reach with grow (`GROW_STEP` rounding).
-        assert_eq!(unsized_window_left(cell + WINDOW - 16, 64 << 10, false), (64 << 10) + 16);
-        assert_eq!(unsized_window_left(cell + WINDOW - 16, 64 << 10, true), GROW_STEP + 16);
+        // Non-zero small reach: reaches past the cell by `reach`.
+        assert_eq!(unsized_window_left(cell + WINDOW - 16, 64 << 10), (64 << 10) + 16);
 
         // Near u64::MAX: saturates without overflowing.
-        assert_eq!(unsized_window_left(u64::MAX - 15, reach_default, false).min(ROOT_CBV_LEN), 15);
-        assert_eq!(unsized_window_left(u64::MAX - 15, 0, true).min(ROOT_CBV_LEN), 15);
+        assert_eq!(unsized_window_left(u64::MAX - 15, reach_default).min(ROOT_CBV_LEN), 15);
+        assert_eq!(unsized_window_left(u64::MAX - 15, 0).min(ROOT_CBV_LEN), 15);
     }
 
-    /// Unaligned loose root CBVs allocate no `LOOSE` window for their address
-    /// (preserving the exact pre-patch scratch length near window ends), small
-    /// registered `BUFFERS` entries (`< 64 KiB`, aligned or unaligned start)
-    /// still hit `BUFFERS`, and aligned loose root CBVs — including 256 bytes
-    /// before a 4 MiB cell boundary — share the exact same `Arc<Shadow>` as
-    /// `shadow::find(addr, 0)` (no duplicate 8 MiB window or UAV/CBV divergence).
+    /// Unaligned loose root CBVs allocate no `LOOSE` window when `!grow()`
+    /// (preserving exact pre-patch scratch length near window ends), preserve
+    /// pre-existing grown backing lengths under `VICTORY_WINDOW_GROW=1` (e.g.
+    /// `cell_end - 17` seeded by a sized lookup under `REACH_KB=0`), hit
+    /// small registered `BUFFERS` (`< 64 KiB`), and keep aligned loose root
+    /// CBVs on the exact same `Arc<Shadow>` as `shadow::find(addr, 0)`.
     #[test]
     fn find_root_cbv_unaligned_skips_loose_registered_hits_buffers_and_aligned_shares_backing() {
         // Overflow guard works without touching the host device.
@@ -10070,28 +10071,71 @@ mod root_cbv_tests {
             assert_eq!(p, page);
         }
 
-        // 1. Unaligned loose addresses (including near the 4 MiB cell boundary):
-        //    must return `Scratch(expected_len)` and create NO `LOOSE` window
-        //    covering any of those addresses.
-        for addr in [
-            cell0 + 0x10,
-            cell0 + 0x20,
-            cell0 + 0x80,
-            cell0 + 0xf0,
-            cell1 - 4096 + 0x10,
-            cell1 - 16,
-        ] {
-            assert_eq!(loose_covering(addr), None, "fresh reserved cell must have no LOOSE window before test");
-            let expected = expected_root_cbv_scratch_len(addr);
-            match find_root_cbv(addr) {
-                Some(RootCbv::Scratch(len)) => assert_eq!(len, expected, "scratch len mismatch at {addr:#x}"),
-                _ => panic!("unaligned loose address {addr:#x} must route to Scratch"),
+        // 1. Unaligned loose addresses:
+        //    - When `!grow()`: must return `Scratch(expected_len)` and create NO
+        //      `LOOSE` window covering any of those addresses.
+        //    - When `grow()`: leaves grown windows on the original lookup path so
+        //      a preceding sized `find(cell1 - 17, 512)` that grew 256 KiB past
+        //      `cell1` still yields `left().min(ROOT_CBV_LEN) == 65536` even when
+        //      `VICTORY_WINDOW_REACH_KB=0`.
+        if !grow() {
+            for addr in [
+                cell0 + 0x10,
+                cell0 + 0x20,
+                cell0 + 0x80,
+                cell0 + 0xf0,
+                cell1 - 4096 + 0x10,
+                cell1 - 17,
+                cell1 - 16,
+            ] {
+                assert_eq!(loose_covering(addr), None, "fresh reserved cell must have no LOOSE window before test");
+                let expected = expected_root_cbv_scratch_len(addr);
+                match find_root_cbv(addr) {
+                    Some(RootCbv::Scratch(len)) => assert_eq!(len, expected, "scratch len mismatch at {addr:#x}"),
+                    _ => panic!("unaligned loose address {addr:#x} must route to Scratch when !grow()"),
+                }
+                assert_eq!(
+                    loose_covering(addr),
+                    None,
+                    "unaligned loose root CBV at {addr:#x} must not allocate any LOOSE window"
+                );
+            }
+        } else {
+            let near_end = cell1 - 17;
+            assert_eq!(loose_covering(near_end), None);
+            // Seed a sized lookup crossing the 4 MiB cell boundary (grows 256 KiB past `cell1`).
+            let seeded = find(near_end, 512).expect("seeded grown window");
+            let expected_left = seeded.left(near_end).min(ROOT_CBV_LEN);
+            assert_eq!(
+                expected_left, ROOT_CBV_LEN,
+                "seeded grown window past cell boundary must leave >= 64 KiB"
+            );
+            let got = match find_root_cbv(near_end) {
+                Some(RootCbv::Shadow(s)) => s,
+                _ => panic!("under VICTORY_WINDOW_GROW=1, find_root_cbv must stay on grown lookup path"),
+            };
+            let orig = find(near_end, 1).expect("original unsized grown lookup");
+            assert!(
+                Arc::ptr_eq(&got, &orig),
+                "find_root_cbv under grow() must select the exact same backing as find(_, 1)"
+            );
+            if super::reach() == 0 {
+                assert!(
+                    Arc::ptr_eq(&seeded, &got),
+                    "under VICTORY_WINDOW_GROW=1 + VICTORY_WINDOW_REACH_KB=0, find_root_cbv must reuse the seeded grown backing"
+                );
             }
             assert_eq!(
-                loose_covering(addr),
-                None,
-                "unaligned loose root CBV at {addr:#x} must not allocate any LOOSE window"
+                got.left(near_end).min(ROOT_CBV_LEN),
+                orig.left(near_end).min(ROOT_CBV_LEN),
+                "scratch length must match the selected grown backing's left()"
             );
+            assert_eq!(got.left(near_end).min(ROOT_CBV_LEN), ROOT_CBV_LEN);
+            let (win_start, win_len) = got.span();
+            drop(orig);
+            drop(got);
+            drop(seeded);
+            remove_loose_for_test(win_start, win_len);
         }
 
         // 2. Small registered BUFFERS entry (< 64 KiB, aligned start): both
