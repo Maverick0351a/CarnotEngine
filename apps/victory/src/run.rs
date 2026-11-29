@@ -832,8 +832,8 @@ fn show_keys_in_prompts(
         println!("prompts        gamepad pictures: keyboard prompts require a known build");
         return;
     };
-    if std::env::var_os("VICTORY_MNK_BINDINGS").is_some() {
-        println!("prompts        gamepad pictures: keyboard prompts use the stock Victory bindings");
+    if !victory_hle::modules::gameinput::uses_stock_key_prompts() {
+        println!("prompts        gamepad pictures: controller mode or legacy keyboard profile");
         return;
     }
     // SAFETY: the original executable's hash matched this build. The mapped
