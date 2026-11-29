@@ -479,18 +479,18 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
     float has = dot(was, LUMA);
-    was *= min(1.0, top / max(has, 1e-6));
-    float3 now = max(was, found);
 #ifdef RAISE_OUTLIERS
-    // The temporal resolve can retain tiles of high radiance on a dim floor.
-    // Fade them only where the unbounded probe greatly exceeds the estimate.
     float predicted = max(dot(found, LUMA), 1e-6);
     float dim = 1.0 - smoothstep(0.06, 0.18, predicted);
     float reject = dim * smoothstep(2.0, 5.0, has / predicted);
-    now = lerp(now, found, reject);
-    // Only the retained probe contribution feeds the one-bounce estimate.
-    was *= 1.0 - reject;
+    // Fade only the excess that would survive the per-channel lower bound.
+    // Express the estimate in the probe's units before the shared cap below.
+    float capScale = min(1.0, top / max(has, 1e-6));
+    float3 retained = (was * capScale) * (1.0 - reject);
+    was = lerp(was, min(was, found / capScale), reject);
 #endif
+    was *= min(1.0, top / max(has, 1e-6));
+    float3 now = max(was, found);
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -500,6 +500,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
         uint2 k = min(uint2((gc - float2(cell)) * 5.0), uint2(4, 4));
         uint2 q = uint2((float2(cell) + (float2(k) + 0.5) / 5.0) * size / float2(CX, CY));
         if (q.x == uint(p.x) && q.y == uint(p.y)) {
+#ifdef RAISE_OUTLIERS
+            was = retained;
+#endif
             float share = dot(was, LUMA) / max(dot(now, LUMA), 1e-6);
             cells[SHARES + (cell.y * CX + cell.x) * 25 + k.y * 5 + k.x] = float4(share, 1.0, 0.0, 0.0);
         }
@@ -520,6 +523,7 @@ struct Pass {
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
+    raise_untraced_outliers: Option<ID3D12PipelineState>,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
     cells: ID3D12Resource,
@@ -551,15 +555,13 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
-    let raise = if std::env::var_os("VICTORY_AMBIENT_PROBE_OUTLIERS").is_some_and(|v| v == "1") {
+    let raise = pipeline("RAISE", s!("raise"))?;
+    let raise_untraced_outliers = if std::env::var_os("VICTORY_AMBIENT_PROBE_OUTLIERS").is_some_and(|v| v == "1") {
         pipeline("RAISE_OUTLIERS", s!("raise"))
-            .inspect(|_| tracing::info!("using the diffuse probe outlier filter"))
-            .or_else(|e| {
-                tracing::warn!(%e, "could not build the diffuse probe outlier filter");
-                pipeline("RAISE", s!("raise"))
-            })?
+            .inspect_err(|e| tracing::warn!(%e, "could not build the diffuse probe outlier filter"))
+            .ok()
     } else {
-        pipeline("RAISE", s!("raise"))?
+        None
     };
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
@@ -571,6 +573,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         place,
         gather,
         raise,
+        raise_untraced_outliers,
         air,
         reflect,
         cells: made(CELL_BYTES)?,
@@ -778,7 +781,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                let raise = if crate::pipeline::builder_runs() {
+                    &pass.raise
+                } else {
+                    pass.raise_untraced_outliers.as_ref().unwrap_or(&pass.raise)
+                };
+                run(raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
