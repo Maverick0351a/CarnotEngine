@@ -1256,7 +1256,8 @@ fn emit_program_plain(
             let threads = psv
                 .filter(|d| crate::dxbc::u32_at(d, 0).is_ok_and(|n| n >= 48))
                 .and_then(|d| crate::dxbc::u32_at(d, 4 + 36).ok());
-            threads.map_or(ms.threads, |t| {
+            let lanes = ms.threads.next_multiple_of(if native.wave64 { 64 } else { 32 });
+            threads.map_or(lanes, |t| {
                 t.max(ms.max_vertices).max(ms.max_primitives)
             })
         }
