@@ -78,7 +78,56 @@ fn a_node_test_outside_a_traversal_loop_keeps_the_software_walk_and_says_why() {
     assert!(rq.tlas_srvs.is_empty());
     let why = rq.why.expect("a reason");
     assert!(why.contains("not inside a natural loop"), "{why}");
-    assert_eq!(on, off, "the program falls back to the same software walk");
+    let missed = {
+        let _g = HwRt::on(false);
+        let _m = Miss::on();
+        lowered(&words).0
+    };
+    assert_ne!(missed, off, "the miss form is not the walk");
+    assert_eq!(on, missed, "the program falls back to the software walk's miss form");
+}
+
+/// `TEST_MISS` set for the scope (as `VICTORY_BVH_MISS=1`).
+struct Miss(bool);
+
+impl Miss {
+    fn on() -> Self {
+        Self(super::lower::intersect::TEST_MISS.replace(true))
+    }
+}
+
+impl Drop for Miss {
+    fn drop(&mut self) {
+        super::lower::intersect::TEST_MISS.set(self.0);
+    }
+}
+
+/// With `VICTORY_HW_RT=1` the title's builder never runs, so the console
+/// structures are never written: a loop left on the software walk misses
+/// every node even with `VICTORY_BVH_MISS=0` (here: `TEST_MISS` off, the
+/// switch unset), or it would walk memory nobody filled (#3706: a device
+/// removal after about 100 s). Both node-test forms.
+#[test]
+fn with_hardware_ray_tracing_the_fallback_misses_even_with_bvh_miss_0() {
+    for wide in [true, false] {
+        let words = program(wide, WHOLE);
+        assert!(!super::lower::intersect::TEST_MISS.get());
+        let walk = {
+            let _g = HwRt::on(false);
+            lowered(&words).0
+        };
+        let missed = {
+            let _g = HwRt::on(false);
+            let _m = Miss::on();
+            lowered(&words).0
+        };
+        let _g = HwRt::on(true);
+        assert!(super::bvh_miss(), "wide={wide}: hardware path, the fallback misses");
+        let (fallback, rq) = lowered(&words);
+        assert_eq!(rq.lifted, [0, 0], "wide={wide}: not lifted, so the fallback");
+        assert_ne!(fallback, walk, "wide={wide}: not the walk");
+        assert_eq!(fallback, missed, "wide={wide}: the miss form");
+    }
 }
 
 #[test]

@@ -49,6 +49,11 @@ pub fn requested() -> bool {
             // threads that read the builder's switch run.
             unsafe { std::env::set_var("VICTORY_BVH_BUILDER", "0") };
         }
+        if on && std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v != "1") {
+            tracing::warn!(
+                "VICTORY_BVH_MISS=0 overridden: with VICTORY_HW_RT=1 the console structures are never written, so loops left on the software walk miss every node"
+            );
+        }
         on
     })
 }
@@ -2222,6 +2227,8 @@ impl HwRtManager {
 
                 // Run GPU instance-VA remapping compute shader right before TLAS build.
                 let params: [u32; 4] = [n, cap - 1, src_bias, 0];
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| format!("hardware RT: instance remap, {n} instances (table {cap})"));
                 let inst_to_read = D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -2762,13 +2769,27 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
         HwRtOp::Build(builds) => {
             let mut i = 0;
             while i < builds.len() {
+                // A marker before each piece of our own work on the card
+                // (diagnostics, `VICTORY_D3D12_DRED=1`): a device removal
+                // among the structure builds names them (#3706: none of the
+                // title's commands was among those a removal stopped).
                 if builds[i].is_tlas {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let (dest, source) = (builds[i].dest_va, builds[i].source_va);
+                        list.note_op(|| format!("hardware RT: TLAS build {dest:#x} (from {source:#x}, instance remap first)"));
+                    }
                     mgr.execute_build(list, &mut bound, &builds[i]);
                     i += 1;
                 } else {
                     let start = i;
                     while i < builds.len() && !builds[i].is_tlas {
                         i += 1;
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let (n, first) = (i - start, builds[start].dest_va);
+                        list.note_op(|| format!("hardware RT: {n} BLAS builds/refits, first {first:#x}"));
                     }
                     mgr.execute_blas_batch(list, &builds[start..i]);
                 }

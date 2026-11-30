@@ -129,8 +129,11 @@ fn build() -> [u8; 32] {
         // a run with the builder was served the translations of the runs
         // without it, and a run without it those of a run with. Keyed only
         // where the switch is set: the caches of runs without it are what
-        // they were.
-        if std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1") {
+        // they were. With `VICTORY_HW_RT=1` the fallback misses whatever the
+        // switch says (`victory_shader::emit::bvh_miss`): keyed then too, so a
+        // run with `VICTORY_BVH_MISS=0` or unset is not served the walks of
+        // the builds before (the switch's value alone said "walk").
+        if std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1") || victory_shader::emit::hw_rt() {
             bytes.extend_from_slice(if victory_shader::emit::bvh_miss() { b"rays miss every node\0".as_slice() } else { b"rays walk: the builder runs\0" });
         }
         // So is whether pixel programs keep the console's early depth test

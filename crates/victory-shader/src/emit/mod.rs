@@ -382,7 +382,10 @@ pub fn bvh_no_hit() -> bool {
 
 /// Whether a ray's node test misses every node: `VICTORY_BVH_MISS=1`, and the
 /// title's structure builder off (`VICTORY_BVH_BUILDER=1`, the F1 menu's ray
-/// tracing: then the structures are real and the walk is the title's).
+/// tracing: then the structures are real and the walk is the title's); and
+/// always with hardware ray tracing ([`hw_rt`], `VICTORY_HW_RT=1`), whose
+/// loops left unlifted would otherwise walk console structures that are never
+/// written.
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does), and on this, not on the switch's value alone, which stays what it
 /// was when the builder is turned on.
