@@ -280,21 +280,21 @@ fn pc_build_flags(flags: u32, want_compaction: bool) -> D3D12_RAYTRACING_ACCELER
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(f as i32)
 }
 
-/// Rockstar's custom GTA 6 XboxBvhBuilder formats (disassembled from
+/// The title builder's own geometry formats (worked out from
 /// `XboxBvhBuilder.dll::LoadTriangles`):
 /// - `IndexFormat == 53` (`DXGI_FORMAT_R16_TYPELESS`): meshlet-compressed index buffer.
 /// - `VertexFormat == 16` (`DXGI_FORMAT_R32G32_FLOAT`): 24-24-16 quantized 3D
 ///   positions (8 bytes/vertex) with a 32-byte `(bias.xyz, swizzle, scale.xyz)`
 ///   header at `VertexBuffer.StartAddress - 0x20`.
-const ROCKSTAR_MESHLET_IFMT: u32 = 53;
-const ROCKSTAR_QUANT24_VFMT: u32 = 16;
+const TITLE_MESHLET_IFMT: u32 = 53;
+const TITLE_QUANT24_VFMT: u32 = 16;
 
 fn pc_vertex_format(console_fmt: u32) -> DXGI_FORMAT {
     match crate::resource::pc_format(console_fmt) {
         // D3D12 DXR forbids 4-component float32 and typeless vertex formats;
         // XYZ layout is identical to R32G32B32_FLOAT (and XY to R32G32_FLOAT)
-        // with the original stride. Rockstar quant24 (16) is decoded to float3.
-        1 | 2 | 5 | ROCKSTAR_QUANT24_VFMT => DXGI_FORMAT_R32G32B32_FLOAT,
+        // with the original stride. the title's quant24 (16) is decoded to float3.
+        1 | 2 | 5 | TITLE_QUANT24_VFMT => DXGI_FORMAT_R32G32B32_FLOAT,
         15 => DXGI_FORMAT_R32G32_FLOAT,
         f => DXGI_FORMAT(f as i32),
     }
@@ -325,7 +325,7 @@ fn pc_index_format(console_fmt: u32) -> DXGI_FORMAT {
     match crate::resource::pc_format(console_fmt) {
         0 => DXGI_FORMAT_UNKNOWN,
         39 | 42 => DXGI_FORMAT_R32_UINT,
-        ROCKSTAR_MESHLET_IFMT | 57 => DXGI_FORMAT_R16_UINT,
+        TITLE_MESHLET_IFMT | 57 => DXGI_FORMAT_R16_UINT,
         other => DXGI_FORMAT(other as i32),
     }
 }
@@ -369,7 +369,7 @@ fn readable_len(addr: u64, max_bytes: u64) -> u64 {
     // placeholders to Windows until something touches them: make them
     // mappings of the host's before asking about the pages, as every touch
     // the fault handler does not see must (`watch::materialize`). Without
-    // this nearly every Rockstar quant24 VB and meshlet IB read as not there
+    // this nearly every the title's quant24 VB and meshlet IB read as not there
     // and the ray-tracing scene had 7 meshes instead of ~950 (nvrt-1).
     crate::watch::materialize(addr as usize, max_bytes as usize);
     let mut cur = addr;
@@ -1780,7 +1780,7 @@ impl HwRtManager {
                         let actual_stride = vertex_stride & 0x7FFF;
 
                         let (vfmt, host_vb, vstride, vb_staged) =
-                            if vertex_format == ROCKSTAR_QUANT24_VFMT {
+                            if vertex_format == TITLE_QUANT24_VFMT {
                                 let Some((vb_off, bias, scale, swizzle, first_pos)) =
                                     decode_rockstar_quant24_vb(
                                         vertex_buffer,
@@ -1797,7 +1797,7 @@ impl HwRtManager {
                                             vb = format_args!("{vertex_buffer:#x}"),
                                             vertex_count,
                                             actual_stride,
-                                            "hwrt: failed to decode Rockstar quant24 VB; skipping geometry"
+                                            "hwrt: failed to decode the title's quant24 VB; skipping geometry"
                                         );
                                     }
                                     continue;
@@ -1814,7 +1814,7 @@ impl HwRtManager {
                                         bias = ?bias,
                                         scale = ?scale,
                                         v0 = ?first_pos,
-                                        "hwrt: decoded Rockstar quant24 3D vertex buffer"
+                                        "hwrt: decoded the title's quant24 3D vertex buffer"
                                     );
                                 }
                                 (DXGI_FORMAT_R32G32B32_FLOAT, vb_off, 12u64, true)
@@ -1858,7 +1858,7 @@ impl HwRtManager {
                             };
 
                         let (host_ib, icount, ifmt_eff, vcount_eff, ib_staged) =
-                            if index_format == ROCKSTAR_MESHLET_IFMT {
+                            if index_format == TITLE_MESHLET_IFMT {
                                 if index_buffer == 0 || index_count < 3 {
                                     continue;
                                 }
@@ -2586,7 +2586,7 @@ pub fn prebuild_info(
                                 IndexBuffer: 0,
                                 VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
                                     StartAddress: 0,
-                                    StrideInBytes: if vertex_format == ROCKSTAR_QUANT24_VFMT {
+                                    StrideInBytes: if vertex_format == TITLE_QUANT24_VFMT {
                                         12
                                     } else {
                                         (vertex_stride & 0x7FFF).max(format_bytes(vfmt))
