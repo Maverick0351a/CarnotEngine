@@ -3787,27 +3787,48 @@ pub(crate) fn slot_evict_on() -> bool {
     slot_evict_settings().is_some()
 }
 
-/// How many bytes over `percent` of `budget` the card's `used` is.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn excess(budget: u64, used: u64, percent: u64) -> u64 {
-    used.saturating_sub(budget / 100 * percent)
-}
-
 /// What a [`slot_evict`] pass does, with the card's `used` bytes of
-/// `budget`: whether eviction is on from here (`evicting`: it was on after
+/// its budget: whether eviction is on from here (`evicting`: it was on after
 /// the last pass) and how many bytes to let go now. It starts once the card
-/// is over `high` percent, then lets go of the excess over `low` percent,
-/// at most `cap` a pass, until it is under `low`, and stops: the card does
+/// is over `high` bytes, then lets go of the excess over `low`,
+/// at most `cap` a pass, until it reaches `low`, and stops: the card does
 /// not sit on one line, freeing and making copies again every second.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn slot_plan(evicting: bool, budget: u64, used: u64, high: u64, low: u64, cap: u64) -> (bool, u64) {
-    if !evicting && used <= budget / 100 * high {
+fn slot_plan(evicting: bool, used: u64, high: u64, low: u64, cap: u64) -> (bool, u64) {
+    if !evicting && used <= high {
         return (false, 0);
     }
-    match excess(budget, used, low) {
+    match used.saturating_sub(low) {
         0 => (false, 0),
         need => (true, need.min(cap)),
     }
+}
+
+/// In the automatic budget's counted path, the queue's byte line can be
+/// lower than the rounded, clamped percentage. It refuses at equality.
+/// Keep the six-point gap below that line even when it falls below the
+/// usual range, so the pass does not evict and refill at the same line.
+#[cfg(any(windows, test))]
+fn slot_plan_for_queue(
+    evicting: bool,
+    budget: u64,
+    counted: u64,
+    (high, low, cap): (u64, u64, u64),
+    line: u64,
+    align: bool,
+) -> (bool, u64) {
+    let percent = budget / 100;
+    let (high, low) = if align && line > 0 {
+        let high = (percent * high).min(line - 1);
+        let low = (percent * low).min(high.saturating_sub(percent * 6));
+        (high, low)
+    } else {
+        let line_pct = (line * 100 / budget.max(1)).clamp(50, 97);
+        let high = high.min(line_pct);
+        let low = low.min(high.saturating_sub(6).max(40));
+        (percent * high, percent * low)
+    };
+    slot_plan(evicting, counted, high, low, cap)
 }
 
 /// The latest frame of `ring` (frame, milliseconds, oldest first) at or
@@ -4129,9 +4150,6 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         _ if forced => u64::MAX,
         Some(((high, low, cap), [budget, used, ..])) => {
             let room_eff = room_line(budget).saturating_sub(face_headroom_bytes());
-            let line_pct = (room_eff * 100 / budget.max(1)).clamp(50, 97);
-            let high = high.min(line_pct);
-            let low = low.min(high.saturating_sub(6).max(40));
             // Counted as the texture queue counts it, what is kept for card
             // copies of buffers and for render targets included: else the
             // queue says "no room, new textures wait" while eviction, short
@@ -4140,13 +4158,18 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             // against eviction's 5,251 MB; on an 8 GB card the waiting
             // textures flicker black). `VICTORY_SLOT_EVICT_KEPT=0`: as
             // before, without them.
-            let used = if crate::toggled!("VICTORY_SLOT_EVICT_KEPT") {
+            let count_kept = crate::toggled!("VICTORY_SLOT_EVICT_KEPT");
+            let counted = if count_kept {
                 queue_use(video, used)
             } else {
                 used.saturating_sub(crate::pool::texture_room())
             };
             let cap = if over_budget { cap.max(768 << 20) } else { cap };
-            let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
+            let align = count_kept
+                && texture_budget_limit().is_none()
+                && KINDS[1].load(Relaxed) + crate::tiles::given_total() >= texture_floor_bytes(Some(budget));
+            let (on, need) =
+                slot_plan_for_queue(EVICTING.load(Relaxed), budget, counted, (high, low, cap), room_eff, align);
             EVICTING.store(on, Relaxed);
             SLOT_STATE[0].store(u64::from(on), Relaxed);
             need
@@ -6034,19 +6057,19 @@ mod tests {
     /// the card is under the low one.
     #[test]
     fn slot_eviction_starts_high_and_stops_low() {
-        let (budget, high, low, cap) = (1000, 85, 75, 50);
+        let (high, low, cap) = (850, 750, 50);
         // Idle between the lines: nothing.
-        assert_eq!(slot_plan(false, budget, 800, high, low, cap), (false, 0));
-        assert_eq!(slot_plan(false, budget, 850, high, low, cap), (false, 0));
+        assert_eq!(slot_plan(false, 800, high, low, cap), (false, 0));
+        assert_eq!(slot_plan(false, 850, high, low, cap), (false, 0));
         // Over the high line: on, down toward the low one, capped.
-        assert_eq!(slot_plan(false, budget, 900, high, low, cap), (true, 50));
-        assert_eq!(slot_plan(false, budget, 860, high, low, cap), (true, 50));
+        assert_eq!(slot_plan(false, 900, high, low, cap), (true, 50));
+        assert_eq!(slot_plan(false, 860, high, low, cap), (true, 50));
         // On, between the lines: it goes on (the line it stops at is the low one).
-        assert_eq!(slot_plan(true, budget, 800, high, low, cap), (true, 50));
-        assert_eq!(slot_plan(true, budget, 770, high, low, cap), (true, 20));
+        assert_eq!(slot_plan(true, 800, high, low, cap), (true, 50));
+        assert_eq!(slot_plan(true, 770, high, low, cap), (true, 20));
         // Under the low line: off, and it stays off until the high one again.
-        assert_eq!(slot_plan(true, budget, 750, high, low, cap), (false, 0));
-        assert_eq!(slot_plan(false, budget, 840, high, low, cap), (false, 0));
+        assert_eq!(slot_plan(true, 750, high, low, cap), (false, 0));
+        assert_eq!(slot_plan(false, 840, high, low, cap), (false, 0));
     }
 
     /// #3829's figures (RTX 4060 Ti 8 GB, budget 6,910 MB): the queue said
@@ -6059,16 +6082,46 @@ mod tests {
         let mb = |v: u64| v << 20;
         let (budget, used, free, kept) = (mb(6910), mb(5494), mb(873), mb(115 + 629));
         let line = mb(5272);
-        let high = (line * 100 / budget).clamp(50, 97).min(85);
-        let low = 75u64.min(high.saturating_sub(6).max(40));
+        let settings = (85, 75, mb(256));
         let queue = counted_use(used, free, kept);
         assert_eq!(queue, mb(5365));
         assert!(queue >= line, "the queue says no room");
-        let (on, _) = slot_plan(false, budget, counted_use(used, free, 0), high, low, mb(256));
+        let (on, _) = slot_plan_for_queue(false, budget, counted_use(used, free, 0), settings, line, false);
         assert!(!on, "without what is kept, eviction stays off");
-        let (on, need) = slot_plan(false, budget, queue, high, low, mb(256));
+        let (on, need) = slot_plan_for_queue(false, budget, queue, settings, line, true);
         assert!(on, "counted as the queue counts it, eviction starts");
         assert_eq!(need, mb(256), "capped at a pass's bytes");
+    }
+
+    #[test]
+    fn slot_eviction_can_open_room_at_the_exact_byte_line() {
+        let mb = |n: u64| n << 20;
+        // A 50% texture room setting is supported. The 256 MiB face
+        // headroom puts the queue below the minimum percentage for eviction.
+        let budget = mb(6910);
+        let line = room_line_for(budget, Some(50), false, false) - mb(256);
+        let settings = (85, 75, mb(256));
+        assert_eq!(
+            slot_plan_for_queue(false, budget, line, settings, line, false),
+            (false, 0),
+        );
+        assert_eq!(
+            slot_plan_for_queue(false, budget, line - 1, settings, line, true),
+            (false, 0),
+        );
+        assert_eq!(
+            slot_plan_for_queue(false, budget, line, settings, line, true),
+            (true, mb(256)),
+        );
+        let stop = line - 1 - budget / 100 * 6;
+        assert_eq!(
+            slot_plan_for_queue(true, budget, stop + mb(32), settings, line, true),
+            (true, mb(32)),
+        );
+        assert_eq!(
+            slot_plan_for_queue(true, budget, stop, settings, line, true),
+            (false, 0),
+        );
     }
 
     #[test]
