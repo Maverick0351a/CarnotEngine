@@ -434,12 +434,25 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     };
     let on = |control| on_key(fallback_key(control));
     let driving = seat == VehicleSeat::Driver;
+    // With mouse and keyboard on, `bindings.ini`'s buttons count, and a key it binds
+    // drives only what it binds there, not also the table's button (F was the left
+    // stick's click in the table and the Y button, get in a vehicle, in the file).
+    #[cfg(windows)]
+    let bound = mnk::bound_buttons();
+    #[cfg(not(windows))]
+    let bound: Option<Vec<(u8, u32)>> = None;
+    let rebound = |vk: u8| bound.as_ref().is_some_and(|b| b.iter().any(|&(key, _)| key == vk));
     let buttons = FALLBACK_BUTTONS
         .iter()
         .filter(|&&(vk, _)| {
-            !(driving && matches!(vk, 0xA0..=0xA3)) && on_key(vk) != 0.0
+            !(driving && matches!(vk, 0xA0..=0xA3)) && !rebound(vk) && on_key(vk) != 0.0
         })
         .fold(0, |all, (_, bit)| all | bit);
+    let buttons = bound.iter().flatten().fold(buttons, |all, &(vk, bit)| {
+        // A bound letter counts by its place, as the table's do ([`pad_key`]); other keys
+        // by their virtual key.
+        if keys.iter().any(|k| pad_key(k) == vk || k.virtual_key == vk) { all | bit } else { all }
+    });
     let (left_trigger, right_trigger, left_y) = if driving {
         (
             on(PadControl::LeftTrigger).max(on(PadControl::LeftStickDown)),

@@ -326,6 +326,15 @@ fn refresh<B>(state: &mut (u32, Option<Option<Arc<B>>>), changed: u32, load: imp
     state.1.clone().flatten()
 }
 
+/// The keys `bindings.ini` binds to gamepad buttons, as (virtual key, button), for the
+/// native mouse path's stand-in pad (`gameinput::fallback_for_seat`); `None` while mouse
+/// and keyboard is off or the file does not read. That path used only its own table, so
+/// the shipped `Y = F` (get in a vehicle) did nothing: F was the left stick's click there
+/// and the Y key the Y button (user report, v2026.11.30.01).
+pub(crate) fn bound_buttons() -> Option<Vec<(u8, u32)>> {
+    config().map(|b| b.buttons.clone())
+}
+
 pub(crate) fn enabled() -> bool {
     config().is_some()
 }

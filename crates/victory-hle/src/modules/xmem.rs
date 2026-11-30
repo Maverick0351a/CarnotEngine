@@ -1893,7 +1893,10 @@ fn port_on() -> bool {
     // was never one stretch ("Scattered", 0 MB in place).
     static ON: LazyLock<bool> = LazyLock::new(|| match parse_port_mode(std::env::var("VICTORY_PORT_CONSTANTS").ok().as_deref()) {
         Some(explicit) => explicit,
-        None => victory_gpu::port_constants_on(),
+        // Unset: off, as before. Following the GPU side's default (on) put the title's
+    // memory in place, and the card read it over the bus: 2.6-3.3 fps, 300 ms a frame
+    // on the GPU (tb-next2, 2026-11-30), against 18.5-18.9 with it off.
+    None => false,
     });
     *ON
 }
