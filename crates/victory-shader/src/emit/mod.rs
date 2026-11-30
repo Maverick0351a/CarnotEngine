@@ -83,6 +83,8 @@
 mod bitcode;
 #[cfg(test)]
 mod census_tests;
+#[cfg(test)]
+mod folded_join_tests;
 mod container;
 mod cost;
 #[cfg(all(test, windows))]

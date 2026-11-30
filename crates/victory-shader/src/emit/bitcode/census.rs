@@ -49,9 +49,10 @@ thread_local! {
     /// a hash of each one's bitcode, with its counts (a program may be
     /// emitted in several forms before one is kept).
     static WRITTEN: RefCell<Vec<(usize, u64, Census)>> = const { RefCell::new(Vec::new()) };
-    /// Under tests, the live `dx.op.barrier` modes of each module written on this thread.
+    /// Under tests, the live `dx.op.barrier` modes of each module written on this thread,
+    /// and the integer constants its joins take over back edges.
     #[cfg(test)]
-    static BARRIERS: RefCell<Vec<(usize, u64, Vec<u32>)>> = const { RefCell::new(Vec::new()) };
+    static BARRIERS: RefCell<Vec<(usize, u64, Vec<u32>, Vec<(u32, i64)>)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
@@ -107,7 +108,7 @@ pub(crate) fn note(m: &Module, bitcode: &[u8]) {
         if b.len() >= 32 {
             b.drain(..16);
         }
-        b.push((bitcode.len(), fnv(bitcode), m.barrier_modes()));
+        b.push((bitcode.len(), fnv(bitcode), m.barrier_modes(), m.back_edge_constants()));
     });
     if !enabled() {
         return;
@@ -125,8 +126,23 @@ pub(crate) fn barrier_modes(dxil: &[u8]) -> Option<Vec<u32>> {
         l.borrow()
             .iter()
             .rev()
-            .find(|(len, hash, _)| dxil.get(at..at + *len).is_some_and(|b| fnv(b) == *hash))
+            .find(|(len, hash, ..)| dxil.get(at..at + *len).is_some_and(|b| fnv(b) == *hash))
             .map(|w| w.2.clone())
+    })
+}
+
+/// The integer constants (width, value) that live joins of the module whose bitcode `dxil`
+/// holds take over a back edge (from a block that a path from the entry reaches through
+/// the join's block).
+#[cfg(test)]
+pub(crate) fn back_edge_constants(dxil: &[u8]) -> Option<Vec<(u32, i64)>> {
+    let at = dxil.windows(4).position(|w| w == b"BC\xC0\xDE")?;
+    BARRIERS.with(|l| {
+        l.borrow()
+            .iter()
+            .rev()
+            .find(|(len, hash, ..)| dxil.get(at..at + *len).is_some_and(|b| fnv(b) == *hash))
+            .map(|w| w.3.clone())
     })
 }
 
@@ -248,5 +264,60 @@ impl Module {
             }
         }
         modes
+    }
+
+    #[cfg(test)]
+    fn back_edge_constants(&self) -> Vec<(u32, i64)> {
+        let n = self.blocks.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut back = std::collections::HashSet::new();
+        let mut on_path = vec![false; n];
+        let mut seen = vec![false; n];
+        let mut stack = vec![(0usize, 0usize)];
+        seen[0] = true;
+        on_path[0] = true;
+        while let Some(&(b, k)) = stack.last() {
+            let succs = super::successors(self.blocks[b].term);
+            let Some(&s) = succs.get(k) else {
+                on_path[b] = false;
+                stack.pop();
+                continue;
+            };
+            stack.last_mut().expect("a block").1 += 1;
+            if on_path[s] {
+                back.insert((b, s));
+            } else if !seen[s] {
+                seen[s] = true;
+                on_path[s] = true;
+                stack.push((s, 0));
+            }
+        }
+        let live = self.live();
+        let mut found = Vec::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &i in blk.phis.iter().filter(|&&i| seen[b] && live[i as usize]) {
+                let Op::Phi(incoming) = &self.insts[i as usize].op else { continue };
+                for &(v, from) in incoming {
+                    if let (true, V::Const(c), Some(x)) = (back.contains(&(from, b)), v, self.int_value(v))
+                        && let super::TypeDef::Int(bits) = self.types[self.consts[c as usize].0.0 as usize]
+                    {
+                        found.push((bits, x));
+                    }
+                }
+            }
+        }
+        found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Module;
+
+    #[test]
+    fn an_empty_module_takes_no_constants_over_back_edges() {
+        assert!(Module::default().back_edge_constants().is_empty());
     }
 }

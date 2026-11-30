@@ -1072,3 +1072,19 @@ fn a_folded_program_using_all_32_kib_of_lds_fits_without_the_wave_counter() {
     let Some(out) = run(&shader, &[], 128 * 2) else { return };
     check(&out, 128, 2, |t, j| if j == 0 { t as u32 % 64 } else { 127 - t as u32 }, &["console lane", "LDS of thread 127 - t"]);
 }
+
+/// The loop of [`super::folded_join_tests::first_lane_loop`] on the host: the header's EXEC
+/// join takes a join of EXEC over the back edge, and the first lane's count must reach s2
+/// (s3 above s0 keeps that lane in every iteration). With s1 at most 32 no lane of the upper
+/// half ever runs: read as zero there, the lower half's EXEC dword sends the first-lane read
+/// to the upper half's counters, which stay 0, and the loop runs to its limit without a store.
+#[test]
+fn a_folded_first_lane_loop_counts_through_a_mask_join_on_its_back_edge() {
+    let native = super::folded_join_tests::first_lane_loop();
+    for shader in [folded(&native), folded_as_translated(&native)] {
+        for constants in [[0, 16, 4, 8], [0, 32, 7, 16], [8, 32, 6, 20], [32, 64, 4, 48], [0, 64, 5, 64]] {
+            let Some(out) = run(&shader, &constants, 64) else { return };
+            check(&out, 64, 1, |_, _| constants[2], &["first active lane's count"]);
+        }
+    }
+}
