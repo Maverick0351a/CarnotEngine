@@ -24,6 +24,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::{HostList, host};
 use crate::object::This;
+use windows_sys::Win32::System::ProcessStatus::PSAPI_WORKING_SET_EX_INFORMATION;
 
 macro_rules! once {
     ($($arg:tt)*) => {{
@@ -2804,6 +2805,21 @@ fn by_query() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_COMMITTED_QUERY").is_some_and(|v| v == "1"))
 }
 
+const KERNEL_PAGE: usize = 4096;
+
+fn query_working_set(info: &mut [PSAPI_WORKING_SET_EX_INFORMATION]) -> bool {
+    use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: a valid nonempty slice of the structures the query fills, in our own process.
+    unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), info.as_mut_ptr().cast(), size_of_val(info) as u32) != 0 }
+}
+
+fn working_set_page_readable(entry: &PSAPI_WORKING_SET_EX_INFORMATION, asked: bool) -> bool {
+    // SAFETY: bit 0 of the flags says whether the query found the page resident.
+    let resident = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
+    resident || crate::host::read_into(entry.VirtualAddress.cast(), &mut [0])
+}
+
 /// Of the kernel's pages that hold `[at, at + len)` (`len > 0`): how many
 /// can be read, and how many there are; with `all`, it stops at the first
 /// that cannot. One question to the kernel for up to 256 pages at once
@@ -2813,9 +2829,6 @@ fn by_query() -> bool {
 /// A page that is committed and may not be read counts as not there, which
 /// is what the callers ask for: they read or write the memory next.
 fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
-    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    const KERNEL_PAGE: usize = 4096;
     let (first, last) = (at / KERNEL_PAGE, at.saturating_add(len - 1) / KERNEL_PAGE);
     let of = last - first + 1;
     let mut there = 0;
@@ -2827,20 +2840,9 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
         for (i, entry) in info[..n].iter_mut().enumerate() {
             entry.VirtualAddress = ((page + i) * KERNEL_PAGE) as *mut _;
         }
-        // SAFETY: `n` entries of the size given; our own process.
-        let asked = unsafe {
-            K32QueryWorkingSetEx(
-                GetCurrentProcess(),
-                info.as_mut_ptr().cast(),
-                (n * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32,
-            )
-        } != 0;
-        for (i, entry) in info[..n].iter().enumerate() {
-            // Bit 0 of the answer: the page is in the working set.
-            // SAFETY: plain data the query filled in.
-            let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
-            let mut byte = [0u8];
-            if valid || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
+        let asked = query_working_set(&mut info[..n]);
+        for entry in &info[..n] {
+            if working_set_page_readable(entry, asked) {
                 there += 1;
             } else if all {
                 return (there, of);
@@ -2849,6 +2851,39 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
         page += n;
     }
     (there, of)
+}
+
+/// A texture poll samples one kernel page per 64 KiB block. Batch the
+/// same sparse addresses, and clip the first and last blocks to the span.
+fn mapped_blocks(start: usize, end: usize) -> u64 {
+    const BLOCK: usize = 64 << 10;
+    let (mut block, mut there) = (start & !(BLOCK - 1), 0);
+    // SAFETY: plain input/output data for the query.
+    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
+    while block < end {
+        let count = (1 + (end - 1 - block) / BLOCK).min(info.len());
+        let entries = &mut info[..count];
+        for (i, entry) in entries.iter_mut().enumerate() {
+            let lo = (block + i * BLOCK).max(start);
+            entry.VirtualAddress = (lo & !(KERNEL_PAGE - 1)) as *mut _;
+        }
+        let asked = query_working_set(entries);
+        for entry in entries {
+            let lo = block.max(start);
+            let hi = block.saturating_add(BLOCK).min(end);
+            // A failed batch may still be answerable one page at a time.
+            let mapped = if asked || count == 1 {
+                working_set_page_readable(entry, asked)
+            } else {
+                readable(lo, 1, true).0 == 1
+            };
+            if mapped {
+                there += (hi - lo) as u64;
+            }
+            block = block.saturating_add(BLOCK);
+        }
+    }
+    there
 }
 
 fn committed_by_query(at: *const u8, len: usize) -> bool {
@@ -2955,7 +2990,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
             let (there, _) = readable(start, len, false);
             return (there as u64 * 4096).min(len as u64);
         }
-        // By 64 KiB block, one page asked of each: the title's memory is
+        // By 64 KiB block, one page sampled in each: the title's memory is
         // mapped in blocks of that size (the console's page), and the
         // answer is a measure of how much of a texture has arrived, not a
         // promise that every byte can be read (the upload reads through the
@@ -2963,17 +2998,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         // for each of its missing pages, every frame it stayed due: 1,663
         // textures "uploaded in part" kept the pass over the heap's views at
         // 90-160 ms a frame (run 81). `VICTORY_MAPPED_BY_PAGE=1`: by page.
-        const BLOCK: usize = 64 << 10;
-        let mut there = 0u64;
-        let mut block = start & !(BLOCK - 1);
-        while block < end {
-            let (lo, hi) = (block.max(start), block.saturating_add(BLOCK).min(end));
-            if readable(lo, 1, true).0 == 1 {
-                there += (hi - lo) as u64;
-            }
-            block = block.saturating_add(BLOCK);
-        }
-        return there;
+        return mapped_blocks(start, end);
     }
     let (mut p, mut there) = (start, 0u64);
     while p < end {
@@ -3139,6 +3164,48 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 mod title_memory_tests {
     use super::with_title;
 
+    #[test]
+    fn mapped_blocks_matches_individual_reads_across_batches() {
+        use super::{KERNEL_PAGE, mapped_blocks, readable};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE,
+            VirtualAlloc, VirtualFree,
+        };
+        const BLOCK: usize = 64 << 10;
+        const SIZE: usize = 258 * BLOCK;
+        // SAFETY: this reservation belongs to the test.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(base, 0);
+        assert!(base.is_multiple_of(BLOCK));
+        let start = base + KERNEL_PAGE + 17;
+        let end = base + SIZE - BLOCK + 23;
+        let pages = [base + KERNEL_PAGE, base + 4 * BLOCK, base + 256 * BLOCK, base + 257 * BLOCK];
+        for page in pages {
+            // SAFETY: each page lies inside our reservation.
+            assert_eq!(unsafe { VirtualAlloc(page as *const _, KERNEL_PAGE, MEM_COMMIT, PAGE_READWRITE) } as usize, page);
+        }
+        let reference = || {
+            (base..end).step_by(BLOCK).map(|block| {
+                let lo = block.max(start);
+                if readable(lo, 1, true).0 == 1 {
+                    (block + BLOCK).min(end) - lo
+                } else {
+                    0
+                }
+            }).sum::<usize>() as u64
+        };
+        let expected = (3 * BLOCK - KERNEL_PAGE - 17 + 23) as u64;
+        assert_eq!(mapped_blocks(start, end), expected);
+        assert_eq!(mapped_blocks(start, end), reference());
+        // SAFETY: the page and the entire reservation are still ours.
+        unsafe {
+            assert_ne!(VirtualFree(pages[2] as *mut _, KERNEL_PAGE, MEM_DECOMMIT), 0);
+            assert_eq!(mapped_blocks(start, end), expected - BLOCK as u64);
+            assert_eq!(mapped_blocks(start, end), reference());
+            assert_ne!(VirtualFree(base as *mut _, 0, MEM_RELEASE), 0);
+        }
+    }
+
     /// Whether memory is all there is answered by the runtime's views of
     /// physical pages where they lie, and by Windows where none does.
     #[test]
@@ -3228,6 +3295,39 @@ mod title_memory_tests {
                 assert!(bytes[0x5_0000..HEAD].iter().all(|&b| b == 0x5a));
                 assert!(bytes[HEAD..].iter().all(|&b| b == 0));
             });
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn mapped_bytes_counts_sparse_blocks_across_batches() {
+        use windows_sys::Win32::System::Memory::*;
+        const BLOCK: usize = 64 << 10;
+        const BLOCKS: usize = 270;
+        // SAFETY: our own reservation; committed blocks are freed below.
+        unsafe {
+            let base =
+                VirtualAlloc(std::ptr::null(), BLOCKS * BLOCK, MEM_RESERVE, PAGE_NOACCESS)
+                    .cast::<u8>();
+            assert!(!base.is_null());
+            assert_eq!(super::mapped_bytes(base, BLOCKS * BLOCK), 0);
+
+            for idx in [0, 130, 265] {
+                let ptr = base.add(idx * BLOCK);
+                assert_eq!(
+                    VirtualAlloc(ptr.cast(), BLOCK, MEM_COMMIT, PAGE_READWRITE),
+                    ptr.cast()
+                );
+                if idx == 130 {
+                    ptr.write(1);
+                }
+            }
+            let skip = 123usize;
+            let cut = 500usize;
+            assert_eq!(
+                super::mapped_bytes(base.add(skip), BLOCKS * BLOCK - skip - cut),
+                (3 * BLOCK - skip) as u64
+            );
             assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
         }
     }
