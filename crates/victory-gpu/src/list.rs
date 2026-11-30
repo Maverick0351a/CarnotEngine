@@ -3873,6 +3873,7 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
     if (!g.globals.is_empty() || !g.buffers.is_empty())
         && let Some(list7) = list.list7()
     {
+        let g = &mut *g;
         g.groups.clear();
         if !g.globals.is_empty() {
             g.groups.push(D3D12_BARRIER_GROUP {
