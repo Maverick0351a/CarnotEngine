@@ -7073,6 +7073,8 @@ impl Shadow {
         }
         let (slots, memo) = self.ranged_lockfree_parts(from, to);
         let same = crate::watch::nothing_new_single(from, to, start / PAGE, &self.copied, slots.max(memo));
+        // Diagnostics only: the count looks again with the slots alone.
+        #[cfg(feature = "diagnostics")]
         if same {
             self.memo_answered(from, to, slots, memo, |slots| {
                 crate::watch::nothing_new_single(from, to, start / PAGE, &self.copied, slots)
@@ -7141,6 +7143,8 @@ impl Shadow {
         }
         let (slots, memo) = self.ranged_lockfree_parts(from, to);
         let same = crate::watch::nothing_new_with(ahead, from, to, start / PAGE, &self.copied, slots.max(memo));
+        // Diagnostics only: the count looks again with the slots alone.
+        #[cfg(feature = "diagnostics")]
         if same {
             self.memo_answered(from, to, slots, memo, |slots| {
                 crate::watch::nothing_new_with(ahead, from, to, start / PAGE, &self.copied, slots)
@@ -7203,6 +7207,7 @@ impl Shadow {
     /// Counts a look that found `[from, to)` as it was ([`Shadow::nothing_new`])
     /// only by the memo: with the two slots alone (`slots`) it would have
     /// been refreshed, and copied ([`MEMO_SAVED`]).
+    #[cfg(feature = "diagnostics")]
     fn memo_answered(&self, from: usize, to: usize, slots: u64, memo: u64, same_without: impl FnOnce(u64) -> bool) {
         if memo > slots && !same_without(slots) {
             MEMO_SAVED[0].fetch_add(1, Ordering::Relaxed);
