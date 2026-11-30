@@ -47,8 +47,6 @@
 //! the existing stand-in to be enabled, and does not read depth or UI pixels.
 //!
 //! `VICTORY_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
-//! `VICTORY_AMBIENT_PROBE_OUTLIERS=1` fades unusually bright probe samples
-//! toward the local diffuse estimate on dim surfaces.
 //! `VICTORY_AMBIENT_ONCE=1`: one bounce of the title's own light, without the
 //! stand-in's light coming back to it ([`once`]).
 //!
@@ -341,9 +339,6 @@ const SOURCE: &str = r#"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
-#ifdef RAISE_OUTLIERS
-#define RAISE
-#endif
 #define PX 160
 #define PY 90
 cbuffer Set : register(b0) {
@@ -726,16 +721,6 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
     float has = dot(was, LUMA);
-#ifdef RAISE_OUTLIERS
-    float predicted = max(dot(found, LUMA), 1e-6);
-    float dim = 1.0 - smoothstep(0.06, 0.18, predicted);
-    float reject = dim * smoothstep(2.0, 5.0, has / predicted);
-    // Fade only the excess that would survive the per-channel lower bound.
-    // Express the estimate in the probe's units before the shared cap below.
-    float capScale = min(1.0, top / max(has, 1e-6));
-    float3 retained = (was * capScale) * (1.0 - reject);
-    was = lerp(was, min(was, found / capScale), reject);
-#endif
     was *= min(1.0, top / max(has, 1e-6));
     // Never under `least` times the estimate (1 without rays; the band's with them).
     float3 now = max(was, found * least);
@@ -748,9 +733,6 @@ void raise(uint3 at : SV_DispatchThreadID) {
         uint2 k = min(uint2((gc - float2(cell)) * 5.0), uint2(4, 4));
         uint2 q = uint2((float2(cell) + (float2(k) + 0.5) / 5.0) * size / float2(CX, CY));
         if (q.x == uint(p.x) && q.y == uint(p.y)) {
-#ifdef RAISE_OUTLIERS
-            was = retained;
-#endif
             float share = dot(was, LUMA) / max(dot(now, LUMA), 1e-6);
             cells[SHARES + (cell.y * CX + cell.x) * 25 + k.y * 5 + k.x] = float4(share, 1.0, 0.0, 0.0);
         }
@@ -792,7 +774,6 @@ struct Pass {
     gather: ID3D12PipelineState,
     gather_tiled: Option<ID3D12PipelineState>,
     raise: ID3D12PipelineState,
-    raise_untraced_outliers: Option<ID3D12PipelineState>,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
     /// `None`: it did not compile (the others stand all the same).
@@ -841,13 +822,6 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         None
     };
     let raise = pipeline("RAISE", s!("raise"))?;
-    let raise_untraced_outliers = if std::env::var_os("VICTORY_AMBIENT_PROBE_OUTLIERS").is_some_and(|v| v == "1") {
-        pipeline("RAISE_OUTLIERS", s!("raise"))
-            .inspect_err(|e| tracing::warn!(%e, "could not build the diffuse probe outlier filter"))
-            .ok()
-    } else {
-        None
-    };
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let bound = pipeline("BOUND", s!("bound_light"))
@@ -863,7 +837,6 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         gather,
         gather_tiled,
         raise,
-        raise_untraced_outliers,
         air,
         reflect,
         bound,
@@ -1321,12 +1294,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     gather();
                     GATHERED.store(true, Ordering::Relaxed);
                 }
-                let raise = if crate::pipeline::builder_runs() {
-                    &pass.raise
-                } else {
-                    pass.raise_untraced_outliers.as_ref().unwrap_or(&pass.raise)
-                };
-                run(raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
@@ -1518,12 +1486,6 @@ mod tests {
             assert_eq!(pixels[7], sentinel, "pixels outside the declared size stay intact");
             eprintln!("depth-free ambient readback: {:?}", rgb(pixels[0]));
         }
-    }
-
-    #[test]
-    fn diffuse_probe_outlier_shader_compiles() {
-        let code = format!("#define RAISE_OUTLIERS\n{SOURCE}");
-        crate::host::compile(&code, s!("raise"), s!("cs_5_1")).unwrap();
     }
 
     #[test]
