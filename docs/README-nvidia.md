@@ -1,12 +1,12 @@
-# foxhound
+# VIctory-NVIDIA
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that runs an Xbox Series title
-natively on Windows from files **you** supply. foxhound is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and
+natively on Windows from files **you** supply. VIctory-NVIDIA is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and
 DLSS Frame Generation in place of the title's own upscaling, the Series X profile at a native 2560x1440, and fewer
 stalls at scene cuts.
 
 > **This repository contains no game files, code or assets.** You need your own legally obtained copy of the
-> title. foxhound is not affiliated with or endorsed by the title's developer or publisher, nor by NVIDIA.
+> title. VIctory-NVIDIA is not affiliated with or endorsed by the title's developer or publisher, nor by NVIDIA.
 > See [docs/asset-policy.md](docs/asset-policy.md).
 
 ## Where it stands
@@ -53,8 +53,8 @@ What is known to be wrong:
 ## Build
 
 ```powershell
-git clone https://github.com/readmet3xt-lab/foxhound
-cd foxhound
+git clone https://github.com/trustno1-coder/VIctory-NVIDIA
+cd VIctory-NVIDIA
 cargo build --release --locked -p victory
 ```
 
@@ -73,7 +73,7 @@ The diagnostics build (frame timelines, captures, GPU timing) is optional:
 
 2. **DLSS (optional, recommended on RTX).** Download the Streamline SDK release from
    <https://github.com/NVIDIA-RTX/Streamline/releases> (tested: `streamline-sdk-v2.14.16.zip`; it comes under
-   NVIDIA's RTX SDK license, which you accept yourself), unpack it **outside** the repository, and point foxhound
+   NVIDIA's RTX SDK license, which you accept yourself), unpack it **outside** the repository, and point VIctory-NVIDIA
    at its `bin\x64` folder:
 
    ```powershell
@@ -83,7 +83,7 @@ The diagnostics build (frame timelines, captures, GPU timing) is optional:
    Check it without the title: `target\release\victory.exe upscaler-check --device` (and `--present` for Frame
    Generation). Details: [docs/dlss.md](docs/dlss.md). Without Streamline the launcher runs without DLSS.
 
-3. **Translate the shaders ahead** (a few minutes, once per new build of foxhound):
+3. **Translate the shaders ahead** (a few minutes, once per new build of VIctory-NVIDIA):
 
    ```powershell
    $env:VICTORY_HOST_WAVE = '32'   # NVIDIA runs 32-lane waves; leave it out on AMD
@@ -93,7 +93,7 @@ The diagnostics build (frame timelines, captures, GPU timing) is optional:
 ## Run
 
 ```powershell
-.\scripts\play-foxhound.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+.\scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```
 
 | Option | What |
@@ -126,7 +126,7 @@ The NVIDIA driver keeps its compiled pipelines **per program path**: a build run
 ## Switches worth knowing
 
 Every `VICTORY_...` switch is described in a comment where the code reads it. The launcher's full set is in
-`scripts/play-foxhound.ps1`; these are the ones foxhound added or changed:
+`scripts/play-nvidia.ps1`; these are the ones VIctory-NVIDIA added or changed:
 
 | Switch | Launcher | What |
 |---|---|---|

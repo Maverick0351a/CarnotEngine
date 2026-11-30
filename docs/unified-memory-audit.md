@@ -1157,7 +1157,7 @@ code and long argument lists ask for a decision, not a rewrite.
 ## 11. Sources
 
 In this repository: `README.md`, `docs/findings.md`,
-`docs/windows-memory.md`, `docs/README-foxhound.md`,
+`docs/windows-memory.md`, `docs/README-nvidia.md`,
 `docs/README-fxceless.md`, `docs/replay.md`, and the comments of the files
 named.
 

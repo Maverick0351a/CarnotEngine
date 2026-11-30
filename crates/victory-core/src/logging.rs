@@ -11,7 +11,7 @@
 //! Lines are written by a thread of their own: the thread that logs only
 //! hands its formatted line over. Written where they were logged, every line
 //! was a write to the console's pipe on that thread, which a launcher that
-//! reads the pipe line by line (`play-foxhound.ps1`) held up when it fell
+//! reads the pipe line by line (`play-nvidia.ps1`) held up when it fell
 //! behind: the submitting thread and the title's threads stood in a log
 //! call, and the frames' statistics, some eighty lines every five seconds,
 //! were a hitch of 30-40 ms in every five-second window (RTX 5060 Laptop,

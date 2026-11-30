@@ -72,7 +72,7 @@ bindings file keeps the gamepad pictures.
   SDK, `D3D12Core.dll`, about 22 MB from nuget.org). It goes into a `D3D12`
   folder beside `victory.exe`. `victory.exe get-d3d12` does the same by hand,
   `Get-D3D12.cmd` does it for a build of your own (into `target\release\D3D12`),
-  and `scripts\play-foxhound.ps1` (with `play-nvidia.ps1` and `PLAY_FRAMEGEN.cmd`)
+  and `scripts\play-nvidia.ps1` (and `PLAY_FRAMEGEN.cmd`)
   runs it when that folder is missing and no device runs shader model 6.6.
   The file is checked against Microsoft's signature and the tested SHA-256.
   Windows 11 keeps using its own runtime. A `D3D12` folder that is already
@@ -114,7 +114,7 @@ bindings file keeps the gamepad pictures.
   checked against the SHA-256 its author published) into
   `%LOCALAPPDATA%\victory\mfg-unlocker`, and every start loads it. Nothing is
   renamed or copied. The script launcher loads it too
-  (`scripts\play-foxhound.ps1`, and Steam through it): before, only
+  (`scripts\play-nvidia.ps1`, and Steam through it): before, only
   `victory play` did, so a start from the script carried the switch and no mod.
   What it unlocks is DLSS frame generation, so **DLSS has to be on and FRAME
   GENERATION at 2X or more**; with frame generation off, or FSR 3 picked, the
@@ -249,45 +249,27 @@ first start builds the layer, which takes a few minutes.
 
 **Starting it through Steam (controller support)**
 
-Steam's *Add a Non-Steam Game* browser lists `.exe` files only, so
-`play-foxhound.ps1` cannot be picked there — and a game started outside Steam
-gets neither Steam's overlay nor Steam Input, which is what a Stadia controller
-needs (over Bluetooth it is a generic HID pad, not XInput, and Steam Input is
-what turns it into the virtual Xbox pad the title reads).
+A game started outside Steam gets neither Steam's overlay nor Steam Input,
+which is what a Stadia controller needs (over Bluetooth it is a generic HID
+pad, not XInput, and Steam Input is what turns it into the virtual Xbox pad the
+title reads). Steam starts `victory.exe` itself:
 
-`scripts\play-foxhound.exe` is that script as a program Steam takes: it starts
-Windows PowerShell with `play-foxhound.ps1` beside it and hands every argument
-on, so the launch options are the script's own.
+1. Steam, **Games → Add a Non-Steam Game → Browse** → your `victory.exe`
+   (`target\release\victory.exe` after a build, or the release's), then
+   **Add Selected Programs**. Rename it if you like (right-click, Properties).
 
-1. Build it once (Rust is needed for this repository anyway):
-
-   ```powershell
-   scripts\build-steam-launcher.cmd
-   ```
-
-2. Steam, **Games → Add a Non-Steam Game → Browse** → the
-   `scripts\play-foxhound.exe` that step 1 built, then **Add Selected
-   Programs**. Rename it if you like (right-click, Properties).
-
-3. Right-click it, **Properties → Launch Options**, and put the path of **your
-   own** `game_scarlett_master.exe` there — nothing else:
+2. Right-click it, **Properties → Launch Options**, and put `play` and the path
+   of **your own** `game_scarlett_master.exe` there:
 
    ```
-   "D:\Games\MyDump\game_scarlett_master.exe"
+   play "D:\Games\MyDump\game_scarlett_master.exe"
    ```
 
-   A first argument that is not a switch is taken as the title and gets `-Exe`
-   in front of it; the script's options work as well, e.g.
-   `"D:\Games\MyDump\game_scarlett_master.exe" -FrameGen -Dlss balanced`.
-   Or write the same lines into `scripts\play-args.txt` (one argument a line,
-   `#` for comments) and leave the launch options empty.
+   Switches go after it as `--set NAME=VALUE`, e.g.
+   `play "D:\Games\MyDump\game_scarlett_master.exe" --set VICTORY_AMBIENT=0.8`.
+   A `victory.exe` beside `game_scarlett_master.exe` needs no launch options.
 
-   Switches the script takes through `-More` work here too, as `NAME=VALUE`
-   (a hashtable cannot be written on a command line): several of them
-   comma-separated, in one argument —
-   `-More VICTORY_GAMEPAD_LOG=1,VICTORY_AMBIENT=0.8`. `NAME=` unsets a switch.
-
-4. Controllers: Steam, **Settings → Controller** — turn on **Steam Input for
+3. Controllers: Steam, **Settings → Controller** — turn on **Steam Input for
    Xbox/PlayStation controllers** and **Generic Gamepad Configuration Support**
    (a Stadia controller is a generic pad, so that second one is what makes
    Steam Input answer for it). Start the game from Steam and, in its controller
@@ -299,7 +281,7 @@ on, so the launch options are the script's own.
    and check under Settings → Controller that Steam lists it.
 
    If nothing answers in the game, start it once with
-   `... -More VICTORY_GAMEPAD_LOG=1`: the log
+   `... --set VICTORY_GAMEPAD_LOG=1`: the log
    (`%LOCALAPPDATA%\victory\logs`, the file the console names on its `Log:`
    line) then says, per pad slot, which XInput path answered and what the pad
    sent, or that no pad answered it at all.
@@ -457,7 +439,7 @@ On 2026-11-26 this fork moved onto
 twice the frame rate of what this fork had, at a higher resolution, so its
 tree is now this one's, with its history kept, and this fork's own additions
 are on top. What foxhound is and how it got there is in its own README, kept as
-[docs/README-foxhound.md](docs/README-foxhound.md); its measurements are in
+[docs/README-nvidia.md](docs/README-nvidia.md); its measurements are in
 [docs/findings.md](docs/findings.md).
 
 What foxhound brings:
@@ -540,8 +522,7 @@ are saved beside them; this repository does not carry them and may not. Nothing
 is downloaded unless you run that file; `VICTORY_STREAMLINE_DIR` names another
 folder if you have the Streamline SDK already.
 
-`scripts\play-nvidia.ps1` is `scripts\play-foxhound.ps1` under the name this
-fork has always had; its options:
+`scripts\play-nvidia.ps1` is the launcher for a build of your own; its options:
 
 | Option | What |
 |---|---|
@@ -556,7 +537,7 @@ fork has always had; its options:
 | `-Preload` | every shader and the pipelines of earlier runs made before the game starts (once per build or driver; what is done is kept), with a progress window over the title's own splash screen: the step, how far it is, about how long is left, and Skip (or Esc) to start the game at once |
 | `-Splash <file or URL>` / `-NoPreloadWindow` | another picture behind the preload's window (a URL is fetched once into `%LOCALAPPDATA%\victory\splash`) / the preload's progress in the console only |
 | `-Build diag` | the diagnostics build (slower; captures, timelines, recording time in the F3 panel) |
-| `-More @{VICTORY_X='1'}`, `-More VICTORY_X=1` | add or override any switch (the second form where a hashtable cannot be written: Steam's launch options, `play-args.txt`) |
+| `-More @{VICTORY_X='1'}`, `-More VICTORY_X=1` | add or override any switch (the second form where a hashtable cannot be written: PLAY_FRAMEGEN.cmd) |
 
 The script reads F1 settings from `victory-settings.txt` in `VICTORY_HOME`
 when set, or in the repository folder by default. Rename that file to restore
@@ -577,7 +558,7 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 
 ## How it works, and the findings
 
-- [docs/README-foxhound.md](docs/README-foxhound.md): foxhound's own README
+- [docs/README-nvidia.md](docs/README-nvidia.md): foxhound's own README
   (set-up by hand, warming up, its switches).
 - [docs/troubleshooting.md](docs/troubleshooting.md): common errors and what
   to do about them.

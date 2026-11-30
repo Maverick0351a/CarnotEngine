@@ -1,6 +1,6 @@
 # Fetches the AMD files FSR 3 frame generation needs (about 30 MB) from AMD's own GitHub (the FidelityFX SDK,
 # GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) into a fidelityfx folder: by default amd-sdk\FidelityFX\bin here
-# (git-ignored), where scripts\play-foxhound.ps1 looks for them; `victory get-fsr` names one under
+# (git-ignored), where scripts\play-nvidia.ps1 looks for them; `victory get-fsr` names one under
 # %LOCALAPPDATA%\victory. They are AMD's, under AMD's licence (saved beside them: read it); this repository does
 # not carry them, so each person gets them from AMD directly. Each file is checked against the SHA-256 of the
 # copy this fork was tested with, and the game loads them only with AMD's valid signature.

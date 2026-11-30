@@ -42,7 +42,7 @@
 //! `cargo test -p victory-gpu --lib memory_bench_steady_state -- --ignored --nocapture`
 //!
 //! and the same with `VICTORY_RELAY=2 VICTORY_RELAY_COPY=1` for the relay's
-//! paths (`scripts/play-foxhound.ps1` sets both). `VICTORY_MEMBENCH_STRICT=1`
+//! paths (`scripts/play-nvidia.ps1` sets both). `VICTORY_MEMBENCH_STRICT=1`
 //! also asserts that pressure lets go of what a spike made (the list pool,
 //! spare scratch, fetch buffers).
 
