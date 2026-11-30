@@ -4639,8 +4639,11 @@ impl HostHeap {
                         return None;
                     }
                     // A concurrent write may still be in progress. The
-                    // commit checks both fields under the Made lock.
-                    (raw, self.made.get(i)?)
+                    // commit checks both fields under the Made lock. A
+                    // dynamic slot (past `count`) has no `Made` key: it is
+                    // still reported (with key 0), so that the texture it
+                    // shows stays blocked as before.
+                    (raw, self.made.get(i).unwrap_or(0))
                 };
                 let title = i < self.count && !self.sampler;
                 let ok = title && tabled_out() && self.tabled_stamp(i) != 0;
@@ -11690,6 +11693,34 @@ pub(crate) fn list_views() -> bool {
 #[cfg(test)]
 mod zero_alloc_tests {
     use super::*;
+
+    /// A dynamic slot (past the title's `count`, with no `Made` key) that
+    /// shows a host texture is still reported by `slots_showing`, not a
+    /// title slot a draw makes again: slot eviction then counts the texture
+    /// as blocked and leaves it, as before the key was carried.
+    #[test]
+    fn a_dynamic_slot_showing_a_texture_still_blocks_its_eviction() {
+        use windows::core::Interface;
+
+        let Some(h) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let s0 = heap.dynamic(1).unwrap();
+        assert!(s0 >= heap.count, "a dynamic slot lies past the title's");
+        assert_eq!(heap.made.get(s0), None, "and has no Made key");
+        let (buf, _) = h.upload_buffer(256).expect("upload buffer");
+        let raw = buf.as_raw() as usize;
+        heap.keep_ref(s0, Some(&buf));
+        let found = heap.slots_showing(&std::collections::HashSet::from([raw]), 0, 0);
+        assert_eq!(found.len(), 1, "the dynamic slot is reported");
+        let (index, shown, key, ok, _, indexed) = found[0];
+        assert_eq!((index, shown, key), (s0, raw, 0));
+        assert!(!ok && !indexed, "neither made again by a draw nor picked by index: blocked");
+        heap.keep_ref(s0, None);
+    }
 
     #[test]
     fn keep_ref_skips_clone_on_identity_and_retires_on_replacement() {

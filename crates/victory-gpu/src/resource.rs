@@ -4420,6 +4420,15 @@ fn slot_look_aside(job: SlotJob) {
         return;
     }
     let look = move || {
+        // Cleared however the look ends, a panic included: else no look
+        // would run again.
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) {
+                SLOT_LOOKING.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _done = Done;
         let began = std::time::Instant::now();
         let mut look = SlotLook::default();
         let mut from = 0usize;
@@ -4460,7 +4469,6 @@ fn slot_look_aside(job: SlotJob) {
                 s[5] as f64 / 1e3
             );
         }
-        SLOT_LOOKING.store(false, Release);
     };
     if std::thread::Builder::new().name("victory-slot-look".into()).spawn(look).is_err() {
         SLOT_LOOKING.store(false, Release);
