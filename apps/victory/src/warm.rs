@@ -104,6 +104,9 @@ fn bad_keys<'a>(text: &'a str, fingerprint: &str) -> HashSet<&'a str> {
 /// #3156).
 const USED_LIST_MIN: usize = 1000;
 
+/// Most passes of one warm over the pipelines a pass left unanswered.
+const ROUNDS: usize = 5;
+
 fn used_list_min() -> usize {
     std::env::var("VICTORY_PRELOAD_USED_MIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(USED_LIST_MIN)
 }
@@ -207,60 +210,86 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         bad.len(),
         all.len()
     );
-    let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
-    let next = AtomicUsize::new(0);
+    let total = all.len();
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
     let made = Mutex::new(Vec::<usize>::new());
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
     let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
-    std::thread::scope(|s| {
-        for _ in 0..jobs.min(chunks.len()) {
-            s.spawn(|| {
-                while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let mut rest = chunk;
-                    while !rest.is_empty() {
-                        let (made, ended) = child(rest, |n, ms, there| {
-                            if ms >= SLOW_MS {
-                                let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
+    // Rounds: a pass leaves out the pipelines of a process that ended before it
+    // answered for all of them (or never started), and the preload that comes
+    // after made them (discussion #3217: "I had to run the precompilation 2-3
+    // times"). Those go round again here, until every one is answered (made,
+    // refused by the driver, or named in warm-bad.txt) or a round answers none.
+    let mut todo = all;
+    for round in 1..=ROUNDS {
+        let chunks: Vec<&[usize]> = todo.chunks(AT_ONCE).collect();
+        let next = AtomicUsize::new(0);
+        let answered = Mutex::new(HashSet::<usize>::new());
+        std::thread::scope(|s| {
+            for _ in 0..jobs.min(chunks.len()) {
+                s.spawn(|| {
+                    while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let mut rest = chunk;
+                        while !rest.is_empty() {
+                            let (made, ended) = child(rest, |n, ms, there| {
+                                if ms >= SLOW_MS {
+                                    let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
+                                }
+                                lock(&answered).insert(n);
+                                let mut state = lock(&state);
+                                state.0.push(ms);
+                                state.1 += usize::from(!there);
+                                let count = state.0.len();
+                                if count.is_multiple_of(1000) {
+                                    println!("{count} of {}, {:.0} s", total, began.elapsed().as_secs_f64());
+                                }
+                                drop(state);
+                                // One with no host pipeline was left out (a
+                                // pipeline the run's switches leave out, such as
+                                // `CS_RaytracingResolve` without the structure
+                                // builder) or refused: not done, so that a warm
+                                // with other switches still makes it.
+                                // Shared: marked once the library has it (`fill_library`).
+                                if there && shared {
+                                    lock(&made).push(n);
+                                } else if there && let Some(name) = names.get(&n) {
+                                    let _ = writeln!(lock(&done_out), "{marks} {name}");
+                                }
+                            });
+                            rest = &rest[made.min(rest.len())..];
+                            match (ended, rest.split_first()) {
+                                (Some(why), Some((&n, after))) => {
+                                    // The one it was at.
+                                    println!("pipeline {n} {}: {why}", keys[n]);
+                                    let _ = writeln!(lock(&bad_out), "{} fp={fingerprint} {why}", keys[n]);
+                                    lock(&answered).insert(n);
+                                    lock(&state).2 += 1;
+                                    rest = after;
+                                }
+                                _ => break,
                             }
-                            let mut state = lock(&state);
-                            state.0.push(ms);
-                            state.1 += usize::from(!there);
-                            let count = state.0.len();
-                            if count.is_multiple_of(1000) {
-                                println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
-                            }
-                            drop(state);
-                            // One with no host pipeline was left out (a
-                            // pipeline the run's switches leave out, such as
-                            // `CS_RaytracingResolve` without the structure
-                            // builder) or refused: not done, so that a warm
-                            // with other switches still makes it.
-                            // Shared: marked once the library has it (`fill_library`).
-                            if there && shared {
-                                lock(&made).push(n);
-                            } else if there && let Some(name) = names.get(&n) {
-                                let _ = writeln!(lock(&done_out), "{marks} {name}");
-                            }
-                        });
-                        rest = &rest[made.min(rest.len())..];
-                        match (ended, rest.split_first()) {
-                            (Some(why), Some((&n, after))) => {
-                                // The one it was at.
-                                println!("pipeline {n} {}: {why}", keys[n]);
-                                let _ = writeln!(lock(&bad_out), "{} fp={fingerprint} {why}", keys[n]);
-                                lock(&state).2 += 1;
-                                rest = after;
-                            }
-                            _ => break,
                         }
                     }
-                }
-            });
+                });
+            }
+        });
+        let answered = answered.into_inner().unwrap_or_else(|e| e.into_inner());
+        let before = todo.len();
+        todo.retain(|n| !answered.contains(n));
+        if todo.is_empty() {
+            if round > 1 {
+                println!("every pipeline to make answered after {round} rounds");
+            }
+            break;
         }
-    });
+        if todo.len() == before || round == ROUNDS {
+            println!("{} pipelines were not made (their processes ended early); the next preload tries them again", todo.len());
+            break;
+        }
+        println!("{} pipelines were not made (their processes ended early); making them again, round {} of {ROUNDS}", todo.len(), round + 1);
+    }
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
