@@ -6017,6 +6017,39 @@ impl<'a> Lower<'a> {
     }
 
     /// The float value of a register value.
+    /// The value an image store at `inst` writes to all four channels from
+    /// VGPRs `reg..reg + 4`, if it is one word assembled from bit fields
+    /// (through plain `v_mov_b32` copies): see the store's notes.
+    fn packed_word(&self, inst: &Inst, reg: u16) -> Option<Value> {
+        let writer = |v: Value| {
+            self.x.p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.writes.iter().any(|w| w.1 == v))
+        };
+        // Through copies to the value first computed.
+        let source = |mut v: Value| {
+            for _ in 0..8 {
+                let Some(w) = writer(v) else { return v };
+                let Fields::Valu(f) = &w.fields else { return v };
+                match (w.name(), f.src.first()) {
+                    ("v_mov_b32", Some(&Operand::Vector { reg, .. })) => match w.read(Reg::V(reg)) {
+                        Some(from) => v = from,
+                        None => return v,
+                    },
+                    _ => return v,
+                }
+            }
+            v
+        };
+        let first = source(inst.read(Reg::V(reg))?);
+        for k in 1..4u16 {
+            if source(inst.read(Reg::V(reg + k))?) != first {
+                return None;
+            }
+        }
+        const ASSEMBLY: [&str; 7] =
+            ["v_or_b32", "v_or3_b32", "v_lshl_or_b32", "v_and_or_b32", "v_bfi_b32", "v_perm_b32", "v_alignbit_b32"];
+        ASSEMBLY.contains(&writer(first)?.name()).then_some(first)
+    }
+
     fn float_of(&mut self, v: Value) -> Result<V, Why> {
         if let Some(&f) = self.floats.get(&v) {
             return Ok(f);
@@ -12763,6 +12796,25 @@ impl<'a> Lower<'a> {
                     67,
                     &args,
                 );
+                self.end_guarded(at, &[]);
+                return Ok(());
+            }
+            // One word put together from bit fields and written to all four
+            // channels is a packed texel for a 32-bit integer view (the TAA
+            // resolve's R9G9B9E5 into R32_UINT): the console writes its bits.
+            // Through the float store, words whose bits read as a NaN came out
+            // 0 on NVIDIA (black splotches on a hoodie in the opening, and the
+            // depth of field spread them, 2026-11-30).
+            if !*d16 && let Some(word) = self.packed_word(inst, reg) {
+                let x = self.i32_of(word)?;
+                let h = self.handle(site, src, false, (kind | 0x1000 | rov, 0x405))?;
+                let at = self.begin_guarded(guard);
+                let mut args = vec![h];
+                args.extend(cs);
+                args.extend([x; 4]);
+                args.push(self.s.m.i8(0xF));
+                let void = self.s.t.void;
+                self.s.op(self.cur, "textureStore.i32", Attr::NoUnwind, void, 67, &args);
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
