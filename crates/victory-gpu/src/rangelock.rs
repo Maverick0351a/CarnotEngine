@@ -43,7 +43,10 @@ fn meets(a: Range, b: Range) -> bool {
 }
 
 fn meets_any(ranges: &[Range], r: Range) -> bool {
-    ranges.iter().any(|&w| meets(w, r))
+    // `writing` is joined: its starts and ends are both increasing. Skip
+    // every range ending before this read, then only the next can meet it.
+    let i = ranges.partition_point(|w| w.1 <= r.0);
+    ranges.get(i).is_some_and(|&w| meets(w, r))
 }
 
 /// Sorted, empty ones dropped, those that touch or meet joined.
@@ -136,11 +139,15 @@ pub(crate) struct RangeRead<'a> {
 impl Drop for RangeRead<'_> {
     fn drop(&mut self) {
         let mut s = self.lock.state();
-        if let Some(i) = s.reading.iter().position(|&(_, t)| t == self.ticket) {
-            s.reading.swap_remove(i);
-        }
-        // Only a writer waits for readers.
-        let wake = !s.writing.is_empty();
+        // Only a writer waits for readers. An unrelated reader cannot make
+        // that writer's predicate true, so don't wake it (or the readers
+        // waiting behind it) for traffic outside its ranges.
+        let wake = if let Some(i) = s.reading.iter().position(|&(_, t)| t == self.ticket) {
+            let (r, _) = s.reading.swap_remove(i);
+            meets_any(&s.writing, r)
+        } else {
+            false
+        };
         drop(s);
         if wake {
             self.lock.changed.notify_all();
@@ -172,6 +179,20 @@ mod tests {
     fn ranges_are_joined_sorted_and_apart() {
         assert_eq!(joined(&[(10, 20), (0, 5), (5, 7), (15, 30), (40, 40)]), vec![(0, 7), (10, 30)]);
         assert!(meets((0, 10), (9, 11)) && !meets((0, 10), (10, 11)));
+    }
+
+    #[test]
+    fn joined_overlap_search_matches_the_linear_reference() {
+        let ranges = joined(&[(30, 40), (10, 20), (20, 25), (50, 60), (70, 70)]);
+        for a in 0..=65 {
+            for b in a..=65 {
+                let r = (a, b);
+                assert_eq!(meets_any(&ranges, r), ranges.iter().any(|&w| meets(w, r)), "{r:?}");
+            }
+        }
+        assert!(!meets_any(&[], ALL));
+        assert!(meets_any(&ranges, ALL));
+        assert!(!meets_any(&ranges, (usize::MAX, usize::MAX)));
     }
 
     #[test]
