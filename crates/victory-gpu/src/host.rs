@@ -14341,6 +14341,22 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
+            {
+                // What the copies' memo of ranges taken whole saved
+                // (`crate::shadow::range_memo`): the proof of its saving is
+                // this line's MB beside the frame line's "copies ... MB".
+                let [looks, look_bytes, kept] =
+                    [0, 1, 2].map(|i| crate::shadow::MEMO_SAVED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                if looks != 0.0 || kept != 0.0 {
+                    tracing::info!(
+                        "ranges of copies known as taken whole by the memo alone, per frame (VICTORY_RANGE_MEMO=0: \
+                         the last and the longest only): {looks:.0} refreshes found to copy nothing ({:.1} MB not read \
+                         again), {:.1} MB more left out of refreshes that copied",
+                        look_bytes / 1e6,
+                        kept / 1e6
+                    );
+                }
+            }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \

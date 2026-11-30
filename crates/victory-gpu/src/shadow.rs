@@ -52,6 +52,11 @@ pub(crate) struct Shadow {
     /// `copy_lock`, read lock-free via SeqLock (`ranged_seq`).
     ranged_seq: AtomicU64,
     ranged: [(AtomicUsize, AtomicUsize, AtomicU64); 2],
+    /// More ranges taken whole, one slot for each by its ends' hash
+    /// ([`range_memo`], [`memo_slot`]), under the same lock and SeqLock as
+    /// `ranged`; empty with `VICTORY_RANGE_MEMO=0` or for a copy of one
+    /// 4 KiB page or less.
+    memo: Box<[(AtomicUsize, AtomicUsize, AtomicU64)]>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -3556,6 +3561,62 @@ fn land_echo() -> bool {
     crate::toggled!("VICTORY_LAND_ECHO")
 }
 
+/// Whether a copy remembers more of the ranges it took whole than the last
+/// one and the longest (`ranged`): a slot each in a small table of its own,
+/// picked by the hash of the range's ends ([`memo_slot`]), so that a range
+/// asked for again in the next submission, or the next frame, is known as
+/// taken whole although other ranges of the copy were taken in between
+/// (`VICTORY_RANGE_MEMO=0`: the two slots alone, as before).
+///
+/// Why: in the drive of 2026-11-30 (d.log) the frame line read "copies 23.3
+/// ms 82.8 MB" a frame while the copies in the card's memory sent up only
+/// 17.0 MB a frame of what was copied: some 60 MB a frame were read from
+/// title memory (through the soft views' pages, "326487 reads of the GPU
+/// side served from the pages (17239 MB)" in 10 s, 1.7 GB/s), compared, and
+/// found as they were. The refreshes were 10,687 a frame in 33 flushes,
+/// 8,959 known to copy nothing and 1,727 that copied, some 48 KB each. That
+/// is what a page of 64 KiB that no refresh holds whole does: `copied`
+/// notes a page only when a refresh holds all of it (a page held in part
+/// "stays stale for the rest"), so a page of one of the title's big buffers
+/// (the 174 MB heap, the vertex and constant pools) whose draws each read a
+/// few KB of it is never noted, stays at 0 in `copied`, and `taken == 0`
+/// copies it again at every refresh, written or not, unless the range is
+/// one of the two `ranged` slots. With hundreds of ranges of a copy in a
+/// submission those two slots are taken by others long before the same
+/// range is asked for again by the next submission (19 a frame here): each
+/// such range was read again at every one, the same bytes up to 19 times a
+/// frame.
+///
+/// The memo says what the slots say, with the same proof: the range was
+/// taken whole after that asking, and a page of it written since (an
+/// asking's note above it) is copied again as before. Nothing takes a
+/// copy's notes back (`copied` is only ever raised), so a note that lives
+/// long is as good as one that lives short; a slot taken by another range
+/// only forgets, which copies as before. Its slot is read and written under
+/// `ranged`'s lock and SeqLock, three words more for each look.
+fn range_memo() -> bool {
+    crate::toggled!("VICTORY_RANGE_MEMO")
+}
+
+/// Slots of a copy's memo ([`range_memo`]): 64 of 24 bytes, some 7 MB for
+/// the 4,565 host copies of the drive.
+const MEMO_SLOTS: usize = 64;
+
+/// The memo's slot of `[from, to)` among `slots` (a power of two, or 0).
+fn memo_slot(from: usize, to: usize, slots: usize) -> usize {
+    if slots == 0 {
+        return 0;
+    }
+    let h = (from as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (to as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    ((h ^ (h >> 29)) as usize) & (slots - 1)
+}
+
+/// Since the last frame-rate line, what the memo saved ([`range_memo`]):
+/// refreshes found to copy nothing only by it, their bytes (each would have
+/// been read whole), and bytes of refreshes that did copy something that it
+/// kept from being read again.
+pub(crate) static MEMO_SAVED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// Since the last frame-rate line: bytes found to be a landing's alone, and
 /// bytes a landing was noted in that were the title's too.
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -5298,6 +5359,9 @@ impl Shadow {
             copied: (0..pages as usize).map(|_| AtomicU64::new(0)).collect(),
             ranged_seq: AtomicU64::new(0),
             ranged: [const { (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0)) }; 2],
+            memo: (0..if range_memo() && len > 4096 { MEMO_SLOTS } else { 0 })
+                .map(|_| (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0)))
+                .collect(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             has_pending: std::sync::atomic::AtomicBool::new(false),
@@ -6300,7 +6364,13 @@ impl Shadow {
         {
             return false;
         }
-        let same = crate::watch::nothing_new_single(from, to, start / PAGE, &self.copied, self.ranged_lockfree(from, to));
+        let (slots, memo) = self.ranged_lockfree_parts(from, to);
+        let same = crate::watch::nothing_new_single(from, to, start / PAGE, &self.copied, slots.max(memo));
+        if same {
+            self.memo_answered(from, to, slots, memo, |slots| {
+                crate::watch::nothing_new_single(from, to, start / PAGE, &self.copied, slots)
+            });
+        }
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -6361,7 +6431,13 @@ impl Shadow {
         {
             return false;
         }
-        let same = crate::watch::nothing_new_with(ahead, from, to, start / PAGE, &self.copied, self.ranged_lockfree(from, to));
+        let (slots, memo) = self.ranged_lockfree_parts(from, to);
+        let same = crate::watch::nothing_new_with(ahead, from, to, start / PAGE, &self.copied, slots.max(memo));
+        if same {
+            self.memo_answered(from, to, slots, memo, |slots| {
+                crate::watch::nothing_new_with(ahead, from, to, start / PAGE, &self.copied, slots)
+            });
+        }
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -6371,26 +6447,26 @@ impl Shadow {
         same
     }
 
-    /// Lock-free SeqLock read of `ranged` for [`Shadow::nothing_new_with`].
+    /// Lock-free SeqLock read of `ranged` (and the memo) for
+    /// [`Shadow::nothing_new_with`].
     fn ranged_lockfree(&self, from: usize, to: usize) -> u64 {
+        let (slots, memo) = self.ranged_lockfree_parts(from, to);
+        slots.max(memo)
+    }
+
+    /// [`Shadow::ranged_lockfree`] as the two slots of `ranged` say it and
+    /// as the memo's slot of the range says it.
+    fn ranged_lockfree_parts(&self, from: usize, to: usize) -> (u64, u64) {
         loop {
             let s1 = self.ranged_seq.load(Ordering::Acquire);
             if s1 & 1 != 0 {
                 std::hint::spin_loop();
                 continue;
             }
-            let mut best = 0u64;
-            for slot in &self.ranged {
-                let a = slot.0.load(Ordering::Relaxed);
-                let b = slot.1.load(Ordering::Relaxed);
-                let t = slot.2.load(Ordering::Relaxed);
-                if a <= from && to <= b && t > best {
-                    best = t;
-                }
-            }
+            let found = self.ranged_parts(from, to);
             std::sync::atomic::fence(Ordering::Acquire);
             if self.ranged_seq.load(Ordering::Relaxed) == s1 {
-                return best;
+                return found;
             }
         }
     }
@@ -6398,16 +6474,32 @@ impl Shadow {
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known). The caller holds `copy_lock`.
     fn ranged(&self, from: usize, to: usize) -> u64 {
-        let mut best = 0u64;
-        for slot in &self.ranged {
+        let (slots, memo) = self.ranged_parts(from, to);
+        slots.max(memo)
+    }
+
+    /// [`Shadow::ranged`]: what the two slots say, and what the memo's slot
+    /// of `[from, to)` says (0 where it holds another range, or none).
+    fn ranged_parts(&self, from: usize, to: usize) -> (u64, u64) {
+        let held = |slot: &(AtomicUsize, AtomicUsize, AtomicU64)| {
             let a = slot.0.load(Ordering::Relaxed);
             let b = slot.1.load(Ordering::Relaxed);
             let t = slot.2.load(Ordering::Relaxed);
-            if a <= from && to <= b && t > best {
-                best = t;
-            }
+            if a <= from && to <= b { t } else { 0 }
+        };
+        let slots = self.ranged.iter().map(held).max().unwrap_or(0);
+        let memo = self.memo.get(memo_slot(from, to, self.memo.len())).map_or(0, held);
+        (slots, memo)
+    }
+
+    /// Counts a look that found `[from, to)` as it was ([`Shadow::nothing_new`])
+    /// only by the memo: with the two slots alone (`slots`) it would have
+    /// been refreshed, and copied ([`MEMO_SAVED`]).
+    fn memo_answered(&self, from: usize, to: usize, slots: u64, memo: u64, same_without: impl FnOnce(u64) -> bool) {
+        if memo > slots && !same_without(slots) {
+            MEMO_SAVED[0].fetch_add(1, Ordering::Relaxed);
+            MEMO_SAVED[1].fetch_add((to - from) as u64, Ordering::Relaxed);
         }
-        best
     }
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
@@ -6550,7 +6642,15 @@ impl Shadow {
         // of the heap's buffer views alone two ends for each of 4,400
         // copies, every frame. A range that was taken whole, and not written
         // since, is as it was.
-        let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
+        let (ranged, ranged_slots) = if crate::watch::light() {
+            let (slots, memo) = self.ranged_parts(from, to);
+            (slots.max(memo), slots)
+        } else {
+            (0, 0)
+        };
+        // Bytes the memo keeps from being copied in this refresh: of pages
+        // the two slots alone would have had copied ([`MEMO_SAVED`]).
+        let mut memo_kept = 0usize;
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
@@ -6569,6 +6669,12 @@ impl Shadow {
             };
             let cur = self.copied[page - base].load(Ordering::Relaxed);
             let taken = cur.max(ranged);
+            if ranged > ranged_slots && !(taken == 0 || write > taken) {
+                let without = cur.max(ranged_slots);
+                if without == 0 || write > without {
+                    memo_kept += ((page + 1) * PAGE).min(to) - (page * PAGE).max(from);
+                }
+            }
             if taken == 0 || write > taken {
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
@@ -6625,7 +6731,18 @@ impl Shadow {
                 self.ranged[1].1.store(to, Ordering::Relaxed);
                 self.ranged[1].2.store(now, Ordering::Relaxed);
             }
+            // And in the memo, in the range's own slot: the range the next
+            // submission's draws ask for again is found there whatever
+            // other ranges of the copy were taken since.
+            if let Some(slot) = self.memo.get(memo_slot(from, to, self.memo.len())) {
+                slot.0.store(from, Ordering::Relaxed);
+                slot.1.store(to, Ordering::Relaxed);
+                slot.2.store(now, Ordering::Relaxed);
+            }
             self.ranged_seq.store(seq + 2, Ordering::Release);
+        }
+        if memo_kept != 0 {
+            MEMO_SAVED[2].fetch_add(memo_kept as u64, Ordering::Relaxed);
         }
         bytes
     }
