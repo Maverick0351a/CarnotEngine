@@ -2335,7 +2335,7 @@ pub(crate) fn evictable_dead_rt_slots(
             let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
                 continue;
             };
-            for (index, raw, ok, lately, indexed) in host.slots_showing(&set, frame, cutoff) {
+            for (index, raw, _key, ok, lately, indexed) in host.slots_showing(&set, frame, cutoff) {
                 if lately || crate::sampled::sampled_since(index, cutoff) == Some(true) {
                     seen.insert(raw);
                 }
