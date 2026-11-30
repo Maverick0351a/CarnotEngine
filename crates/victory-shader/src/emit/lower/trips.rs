@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use crate::gfx10::{Fields, Operand};
-use crate::ir::{Exit, Program, Reg, VCC, Value};
+use crate::ir::{Exit, Inst, Program, Reg, VCC, Value};
 
 /// The most iterations a loop of constant trip count runs uncapped; one
 /// that runs longer keeps the stage's cap.
@@ -155,7 +155,7 @@ pub(super) fn constant_trip(
     None
 }
 
-fn def_inst<'p>(p: &'p Program, defs: &Defs, v: Value) -> Option<&'p crate::ir::Inst> {
+fn def_inst<'p>(p: &'p Program, defs: &Defs, v: Value) -> Option<&'p Inst> {
     let (b, Some(i)) = defs.get(&v).copied()? else {
         return None;
     };
@@ -163,7 +163,7 @@ fn def_inst<'p>(p: &'p Program, defs: &Defs, v: Value) -> Option<&'p crate::ir::
 }
 
 /// The value an SGPR operand holds where `inst` reads it.
-fn scalar(inst: &crate::ir::Inst, o: &Operand) -> Option<Value> {
+fn scalar(inst: &Inst, o: &Operand) -> Option<Value> {
     match *o {
         Operand::Scalar { code, dwords: 1 } if code < VCC => inst.read(Reg::S(code)),
         _ => None,
@@ -190,7 +190,7 @@ fn swapped(op: &str) -> Option<&'static str> {
 }
 
 /// An operand of `inst` the program fixes.
-fn constant(p: &Program, defs: &Defs, inst: &crate::ir::Inst, o: &Operand) -> Option<u32> {
+fn constant(p: &Program, defs: &Defs, inst: &Inst, o: &Operand) -> Option<u32> {
     match *o {
         Operand::Const(c @ 128..=208) => crate::resource::inline(c),
         Operand::Literal(k) => Some(k),

@@ -13897,6 +13897,9 @@ impl<'a> Lower<'a> {
     /// Loop headers' constant trip counts ([`Self::trips`]): loops of one
     /// back edge only.
     fn find_trips(&mut self) {
+        if self.counters.is_empty() {
+            return;
+        }
         let p = self.x.p;
         let defs = trips::defs(p);
         let reach = |l: &Self, q: usize| l.block[q].is_some();

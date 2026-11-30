@@ -1248,3 +1248,48 @@ fn a_loop_bounded_by_data_keeps_the_cap() {
     let moved = lower_pixel(&from(&[0xB003_0100], 0xBF06_0302)).unwrap();
     assert_eq!(moved.loop_caps, [256]);
 }
+
+/// Other counter shapes: counting down, a constant first operand, a signed compare; a counter
+/// set again in the body keeps the cap.
+#[test]
+fn constant_trips_count_down_swap_and_compare_signed() {
+    let caps = |w: &[u32]| lower_pixel(w).unwrap().loop_caps;
+    let down = [
+        0xBE82_03FF, // s_mov_b32 s2, 0x400
+        0x0000_0400,
+        0x8182_8402, // s_sub_i32 s2, s2, 4
+        0xB202_0000, // s_cmpk_lg_i32 s2, 0
+        0xBF85_FFFD, // s_cbranch_scc1 to the subtract
+        S_ENDPGM,
+    ];
+    assert_eq!(caps(&down), [256]);
+    let swapped = [
+        0xBE82_0380, // s_mov_b32 s2, 0
+        0x8102_8102, // s_add_i32 s2, s2, 1
+        0xBF08_02FF, // s_cmp_gt_u32 0x100, s2
+        0x0000_0100,
+        0xBF85_FFFC, // s_cbranch_scc1 to the add
+        S_ENDPGM,
+    ];
+    assert_eq!(caps(&swapped), [256]);
+    let signed = |cmp: u32| {
+        [
+            0xB002_FE00, // s_movk_i32 s2, -512
+            0x8102_8202, // s_add_i32 s2, s2, 2
+            cmp,
+            0xBF85_FFFD, // s_cbranch_scc1 to the add
+            S_ENDPGM,
+        ]
+    };
+    assert_eq!(caps(&signed(0xBF04_8002)), [256]); // s_cmp_lt_i32 s2, 0: 256 iterations
+    assert_eq!(caps(&signed(0xBF0A_8002)), [128]); // s_cmp_lt_u32 s2, 0: one iteration
+    let reset = [
+        0xBE82_0380, // s_mov_b32 s2, 0
+        0xBE82_0380, // s_mov_b32 s2, 0 (in the body)
+        0x8102_8102, // s_add_i32 s2, s2, 1
+        0xB182_0100, // s_cmpk_eq_i32 s2, 0x100
+        0xBF84_FFFC, // s_cbranch_scc0 to the body's s_mov
+        S_ENDPGM,
+    ];
+    assert_eq!(caps(&reset), [128]);
+}
