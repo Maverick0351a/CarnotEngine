@@ -833,6 +833,314 @@ struct Work {
 }
 
 // ---------------------------------------------------------------------------
+// Per-frame budget of BLAS work (#3706)
+// ---------------------------------------------------------------------------
+
+// #3706 (RTX 5070 Ti, 235 s): hitches of 0.46-3.7 s walking into newly
+// streamed areas, with 14,763 builds and 2,319 rehydrates (11.3 s of CPU
+// preparation); a 4070 Ti SUPER lost the device within 120 s. Thousands of
+// builds in one submission can pass Windows' 2 s TDR. What a frame gives the
+// card is bounded; the rest waits, in order of first request, for the next
+// frames, and instances naming a structure that waits are masked (0) in the
+// TLAS meanwhile.
+
+/// Builds and rehydrates given per frame, at most. At least one is always
+/// given, whatever its size, so nothing waits for ever.
+const BUILDS_PER_FRAME: u32 = 256;
+/// Bytes of their inputs (indices, vertices, boxes) per frame, at most.
+const BUILD_BYTES_PER_FRAME: u64 = 64 << 20;
+/// Refits per frame, at most: cheap each, but thousands still add up.
+const REFITS_PER_FRAME: u32 = 2048;
+/// One chunk of BLAS work (its own DRED marker): builds and input bytes.
+const CHUNK_BUILDS: usize = 64;
+const CHUNK_BYTES: u64 = 16 << 20;
+
+/// What a BLAS request costs: builds and rehydrates share one budget.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BlasJob {
+    Build,
+    Rehydrate,
+    Refit,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Caps {
+    builds: u32,
+    bytes: u64,
+    refits: u32,
+}
+
+const CAPS: Caps = Caps { builds: BUILDS_PER_FRAME, bytes: BUILD_BYTES_PER_FRAME, refits: REFITS_PER_FRAME };
+
+/// What the current frame has given so far.
+#[derive(Debug)]
+struct Budget {
+    caps: Caps,
+    frame: u64,
+    builds: u32,
+    bytes: u64,
+    refits: u32,
+    deferred: u32,
+}
+
+impl Budget {
+    fn new(caps: Caps) -> Self {
+        Budget { caps, frame: u64::MAX, builds: 0, bytes: 0, refits: 0, deferred: 0 }
+    }
+
+    /// At `frame`: a new one starts afresh. The builds and deferrals of the
+    /// frame that ended.
+    fn roll(&mut self, frame: u64) -> Option<(u32, u32)> {
+        if frame == self.frame {
+            return None;
+        }
+        let ended = (self.frame != u64::MAX).then_some((self.builds, self.deferred));
+        *self = Budget { frame, ..Budget::new(self.caps) };
+        ended
+    }
+
+    /// Whether `job` of `bytes` of inputs fits, counted if so.
+    fn admit(&mut self, job: BlasJob, bytes: u64) -> bool {
+        let fits = match job {
+            BlasJob::Refit => self.refits < self.caps.refits,
+            _ => {
+                self.builds == 0
+                    || (self.builds < self.caps.builds && self.bytes.saturating_add(bytes) <= self.caps.bytes)
+            }
+        };
+        if fits {
+            self.force(job, bytes);
+        }
+        fits
+    }
+
+    /// Counted whether it fits or not.
+    fn force(&mut self, job: BlasJob, bytes: u64) {
+        if job == BlasJob::Refit {
+            self.refits += 1;
+        } else {
+            self.builds += 1;
+            self.bytes = self.bytes.saturating_add(bytes);
+        }
+    }
+}
+
+struct Waiting<T> {
+    item: T,
+    job: BlasJob,
+    bytes: u64,
+}
+
+/// Requests waiting for a later frame, by destination, in order of first
+/// request.
+struct Backlog<T> {
+    order: std::collections::VecDeque<u64>,
+    items: HashMap<u64, Waiting<T>>,
+}
+
+impl<T> Backlog<T> {
+    fn new() -> Self {
+        Backlog { order: std::collections::VecDeque::new(), items: HashMap::new() }
+    }
+
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    fn contains(&self, key: u64) -> bool {
+        self.items.contains_key(&key)
+    }
+
+    fn keys(&self) -> impl Iterator<Item = u64> + '_ {
+        self.order.iter().copied()
+    }
+
+    /// `item` waits; a newer request for the same destination replaces what
+    /// waits there, at its first place. Whether it is new.
+    fn push(&mut self, key: u64, item: T, job: BlasJob, bytes: u64) -> bool {
+        if let Some(w) = self.items.get_mut(&key) {
+            *w = Waiting { item, job, bytes };
+            return false;
+        }
+        self.order.push_back(key);
+        self.items.insert(key, Waiting { item, job, bytes });
+        true
+    }
+
+    fn remove(&mut self, key: u64) -> Option<(T, BlasJob, u64)> {
+        let w = self.items.remove(&key)?;
+        self.order.retain(|&k| k != key);
+        Some((w.item, w.job, w.bytes))
+    }
+
+    /// Those that `budget` admits, oldest first. Builds (with rehydrates) and
+    /// refits each stop at their first refused: none passes one older.
+    fn take(&mut self, budget: &mut Budget) -> Vec<(u64, T, BlasJob)> {
+        let mut out = Vec::new();
+        let (mut builds_stopped, mut refits_stopped) = (false, false);
+        let mut kept = std::collections::VecDeque::with_capacity(self.order.len());
+        while let Some(key) = self.order.pop_front() {
+            if builds_stopped && refits_stopped {
+                kept.push_back(key);
+                continue;
+            }
+            let (job, bytes) = match self.items.get(&key) {
+                Some(w) => (w.job, w.bytes),
+                None => continue,
+            };
+            let stopped = if job == BlasJob::Refit { &mut refits_stopped } else { &mut builds_stopped };
+            if !*stopped && budget.admit(job, bytes) {
+                if let Some(w) = self.items.remove(&key) {
+                    out.push((key, w.item, job));
+                }
+            } else {
+                *stopped = true;
+                kept.push_back(key);
+            }
+        }
+        self.order = kept;
+        out
+    }
+
+    /// Keeps those whose destination `keep` says; how many went.
+    fn retain(&mut self, keep: impl Fn(u64) -> bool) -> usize {
+        let before = self.items.len();
+        self.items.retain(|&k, _| keep(k));
+        let items = &self.items;
+        self.order.retain(|k| items.contains_key(k));
+        before - self.items.len()
+    }
+}
+
+/// `items` (their input bytes, in order) cut into chunks of at most `most`
+/// and `most_bytes` (one alone may pass `most_bytes`).
+fn chunks(bytes: &[u64], most: usize, most_bytes: u64) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let (mut start, mut sum) = (0usize, 0u64);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > start && (i - start >= most || sum.saturating_add(b) > most_bytes) {
+            out.push(start..i);
+            start = i;
+            sum = 0;
+        }
+        sum = sum.saturating_add(b);
+    }
+    if start < bytes.len() {
+        out.push(start..bytes.len());
+    }
+    out
+}
+
+/// Bytes a BLAS request reads: its indices, vertices and boxes.
+fn input_bytes(b: &OwnedBuild) -> u64 {
+    b.geometries
+        .iter()
+        .map(|g| match *g {
+            OwnedGeometry::Triangles { index_format, index_count, vertex_format, vertex_count, vertex_stride, .. } => {
+                let index = match pc_index_format(index_format) {
+                    DXGI_FORMAT_R16_UINT => 2,
+                    _ => 4,
+                };
+                let stride = if vertex_format == TITLE_QUANT24_VFMT { 12 } else { (vertex_stride & 0x7FFF).max(12) };
+                u64::from(index_count)
+                    .saturating_mul(index)
+                    .saturating_add(u64::from(vertex_count).saturating_mul(stride))
+            }
+            OwnedGeometry::Aabbs { count, stride, .. } => count.saturating_mul(stride.max(24)),
+        })
+        .fold(0u64, u64::saturating_add)
+}
+
+/// The waiting requests and the frame's budget.
+struct BlasQueue {
+    budget: Budget,
+    waiting: Backlog<OwnedBuild>,
+}
+
+/// The budget, since the start: 0 builds deferred, 1 rehydrates deferred,
+/// 2 refits deferred, 3 frames that began with requests waiting, 4 chunks,
+/// 5 given past the budget (with postbuild info, or a copy's source); since
+/// the last line: 6 the most builds and rehydrates a frame gave, 7 the most
+/// a frame deferred, 8 the most waiting at once; 9 instances masked for a
+/// BLAS not built yet at the last line (the card's count).
+static BUDGET: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// The remap table ([`REMAP_HLSL`]) of `cap` (a power of two) slots: `live`
+/// (console BLAS, host BLAS) by linear probing, those in `waiting` with host
+/// address 0 (the shader masks their instances: a brief miss, never a stale
+/// structure). The places in `live` of the BLASes the table names.
+fn table_entries(cap: u32, live: &[(u64, u64)], waiting: &std::collections::HashSet<u64>) -> (Vec<[u64; 2]>, Vec<usize>) {
+    let mut entries = vec![[0u64, 0u64]; cap as usize];
+    let mask = (cap - 1) as usize;
+    let limit = (cap as usize * 3) / 4;
+    let mut inserted = 0usize;
+    let mut named = Vec::new();
+    let mut put = |entries: &mut Vec<[u64; 2]>, key: u64, host: u64| -> bool {
+        if inserted >= limit {
+            return false;
+        }
+        let mut slot = (hash_u64(key) as usize) & mask;
+        for _ in 0..64 {
+            if entries[slot][0] == 0 {
+                entries[slot] = [key, host];
+                inserted += 1;
+                return true;
+            }
+            slot = (slot + 1) & mask;
+        }
+        false
+    };
+    for (i, &(key, host)) in live.iter().enumerate() {
+        if key == 0 {
+            continue;
+        }
+        if waiting.contains(&key) {
+            put(&mut entries, key, 0);
+        } else if put(&mut entries, key, host) {
+            named.push(i);
+        }
+    }
+    if !waiting.is_empty() {
+        let known: std::collections::HashSet<u64> = live.iter().map(|&(k, _)| k).collect();
+        for &key in waiting {
+            if key != 0 && !known.contains(&key) {
+                put(&mut entries, key, 0);
+            }
+        }
+    }
+    (entries, named)
+}
+
+/// What [`REMAP_HLSL`] finds for console BLAS `key` in `entries`.
+#[cfg(test)]
+#[derive(PartialEq, Eq, Debug)]
+enum Remap {
+    Host(u64),
+    NotReady,
+    Missing,
+}
+
+#[cfg(test)]
+fn remap_lookup(entries: &[[u64; 2]], key: u64) -> Remap {
+    let mask = entries.len() - 1;
+    let slot = (hash_u64(key) as usize) & mask;
+    for step in 0..64 {
+        let e = entries[(slot + step) & mask];
+        if e[0] == 0 {
+            break;
+        }
+        if e[0] == key {
+            return if e[1] != 0 { Remap::Host(e[1]) } else { Remap::NotReady };
+        }
+    }
+    Remap::Missing
+}
+
+// ---------------------------------------------------------------------------
 // GPU instance-VA remap compute shader (`console_blas_va -> host_blas_va`)
 // ---------------------------------------------------------------------------
 
@@ -889,6 +1197,7 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
         uint h_lo = 0;
         uint h_hi = 0;
         bool found = false;
+        bool not_ready = false;
 
         if ((c_lo | c_hi) != 0) {
             uint slot = hash_u64(c_lo, c_hi) & table_mask;
@@ -902,7 +1211,10 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
                 if (entry.x == c_lo && entry.y == c_hi) {
                     h_lo = entry.z;
                     h_hi = entry.w;
-                    found = true;
+                    // Host address 0: its build waits for a later frame
+                    // (the per-frame budget): masked meanwhile.
+                    found = (h_lo | h_hi) != 0;
+                    not_ready = !found;
                     break;
                 }
             }
@@ -918,7 +1230,10 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
             d3.x &= 0x00FFFFFFu;
             d3.z = 0;
             d3.w = 0;
-            if ((c_lo | c_hi) != 0) {
+            if (not_ready) {
+                uint seen;
+                g_stats.InterlockedAdd(16, 1, seen);
+            } else if ((c_lo | c_hi) != 0) {
                 uint prev;
                 g_stats.InterlockedAdd(4, 1, prev);
                 if (prev == 0) {
@@ -1135,6 +1450,9 @@ struct HwRtManager {
     /// clamped on the card against the count given (`clamp_ib`).
     validated_ibs: RwLock<HashMap<(u64, u32, i32), u32>>,
     pool: Mutex<ScratchPool>,
+    /// BLAS requests past the frame's budget (#3706). Lock order:
+    /// `blas_table`, this, `as_map`.
+    queue: Mutex<BlasQueue>,
 }
 
 // SAFETY: D3D12 devices, roots, PSOs and synchronized maps are free-threaded.
@@ -1251,6 +1569,33 @@ pub(crate) fn report_line(frames: f64) {
         z(4),
         z(5) >> 20,
         spare >> 20,
+    );
+    let waiting = mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.len();
+    // The card's count of instances masked for a BLAS not built yet, as of
+    // its last copy back (every TLAS build).
+    let masked_total = {
+        let pool = mgr.pool.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: persistently mapped 256-byte readback buffer.
+        pool.stats_rb.as_ref().map_or(0, |&(_, ptr)| u64::from(unsafe { ptr.add(4).read_volatile() }))
+    };
+    let masked = masked_total.saturating_sub(BUDGET[9].swap(masked_total, Ordering::Relaxed));
+    let b = |i: usize| BUDGET[i].load(Ordering::Relaxed);
+    let most = |i: usize| BUDGET[i].swap(0, Ordering::Relaxed);
+    tracing::info!(
+        "hardware RT budget (per frame {BUILDS_PER_FRAME} builds+rehydrates / {} MB inputs, {REFITS_PER_FRAME} refits): \
+         deferred builds {}, rehydrates {}, refits {}; per frame at most {} given, {} deferred; at most {} waiting, \
+         {waiting} now; frames with a backlog {}; chunks {}; past the budget (postbuild/copy) {}; instances masked \
+         for a BLAS not built yet {masked}",
+        BUILD_BYTES_PER_FRAME >> 20,
+        b(0),
+        b(1),
+        b(2),
+        most(6),
+        most(7),
+        most(8),
+        b(3),
+        b(4),
+        b(5),
     );
 }
 
@@ -1441,6 +1786,7 @@ impl HwRtManager {
                 stats,
                 stats_rb,
             }),
+            queue: Mutex::new(BlasQueue { budget: Budget::new(CAPS), waiting: Backlog::new() }),
         })
     }
 
@@ -1717,32 +2063,23 @@ impl HwRtManager {
             || cached.entries.len() != cap as usize
             || cached.refs.is_none()
         {
-            cached.entries.resize(cap as usize, [0, 0]);
-            cached.entries.fill([0, 0]);
-            let mask = (cap - 1) as usize;
-            let limit = (cap as usize * 3) / 4;
+            // Those waiting for their build: host address 0, masked.
+            let waiting: std::collections::HashSet<u64> =
+                self.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.keys().collect();
             let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
-            let mut inserted = 0usize;
-            let mut refs = Vec::new();
+            let mut live = Vec::new();
+            let mut buffers = Vec::new();
             for (&c_va, entry) in map.iter() {
-                if entry.kind != AsKind::Blas || c_va == 0 {
-                    continue;
-                }
-                if inserted >= limit {
-                    break;
-                }
-                let mut slot = (hash_u64(c_va) as usize) & mask;
-                for _ in 0..64 {
-                    if cached.entries[slot][0] == 0 {
-                        cached.entries[slot] = [c_va, entry.gpu_va];
-                        inserted += 1;
-                        refs.push(entry.buffer.clone());
-                        break;
-                    }
-                    slot = (slot + 1) & mask;
+                if entry.kind == AsKind::Blas && c_va != 0 {
+                    live.push((c_va, entry.gpu_va));
+                    buffers.push(&entry.buffer);
                 }
             }
+            let (entries, named) = table_entries(cap, &live, &waiting);
+            let refs: Vec<ID3D12Resource> = named.into_iter().map(|i| buffers[i].clone()).collect();
+            drop(buffers);
             drop(map);
+            cached.entries = entries;
             cached.version = ver;
             cached.cap = cap;
             // The snapshot it replaces may still be held by TLASes: retired
@@ -2181,6 +2518,148 @@ impl HwRtManager {
             });
         }
         self.emit_blas_wave(list, list4, &mut wave, wave_scratch);
+    }
+
+    /// What a BLAS request costs ([`Budget`]): a refit only when its source
+    /// can be refitted.
+    fn job_of(&self, b: &OwnedBuild) -> BlasJob {
+        if b.is_rehydrate {
+            return BlasJob::Rehydrate;
+        }
+        let update = b.flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32 != 0;
+        if update && b.source_va != 0 && blas_refit_enabled() {
+            let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+            if map.get(&b.source_va).is_some_and(|e| e.kind == AsKind::Blas && e.allow_update) {
+                return BlasJob::Refit;
+            }
+        }
+        BlasJob::Build
+    }
+
+    /// The BLAS requests `new` (in the title's order) within the frame's
+    /// budget, after those waiting from earlier frames (oldest first); the
+    /// rest waits ([`Backlog`]), its instances masked in the TLAS meanwhile.
+    /// A request with postbuild info is never deferred (the title reads it).
+    /// Given in chunks, each behind a DRED marker naming its counts.
+    fn blas_work(&self, list: &HostList, bound: &mut bool, new: Vec<OwnedBuild>) {
+        let mut go: Vec<(OwnedBuild, BlasJob, u64)> = Vec::new();
+        let moved = {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let BlasQueue { budget, waiting } = &mut *q;
+            if let Some((given, deferred)) = budget.roll(crate::frame::current()) {
+                BUDGET[6].fetch_max(u64::from(given), Ordering::Relaxed);
+                BUDGET[7].fetch_max(u64::from(deferred), Ordering::Relaxed);
+                if !waiting.is_empty() {
+                    BUDGET[3].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            let mut moved = false;
+            let mut taken: HashMap<u64, usize> = HashMap::new();
+            for (key, b, job) in waiting.take(budget) {
+                moved = true;
+                taken.insert(key, go.len());
+                let bytes = input_bytes(&b);
+                go.push((b, job, bytes));
+            }
+            for b in new {
+                if b.dest_va == 0 || b.is_tlas {
+                    continue;
+                }
+                let (job, bytes) = (self.job_of(&b), input_bytes(&b));
+                let key = b.dest_va;
+                if let Some(&at) = taken.get(&key) {
+                    // Taken from the backlog just now: the newer request
+                    // in its place.
+                    go[at] = (b, job, bytes);
+                    continue;
+                }
+                if waiting.contains(key) {
+                    if b.postbuild.is_empty() {
+                        waiting.push(key, b, job, bytes);
+                        continue;
+                    }
+                    waiting.remove(key);
+                    moved = true;
+                }
+                if !b.postbuild.is_empty() {
+                    budget.force(job, bytes);
+                    BUDGET[5].fetch_add(1, Ordering::Relaxed);
+                    go.push((b, job, bytes));
+                } else if budget.admit(job, bytes) {
+                    go.push((b, job, bytes));
+                } else {
+                    let i = match job {
+                        BlasJob::Build => 0,
+                        BlasJob::Rehydrate => 1,
+                        BlasJob::Refit => 2,
+                    };
+                    BUDGET[i].fetch_add(1, Ordering::Relaxed);
+                    budget.deferred += 1;
+                    moved |= waiting.push(key, b, job, bytes);
+                }
+            }
+            BUDGET[8].fetch_max(waiting.len() as u64, Ordering::Relaxed);
+            moved
+        };
+        if moved {
+            // The remap table masks those waiting, names those built.
+            self.as_map_version.fetch_add(1, Ordering::Release);
+        }
+        if go.is_empty() {
+            return;
+        }
+        let bytes: Vec<u64> = go.iter().map(|g| g.2).collect();
+        let parts = chunks(&bytes, CHUNK_BUILDS, CHUNK_BYTES);
+        let count = parts.len();
+        let mut go = go.into_iter();
+        for (k, r) in parts.into_iter().enumerate() {
+            let chunk: Vec<(OwnedBuild, BlasJob, u64)> = go.by_ref().take(r.len()).collect();
+            BUDGET[4].fetch_add(1, Ordering::Relaxed);
+            // A marker before each chunk (diagnostics, `VICTORY_D3D12_DRED=1`):
+            // a device removal among the structure builds names it (#3706).
+            #[cfg(feature = "diagnostics")]
+            {
+                let n = |j: BlasJob| chunk.iter().filter(|c| c.1 == j).count();
+                let (builds, rehydrates, refits) = (n(BlasJob::Build), n(BlasJob::Rehydrate), n(BlasJob::Refit));
+                let mb = chunk.iter().map(|c| c.2).sum::<u64>() as f64 / (1 << 20) as f64;
+                let first = chunk.first().map_or(0, |c| c.0.dest_va);
+                list.note_op(|| {
+                    format!(
+                        "hardware RT: BLAS chunk {} of {count}: {builds} builds, {rehydrates} rehydrates, {refits} \
+                         refits, {mb:.1} MB inputs, first {first:#x}",
+                        k + 1
+                    )
+                });
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = (k, count);
+            let builds: Vec<OwnedBuild> = chunk.into_iter().map(|c| c.0).collect();
+            self.execute_blas_batch(list, bound, &builds);
+        }
+    }
+
+    /// A copy (or compaction) from `src` to `dest`: a build of `src` that
+    /// waits is given now, before it; one of `dest` is dropped (the copy
+    /// replaces it).
+    fn copy_waiting(&self, list: &HostList, bound: &mut bool, dest: u64, src: u64) {
+        let (from, dropped) = {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let from = q.waiting.remove(src);
+            if let Some((_, job, bytes)) = &from {
+                q.budget.force(*job, *bytes);
+                BUDGET[5].fetch_add(1, Ordering::Relaxed);
+            }
+            (from, q.waiting.remove(dest).is_some())
+        };
+        if from.is_some() || dropped {
+            self.as_map_version.fetch_add(1, Ordering::Release);
+        }
+        if let Some((b, _, _)) = from {
+            BUDGET[4].fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| format!("hardware RT: BLAS chunk for a copy: 1 waiting build {src:#x} (to {dest:#x})"));
+            self.execute_blas_batch(list, bound, std::slice::from_ref(&b));
+        }
     }
 
     /// `bound`: set when it bound a pipeline of its own (the sanitising
@@ -2681,7 +3160,8 @@ impl HwRtManager {
                 // Snapshot-at-submit hash table of all currently live BLAS mappings!
                 // Rebuilt in cached CPU RAM only when `as_map_version` changes and
                 // sequentially copied into the upload chunk (zero WC memory reads).
-                let approx_blas = self.as_map.read().unwrap_or_else(|e| e.into_inner()).len();
+                let approx_blas = self.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.len()
+                    + self.as_map.read().unwrap_or_else(|e| e.into_inner()).len();
                 let cap = ((approx_blas + 1024) * 2).next_power_of_two().max(4096) as u32;
                 let table_bytes = u64::from(cap) * 16;
                 let tlas_va = b.dest_va;
@@ -2814,7 +3294,10 @@ impl HwRtManager {
             self.emit_postbuild(list, &list4, dest_as.gpu_va, &b.postbuild);
             STATS[13].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             let tlas_n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
-            if tlas_n <= 5 || tlas_n.is_multiple_of(600) {
+            // The card's counts are copied back at every TLAS build (32
+            // bytes): the 5 s line reads its instances masked for a BLAS
+            // not built yet (`report_line`).
+            {
                 let (remap_matched, remap_missed, first_missed_blas) = {
                     let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some((ref rb, ptr)) = pool.stats_rb {
@@ -2858,7 +3341,7 @@ impl HwRtManager {
                         // SAFETY: open list, buffers kept on list.
                         unsafe {
                             list4.ResourceBarrier(&[to_src]);
-                            list4.CopyBufferRegion(rb, 0, &pool.stats, 0, 16);
+                            list4.CopyBufferRegion(rb, 0, &pool.stats, 0, 32);
                             list4.ResourceBarrier(&[to_uav]);
                         }
                         (matched, missed, miss_va)
@@ -2866,6 +3349,9 @@ impl HwRtManager {
                         (0, 0, 0)
                     }
                 };
+                if !(tlas_n <= 5 || tlas_n.is_multiple_of(600)) {
+                    return;
+                }
                 let live = self.as_map.read().unwrap_or_else(|e| e.into_inner()).len();
                 tracing::info!(
                     tlas_builds = tlas_n,
@@ -3258,35 +3744,35 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
     let _span = crate::timeline::span("hwrt: an op");
     match op {
         HwRtOp::Build(builds) => {
-            let mut i = 0;
-            while i < builds.len() {
-                // A marker before each piece of our own work on the card
-                // (diagnostics, `VICTORY_D3D12_DRED=1`): a device removal
-                // among the structure builds names them (#3706: none of the
-                // title's commands was among those a removal stopped).
-                if builds[i].is_tlas {
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        let (dest, source) = (builds[i].dest_va, builds[i].source_va);
-                        list.note_op(|| format!("hardware RT: TLAS build {dest:#x} (from {source:#x}, instance remap first)"));
-                    }
-                    mgr.execute_build(list, &mut bound, &builds[i]);
-                    i += 1;
-                } else {
-                    let start = i;
-                    while i < builds.len() && !builds[i].is_tlas {
-                        i += 1;
-                    }
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        let (n, first) = (i - start, builds[start].dest_va);
-                        list.note_op(|| format!("hardware RT: {n} BLAS builds/refits, first {first:#x}"));
-                    }
-                    mgr.execute_blas_batch(list, &mut bound, &builds[start..i]);
+            // A marker before each piece of our own work on the card
+            // (diagnostics, `VICTORY_D3D12_DRED=1`): a device removal among
+            // the structure builds names them (#3706: none of the title's
+            // commands was among those a removal stopped). BLAS work goes
+            // in chunks with markers of their own (`blas_work`).
+            let mut run: Vec<OwnedBuild> = Vec::new();
+            for b in builds {
+                if !b.is_tlas {
+                    run.push(b);
+                    continue;
                 }
+                // The BLAS requests before it, and those waiting from
+                // earlier frames within the budget, first.
+                mgr.blas_work(list, &mut bound, std::mem::take(&mut run));
+                #[cfg(feature = "diagnostics")]
+                {
+                    let (dest, source) = (b.dest_va, b.source_va);
+                    list.note_op(|| format!("hardware RT: TLAS build {dest:#x} (from {source:#x}, instance remap first)"));
+                }
+                mgr.execute_build(list, &mut bound, &b);
+            }
+            if !run.is_empty() {
+                mgr.blas_work(list, &mut bound, run);
             }
         }
-        HwRtOp::Copy { dest, src, mode } => mgr.execute_copy(dest, src, mode),
+        HwRtOp::Copy { dest, src, mode } => {
+            mgr.copy_waiting(list, &mut bound, dest, src);
+            mgr.execute_copy(dest, src, mode);
+        }
     }
     bound
 }
@@ -3338,8 +3824,10 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     let mut map = mgr.as_map.write().unwrap_or_else(|e| e.into_inner());
     let before = map.len();
     map.retain(|&va, _| !(lo <= va && va < hi));
-    let removed = before - map.len();
+    let mut removed = before - map.len();
     drop(map);
+    // Requests waiting for a structure there go with it.
+    removed += mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.retain(|va| !(lo <= va && va < hi));
     {
         let mut ibs = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
         ibs.retain(|&(ib_va, ..), _| !(lo <= ib_va && ib_va < hi));
@@ -3358,7 +3846,112 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
 #[cfg(test)]
 mod tests {
     use super::{FAR_BITS, LEASE_MIN, LEASE_SPARE, LeasePool, NAN_BITS, SANITIZE_HLSL, lift_class, sane_position, sane_triangle};
+    use super::{Backlog, BlasJob, Budget, Caps, Remap, chunks, remap_lookup, table_entries};
+    use std::collections::HashSet;
     use victory_shader::emit::RayQueries;
+
+    const SMALL: Caps = Caps { builds: 2, bytes: 100, refits: 3 };
+
+    fn order(taken: Vec<(u64, u64, BlasJob)>) -> Vec<u64> {
+        taken.into_iter().map(|(k, _, _)| k).collect()
+    }
+
+    #[test]
+    fn waiting_builds_go_oldest_first_and_none_waits_for_ever() {
+        let mut budget = Budget::new(SMALL);
+        let mut q: Backlog<u64> = Backlog::new();
+        for k in 1..=5 {
+            q.push(k, k, BlasJob::Build, 10);
+        }
+        budget.roll(1);
+        assert_eq!(order(q.take(&mut budget)), [1, 2]);
+        // A newer request for one waiting keeps its first place.
+        assert!(!q.push(4, 40, BlasJob::Rehydrate, 10));
+        q.push(6, 6, BlasJob::Build, 10);
+        assert_eq!(order(q.take(&mut budget)), Vec::<u64>::new(), "the frame's budget is spent");
+        budget.roll(2);
+        let taken = q.take(&mut budget);
+        assert_eq!(taken.iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), [(3, 3), (4, 40)]);
+        budget.roll(3);
+        assert_eq!(order(q.take(&mut budget)), [5, 6]);
+        assert_eq!(q.len(), 0);
+    }
+
+    #[test]
+    fn one_build_past_the_byte_cap_still_goes_alone_and_none_passes_it() {
+        let mut budget = Budget::new(SMALL);
+        let mut q: Backlog<u64> = Backlog::new();
+        q.push(1, 1, BlasJob::Build, 10);
+        q.push(2, 2, BlasJob::Build, 1_000);
+        q.push(3, 3, BlasJob::Build, 1);
+        budget.roll(1);
+        // 2 does not fit after 1; 3 would, but does not pass it.
+        assert_eq!(order(q.take(&mut budget)), [1]);
+        budget.roll(2);
+        assert_eq!(order(q.take(&mut budget)), [2], "alone in its frame, whatever its size");
+        budget.roll(3);
+        assert_eq!(order(q.take(&mut budget)), [3]);
+    }
+
+    #[test]
+    fn refits_have_their_own_budget_and_order() {
+        let mut budget = Budget::new(SMALL);
+        let mut q: Backlog<u64> = Backlog::new();
+        for k in 1..=3 {
+            q.push(k, k, BlasJob::Build, 10);
+        }
+        for k in 10..=14 {
+            q.push(k, k, BlasJob::Refit, 0);
+        }
+        budget.roll(1);
+        assert_eq!(order(q.take(&mut budget)), [1, 2, 10, 11, 12]);
+        budget.roll(2);
+        assert_eq!(order(q.take(&mut budget)), [3, 13, 14]);
+        assert_eq!(budget.roll(3), Some((1, 0)));
+    }
+
+    #[test]
+    fn a_freed_structure_stops_waiting() {
+        let mut q: Backlog<u64> = Backlog::new();
+        for k in [0x100, 0x200, 0x300] {
+            q.push(k, k, BlasJob::Build, 1);
+        }
+        assert_eq!(q.retain(|k| k != 0x200), 1);
+        assert_eq!(q.keys().collect::<Vec<_>>(), [0x100, 0x300]);
+        assert!(q.remove(0x100).is_some());
+        assert_eq!(q.keys().collect::<Vec<_>>(), [0x300]);
+    }
+
+    #[test]
+    fn instances_of_a_blas_not_built_yet_are_masked_never_given_its_old_structure() {
+        let live = [(0x1000, 0xA000), (0x2000, 0xB000)];
+        // 0x2000 has an old structure but its new build waits; 0x3000 has none yet.
+        let waiting: HashSet<u64> = [0x2000, 0x3000].into_iter().collect();
+        let (table, named) = table_entries(4096, &live, &waiting);
+        assert_eq!(remap_lookup(&table, 0x1000), Remap::Host(0xA000));
+        assert_eq!(remap_lookup(&table, 0x2000), Remap::NotReady);
+        assert_eq!(remap_lookup(&table, 0x3000), Remap::NotReady);
+        assert_eq!(remap_lookup(&table, 0x4000), Remap::Missing);
+        assert_eq!(named, [0], "the table keeps alive only what it names");
+        // Built: named again.
+        let (table, _) = table_entries(4096, &live, &HashSet::new());
+        assert_eq!(remap_lookup(&table, 0x2000), Remap::Host(0xB000));
+    }
+
+    #[test]
+    fn the_remap_masks_and_counts_a_blas_not_built_yet_and_compiles() {
+        assert!(super::REMAP_HLSL.contains("not_ready = !found;"));
+        assert!(super::REMAP_HLSL.contains("g_stats.InterlockedAdd(16, 1, seen)"));
+        let code = crate::host::compile(super::REMAP_HLSL, windows::core::s!("remap"), windows::core::s!("cs_5_1"));
+        assert!(code.is_ok_and(|c| !c.is_empty()), "REMAP_HLSL compiles");
+    }
+
+    #[test]
+    fn blas_work_is_cut_into_chunks_by_count_and_bytes_in_order() {
+        assert_eq!(chunks(&[], 4, 100), Vec::<std::ops::Range<usize>>::new());
+        assert_eq!(chunks(&[1; 10], 4, 100), [0..4, 4..8, 8..10]);
+        assert_eq!(chunks(&[60, 60, 30, 10, 500, 1], 4, 100), [0..1, 1..4, 4..5, 5..6]);
+    }
 
     #[test]
     fn positions_not_finite_or_past_1e10_become_nan_and_others_stay() {
