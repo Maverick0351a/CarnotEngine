@@ -1643,6 +1643,10 @@ mod tests {
             Plain::COPY_MEMORY as u64,
             Plain::RESOLVE as u64,
             Plain::RESOLVE_QUERIES as u64,
+            // (A query's begin and end bracket draws: counted as work, as the
+            // waits take them, until someone shows the card runs nothing for them.)
+            Plain::BEGIN_QUERY as u64,
+            Plain::END_QUERY as u64,
             Plain::EXECUTE_INDIRECT as u64,
             Plain::WRITE32 as u64,
             Plain::WRITE64 as u64,
