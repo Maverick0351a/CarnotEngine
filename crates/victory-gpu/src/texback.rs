@@ -199,7 +199,7 @@ pub(crate) fn take_read_back(host: &crate::host::Host, size: u64) -> Option<Read
     let pooled = readback_pool();
     let capacity = if pooled { bucket_capacity(size)? } else { size.max(1) };
     if pooled
-        && !crate::residency::pressured()
+        && !crate::residency::critical_commit()
         && let Some(raw) = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).take(capacity)
     {
         POOL_HITS.fetch_add(1, Ordering::Relaxed);
@@ -220,7 +220,7 @@ pub(crate) fn take_read_back(host: &crate::host::Host, size: u64) -> Option<Read
 fn give_read_back(raw: RawReadBack) {
     let most = pool_cap(
         readback_pool(),
-        crate::residency::pressured(),
+        crate::residency::critical_commit(),
         crate::residency::limited_host_ram(),
     );
     let mut freed = Vec::new();
@@ -243,6 +243,19 @@ fn give_read_back(raw: RawReadBack) {
 pub(crate) fn trim_read_backs() {
     let freed = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).clear();
     drop(freed);
+}
+
+/// 1 Hz sweep trim of idle read-back buffers under host memory pressure:
+/// trims only the unborrowed low-water surplus across the 1-second sweep
+/// window unless commit is critical, so active per-frame read-back buffers
+/// are not destroyed and recreated every second.
+pub(crate) fn sweep_read_backs() {
+    if crate::residency::critical_commit() {
+        trim_read_backs();
+    } else {
+        let freed = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).trim_window();
+        drop(freed);
+    }
 }
 
 #[cfg(test)]
