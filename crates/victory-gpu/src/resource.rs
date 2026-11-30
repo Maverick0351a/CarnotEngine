@@ -3793,8 +3793,8 @@ fn slot_apply(victims: Vec<SlotVictim>, job: &SlotJob, again: bool) -> (u64, u64
             continue;
         }
         let SlotVictim { at, raw, slots } = victim;
-        // (A slot another thread was making is not waited for, as this
-        // holds the table: the texture is in use then, and stays.)
+        // Do not wait for a slot being made. Keep its texture even if
+        // some of its other slots were already reset.
         let (reset, busy) = crate::descriptor::evict_slots(at, &slots);
         SLOT_EVICT[2].fetch_add(reset, Relaxed);
         let outcome = {
@@ -3806,7 +3806,7 @@ fn slot_apply(victims: Vec<SlotVictim>, job: &SlotJob, again: bool) -> (u64, u64
                 let r = unsafe { &*(at as *const Resource) };
                 let gone = {
                     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-                    let idle = made.as_ref().is_some_and(|(host, _)| {
+                    let idle = !busy && made.as_ref().is_some_and(|(host, _)| {
                         crate::host::long_ago(r.host.used.load(Relaxed), evict_idle_ms, frames)
                             && std::sync::Arc::strong_count(host) == 1
                             && (!again || windows::core::Interface::as_raw(&host.texture) as usize == raw)
@@ -5458,6 +5458,44 @@ mod tests {
         assert_eq!(super::slot_apply(vec![victim], &job, true), (0, 0));
         assert!(super::SLOT_ASIDE[4].load(Relaxed) > kept);
         assert_eq!(super::SLOT_ASIDE[3].load(Relaxed), gone);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn slot_eviction_keeps_a_texture_when_a_descriptor_is_busy() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::core::Interface;
+        if crate::host::host().is_none() {
+            return;
+        }
+        let null = std::ptr::null();
+        let mut image = null;
+        let desc = texture(4, 4, 28, 1);
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut image), S_OK);
+        let raw = {
+            let (host, _) = super::hosted(image, true).expect("test host texture");
+            host.texture.as_raw() as usize
+        };
+        let r = super::resource(image);
+        r.host.used.store(crate::host::moment().max(1), Relaxed);
+        let job = super::SlotJob {
+            need: 1,
+            evict_idle_ms: 0,
+            frames: 0,
+            frame: 0,
+            cutoff: 0,
+            protect_ms: 0,
+            flush: 0,
+        };
+        let result = crate::descriptor::with_busy_texture_slot(|heap| {
+            let victim = super::SlotVictim { at: image as usize, raw, slots: vec![(heap, 0, false)] };
+            super::slot_apply(vec![victim], &job, false)
+        });
+        let still_made = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            .is_some_and(|(host, _)| host.texture.as_raw() as usize == raw);
+        assert_eq!(resource_release(image), 0);
+        assert_eq!(result, (0, 0), "a busy descriptor must retain the host texture");
+        assert!(still_made);
     }
 
     /// Between the lines nothing starts; over the high one eviction starts

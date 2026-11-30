@@ -2110,6 +2110,28 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> (u64
     (n, busy)
 }
 
+#[cfg(all(test, windows))]
+pub(crate) fn with_busy_texture_slot<T>(test: impl FnOnce(usize) -> T) -> T {
+    #[repr(C)]
+    struct HeapWithPlacement {
+        desc: HeapDesc,
+        placement: Placement,
+    }
+    let spec = HeapWithPlacement {
+        desc: HeapDesc { kind: VIEWS_KIND, count: 1, flags: SHADER_VISIBLE, nodes: 0 },
+        placement: Placement { address: 0, size: 0 },
+    };
+    let mut at = std::ptr::null();
+    assert_eq!(create_heap(std::ptr::null(), &spec.desc, &HEAP_IIDS[0], &mut at), crate::object::S_OK);
+    let result = {
+        let host = heap(at).host().expect("test descriptor heap");
+        let _busy = host.lock_made_for_test(0);
+        test(at as usize)
+    };
+    assert_eq!(release(at), 0);
+    result
+}
+
 /// Slot `index` of heap `at`, picked by index and put back to null by slot
 /// eviction, was read by a shader since (`crate::sampled`): queued again
 /// ([`HostHeap::texture_slot_sampled_again`]) if the heap is still there.

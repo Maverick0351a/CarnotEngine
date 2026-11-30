@@ -4315,6 +4315,11 @@ impl HostHeap {
         self.queue(super::queue_site::WRITE).written(index, frame, 0, false);
     }
 
+    #[cfg(test)]
+    pub(crate) fn lock_made_for_test(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
+        self.made.lock(index)
+    }
+
     /// Title slot `index` goes back to null at once, its host copy about to
     /// be let go by `crate::resource::slot_evict` (memory stack by skornuta,
     /// skornuta/victory-memory-stack 57fb136, GPL-3.0): as
