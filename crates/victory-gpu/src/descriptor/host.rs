@@ -973,6 +973,12 @@ struct RemapQueue {
     latest: u64,
     evicted: u64,
     published: u64,
+    /// Earliest `latest` sequence at which full-queue unpublished compaction may
+    /// run again after a non-shrinking or overflowing pass, bounding worst-case
+    /// disjoint-write storms to amortized O(log N) under the global mutex.
+    compact_after: u64,
+    #[cfg(test)]
+    compactions: usize,
 }
 
 impl RemapQueue {
@@ -982,13 +988,19 @@ impl RemapQueue {
             latest: 0,
             evicted: 0,
             published: 0,
+            compact_after: 0,
+            #[cfg(test)]
+            compactions: 0,
         }
     }
 
     /// Coalesce overlapping or touching unpublished ranges until a heap takes
     /// a snapshot of the queue. When full, compact the unpublished suffix
     /// before evicting published history so multi-threaded bursts over the
-    /// same texture regions do not force spurious full-heap rescans.
+    /// same texture regions do not force spurious full-heap rescans, while
+    /// backing off compaction after non-shrinking passes so disjoint write
+    /// storms stay amortized O(log N) instead of sorting `REMAP_LIMIT` entries
+    /// on every record under `REMAPPED`.
     fn record(&mut self, start: u64, end: u64, limit: usize) -> bool {
         self.latest += 1;
         if limit == 0 {
@@ -1006,37 +1018,52 @@ impl RemapQueue {
             return false;
         }
         if self.ranges.len() == limit {
-            let first_unpub = self.ranges.partition_point(|(seq, _)| *seq <= self.published);
-            let unpub_len = self.ranges.len() - first_unpub;
-            if unpub_len > 0 {
-                let mut unpub: Vec<(u64, u64)> = Vec::with_capacity(unpub_len + 1);
-                for (_, range) in self.ranges.drain(first_unpub..) {
-                    unpub.push(range);
-                }
-                unpub.push((start, end));
-                join(&mut unpub);
-                let needed = first_unpub + unpub.len();
-                let mut overflow = false;
-                if needed > limit {
-                    let drop_n = needed - limit;
-                    for _ in 0..drop_n.min(self.ranges.len()) {
-                        self.evicted = self.ranges.pop_front().unwrap().0;
-                        overflow = true;
+            if self.latest >= self.compact_after {
+                let first_unpub = self.ranges.partition_point(|(seq, _)| *seq <= self.published);
+                let unpub_len = self.ranges.len() - first_unpub;
+                // When `unpub_len == 1`, the back-entry fast path above already
+                // checked overlap with the sole unpublished range, so sorting
+                // two guaranteed-disjoint ranges can never shrink the queue.
+                if unpub_len >= 2 {
+                    #[cfg(test)]
+                    {
+                        self.compactions += 1;
                     }
-                    let room = limit.saturating_sub(self.ranges.len());
-                    if unpub.len() > room {
-                        self.evicted = self.latest;
-                        overflow = true;
-                        let keep_from = unpub.len() - room;
-                        unpub.drain(..keep_from);
+                    let mut unpub: Vec<(u64, u64)> = Vec::with_capacity(unpub_len + 1);
+                    for (_, range) in self.ranges.drain(first_unpub..) {
+                        unpub.push(range);
                     }
+                    unpub.push((start, end));
+                    join(&mut unpub);
+                    let needed = first_unpub + unpub.len();
+                    let mut overflow = false;
+                    if needed > limit {
+                        let drop_n = needed - limit;
+                        for _ in 0..drop_n.min(self.ranges.len()) {
+                            self.evicted = self.evicted.max(self.ranges.pop_front().unwrap().0);
+                            overflow = true;
+                        }
+                        let room = limit.saturating_sub(self.ranges.len());
+                        if unpub.len() > room {
+                            self.evicted = self.latest;
+                            overflow = true;
+                            let keep_from = unpub.len() - room;
+                            unpub.drain(..keep_from);
+                        }
+                    }
+                    if overflow || unpub.len() * 4 > unpub_len * 3 {
+                        let cooldown = unpub.len().max(2) as u64;
+                        self.compact_after = self.latest.saturating_add(cooldown);
+                    } else {
+                        self.compact_after = 0;
+                    }
+                    for range in unpub {
+                        self.ranges.push_back((self.latest, range));
+                    }
+                    return overflow;
                 }
-                for range in unpub {
-                    self.ranges.push_back((self.latest, range));
-                }
-                return overflow;
             }
-            self.evicted = self.ranges.pop_front().unwrap().0;
+            self.evicted = self.evicted.max(self.ranges.pop_front().unwrap().0);
             self.ranges.push_back((self.latest, (start, end)));
             return true;
         }
@@ -1047,6 +1074,7 @@ impl RemapQueue {
     /// `None` means the heap missed an evicted range and must rescan.
     fn snapshot(&mut self, cursor: u64) -> Option<Vec<(u64, u64)>> {
         self.published = self.latest;
+        self.compact_after = 0;
         if cursor < self.evicted {
             return None;
         }
@@ -8714,6 +8742,181 @@ void main() {
         }
         assert_eq!(heap.refresh_remapped(&history, 11), 0);
         assert!(heap.texture_slots_due(12, 8).0.is_empty(), "slot 1 must not be spuriously rescanned");
+    }
+
+    #[test]
+    fn remap_history_does_not_thrash_compaction_on_disjoint_overflow_storm() {
+        let mut history = RemapQueue::new();
+        // Fill the queue to REMAP_LIMIT with disjoint spans, then publish them.
+        for i in 0..REMAP_LIMIT as u64 {
+            let start = i * 0x2000;
+            assert!(!history.record(start, start + 0x1000, REMAP_LIMIT));
+        }
+        assert!(history.snapshot(0).is_some());
+        assert_eq!(history.compactions, 0);
+
+        // Now push 100,000 disjoint spans without another snapshot (simulating
+        // sustained write-watch/landing storms when the queue stays full).
+        let base = (REMAP_LIMIT as u64 + 1) * 0x2000;
+        let mut evicted_prev = history.evicted;
+        let started = std::time::Instant::now();
+        for i in 0..100_000u64 {
+            let start = base + i * 0x2000;
+            assert!(history.record(start, start + 0x1000, REMAP_LIMIT));
+            assert!(history.evicted >= evicted_prev, "evicted sequence must be monotonic");
+            evicted_prev = history.evicted;
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(history.ranges.len(), REMAP_LIMIT);
+        // Without cooldown backoff this ran ~100,000 O(N log N) compactions;
+        // geometric backoff bounds it to O(log N + M / (N/2)).
+        assert!(
+            history.compactions <= 32,
+            "expected bounded compactions under disjoint overflow storm, got {}",
+            history.compactions
+        );
+        assert_eq!(history.snapshot(0), None, "lagging cursor must still observe overflow");
+        assert_eq!(history.compact_after, 0, "snapshot must clear compaction cooldown");
+        eprintln!(
+            "remap_history disjoint storm: 100_000 records at REMAP_LIMIT={REMAP_LIMIT}, compactions={}, elapsed_ms={:.2}",
+            history.compactions,
+            elapsed.as_secs_f64() * 1000.0
+        );
+
+        // On the same queue after snapshot resets cooldown, a compressible burst
+        // over two spans does not thrash once published ranges are evicted to make room.
+        let mut small = RemapQueue::new();
+        assert!(!small.record(10, 20, 4));
+        assert!(small.snapshot(0).is_some());
+        for _ in 0..16 {
+            assert!(!small.record(100, 200, 4));
+            assert!(!small.record(300, 400, 4));
+            assert!(!small.record(150, 250, 4));
+        }
+        assert_eq!(small.evicted, 0);
+        assert_eq!(small.compact_after, 0);
+    }
+
+    #[test]
+    fn remap_history_repeated_overlapping_and_publish_cycles_never_evict() {
+        let mut history = RemapQueue::new();
+        let mut cursor_a = 0u64;
+        let mut cursor_b = 0u64;
+        // 8 publish cycles with `limit = 64`. Each cycle fills the remaining
+        // slots plus one more with interleaved overlapping writes over 2 merged
+        // spans, triggering compaction right before `snapshot()` so each cycle
+        // leaves only 2 published entries (16 total << 64 across all 8 cycles).
+        for cycle in 0..8u64 {
+            let base = cycle * 0x10_0000;
+            let count = (64usize - history.ranges.len()) + 1;
+            for step in 0..count {
+                let shift = ((step / 2) % 4) as u64 * 0x100;
+                // Strictly alternate two disjoint intervals so the back-entry fast path
+                // never coalesces consecutive writes and full-queue compaction runs every cycle.
+                let (s, e) = if step % 2 == 0 {
+                    (base + 0x1000 + shift, base + 0x2000 + shift)
+                } else {
+                    (base + 0x5000 + shift, base + 0x6000 + shift)
+                };
+                assert!(!history.record(s, e, 64), "cycle {cycle} step {step} must compact without evicting");
+            }
+            assert_eq!(history.evicted, 0, "compressible burst must never evict on cycle {cycle}");
+            let mut seen_a = history.snapshot(cursor_a).expect("cursor_a must not miss entries");
+            cursor_a = history.latest;
+            join(&mut seen_a);
+            assert_eq!(seen_a, vec![(base + 0x1000, base + 0x2300), (base + 0x5000, base + 0x6300)]);
+            if cycle % 2 == 1 {
+                let mut seen_b = history.snapshot(cursor_b).expect("cursor_b must stay valid across 2 cycles");
+                cursor_b = history.latest;
+                join(&mut seen_b);
+                assert_eq!(seen_b.len(), 4);
+            }
+        }
+        assert_eq!(history.evicted, 0);
+        assert!(history.compactions >= 8, "expected at least one compaction per cycle, got {}", history.compactions);
+    }
+
+    #[test]
+    fn remap_history_concurrent_overflow_storm_keeps_lock_contention_bounded() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let queue = Arc::new(Mutex::new(RemapQueue::new()));
+        {
+            let mut q = queue.lock().unwrap();
+            for i in 0..REMAP_LIMIT as u64 {
+                let start = i * 0x2000;
+                assert!(!q.record(start, start + 0x1000, REMAP_LIMIT));
+            }
+            assert!(q.snapshot(0).is_some());
+        }
+
+        let done = Arc::new(AtomicBool::new(false));
+        let max_hold_us = Arc::new(AtomicU64::new(0));
+        let total_started = std::time::Instant::now();
+
+        let reader_q = Arc::clone(&queue);
+        let reader_done = Arc::clone(&done);
+        let reader = std::thread::spawn(move || {
+            let mut cursor = 0u64;
+            let mut snapshots = 0usize;
+            while !reader_done.load(Ordering::Relaxed) {
+                {
+                    let mut q = reader_q.lock().unwrap();
+                    let _ = q.snapshot(cursor);
+                    cursor = q.latest;
+                    snapshots += 1;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            snapshots
+        });
+
+        let mut workers = Vec::new();
+        for tid in 0..4u64 {
+            let q_arc = Arc::clone(&queue);
+            let max_us = Arc::clone(&max_hold_us);
+            workers.push(std::thread::spawn(move || {
+                let thread_base = (tid + 1) * 0x1_0000_0000;
+                for i in 0..25_000u64 {
+                    let start = thread_base + i * 0x2000;
+                    let t0 = std::time::Instant::now();
+                    {
+                        let mut q = q_arc.lock().unwrap();
+                        let prev = q.evicted;
+                        let _ = q.record(start, start + 0x1000, REMAP_LIMIT);
+                        assert!(q.evicted >= prev, "evicted sequence must stay monotonic under concurrency");
+                    }
+                    let us = t0.elapsed().as_micros() as u64;
+                    max_us.fetch_max(us, Ordering::Relaxed);
+                }
+            }));
+        }
+
+        for w in workers {
+            w.join().expect("worker thread must not panic");
+        }
+        done.store(true, Ordering::Relaxed);
+        let snapshots = reader.join().expect("reader thread must not panic");
+        let total_ms = total_started.elapsed().as_secs_f64() * 1000.0;
+        let q = queue.lock().unwrap();
+        assert_eq!(q.ranges.len(), REMAP_LIMIT);
+        assert!(q.evicted > 0);
+        // 4 threads * 25,000 disjoint records = 100,000 records with periodic snapshots.
+        // Each snapshot resets cooldown so a fresh burst can compact; geometric doubling
+        // bounds compactions to O(log2(REMAP_LIMIT)) per snapshot (at most ~16 per snapshot)
+        // instead of 100,000 O(N log N) sorts under the global mutex.
+        let max_expected = (snapshots + 2) * 16;
+        assert!(
+            q.compactions <= max_expected,
+            "concurrent overflow storm compacted too often: {} > {max_expected} (snapshots={snapshots})",
+            q.compactions
+        );
+        eprintln!(
+            "remap_history concurrent storm: 100_000 records (4 writers + reader), snapshots={snapshots}, compactions={}, total_ms={total_ms:.2}, max_lock_wait_ms={:.2}",
+            q.compactions,
+            max_hold_us.load(Ordering::Relaxed) as f64 / 1000.0
+        );
     }
 
     /// Memory the runtime maps under a slot's texture makes the slot due
