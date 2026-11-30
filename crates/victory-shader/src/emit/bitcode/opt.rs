@@ -7674,8 +7674,14 @@ mod tests {
             ];
 
             // Negative 3: UAV `buffer_load_dword` call between two reads keeps all 5 barriers.
+            // The loaded value goes into `out[128 + t]`: an unread load is dead code, which
+            // `DEAD` drops inside `optimise`'s rounds, and the next round then rightly drops the
+            // barrier between the reads. It adds 0: thread `t` loads `out[t]`, which starts at 0
+            // and which only thread `t` writes, after this load.
             let mut neg_uav_load_words = rar_words.to_vec();
             neg_uav_load_words.splice(7..7, [0xE030_1000, 0x8002_0802]); // buffer_load_dword v8, v2, s[8:11], 0 offen
+            let store_v6 = neg_uav_load_words.len() - 2;
+            neg_uav_load_words.insert(store_v6, 0x4A0C_0D08); // v6 = v8 + v6
 
             let hw = hw_host();
             let warp = Host::new(true).ok();
