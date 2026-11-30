@@ -60,14 +60,48 @@ impl Drop for FileViews {
 #[test]
 #[ignore = "requires a D3D12 adapter and VICTORY_TEST_PAGE_DIR on disk"]
 fn file_backed_aliases_preserve_gpu_copies_and_later_cpu_writes() {
+    alias_roundtrips(false);
+}
+
+#[test]
+#[ignore = "requires D3D12, VICTORY_TEST_PAGE_DIR and CARD_BUFFERS_MIN_KB=64; run alone per mirror mode"]
+fn two_sided_mirrors_preserve_gpu_copies_and_later_cpu_writes() {
+    if std::env::var("VICTORY_CARD_CPU_FILE").as_deref() == Ok("1") {
+        let folder = std::path::PathBuf::from(std::env::var_os("VICTORY_TEST_PAGE_DIR").expect("external test folder"));
+        super::cpu_mirror_files(folder.join("mirrors")).unwrap();
+    }
+    alias_roundtrips(true);
+}
+
+fn alias_roundtrips(two_sided: bool) {
     let host = crate::host::host().expect("D3D12 host required");
     let memory = FileViews::new();
     let [base, alias] = memory.views;
     assert!(crate::inplace::native_stretch(base, BYTES).is_none(), "file import is excluded");
-    let (buffer, data) = host.shared_buffer(BYTES as u64).expect("copy-only host buffer");
+    let (buffer, data, cpu) = if two_sided {
+        super::buffer_sides(BYTES as u64, super::card_for, &super::CARD_BYTES[0]).expect("two-sided buffer")
+    } else {
+        let (buffer, data) = host.shared_buffer(BYTES as u64).expect("copy-only host buffer");
+        (buffer, data, None)
+    };
     // SAFETY: a live owned resource.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let shadow = Arc::new(Shadow::new(buffer, data, gpu, base as u64, BYTES as u64));
+    let mut shadow = Shadow::new(buffer, data, gpu, base as u64, BYTES as u64);
+    if two_sided {
+        let staging = cpu.expect("card copy required; set VICTORY_CARD_BUFFERS_MIN_KB=64");
+        let file = std::env::var("VICTORY_CARD_CPU_FILE").as_deref() == Ok("1");
+        let private = std::env::var("VICTORY_CARD_CPU_HEAP").as_deref() == Ok("1");
+        assert_eq!(staging.shared().is_none(), file || private);
+        shadow.card = Some(super::Card {
+            staging, before: Default::default(), before_lock: Default::default(),
+            dirty: Default::default(), sent: Default::default(), touched: Default::default(),
+            me: Default::default(), size: BYTES as u64, arena: super::Arena::No,
+        });
+    }
+    let shadow = Arc::new(shadow);
+    if two_sided {
+        super::carded(&shadow);
+    }
     assert!(!shadow.in_place());
     let readback = host.read_back_buffer(BYTES as u64).expect("readback");
     let (upload, upload_data) = host.upload_buffer(BYTES as u64).expect("GPU write source");
@@ -105,10 +139,14 @@ fn file_backed_aliases_preserve_gpu_copies_and_later_cpu_writes() {
             readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: BYTES }), Some(&mut mapped)).unwrap();
             let actual = std::slice::from_raw_parts(mapped.cast::<u32>(), BYTES / 4).to_vec();
             readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
-            assert_eq!(actual, initial, "CPU alias to GPU, round {round}");
+            let different = actual.iter().zip(&initial).filter(|(a, b)| a != b).count();
+            assert_eq!(different, 0, "CPU alias to GPU, round {round}; first mismatches {:?}",
+                actual.iter().zip(&initial).enumerate().filter(|(_, (a, b))| a != b).take(8).collect::<Vec<_>>());
             for at in memory.views {
-                assert_eq!(std::slice::from_raw_parts(at as *const u32, BYTES / 4), written,
-                    "GPU writeback to alias {at:#x}, round {round}");
+                let actual = std::slice::from_raw_parts(at as *const u32, BYTES / 4);
+                let different = actual.iter().zip(&written).filter(|(a, b)| a != b).count();
+                assert_eq!(different, 0, "GPU writeback to alias {at:#x}, round {round}; first mismatches {:?}",
+                    actual.iter().zip(&written).enumerate().filter(|(_, (a, b))| a != b).take(8).collect::<Vec<_>>());
             }
             host.device.GetDeviceRemovedReason().expect("healthy device");
         }

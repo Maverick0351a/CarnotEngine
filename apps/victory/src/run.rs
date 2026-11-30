@@ -354,6 +354,12 @@ pub fn run(
     if let Some(dir) = cfg.prepare_page_files()? {
         victory_hle::modules::xmem::use_page_files(dir);
     }
+    if std::env::var("VICTORY_CARD_CPU_FILE").as_deref() == Ok("1") {
+        // cache_subdir enforces the asset policy; the absolute path survives
+        // a title changing its process working directory after startup.
+        let folder = cfg.cache_subdir("cpu-mirrors")?.canonicalize()?;
+        victory_hle::cpu_mirror_files(folder)?;
+    }
     // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`): Streamline
     // is loaded before anything of the title or the host GPU, and fails soft;
     // only if it offers one of them does the title render through its
