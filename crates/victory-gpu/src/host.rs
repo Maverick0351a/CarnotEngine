@@ -5606,6 +5606,9 @@ struct Handoff {
     heaps: crate::descriptor::SyncedHeaps,
     /// The slots its steps on the card fill ([`off_line`]).
     slots: Option<card_steps::Slots>,
+    /// Fills on learned pages put off until the card reaches the previous
+    /// submission ([`card_steps::put_off`]).
+    put_off: Vec<(usize, usize, usize)>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
@@ -7656,8 +7659,15 @@ pub(crate) fn walls_trace() -> bool {
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
     // Textures shaders wrote that the title reads on the CPU
-    // ([`crate::texback`]).
-    for back in &list.deferred().texture_backs {
+    // ([`crate::texback`]). If multiple readbacks in the same list target
+    // the exact same title allocation `(at, end)`, only the final one needs
+    // to be tiled into title memory.
+    let tex_backs = &list.deferred().texture_backs;
+    for (idx, back) in tex_backs.iter().enumerate() {
+        let range = back.range();
+        if tex_backs[idx + 1..].iter().any(|later| later.range() == range) {
+            continue;
+        }
         crate::texback::land(back);
     }
     for (buffer, at, shape) in &list.deferred().backs {
@@ -9842,6 +9852,15 @@ impl Host {
         }
         split.part(15);
         stage.next("sending: the lists");
+        // Fills on learned pages, done when the card gets here
+        // ([`card_steps::put_off`]).
+        if !h.put_off.is_empty()
+            && let Some((fence, value)) =
+                card_steps::put_off::send(&self.device, &self.fence, h.fence - 1, std::mem::take(&mut h.put_off))
+        {
+            // SAFETY: a live fence its thread always signals.
+            let _ = unsafe { self.queue.Wait(&fence, value) };
+        }
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
         let stamp = stamps::take();
@@ -10014,6 +10033,9 @@ impl Host {
                         }
                         if let Some(card) = flight.card {
                             self.card_done(card);
+                        }
+                        if let Some(own) = flight.own {
+                            own.landed();
                         }
                         for detached in &mut flight.lists {
                             detached.release_tables();
@@ -10497,6 +10519,7 @@ impl Host {
                 flown,
                 heaps: heaps_synced,
                 slots: own.as_mut().and_then(card_steps::Taken::slots),
+                put_off: own.as_ref().map_or_else(Vec::new, card_steps::Taken::put_off),
             };
             let sent = Sent {
                 number: this_submission,
@@ -12943,8 +12966,6 @@ impl HostList {
                     continue;
                 }
                 batch.flush_copy();
-                batch.fill();
-                batch.title_written();
                 batch.copy = Some((dst, src, len));
                 if !join_copies() {
                     batch.flush_copy();
@@ -12991,9 +13012,8 @@ impl HostList {
                         crate::heap_marks::prep_wrote();
                     }
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
-                    batch.fill();
                     if free {
-                        batch.title_written();
+                        batch.title_written_at(p.dst, p.len);
                     }
                     let kept = batch.forwards.iter().any(|f| f.copy == (n, i));
                     match p.prepare(free, kept) {
@@ -13061,7 +13081,7 @@ impl HostList {
                     continue;
                 }
                 Step::Texture(staging) => {
-                    if batch.texture_due(staging) {
+                    if batch.texture_due_at(staging, staging.memory()) {
                         batch.due.push(staging.clone());
                         if !wide_textures() {
                             batch.refresh_textures();
@@ -13478,8 +13498,8 @@ struct Batch {
     /// comparisons a frame.
     index: ByCopy<usize>,
     /// Staging buffers (by address) refreshed since the last title write,
-    /// or due to be.
-    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+    /// or due to be, mapped to their `(start, end)` span in title memory.
+    textures: ByCopy<(usize, usize)>,
     /// Those due ([`Batch::refresh_textures`]).
     due: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// What copies at their place in the submission's lists put into title
@@ -14046,8 +14066,20 @@ impl Batch {
 
     /// Whether `staging` is still to be refreshed in this submission (and
     /// notes it refreshed).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
-        self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
+        self.texture_due_at(staging, (0, usize::MAX))
+    }
+
+    /// Whether `staging` reading `(at, len)` of title memory is still to be
+    /// refreshed in this submission (and notes its title-memory span refreshed).
+    fn texture_due_at<T>(&mut self, staging: &std::sync::Arc<T>, (at, len): (usize, usize)) -> bool {
+        self.textures
+            .insert(
+                std::sync::Arc::as_ptr(staging) as *const () as usize,
+                (at, at.saturating_add(len)),
+            )
+            .is_none()
     }
 
     /// Before a step that writes title memory: pending refreshes are done
@@ -14056,6 +14088,36 @@ impl Batch {
         self.flush();
         self.ahead.clear();
         self.textures.clear();
+    }
+
+    /// Before a step that writes title memory in `[dst, dst + len)`: only
+    /// pending fills, due textures, or buffer refreshes that read
+    /// `[dst, dst + len)` need to flush beforehand, and only `ahead` or
+    /// `textures` spans overlapping `[dst, dst + len)` are invalidated.
+    fn title_written_at(&mut self, dst: usize, len: usize) {
+        let end = dst.saturating_add(len);
+        if self
+            .fills
+            .iter()
+            .any(|&(_, src, f_len)| src < end && dst < src.saturating_add(f_len))
+        {
+            self.fill();
+        }
+        if self.due.iter().any(|staging| {
+            let (at, bytes) = staging.memory();
+            at < end && dst < at.saturating_add(bytes)
+        }) {
+            self.refresh_textures();
+        }
+        let touches_refresh = self
+            .refreshes
+            .iter()
+            .any(|&(_, from, to)| from < end && dst < to);
+        if touches_refresh {
+            self.flush();
+        }
+        self.ahead.retain(|_, &mut (from, to)| to <= dst || end <= from);
+        self.textures.retain(|_, &mut (from, to)| to <= dst || end <= from);
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -14079,7 +14141,7 @@ impl Batch {
                     }
                     Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
                     Step::Texture(staging) if wide_textures() => {
-                        if self.texture_due(staging) {
+                        if self.texture_due_at(staging, staging.memory()) {
                             due.push(staging.clone());
                         }
                     }
@@ -14301,6 +14363,7 @@ impl Batch {
         let Some((dst, src, len)) = self.copy.take() else {
             return;
         };
+        self.title_written_at(dst, len);
         let started = std::time::Instant::now();
         if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
             crate::heap_marks::prep_wrote();
@@ -20067,6 +20130,22 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         // A fresh submission starts over.
         let mut next = Batch::default();
         assert!(next.texture_due(&a));
+    }
+
+    #[test]
+    fn title_writes_at_range_only_invalidate_overlapping_textures() {
+        let mut batch = Batch::default();
+        let (a, b) = (Arc::new(1u32), Arc::new(2u32));
+        assert!(batch.texture_due_at(&a, (0x1000, 0x1000)));
+        assert!(batch.texture_due_at(&b, (0x4000, 0x1000)));
+        // An unrelated buffer copy does not invalidate either texture.
+        batch.title_written_at(0x2000, 0x100);
+        assert!(!batch.texture_due_at(&a, (0x1000, 0x1000)));
+        assert!(!batch.texture_due_at(&b, (0x4000, 0x1000)));
+        // A copy overlapping `a` makes only `a` due again.
+        batch.title_written_at(0x1800, 0x100);
+        assert!(batch.texture_due_at(&a, (0x1000, 0x1000)));
+        assert!(!batch.texture_due_at(&b, (0x4000, 0x1000)));
     }
 
     /// The hashing a submission does for textures in physical-page memory,

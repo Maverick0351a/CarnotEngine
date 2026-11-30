@@ -1060,7 +1060,17 @@ fn emit_strict(
                 // and the approximate ones, the program folded: foliage flickered from an
                 // empty shader cache with folding off and those forms taken (v2026.11.29.02).
                 // `VICTORY_WAVE_FOLDED=0` leaves this out.
-                if !crate::fold::enabled() && crate::fold::last_resort() && fold_named(c) {
+                // Above 65 console VGPRs, folding doubles the register footprint past 132
+                // host VGPRs (up to 260–314 host VGPRs on `ptfx_CS_lightAtlas_*` and
+                // `CS_TransmissionVolumetrics_*`), spilling to scratch memory on NVIDIA and
+                // costing 41–96 ms/frame of GPU time. Leave those to their wave-wide,
+                // local-wave, or pair forms first, and fold them only at last resort below.
+                const FOLD_BEFORE_WIDE_MAX_VGPRS: u16 = 65;
+                if !crate::fold::enabled()
+                    && crate::fold::last_resort()
+                    && native.vgprs <= FOLD_BEFORE_WIDE_MAX_VGPRS
+                    && fold_named(c)
+                {
                     let r = folded(c, native, why);
                     if why {
                         match &r {
