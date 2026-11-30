@@ -1887,8 +1887,13 @@ fn parse_port_mode(raw: Option<&str>) -> Option<bool> {
 }
 
 fn port_on() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| {
-        parse_port_mode(std::env::var("VICTORY_PORT_CONSTANTS").ok().as_deref()).unwrap_or(false)
+    // Unset, the GPU side turns the port on (except on Ampere cards): it is
+    // asked, so the pages are arranged whenever it will open the heap. Read
+    // with the switch alone, unset was off here and on there, and the heap
+    // was never one stretch ("Scattered", 0 MB in place).
+    static ON: LazyLock<bool> = LazyLock::new(|| match parse_port_mode(std::env::var("VICTORY_PORT_CONSTANTS").ok().as_deref()) {
+        Some(explicit) => explicit,
+        None => victory_gpu::port_constants_on(),
     });
     *ON
 }
@@ -1913,7 +1918,28 @@ static ARRANGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// port1-1: "Scattered"). Only fresh slices are exchanged: never mapped,
 /// never written (no commit bit), so every page still reads as zeros and
 /// which slice a number names is not observable by the title.
+/// Diagnostics for renderer port 1: says (the first 32 times) a mapping
+/// call that reaches into a 32-bit graphics reservation of the title.
+fn low_hit_said(how: &str, at: usize, len: usize, detail: std::fmt::Arguments) {
+    if !port_on() {
+        return;
+    }
+    let hit = LOW_RESERVATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(r, rl)| at < r + rl && r < at + len.max(1));
+    if !hit {
+        return;
+    }
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 32 {
+        tracing::info!(how, at = format_args!("{at:#x}"), len, %detail, "renderer port 1: a mapping into the 32-bit heap");
+    }
+}
+
 fn arrange(base: usize, pages: &[usize]) {
+    low_hit_said("XMemMapPhysicalPages", base, pages.len() * PAGE, format_args!("first page {:?}", pages.first()));
     let Some((first, bytes)) = LOW_RESERVATIONS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1925,6 +1951,7 @@ fn arrange(base: usize, pages: &[usize]) {
     };
     let mut table = page_table_mut();
     let Some(section) = pages.first().and_then(|p| table.pages.get(p)).map(|s| s.section.clone()) else {
+        tracing::info!(at = format_args!("{base:#x}"), "renderer port 1: arrange: first page unknown");
         return;
     };
     if section.pages * PAGE < bytes
@@ -2191,6 +2218,7 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
 /// [`alias_as`] with the change of mapping and [`PHYSICAL`] held by the
 /// caller ([`remapping_and_views`] of `[to, to + len)` at least).
 fn alias_held(physical: &mut Physical, to: usize, from: usize, len: usize, runs_in_one: bool, lazy: Option<Soft>) -> bool {
+    low_hit_said("page-mapping copy", to, len, format_args!("from {from:#x}"));
     // Every page of `to` shows what `from` shows there already: nothing to do
     // (`VICTORY_REMAP_SAME`).
     if from != 0
@@ -2640,6 +2668,9 @@ fn missing_source(pages: &[(usize, Option<usize>)], mapped: impl Fn(usize) -> bo
 /// Maps (page number not 0) or unmaps each address; false if a page is not
 /// the title's or the host refuses one.
 fn scatter(wanted: &[(usize, usize)]) -> bool {
+    if let Some(&(to, page)) = wanted.first() {
+        low_hit_said("XMemMapPhysicalPagesScatter (side by side)", to, wanted.len() * PAGE, format_args!("first page {page:#x}, {} pages", wanted.len()));
+    }
     let mut ok = true;
     let mut at = 0;
     while at < wanted.len() {

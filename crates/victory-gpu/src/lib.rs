@@ -150,6 +150,15 @@ mod mesh_rest;
 mod inplace;
 #[cfg(windows)]
 mod port;
+
+/// Whether renderer port 1 (`VICTORY_PORT_CONSTANTS`) is on, as the GPU side
+/// decides it (unset: on, except on Ampere cards). The runtime's memory side
+/// asks this, so both halves agree (xmem arranges the 32-bit heap's pages
+/// only when the port will open it).
+#[cfg(windows)]
+pub fn port_constants_on() -> bool {
+    port::on()
+}
 #[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]

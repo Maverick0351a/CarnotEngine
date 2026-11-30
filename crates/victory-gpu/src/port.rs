@@ -217,7 +217,11 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
 /// a view of ours of the same pages.
 fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usize, String)> {
     let Some(stretch) = native_stretch(at as usize, (end - at) as usize) else {
-        return Err((3, format!("not one native-import-eligible stretch of a section: {:?}", cover(at as usize, (end - at) as usize))));
+        let c = cover(at as usize, (end - at) as usize);
+        if c == crate::inplace::Cover::Scattered {
+            tracing::info!(layout = %crate::inplace::cover_layout(at as usize, (end - at) as usize), "renderer port 1: the scattered stretch's views");
+        }
+        return Err((3, format!("not one native-import-eligible stretch of a section: {c:?}")));
     };
     // The whole stretch, kept to what may be ported: the next buffer in it
     // finds the region made.

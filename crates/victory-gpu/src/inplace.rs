@@ -972,6 +972,26 @@ pub(crate) fn cover(at: usize, len: usize) -> Cover {
     cover_in(&views().views, at, len)
 }
 
+/// Diagnostics: the views over `[at, at + len)` as runs (address, bytes,
+/// section, offset), joined where one continues the last; the first 24.
+pub(crate) fn cover_layout(at: usize, len: usize) -> String {
+    let v = views();
+    let end = at + len;
+    let mut runs: Vec<(usize, usize, usize, u64)> = Vec::new();
+    let start = v.views.range(..=at).next_back().map_or(at, |(&b, _)| b);
+    for (&base, &(bytes, section, offset)) in v.views.range(start..end) {
+        if base + bytes <= at {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(r) if r.0 + r.1 == base && r.2 == section && r.3 + r.1 as u64 == offset => r.1 += bytes,
+            _ => runs.push((base, bytes, section, offset)),
+        }
+    }
+    let shown: Vec<String> = runs.iter().take(24).map(|r| format!("{:#x}+{:#x}=s{:#x}@{:#x}", r.0, r.1, r.2, r.3)).collect();
+    format!("{} runs: {}", runs.len(), shown.join(" "))
+}
+
 /// The whole stretch of views around `[at, at + len)` that follow one
 /// another in memory and in one section alike, if the range is one run of a
 /// section ([`Cover::Run`]): its first address, its bytes, the section and
