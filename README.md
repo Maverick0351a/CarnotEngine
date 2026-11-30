@@ -1,4 +1,16 @@
-# VIctory on NVIDIA
+# CarnotEngine — High-Efficiency Xbox Series (`Scarlett` D3D12.X / RDNA2) to NVIDIA RTX (`D3D12` / SM 6.6 / DLSS) Translation Engine
+
+**`CarnotEngine`** is a high-efficiency Xbox Series X|S (`Scarlett`) compatibility and translation runtime for NVIDIA RTX GPUs (RTX 20 / 30 / 40 / 50 series), named after Sadi Carnot's thermodynamic efficiency limit: converting console `D3D12.X` + unified GDDR6 memory + AMD RDNA2 (`GFX10`) Wave64 machine code into PC `Direct3D 12` + Shader Model 6.6 DXIL + DLSS Super Resolution & Multi-Frame Generation with minimal CPU/GPU entropy.
+
+See **[PROVENANCE.md](PROVENANCE.md)** for full GPL-3.0 lineage (`Marvisak/VIctory`, `trustno1-coder/VIctory-NVIDIA`) and a detailed technical table of the original `CarnotEngine` subsystem optimizations included in this tree:
+- **Wave64 Early-Folding 65-VGPR Hardware Register File Cap (`crates/victory-shader`):** Prevents early Wave64 folding from doubling high-VGPR compute shaders (`ptfx_CS_lightAtlas_*`, `CS_TransmissionVolumetrics_*`) to 260–314 host VGPRs past NVIDIA's 255-VGPR physical register file limit, eliminating `100–140 ms/frame` GPU register-spill stalls while keeping 44-VGPR tree-culling shaders folded.
+- **GF(2)-Factored RDNA2 XOR Texture Tiling (`crates/victory-formats`):** Factors `xor_offset(pattern, bits, x, y, z)` over GF(2) into separable axis parities with fixed 4/8/16/32-byte chunk copies.
+- **Range-Scoped `Batch::texture_due_at` & Flight Texback Deduplication (`crates/victory-gpu`):** Prevents small mid-submission buffer copies from wiping the submission's refreshed-texture set or triggering 25–31 full buffer refresh flushes per frame, and skips redundant title reads and overwritten readbacks.
+- **O(1) `PageEpochs::collect_range` Bitset Scans, Zero-Alloc `wide_each_scoped` Refresh Sifting, Split-Send Late Fills (`put_off`), & Streamline DLSS FrameGen Re-Arming.**
+
+> **No game files, proprietary binaries, shader caches, or vendor SDK DLLs are included in this repository.**
+
+---
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
