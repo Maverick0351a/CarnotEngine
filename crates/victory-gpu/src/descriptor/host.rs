@@ -1235,19 +1235,73 @@ fn stale_rule() -> Rule {
 /// ([`HostHeap::texture_slots_remapped`]). Called with the runtime's own
 /// locks held: this locks one mutex of its own and calls nothing.
 pub(crate) fn remapped(at: usize, len: usize) {
+    // While this thread changes many mappings at once ([`remapped_gathered`])
+    // the range waits for the queue until the end of them; the heap's slots
+    // are noted now, as always.
+    let kept = GATHERED.with_borrow_mut(|kept| match kept {
+        Some(kept) => {
+            kept.push((at, len));
+            true
+        }
+        None => false,
+    });
+    if kept {
+        crate::heap_hooks::changed(at, len);
+        return;
+    }
     remapped_ranges([(at, len)]);
+}
+
+thread_local! {
+    /// The ranges [`remapped`] keeps for the queue while this thread is in
+    /// [`remapped_gathered`]; `None` outside it.
+    static GATHERED: std::cell::RefCell<Option<Vec<(usize, usize)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f`, which changes many mappings of title memory on this thread
+/// (`VICTORY_MAP_ONCE=1`, the GPU's page-mapping copies): the ranges it
+/// tells [`remapped`] of go into the queue at its end, in order, under one
+/// taking of the queue's lock rather than one a range. The lock is the one
+/// DirectStorage's workers take for every request they write
+/// (`crate::watch::writing`). Nothing reads the queue for what `f` changes
+/// before the title has its call back: the texture pass that takes them
+/// runs at a later submission, or takes them at its next. Inside another
+/// such call: as that one.
+pub(crate) fn remapped_gathered<R>(f: impl FnOnce() -> R) -> R {
+    /// At the end (or a panic): what was kept, into the queue.
+    struct Flush;
+    impl Drop for Flush {
+        fn drop(&mut self) {
+            if let Some(kept) = GATHERED.with_borrow_mut(Option::take) {
+                record_ranges(kept);
+            }
+        }
+    }
+    if GATHERED.with_borrow(Option::is_some) {
+        return f();
+    }
+    GATHERED.with_borrow_mut(|kept| *kept = Some(Vec::new()));
+    let _flush = Flush;
+    f()
 }
 
 /// Notes ranges in order while holding the texture invalidation queue once.
 pub(crate) fn remapped_ranges(spans: impl IntoIterator<Item = (usize, usize)>) {
+    let spans = spans.into_iter().inspect(|&(at, len)| {
+        // The hooked view heap's slots there changed with no hooked write, and
+        // what shows them may have (lock-free: `heap_hooks::changed`).
+        crate::heap_hooks::changed(at, len);
+    });
+    record_ranges(spans);
+}
+
+/// [`remapped_ranges`] but for the heap's slots, which the caller noted.
+fn record_ranges(spans: impl IntoIterator<Item = (usize, usize)>) {
     use std::sync::atomic::Ordering::Relaxed;
     // The queue's lock is taken once, for the first range that touches made
     // memory; each range is recorded as `remapped` did.
     let mut ranges = None;
     for (at, len) in spans {
-        // The hooked view heap's slots there changed with no hooked write, and
-        // what shows them may have (lock-free: `heap_hooks::changed`).
-        crate::heap_hooks::changed(at, len);
         let (start, end) = (at as u64, at.saturating_add(len) as u64);
         if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
             continue;
