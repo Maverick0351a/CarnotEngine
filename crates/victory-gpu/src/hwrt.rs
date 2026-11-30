@@ -2224,7 +2224,7 @@ impl HwRtManager {
         let mut fallbacks = 0u64;
         for r in wave.drain(..) {
             if !r.postbuild.is_empty() {
-                self.emit_postbuild(list, list4, r.dest_as.gpu_va, r.postbuild);
+                self.emit_postbuild(list, list4, r.dest_as.gpu_va, r.dest_as.size, r.postbuild);
             }
             if r.is_refit {
                 refits += 1;
@@ -3291,7 +3291,7 @@ impl HwRtManager {
                     list4.ResourceBarrier(&[uav_barrier]);
                 }
             }
-            self.emit_postbuild(list, &list4, dest_as.gpu_va, &b.postbuild);
+            self.emit_postbuild(list, &list4, dest_as.gpu_va, info.ResultDataMaxSizeInBytes, &b.postbuild);
             STATS[13].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             let tlas_n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
             // The card's counts are copied back at every TLAS build (32
@@ -3385,6 +3385,7 @@ impl HwRtManager {
         list: &HostList,
         list4: &ID3D12GraphicsCommandList4,
         as_gpu_va: u64,
+        told: u64,
         descs: &[(u64, u32)],
     ) {
         if descs.is_empty() {
@@ -3396,14 +3397,31 @@ impl HwRtManager {
             pool.postbuild.clone()
         };
         for &(dest_va, info_type) in descs {
-            if dest_va == 0 || info_type == 0x10 {
+            if dest_va == 0 {
                 continue;
             }
-            let (pc_type, bytes) = match info_type {
-                0 => (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE, 8u64),
-                2 => (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION, 16u64),
-                3 => (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE, 8u64),
-                _ => continue,
+            let (pc_type, bytes) = match postbuild_answer(info_type, told) {
+                PostbuildAnswer::Skip => continue,
+                PostbuildAnswer::Size(size) => {
+                    let Some(sh) = crate::shadow::find(dest_va, 8) else {
+                        continue;
+                    };
+                    sh.refresh(list, dest_va, 8);
+                    sh.gpu_writes(list, dest_va, 8);
+                    list.keep(&sh.buffer);
+                    // SAFETY: live buffer.
+                    let at = unsafe { sh.buffer.GetGPUVirtualAddress() } + sh.offset(dest_va);
+                    let words = [(0u64, size as u32), (4, (size >> 32) as u32)].map(|(k, v)| {
+                        D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at + k, Value: v }
+                    });
+                    // SAFETY: open list; the shadow buffer is written by
+                    // copies here as below (common state, promoted).
+                    unsafe { list4.WriteBufferImmediate(2, words.as_ptr(), None) };
+                    #[cfg(feature = "diagnostics")]
+                    crate::dxr::note_answer("hardware", if info_type == 0 { "compacted" } else { "current" }, None, [size, 0, 0]);
+                    continue;
+                }
+                PostbuildAnswer::Host(t, bytes) => (t, bytes),
             };
             let Some(sh) = crate::shadow::find(dest_va, bytes) else {
                 continue;
@@ -3622,9 +3640,49 @@ pub fn prebuild_info(
     // SAFETY: valid inputs and out pointer.
     unsafe { mgr.device5.GetRaytracingAccelerationStructurePrebuildInfo(&host_inputs, &mut info) };
     // Return aligned sizes; keep title scratch tiny since host manages its own VRAM scratch.
-    out.result_data_max_size = info.ResultDataMaxSizeInBytes.max(256).next_multiple_of(256);
+    out.result_data_max_size = told_size(info.ResultDataMaxSizeInBytes);
     out.scratch_data_size = 256;
     out.update_scratch_data_size = 256;
+    #[cfg(feature = "diagnostics")]
+    crate::dxr::note_answer(
+        "hardware",
+        "prebuild",
+        crate::dxr::shape_key(inputs as u64),
+        [out.result_data_max_size, out.scratch_data_size, out.update_scratch_data_size],
+    );
+}
+
+/// The size the title is told a structure takes: the host's, at least
+/// 256 bytes and a multiple of 256 (the structures' address alignment), so
+/// what the title places after it stays aligned.
+fn told_size(host: u64) -> u64 {
+    host.max(256).next_multiple_of(256)
+}
+
+/// How a postbuild-info request of the title is answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PostbuildAnswer {
+    /// Written as a constant (`WriteBufferImmediate`, two dwords): a size.
+    Size(u64),
+    /// Emitted by the host and copied: this type, this many bytes.
+    Host(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE, u64),
+    Skip,
+}
+
+/// The compacted and current sizes are the size told at prebuild
+/// ([`told_size`]), as the title's own builder path answers them
+/// (`VICTORY_BVH_SIZE_ANSWER`, on by default): the title copies the
+/// structure into memory of that size and places what follows after it.
+/// The host's own numbers are another card's layout, with no promise of
+/// being a multiple of 256, and nothing of the title's structure memory is
+/// read on this path (the host holds the structures), so only the
+/// placement they cause matters (#3706: misaligned views on NVIDIA).
+fn postbuild_answer(info_type: u32, told: u64) -> PostbuildAnswer {
+    match info_type {
+        0 | 3 => PostbuildAnswer::Size(told_size(told)),
+        2 => PostbuildAnswer::Host(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION, 16),
+        _ => PostbuildAnswer::Skip,
+    }
 }
 
 /// `XboxBvhBuilder::BuildRaytracingAccelerationStructureBatched2X`.
@@ -3851,6 +3909,27 @@ mod tests {
     use victory_shader::emit::RayQueries;
 
     const SMALL: Caps = Caps { builds: 2, bytes: 100, refits: 3 };
+
+    /// #3706: every size the title is told, at prebuild and after a build,
+    /// is a multiple of 256, so what the title places after a structure
+    /// keeps its alignment, whatever the host's own numbers are.
+    #[test]
+    fn every_size_told_to_the_title_is_a_multiple_of_256() {
+        use super::{PostbuildAnswer, postbuild_answer, told_size};
+        for host in [0, 1, 8, 200, 256, 257, 0x1234_5678, 0x1_0000_0008] {
+            let told = told_size(host);
+            assert!(told >= host.max(256) && told.is_multiple_of(256) && told - host.max(256) < 256, "{host:#x} -> {told:#x}");
+            for kind in [0, 3] {
+                assert_eq!(postbuild_answer(kind, host), PostbuildAnswer::Size(told), "kind {kind}");
+            }
+        }
+        // A compacted size is never more than the size told at prebuild.
+        assert_eq!(postbuild_answer(0, told_size(1000)), PostbuildAnswer::Size(told_size(1000)));
+        assert!(matches!(postbuild_answer(2, 0x1234), PostbuildAnswer::Host(_, 16)));
+        for kind in [1, 0x10, 7] {
+            assert_eq!(postbuild_answer(kind, 0x1234), PostbuildAnswer::Skip);
+        }
+    }
 
     fn order(taken: Vec<(u64, u64, BlasJob)>) -> Vec<u64> {
         taken.into_iter().map(|(k, _, _)| k).collect()

@@ -2245,7 +2245,106 @@ pub(crate) extern "system" fn create_srv(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    #[cfg(feature = "diagnostics")]
+    if let Some(d) = words(desc) {
+        off16::object(false, resource, &d);
+    }
     record(handle, View::Shader(resource as usize, words(desc)));
+}
+
+/// Diagnostics (#3706, misaligned addresses on NVIDIA with the hardware
+/// ray-tracing path): buffer views whose first byte is not a multiple of 16,
+/// counted by first byte % 16, apart for views into the buffer the tester's
+/// device loss named (0x28960000, 182,452,224 bytes) and elsewhere. One line
+/// per distinct (kind, residue, element size, inside) and a line with the
+/// counts each time a count reaches a power of two; the same lines with
+/// both builders let a run with the title's builder be compared with one
+/// with the hardware path.
+#[cfg(feature = "diagnostics")]
+mod off16 {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const HEAP: (u64, u64) = (0x2896_0000, 182_452_224);
+    /// [inside the heap][unordered][first byte % 16].
+    static COUNTS: [[[AtomicU64; 16]; 2]; 2] = [const { [const { [const { AtomicU64::new(0) }; 16] }; 2] }; 2];
+    static SEEN: Mutex<Vec<(bool, bool, u64, u64, bool)>> = Mutex::new(Vec::new());
+
+    /// A view of a resource object: `desc` is the title's view description
+    /// (ten words; the union starts at word 4 for a shader resource view and
+    /// at word 2 for an unordered access view).
+    pub(super) fn object(unordered: bool, resource: super::This, desc: &[u32; 10]) {
+        if desc[1] != 1 {
+            return;
+        }
+        let Some((base, _)) = crate::resource::buffer_bytes(resource) else {
+            return;
+        };
+        note(unordered, base as u64, desc, if unordered { 2 } else { 4 });
+    }
+
+    /// A view of placed memory: its address in words 10 and 11.
+    pub(super) fn placed(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) {
+        if resource[0] != 1 || desc[1] != 1 {
+            return;
+        }
+        let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+        let mut d = [0u32; 10];
+        d.copy_from_slice(&desc[..10]);
+        note(unordered, base, &d, if unordered { 2 } else { 4 });
+    }
+
+    fn note(unordered: bool, base: u64, desc: &[u32; 10], start: usize) {
+        let first = u64::from(desc[start]) | u64::from(desc[start + 1]) << 32;
+        let (stride, flags) = if unordered { (desc[5], desc[8]) } else { (desc[7], desc[8]) };
+        let raw = stride == 0 && flags & 1 != 0;
+        let element = if stride > 0 {
+            u64::from(stride)
+        } else if raw {
+            4
+        } else {
+            crate::resource::element(desc[0]).map_or(0, |(bytes, _)| bytes)
+        };
+        let at = base.wrapping_add(first.wrapping_mul(element));
+        let residue = at % 16;
+        if residue == 0 {
+            return;
+        }
+        let inside = (HEAP.0..HEAP.0 + HEAP.1).contains(&at);
+        let n = COUNTS[usize::from(inside)][usize::from(unordered)][residue as usize].fetch_add(1, Ordering::Relaxed) + 1;
+        let new = {
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (inside, unordered, residue, element, raw);
+            let new = seen.len() < 4096 && !seen.contains(&key);
+            if new {
+                seen.push(key);
+            }
+            new
+        };
+        if new {
+            tracing::info!(
+                kind = if unordered { "unordered" } else { "shader resource" },
+                address = format_args!("{at:#x}"),
+                base = format_args!("{base:#x}"),
+                first,
+                element,
+                raw,
+                residue,
+                inside_0x28960000 = inside,
+                "a buffer view off 16 bytes"
+            );
+        }
+        if n.is_power_of_two() {
+            let row = |i: usize, u: usize| -> Vec<u64> { COUNTS[i][u].iter().map(|c| c.load(Ordering::Relaxed)).collect() };
+            tracing::info!(
+                inside_srv = ?row(1, 0),
+                inside_uav = ?row(1, 1),
+                elsewhere_srv = ?row(0, 0),
+                elsewhere_uav = ?row(0, 1),
+                "buffer views off 16 bytes, by first byte % 16"
+            );
+        }
+    }
 }
 
 /// Device method.
@@ -2256,6 +2355,10 @@ pub(crate) extern "system" fn create_uav(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    #[cfg(feature = "diagnostics")]
+    if let Some(d) = words(desc) {
+        off16::object(true, resource, &d);
+    }
     let view = View::Unordered(resource as usize, counter as usize, words(desc));
     record(handle, view);
 }
@@ -2270,6 +2373,8 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        #[cfg(feature = "diagnostics")]
+        off16::placed(false, &resource, &desc);
         let (resource, desc) = normal_placed(false, resource, desc);
         record(handle, View::Placed(false, resource, desc));
     }
@@ -2282,6 +2387,8 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        #[cfg(feature = "diagnostics")]
+        off16::placed(true, &resource, &desc);
         let (resource, desc) = normal_placed(true, resource, desc);
         record(handle, View::Placed(true, resource, desc));
     }

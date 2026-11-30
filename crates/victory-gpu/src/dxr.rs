@@ -295,6 +295,47 @@ extern "system" fn prebuild(this: *mut c_void, inputs: *const c_void, stream: *c
     if let (Some(key), Some([size, ..])) = (key, said) {
         TOLD_SIZES.lock().unwrap_or_else(|e| e.into_inner()).put(key, size);
     }
+    #[cfg(feature = "diagnostics")]
+    if let Some(said) = said {
+        note_answer("software", "prebuild", key, said);
+    }
+}
+
+/// The input shape's key ([`Inputs::key`]) of the inputs at `at`, as both
+/// builders' size lines name it (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn shape_key(at: u64) -> Option<u64> {
+    let inputs = title_bytes(at, INPUTS_BYTES).as_deref().and_then(Inputs::parse)?;
+    Some(inputs.key(&geometries(&inputs)?))
+}
+
+/// Diagnostics (#3706): one line per distinct size a builder told the title,
+/// by input shape, so a run with the title's own builder and one with the
+/// hardware path can be compared shape by shape. `sizes` are the result,
+/// scratch and update-scratch sizes of a prebuild answer, or a postbuild
+/// answer in its first word; `% 256` is the first word's, as the title's
+/// allocations place what follows it.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_answer(builder: &'static str, what: &'static str, key: Option<u64>, sizes: [u64; 3]) {
+    static SEEN: std::sync::LazyLock<Mutex<std::collections::HashSet<(&'static str, &'static str, Option<u64>, [u64; 3])>>> =
+        std::sync::LazyLock::new(Mutex::default);
+    const MOST: usize = 8192;
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() >= MOST || !seen.insert((builder, what, key, sizes)) {
+            return;
+        }
+    }
+    tracing::info!(
+        builder,
+        what,
+        shape = format_args!("{:016x}", key.unwrap_or(0)),
+        result = sizes[0],
+        scratch = sizes[1],
+        update_scratch = sizes[2],
+        off_256 = sizes[0] % 256,
+        "BVH size answer"
+    );
 }
 
 /// The most bytes a structure of `inputs` can take, as the builder itself
@@ -415,6 +456,8 @@ fn answer_sizes(this: *mut c_void, n: u32, descs: u64) -> Vec<(u64, u64)> {
                 continue;
             }
             put_answer(slot, size);
+            #[cfg(feature = "diagnostics")]
+            note_answer("software", "compacted", shape_key(inputs_at), [size, 0, 0]);
             answered.push((slot, size));
         }
     }
