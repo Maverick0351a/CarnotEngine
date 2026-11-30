@@ -1851,6 +1851,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            ray_queries: Default::default(),
         };
         let ps = stub_ps();
         let vs = stub_vs(&ps).expect("stub_vs");

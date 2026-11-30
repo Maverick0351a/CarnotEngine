@@ -2730,6 +2730,7 @@ fn cndmask_saved_exec_respects_dispatch_x_partial_active() {
             root_srvs: lowered.root_srvs,
             root_uavs: lowered.root_uavs,
             root_indexed_views: res.root_indexed_views.clone(),
+            ray_queries: Default::default(),
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -3692,6 +3693,7 @@ fn lower_uav_order_case(
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        ray_queries: Default::default(),
     };
     (wave_size, shader)
 }
