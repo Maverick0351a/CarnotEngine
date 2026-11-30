@@ -628,8 +628,10 @@ fn main() -> Result<()> {
                 println!("The shader cache was not cleared: {e:#}. Starting the game.");
             }
             // An explicit request also runs when the automatic preload already completed.
-            if preload || ready.warmup_mark.is_some() {
-                play::preload(&ready.exe, ready.warmup_mark.as_deref());
+            // (After the clearing above: a cache left without made pipelines is preloaded as well, #4176.)
+            let mark = play::preload_needed(&ready);
+            if preload || mark.is_some() {
+                play::preload(&ready.exe, mark.as_deref());
             }
             victory_core::logging::init("info");
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
