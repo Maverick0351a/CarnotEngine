@@ -2568,6 +2568,39 @@ fn room_allowed(credited: bool, budget: u64, used: u64, guard_on: bool) -> bool 
 /// allowance over the normal 72% line for slots that draw black until they
 /// have a host texture. 0 keeps the old strict line.
 #[cfg(windows)]
+/// The bytes of the card's budget first uploads leave free
+/// (`VICTORY_TEXTURE_KEEP_FREE_MB`, default 512; 0: no such reserve, as
+/// before). A run that ran to its budget had the driver refuse a command
+/// list and end the run (2026-11-30, 8 GiB card); 512 MB was the free space
+/// a run that did not end there had. More free space makes the idle sweep
+/// take copies the scene is using.
+#[cfg(windows)]
+fn keep_free_bytes() -> u64 {
+    static KEEP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_KEEP_FREE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(512 << 20, |mb| mb.min(8192) << 20)
+    })
+}
+
+/// The bytes of host texture copies the dynamic reserve leaves room for:
+/// the card's budget less \`VICTORY_TEXTURE_KEEP_FREE_MB\` and the bytes the
+/// title holds on the card that are not host copies (render targets,
+/// buffers, scratch). \`None\` with the reserve off or no card query.
+#[cfg(windows)]
+fn dynamic_texture_cap(memory: Option<[u64; 4]>) -> Option<u64> {
+    let keep = keep_free_bytes();
+    if keep == 0 {
+        return None;
+    }
+    let [budget, used, ..] = memory?;
+    let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
+    let others = used.saturating_sub(total);
+    Some(budget.saturating_sub(keep).saturating_sub(others))
+}
+
 fn first_upload_allowance_mb() -> u64 {
     static ALLOWANCE_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *ALLOWANCE_MB.get_or_init(|| {
@@ -2591,6 +2624,36 @@ fn first_upload_allowance_mb() -> u64 {
 pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> bool {
     let mb = first_upload_allowance_mb();
     let filled = KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total();
+    // `VICTORY_TEXTURE_BUDGET_MB` was checked only once the normal room line
+    // had refused, so a card with room took textures past it. An explicit
+    // budget is a hard limit: no first upload may take the host copies past
+    // it, whatever the card still has free.
+    if let Some(limit) = texture_budget_limit() {
+        // Every host texture, not only the copies the title fills: the memory
+        // line's `host textures` bytes are what the card and the PC pay for.
+        let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
+        if total.saturating_add(reserve) > limit {
+            FIRST_UPLOAD_REASONS[FirstUpload::ExplicitBudget as usize]
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return false;
+        }
+    }
+    // A card that runs out of its budget mid-frame has the driver refuse a
+    // command list and the run ends there (2026-11-30: 8 GiB card, texture
+    // copies 5.1 GiB of 7.4 GiB, "a host command list did not reset
+    // (0x8007000E)"). Keep `VICTORY_TEXTURE_KEEP_FREE_MB` (1 GiB by
+    // default, 0: off as before) of the card's budget free: the cap for the
+    // host copies is what the budget leaves after the other card bytes
+    // (render targets, buffers, scratch) and that reserve, so it moves with
+    // the scene instead of a fixed byte count.
+    if let Some(cap) = dynamic_texture_cap(memory) {
+        let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
+        if total.saturating_add(reserve) > cap {
+            FIRST_UPLOAD_REASONS[FirstUpload::ExplicitBudget as usize]
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return false;
+        }
+    }
     // One look at the free part of the texture heaps: the same bytes are
     // subtracted from `used` below, and are what a placed texture takes before
     // a new block is asked for (pool.rs `texture_room`).
@@ -3390,9 +3453,9 @@ pub(crate) fn let_go_idle() {
     let (idle_ms, most, unmapped_only) = idle_sweep_policy(host_idle, card_rule);
     // Past the soft budget the copies idle for a while go down to it, as on
     // a full card; nothing is refused for it ([`room`] stands).
-    let (idle_ms, most) = match soft_budget() {
+    let (idle_ms, most) = match soft_budget().or_else(|| dynamic_texture_cap(memory)) {
         Some(soft) => {
-            let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+            let filled = HOST_TEXTURES[1].load(Relaxed);
             let kept = soft_keep(filled, soft, (idle_ms, most));
             if kept != (idle_ms, most) {
                 SOFT_SWEEPS.fetch_add(1, Relaxed);
@@ -4818,6 +4881,20 @@ fn walk_textures(chunk: Option<usize>, mut each: impl FnMut(usize, &Resource)) {
 #[cfg(windows)]
 pub(crate) static HOST_TEXTURES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// What the layer's own host copies hold in the card's memory, by kind, for
+/// the memory line with `VICTORY_CARD_BREAKDOWN=1` (a diagnostics aid).
+#[cfg(windows)]
+pub(crate) fn breakdown() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    format!(
+        "host textures {} ({} MB), aliased targets {} MB, free texture blocks {} MB",
+        HOST_TEXTURES[0].load(Relaxed),
+        HOST_TEXTURES[1].load(Relaxed) >> 20,
+        crate::alias_rt::allocated_bytes() >> 20,
+        crate::pool::texture_room() >> 20
+    )
+}
 
 /// The bytes the host allocates for `texture`.
 #[cfg(windows)]
