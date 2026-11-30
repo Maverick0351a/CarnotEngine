@@ -395,14 +395,14 @@ pub(crate) fn off_the_frames_cores() -> usize {
     placed().map_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()), |h| h.1.len())
 }
 
-/// `VICTORY_FAST_CORES`: 0: no thread asks; 1: the threads a frame waits for
-/// one by one; 2 (the default): the threads they share their work with too;
+/// `VICTORY_FAST_CORES`: 0: no thread asks; 1 (the default): the threads a
+/// frame waits for one by one; 2: the threads they share their work with too;
 /// 3: those that work beside the rest as well (lists translated, descriptors
-/// made): more threads by then than the fast cores run at a time, while the
-/// slow ones stood idle.
+/// made). Shared workers stay on the scheduler by default so hybrid CPUs can
+/// use their slower cores instead of crowding the fastest class.
 fn stage() -> u32 {
     static STAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *STAGE.get_or_init(|| std::env::var("VICTORY_FAST_CORES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
+    *STAGE.get_or_init(|| std::env::var("VICTORY_FAST_CORES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
 }
 
 /// Places the single submitting thread (`victory-submit`): on a dual-CCD V-Cache processor
