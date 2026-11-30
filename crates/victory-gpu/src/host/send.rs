@@ -200,11 +200,10 @@ pub(super) fn trim() {
 /// default.
 fn on_card() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    // Unset: on when the shared budget is small.
-    *ON.get_or_init(|| match std::env::var_os("VICTORY_SEND_BAR") {
-        Some(v) => v == "1",
-        None => crate::residency::shared_is_small(),
-    })
+    // Unset: off, also when the shared budget is small. On a 16 GB PC the
+    // automatic setting cost 7-8% (issue 3965): filling card memory through
+    // the bus holds the submitting thread, which the card waits for.
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
 }
 
 /// Whether submission send buffers use CPU write-back (`L0`) memory instead of
