@@ -619,7 +619,10 @@ fn main() -> Result<()> {
         // (Read before `prepare` clears the `VICTORY_...` variables: the menu's restart sets it.)
         let preload = options.preload || std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
         let clear = std::env::var_os("VICTORY_CLEAR_SHADERS").is_some_and(|v| v == "1");
+        let named_cache = std::env::var_os("VICTORY_CACHE_DIR").is_some();
         let done = play::prepare(options).and_then(|ready| {
+            // Shaders of an earlier translator are never read again: deleted (and the preload makes them).
+            play::clear_stale_shaders(named_cache);
             // Not clearing is said and the start goes on: the game makes what it finds missing.
             if clear && let Err(e) = play::clear_shaders() {
                 println!("The shader cache was not cleared: {e:#}. Starting the game.");
@@ -763,11 +766,11 @@ fn main() -> Result<()> {
             title_args,
         } => {
             victory_hle::runtime::set_title_args(title_args);
-            // MFG Unlocker named by the script launcher (`play-foxhound.ps1 -ForceMfg` sets
+            // MFG Unlocker named by the script launcher (`play-nvidia.ps1 -ForceMfg` sets
             // VICTORY_MFG_UNLOCKER_DLL), loaded as `play` loads it: before the device and Streamline.
             // MFG Unlocker when the F1 menu (or victory-settings.txt) turned it on: `victory play`
             // names the DLL itself in `VICTORY_MFG_UNLOCKER_DLL`, while this path — what
-            // scripts\play-foxhound.ps1 and the Steam program that runs it use — only ever set
+            // scripts\play-nvidia.ps1 and the Steam program that runs it use — only ever set
             // `VICTORY_MFG_UNLOCKER=1`, so the mod was on in the settings and never loaded in the
             // game. Only a start that runs the title loads it (`victory run` without `--execute`
             // binds the image and stops).

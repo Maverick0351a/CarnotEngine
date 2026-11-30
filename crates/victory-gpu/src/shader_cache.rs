@@ -51,6 +51,13 @@ pub fn use_shader_cache(dir: PathBuf) {
     }
 }
 
+/// What this build translates shaders with: the hash of the translator's
+/// sources and the entry form. A cache made under another one holds nothing
+/// this build reads (every key differs), so play mode clears it at the start.
+pub fn translator_id() -> String {
+    format!("{} {FORMAT}", env!("VICTORY_TRANSLATOR"))
+}
+
 /// Shaders found in the cache and translated since the start.
 pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))

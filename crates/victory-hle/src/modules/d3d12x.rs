@@ -174,6 +174,18 @@ pub fn warm_shader(container: &[u8]) -> Result<bool, String> {
 /// Keeps the host's translations of the title's shaders in `dir` (a
 /// folder of the cache) across runs, and its compiled pipelines beside it
 /// (`pipelines`).
+pub fn shader_translator_id() -> Option<String> {
+    #[cfg(windows)]
+    {
+        Some(victory_gpu::shader_cache::translator_id())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Keeps the host's translations of the title's shaders in `dir` (see above).
 pub fn use_shader_cache(dir: std::path::PathBuf) {
     #[cfg(windows)]
     {
