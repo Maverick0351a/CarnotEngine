@@ -593,7 +593,7 @@ fn log_format_query(q: &[u32; 3], hr: HRESULT) {
 
 /// `D3D12_FEATURE_DATA_FORMAT_INFO`'s plane count: two for depth with
 /// stencil and the two-plane video formats, one for any other format.
-fn planes(format: u32) -> Option<u32> {
+pub(crate) fn planes(format: u32) -> Option<u32> {
     match format {
         0 => None,
         // R32G8X24_TYPELESS, D32_FLOAT_S8X24_UINT, R32_FLOAT_X8X24_TYPELESS,

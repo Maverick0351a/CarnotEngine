@@ -5490,14 +5490,15 @@ pub(crate) fn placed_copied() -> bool {
 /// The subresource of a host copy that holds title subresource `sub` of a
 /// texture of `levels` levels a slice, when the copy begins at title level
 /// `base` ([`HostTexture::base`]: held levels) and holds
-/// `host_levels` levels a slice: level − base of the same slice. `None`
+/// `host_levels` levels a slice: level − base of the same array and plane
+/// slice. `None`
 /// where the copy does not hold that level (below its base, or past its
 /// last level).
 pub(crate) fn host_subresource(sub: u32, levels: u32, base: u32, host_levels: u32) -> Option<u32> {
     let (levels, host_levels) = (levels.max(1), host_levels.max(1));
-    let (level, slice) = (sub % levels, sub / levels);
+    let (level, slice_and_plane) = (sub % levels, sub / levels);
     let held = level.checked_sub(base)?;
-    (held < host_levels).then_some(held + slice * host_levels)
+    (held < host_levels).then_some(held + slice_and_plane * host_levels)
 }
 
 /// Whether level `host_level` of a host texture of `host` (width, height)
@@ -5535,8 +5536,10 @@ pub(crate) fn host_target<'a>(this: This, sub: u32) -> Option<(&'a windows::Win3
     } else {
         u32::from(d.DepthOrArraySize).max(1)
     };
+    let planes = crate::device::planes(d.Format.0 as u32)?;
     let host_sub = host_subresource(sub, levels, copy.base, host_levels)?;
-    (host_sub / host_levels < slices
+    // Each plane contains every array slice (or one slice for a 3D texture).
+    (host_sub / host_levels < slices * planes
         && same_extent((r.desc.width, r.desc.height), sub % levels, (d.Width, d.Height), host_sub % host_levels))
     .then_some((texture, host_sub))
 }
@@ -8695,5 +8698,48 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(!same_extent((1024, 1024), 0, (128, 128), 0), "the refused copy");
         assert!(same_extent((1024, 512), 10, (128, 64), 7), "both 1x1");
         assert!(!same_extent((1024, 1024), 3, (256, 256), 0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_placed_copy_target_keeps_the_stencil_plane() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_FEATURE_DATA_FORMAT_INFO, D3D12_FEATURE_FORMAT_INFO, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        };
+        let host = crate::host::host().expect("D3D12 test device");
+        struct Texture(This);
+        impl Drop for Texture {
+            fn drop(&mut self) {
+                resource_release(self.0);
+            }
+        }
+
+        let null = std::ptr::null();
+        let desc = ResourceDesc { flags: 2, depth_or_array_size: 2, ..texture(16, 16, 45, 1) };
+        let mut out = null;
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut out), S_OK);
+        let texture = Texture(out);
+        let (gpu, _) = host_target(texture.0, 0).expect("first depth slice");
+        // SAFETY: a live texture.
+        let description = unsafe { gpu.GetDesc() };
+        assert_eq!((description.MipLevels, description.DepthOrArraySize), (1, 2));
+        let mut format = D3D12_FEATURE_DATA_FORMAT_INFO { Format: description.Format, PlaneCount: 0 };
+        // SAFETY: the feature query takes this structure's size and address.
+        unsafe {
+            host.device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, (&raw mut format).cast(), size_of_val(&format) as u32)
+        }
+        .unwrap();
+        assert_eq!(format.PlaneCount, 2);
+        for index in [2, 3] {
+            let (_, sub) = host_target(texture.0, index).expect("valid stencil plane of a depth-stencil array");
+            assert_eq!(sub, index);
+            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            // SAFETY: the resource is live and the query writes one footprint.
+            unsafe {
+                host.device.GetCopyableFootprints(&description, sub, 1, 0, Some(&mut footprint), None, None, None);
+            }
+            assert_eq!((footprint.Footprint.Width, footprint.Footprint.Height), (16, 16));
+        }
+        assert!(host_target(texture.0, 4).is_none(), "beyond both planes");
     }
 }
