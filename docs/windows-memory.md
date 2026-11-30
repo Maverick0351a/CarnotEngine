@@ -27,6 +27,24 @@ Get-CimInstance Win32_PageFileUsage | Select-Object Name, AllocatedBaseSize
 Repeat the same load after restarting. Keep the first and second run's commit
 and GPU memory readings so the effect can be checked.
 
+## Optional file-backed CPU mirrors
+
+On Windows, `VICTORY_CARD_CPU_FILE=1` backs the CPU mirrors of two-sided GPU
+buffers with temporary files under the configured cache's `cpu-mirrors`
+directory. It is off by default. The files are unmapped and deleted when
+their owning mirrors go away, including when the process exits.
+
+The GPU still consumes submission-owned snapshots. No file mapping is
+imported into D3D12, and single-sided buffers keep their existing storage.
+This option needs `VICTORY_SEND_OWN=1` and the upload checker disabled; other
+configurations keep the existing allocation path. A failed file allocation
+warns once and falls back to ordinary private memory.
+
+This can reduce private commit used by CPU mirrors without changing the
+system page-file settings. It does not reduce all of the layer's memory
+usage, and cached file pages still use RAM and can incur disk I/O. Compare
+system commit and frame times on the same workload before keeping it on.
+
 ## A starting profile for 8 GB GPUs
 
 Start with the Series S profile and frame generation disabled to keep the

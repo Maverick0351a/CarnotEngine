@@ -6240,6 +6240,10 @@ fn late_line(frames: f64) {
             if private_mib != 0 {
                 tracing::info!(private_mib, "CPU mirrors in pageable process memory");
             }
+            let file_mib = crate::shadow::FILE_CPU_BYTES.load(Ordering::Relaxed) >> 20;
+            if file_mib != 0 {
+                tracing::info!(file_mib, "CPU mirrors in temporary file-backed memory");
+            }
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
                 "bytes of submissions' own sent up per frame (VICTORY_SEND_OWN): {:.1} MB in {:.0} runs, {:.0} words in scatters; {:.2} ms \

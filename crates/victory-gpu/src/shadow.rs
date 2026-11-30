@@ -131,18 +131,45 @@ pub(crate) struct Shadow {
 enum CardCpu {
     Shared(ID3D12Resource),
     Private { address: usize, size: u64 },
+    File { _storage: crate::fileback::MappedStorage, size: u64 },
 }
 
 pub(crate) static PRIVATE_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static FILE_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
+static CPU_MIRROR_FILES: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+pub(crate) fn cpu_mirror_files(folder: std::path::PathBuf) -> std::io::Result<()> {
+    if !folder.is_absolute() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "CPU mirror folder must be absolute"));
+    }
+    std::fs::create_dir_all(&folder)?;
+    CPU_MIRROR_FILES.set(folder).map_err(|_| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "CPU mirror folder already configured"))
+}
 
 impl CardCpu {
     fn private_enabled() -> bool {
-        crate::asked_for!("VICTORY_CARD_CPU_HEAP") && crate::host::own_sends() && !crate::host::upcheck::on()
+        (CPU_MIRROR_FILES.get().is_some() || crate::asked_for!("VICTORY_CARD_CPU_HEAP"))
+            && crate::host::own_sends() && !crate::host::upcheck::on()
     }
 
     fn allocate(size: u64) -> Option<(Self, *mut u8)> {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         if Self::private_enabled() {
+            if let Some(folder) = CPU_MIRROR_FILES.get() {
+                match crate::fileback::MappedStorage::new(folder, usize::try_from(size).ok()?) {
+                    Ok(mut storage) => {
+                        let data = storage.as_mut_ptr();
+                        FILE_CPU_BYTES.fetch_add(size, Ordering::Relaxed);
+                        return Some((Self::File { _storage: storage, size }, data));
+                    }
+                    Err(error) => {
+                        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                        if !SAID.swap(true, Ordering::Relaxed) {
+                            tracing::warn!(%error, "file-backed CPU mirror unavailable; falling back to private memory");
+                        }
+                    }
+                }
+            }
             // SAFETY: fresh, zero-filled process pages owned until this mirror drops.
             let data = unsafe { VirtualAlloc(std::ptr::null(), usize::try_from(size).ok()?, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
             if !data.is_null() {
@@ -155,7 +182,7 @@ impl CardCpu {
     }
 
     fn shared(&self) -> Option<&ID3D12Resource> {
-        match self { Self::Shared(buffer) => Some(buffer), Self::Private { .. } => None }
+        match self { Self::Shared(buffer) => Some(buffer), Self::Private { .. } | Self::File { .. } => None }
     }
 }
 
@@ -166,6 +193,8 @@ impl Drop for CardCpu {
             // SAFETY: the base of this mirror's VirtualAlloc reservation, released once.
             unsafe { VirtualFree(*address as *mut _, 0, MEM_RELEASE) };
             PRIVATE_CPU_BYTES.fetch_sub(*size, Ordering::Relaxed);
+        } else if let Self::File { size, .. } = self {
+            FILE_CPU_BYTES.fetch_sub(*size, Ordering::Relaxed);
         }
     }
 }
@@ -7393,36 +7422,47 @@ mod land_tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-    /// Run this test alone, once with VICTORY_CARD_CPU_HEAP=0 and once with 1.
+    /// Run alone in fresh processes: shared, private, then file-backed.
     /// Each process retains and touches exactly the same eight CPU mirrors.
     #[test]
     #[ignore = "DXGI nonlocal memory measurement on a discrete adapter"]
     fn measure_cpu_mirror_nonlocal_usage() {
-        use super::{CardCpu, PRIVATE_CPU_BYTES};
+        use super::{CardCpu, FILE_CPU_BYTES, PRIVATE_CPU_BYTES};
         const MIB: usize = 1 << 20;
         const SIZE: usize = 32 * MIB;
+        let expected_file = std::env::var("VICTORY_CARD_CPU_FILE").as_deref() == Ok("1");
+        if expected_file {
+            let folder = std::path::PathBuf::from(std::env::var_os("VICTORY_TEST_PAGE_DIR").expect("external test folder"));
+            super::cpu_mirror_files(folder.join("mirrors")).unwrap();
+        }
         let host = crate::host::host().expect("D3D12 device for this measurement");
         let expected_private = std::env::var("VICTORY_CARD_CPU_HEAP").as_deref() == Ok("1");
         let nonlocal = || host.video_memory_groups().expect("DXGI memory groups")[1][1];
         let before = nonlocal();
+        let commit_free = || crate::residency::memory_status().expect("system commit counters").ullAvailPageFile;
+        let free_before = commit_free();
         let mut mirrors = Vec::new();
         for tag in 1u8..=8 {
             let (mirror, data) = CardCpu::allocate(SIZE as u64).expect("allocate CPU mirror");
-            assert_eq!(mirror.shared().is_none(), expected_private);
+            assert_eq!(mirror.shared().is_none(), expected_private || expected_file);
             // SAFETY: the live mirror owns SIZE writable bytes and is exclusive to this test.
             unsafe { std::ptr::write_bytes(data, tag, SIZE) };
             mirrors.push((mirror, data, tag));
         }
         let live = nonlocal();
+        let free_live = commit_free();
         for (_, data, tag) in &mirrors {
             // SAFETY: all eight allocations remain alive, initialized and unmodified.
             assert_eq!(unsafe { data.add(SIZE - 1).read_volatile() }, *tag);
         }
         let private = PRIVATE_CPU_BYTES.load(Ordering::Relaxed);
-        assert_eq!(private, if expected_private { 8 * SIZE as u64 } else { 0 });
-        eprintln!("mirror bytes {}: nonlocal before {before}, live {live}, private {private}", 8 * SIZE);
+        let file = FILE_CPU_BYTES.load(Ordering::Relaxed);
+        assert_eq!(private, if expected_private && !expected_file { 8 * SIZE as u64 } else { 0 });
+        assert_eq!(file, if expected_file { 8 * SIZE as u64 } else { 0 });
+        eprintln!("mirror bytes {}: nonlocal before {before}, live {live}, private {private}, file {file}; global free commit before {free_before}, live {free_live}", 8 * SIZE);
         drop(mirrors);
         assert_eq!(PRIVATE_CPU_BYTES.load(Ordering::Relaxed), 0);
+        assert_eq!(FILE_CPU_BYTES.load(Ordering::Relaxed), 0);
     }
 
     /// A copy in the card's memory of title memory at `title` (its card side

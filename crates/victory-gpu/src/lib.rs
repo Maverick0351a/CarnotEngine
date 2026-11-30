@@ -50,6 +50,15 @@ pub mod dxr;
 pub mod dxgi;
 #[cfg(windows)]
 mod external;
+#[cfg(windows)]
+mod fileback;
+/// Configure optional file-backed CPU mirrors before the GPU is initialised.
+/// The caller must validate this absolute folder with `ensure_outside_repo`.
+/// Only submission-owned two-sided copies use it; no file is imported by D3D12.
+#[cfg(windows)]
+pub fn cpu_mirror_files(folder: std::path::PathBuf) -> std::io::Result<()> {
+    shadow::cpu_mirror_files(folder)
+}
 pub mod fence;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
