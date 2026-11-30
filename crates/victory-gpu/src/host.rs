@@ -20310,7 +20310,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
             seed.list.SetComputeRootShaderResourceView(1, shadow_buf.GetGPUVirtualAddress());
             seed.list.SetComputeRootUnorderedAccessView(2, before_buf.GetGPUVirtualAddress());
             seed.list.SetComputeRootUnorderedAccessView(3, differs_buf.GetGPUVirtualAddress());
-            card_pass(&seed.list, &span, 128 * 1024, 0, 0);
+            card_pass(&seed.list, &span, 128 * 1024, 0, 0, [0; 3]);
         }
         seed.close();
 
@@ -20336,7 +20336,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
             check.list.SetComputeRootShaderResourceView(1, shadow_buf.GetGPUVirtualAddress());
             check.list.SetComputeRootUnorderedAccessView(2, before_buf.GetGPUVirtualAddress());
             check.list.SetComputeRootUnorderedAccessView(3, differs_buf.GetGPUVirtualAddress());
-            card_pass(&check.list, &span, 128 * 1024, 0, 1);
+            card_pass(&check.list, &span, 128 * 1024, 0, 1, [0; 3]);
         }
         check.close();
 
