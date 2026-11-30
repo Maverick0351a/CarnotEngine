@@ -31,7 +31,7 @@ These rules are for contributors' agents. The maintainer's own workflow is their
 
 - **Get your user's approval before every push, post or close, and show them the exact text of anything you'll post.** Approval for one action doesn't cover the next.
 - `gh pr create --body` and `--body-file` skip the template. Start from `.github/pull_request_template.md` and keep its headings.
-- Start the title with one type tag, then any area tags: `[pr-fix][memory] Short description`. Use existing names (`gh label list -R trustno1-coder/VIctory-NVIDIA --limit 100`). A bot turns these tags into labels, which most contributors can't add themselves.
+- **Labels are required and must be accurate** (see "Labels" below). Start the title with exactly one `pr-` type tag, then every area tag that applies: `[pr-fix][memory][NVIDIA] Short description`.
 - Write `Fixes #N` only if the change fully fixes the issue. Otherwise, write `Refs #N`. If there's no issue, remove the empty `Fixes #` line; don't open an issue just to fill it in.
 - Only tick the overlap box if you did the searches above. List the related pull requests, or write "none found".
 - List only the commands you ran, with their results and the commit tested. Keep game results separate from `cargo test`, and say what wasn't tested. **Never make up hardware, frame rates or game results.** Use only results your user gave you or that you measured.
@@ -45,9 +45,28 @@ These rules are for contributors' agents. The maintainer's own workflow is their
 
 **Opening an issue**
 
-- Search open and closed issues first. If the same problem is already open, suggest adding new evidence there instead. Open one issue per problem, not one per log line or audit finding.
+- Search open and closed issues first, and follow "Duplicates" below. Open one issue per problem, not one per log line or audit finding.
 - `gh issue create --body` skips the forms, so use the headings from the matching file in `.github/ISSUE_TEMPLATE/`. For bugs, include the release or commit, hardware, settings, steps and both logs. Separate what was seen from what you're guessing. Don't present a cause found only by reading code as a confirmed bug.
+- **Labels are required and must be accurate** (see "Labels" below). Without the form, start the title with the type tags, then every area tag that applies: `[bug][crash][shaders][NVIDIA] Short description`.
 - Remove user names, PC names and tokens from logs. Never include game data, or links to or sources for the game.
+
+**Duplicates (required, not optional)**
+
+- **If an open issue describes exactly the same problem, do not open a new issue.** Add your findings to that issue as a comment instead: your logs, hardware, settings, steps, and anything new you found. Say in one line that it's the same problem.
+- **If an open pull request fixes exactly the same problem, do not open a new pull request.** Test or review that one and post your results on it. Only open a competing pull request if you can say exactly what the existing one gets wrong, and say it in your description.
+- "Exactly the same" means the same symptom with the same cause or evidence, such as the same crash code at the same address, or the same broken effect in the same place. A similar symptom with different evidence isn't a duplicate: open a new issue and link the similar one as related.
+- If the same problem was closed as fixed but still happens on the latest release, open a new issue with logs from that release and link the closed one.
+
+**Labels (required, not optional)**
+
+Every issue and pull request must carry accurate labels: one type label and every area label that applies, and none that don't. Most contributors can't add labels directly, so put them as `[tags]` at the start of the title. A bot turns each tag that matches a label into that label and takes it out of the title.
+
+- Use only names from the list: `gh label list -R trustno1-coder/VIctory-NVIDIA --limit 100`.
+- **Issue type**, the same labels the matching form adds: `bug` and `crash` for a crash or freeze, `bug` and `rendering` for broken graphics, `performance`, `enhancement` for a feature request, `report` for test results with nothing to fix, or `documentation` or `question`. The forms add these for you. With `gh issue create`, put them in the title.
+- **Pull request type** (exactly one): `pr-fix`, `pr-feature`, `pr-performance`, `pr-diagnostics`, `pr-docs`, `pr-refactor` or `pr-tests`.
+- **Areas** (every one that applies, for issues and pull requests): `rendering`, `lighting`, `shaders`, `dlss`, `frame-generation`, `memory`, `audio`, `startup`, `cutscene`, `input`, `linux-proton`, `series-s`, and the GPU makers `NVIDIA`, `AMD` and `INTEL` when the problem or change is specific to one. Use `RAYTRACING` when it's about ray tracing.
+- After posting, check that the labels appeared and the tags left the title. A tag that stays in the title didn't match a label: fix the title.
+- Leave the maintainer's labels to the maintainer: `confirmed`, `duplicate`, `fixed-on-main`, `upstream`, `wontfix`, `needs-info`, `needs-logs` and `needs-rebase`.
 
 ## Architecture & Data Flow
 
