@@ -155,13 +155,130 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    /// A submission has it, not the spares ([`IN_USE`]).
+    lent: bool,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
 
+impl Drop for Memory {
+    fn drop(&mut self) {
+        // A submission's that is let go without coming back (a plan given
+        // up) is not in use any more either.
+        if self.lent {
+            IN_USE.back(self.size);
+        }
+    }
+}
+
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
+
+/// The least send memory made ([`made_for`]); the others are its doubles.
+const LEAST: u64 = 8 << 20;
+
+/// Size classes of send memory, by doubles from [`LEAST`]: 8 MiB up to
+/// 2 GiB, and the last for every one larger.
+const CLASSES: usize = 10;
+
+/// The class of `size` bytes of send memory: one not a double (made at its
+/// own size) is of the double below it.
+fn class(size: u64) -> usize {
+    ((size.max(LEAST).ilog2() - LEAST.ilog2()) as usize).min(CLASSES - 1)
+}
+
+/// Of each class of send memory: how many submissions have now, and the most
+/// they had at once since the sweep before ([`InUse::roll`]).
+struct InUse {
+    now: [AtomicU32; CLASSES],
+    most: [AtomicU32; CLASSES],
+}
+
+impl InUse {
+    const fn new() -> Self {
+        Self { now: [const { AtomicU32::new(0) }; CLASSES], most: [const { AtomicU32::new(0) }; CLASSES] }
+    }
+
+    /// A submission took memory of `size` bytes.
+    fn lend(&self, size: u64) {
+        let class = class(size);
+        let now = self.now[class].fetch_add(1, Ordering::Relaxed) + 1;
+        self.most[class].fetch_max(now, Ordering::Relaxed);
+    }
+
+    /// Memory of `size` bytes came back (or was let go).
+    fn back(&self, size: u64) {
+        let _ = self.now[class(size)].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+    }
+
+    /// The most in use at once of each class since the last call; the next
+    /// count starts from those in use now.
+    fn roll(&self) -> [u32; CLASSES] {
+        std::array::from_fn(|class| self.most[class].swap(self.now[class].load(Ordering::Relaxed), Ordering::Relaxed))
+    }
+}
+
+static IN_USE: InUse = InUse::new();
+
+/// Of each class, the most submissions had in use at once in each of the
+/// last sweeps ([`tick`]), the newest last.
+static SEEN: Mutex<std::collections::VecDeque<[u32; CLASSES]>> = Mutex::new(std::collections::VecDeque::new());
+
+/// For how many sweeps (once a second) send memory in use is remembered
+/// (`VICTORY_SEND_KEEP_SECONDS`, 10 by default): under pressure the spares
+/// keep, of each class, as many as were in use at once in that time
+/// ([`trim`]). `0`: none is, and they go down to the hot floor, as before.
+///
+/// Ten is a choice, not a measurement: long enough that the busiest frames
+/// of a walk or a drive, which do not come every second, find their memory
+/// again, and short enough that what a scene left behind goes within
+/// seconds.
+fn keep_sweeps() -> usize {
+    static SWEEPS: OnceLock<usize> = OnceLock::new();
+    *SWEEPS.get_or_init(|| {
+        std::env::var("VICTORY_SEND_KEEP_SECONDS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10).min(600)
+    })
+}
+
+/// Since the last sweep: send memory made, its bytes; let go, its bytes.
+static CHURN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Once a sweep, under pressure or not: what submissions had in use at once
+/// since the sweep before is remembered for [`trim`]; what was made and let
+/// go meanwhile is said.
+pub(super) fn tick() {
+    remember(&mut SEEN.lock().unwrap_or_else(|e| e.into_inner()), IN_USE.roll(), keep_sweeps());
+    let [made, made_bytes, gone, gone_bytes] = std::array::from_fn(|i| CHURN[i].swap(0, Ordering::Relaxed));
+    if made + gone > 0 {
+        let spare: u64 = SPARE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|m| m.size).sum();
+        tracing::info!(
+            made,
+            made_mib = made_bytes >> 20,
+            let_go = gone,
+            let_go_mib = gone_bytes >> 20,
+            spare_mib = spare >> 20,
+            "submission send memory since the last sweep (VICTORY_SEND_OWN)"
+        );
+    }
+}
+
+/// [`tick`]'s window: `most` joins `seen`, which keeps the last `sweeps`.
+fn remember(seen: &mut std::collections::VecDeque<[u32; CLASSES]>, most: [u32; CLASSES], sweeps: usize) {
+    seen.push_back(most);
+    while seen.len() > sweeps {
+        seen.pop_front();
+    }
+}
+
+/// Of each class, the most in use at once in any sweep of `seen`.
+fn wanted(seen: &std::collections::VecDeque<[u32; CLASSES]>) -> [u32; CLASSES] {
+    seen.iter().fold([0; CLASSES], |most, sweep| std::array::from_fn(|class| most[class].max(sweep[class])))
+}
+
+/// The bytes of spares that stay under pressure whatever was in use lately,
+/// the smallest ([`staying`]): 158d3177's hot floor.
+const HOT_FLOOR: u64 = 16 << 20;
 
 /// At most this much is kept (of the card's memory, with [`on_card`]); a
 /// fraction of it on a small host: these sit in L0, and with under 24 GiB of
@@ -176,14 +293,99 @@ fn kept() -> u64 {
     }
 }
 
-/// Under host memory pressure the spares go down to a hot floor, all gone
-/// when commit is critical (as the copy sources' spares are, `spare_trim_to`
-/// in `host.rs`). The sweep calls this with the others.
+/// Under host memory pressure the spares go down to those submissions had in
+/// use lately (of each class, the most at once in the last
+/// [`keep_sweeps`] sweeps) or to a hot floor of the smallest, whichever
+/// keeps more; all of them go when commit is critical (as the copy sources'
+/// spares do, `spare_trim_to` in `host.rs`). The sweep calls this with the
+/// others, and those let go are released on a thread of their own
+/// ([`let_go`]).
+///
+/// Down to the hot floor alone (158d3177), a 32 GB PC lost them every
+/// second: with the title at ~31 GB private, the free RAM stays under 5 GB
+/// and the pressure never clears, and a frame sends ~46 MB, so the next
+/// frames made them again. Walking (RTX 5080, Series X, 1440p) the trim took
+/// ~71 ms of the sweep each second, single sweeps 79-98 ms of the submitting
+/// thread; the card copies went from 3.4 to 6.6 ms a frame with the fresh
+/// buffers counted there, and pages came in 2-4 times as often. What was in
+/// use lately is made again within frames when it goes, so letting it go
+/// saves nothing at the frame's peak: what goes now is what no frame of the
+/// window used, as a scene's leftovers, and on a small host the spares stay
+/// within [`kept`] as before.
 pub(super) fn trim() {
-    let floor = if crate::residency::critical_commit() { 0 } else { 16 << 20 };
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    while spare.iter().map(|m| m.size).sum::<u64>() > floor && !spare.is_empty() {
-        spare.remove(0);
+    let (wanted, floor) = trim_line(crate::residency::critical_commit(), &SEEN.lock().unwrap_or_else(|e| e.into_inner()));
+    let going: Vec<Memory> = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let sizes: Vec<u64> = spare.iter().map(|m| m.size).collect();
+        let (stay, going): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut *spare).into_iter().zip(staying(&sizes, &wanted, floor)).partition(|(_, stays)| *stays);
+        *spare = stay.into_iter().map(|(m, _)| m).collect();
+        going.into_iter().map(|(m, _)| m).collect()
+    };
+    let_go(going);
+}
+
+/// What a trim keeps: of each class, how many, and the bytes of the hot
+/// floor; nothing when commit is `critical`.
+fn trim_line(critical: bool, seen: &std::collections::VecDeque<[u32; CLASSES]>) -> ([u32; CLASSES], u64) {
+    if critical { ([0; CLASSES], 0) } else { (wanted(seen), HOT_FLOOR) }
+}
+
+/// [`trim`]'s rule over the spares' `sizes`: which stay. Of each class the
+/// `wanted` many, the biggest first; then the smallest of the others while
+/// all that stays is within `floor` bytes.
+fn staying(sizes: &[u64], wanted: &[u32; CLASSES], floor: u64) -> Vec<bool> {
+    let mut stay = vec![false; sizes.len()];
+    let mut order: Vec<usize> = (0..sizes.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(sizes[i]));
+    let mut left = *wanted;
+    let mut kept = 0u64;
+    for &i in &order {
+        let class = class(sizes[i]);
+        if left[class] > 0 {
+            left[class] -= 1;
+            stay[i] = true;
+            kept += sizes[i];
+        }
+    }
+    for &i in order.iter().rev() {
+        if !stay[i] && kept + sizes[i] <= floor {
+            stay[i] = true;
+            kept += sizes[i];
+        }
+    }
+    stay
+}
+
+/// Lets spares go on a thread of their own, so that the submitting thread
+/// (the sweep's, and the one giving memory back) does not wait while the
+/// driver unmaps and frees each buffer; here if that thread cannot be had.
+fn let_go(going: Vec<Memory>) {
+    if going.is_empty() {
+        return;
+    }
+    CHURN[2].fetch_add(going.len() as u64, Ordering::Relaxed);
+    CHURN[3].fetch_add(going.iter().map(|m| m.size).sum(), Ordering::Relaxed);
+    static FREE: OnceLock<Option<std::sync::mpsc::Sender<Vec<Memory>>>> = OnceLock::new();
+    let free = FREE.get_or_init(|| {
+        let (send, gone) = std::sync::mpsc::channel::<Vec<Memory>>();
+        std::thread::Builder::new()
+            .name("victory-send-free".into())
+            .spawn(move || {
+                for going in gone {
+                    drop(going);
+                }
+            })
+            .ok()
+            .map(|_| send)
+    });
+    match free {
+        Some(send) => {
+            if let Err(back) = send.send(going) {
+                drop(back.0);
+            }
+        }
+        None => drop(going),
     }
 }
 
@@ -212,41 +414,70 @@ fn writeback() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_WB").is_some_and(|v| v == "1"))
 }
 
+/// The spare of `sizes` a submission of `size` bytes takes: the least that
+/// holds it.
+fn fit(sizes: impl Iterator<Item = u64>, size: u64) -> Option<usize> {
+    sizes.enumerate().filter(|&(_, s)| s >= size).min_by_key(|&(_, s)| s).map(|(i, _)| i)
+}
+
+/// The size send memory for `size` bytes is made at: by doubles, so that the
+/// next of about this size finds it (what submissions send differs from
+/// frame to frame).
+fn made_for(size: u64) -> u64 {
+    size.max(LEAST).next_power_of_two()
+}
+
 fn memory(host: &Host, size: u64) -> Option<Memory> {
-    {
+    let taken = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
-        if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
-        }
-    }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
-    let (buffer, data) = match mapped {
-        Some(made) => made,
+        fit(spare.iter().map(|m| m.size), size).map(|i| spare.swap_remove(i))
+    };
+    let mut memory = match taken {
+        Some(memory) => memory,
         None => {
-            let (b, d, _) = host.upload_buffer_maybe_wb(size, writeback())?;
-            (b, d)
+            let size = made_for(size);
+            let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
+            let (buffer, data) = match mapped {
+                Some(made) => made,
+                None => {
+                    let (b, d, _) = host.upload_buffer_maybe_wb(size, writeback())?;
+                    (b, d)
+                }
+            };
+            name(&buffer, || "bytes a submission sends up".into());
+            CHURN[0].fetch_add(1, Ordering::Relaxed);
+            CHURN[1].fetch_add(size, Ordering::Relaxed);
+            Memory {
+                buffer,
+                data: data as usize,
+                size,
+                lent: false,
+            }
         }
     };
-    name(&buffer, || "bytes a submission sends up".into());
-    Some(Memory {
-        buffer,
-        data: data as usize,
-        size,
-    })
+    IN_USE.lend(memory.size);
+    memory.lent = true;
+    Some(memory)
 }
 
 /// The submission has run.
-pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+pub(super) fn give_back(mut memory: Memory) {
+    IN_USE.back(memory.size);
+    memory.lent = false;
+    let most = kept();
+    let mut going = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push(memory);
+        spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+        let mut bytes: u64 = spare.iter().map(|m| m.size).sum();
+        while bytes > most && !spare.is_empty() {
+            let gone = spare.remove(0);
+            bytes -= gone.size;
+            going.push(gone);
+        }
     }
+    let_go(going);
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
@@ -646,6 +877,203 @@ mod tests {
     }
 
     use super::*;
+    use std::collections::VecDeque;
+
+    const MIB: u64 = 1 << 20;
+
+    /// The spares' sizes left by a trim, as [`trim`] decides it.
+    fn trimmed(spare: Vec<u64>, critical: bool, seen: &VecDeque<[u32; CLASSES]>) -> Vec<u64> {
+        let (wanted, floor) = trim_line(critical, seen);
+        let stay = staying(&spare, &wanted, floor);
+        spare.into_iter().zip(stay).filter(|&(_, stays)| stays).map(|(size, _)| size).collect()
+    }
+
+    #[test]
+    fn send_memory_classes_are_doubles_from_8_mib() {
+        assert_eq!(class(0), 0);
+        assert_eq!(class(LEAST), 0);
+        assert_eq!(class(16 * MIB - 1), 0);
+        assert_eq!(class(16 * MIB), 1);
+        assert_eq!(class(64 * MIB), 3);
+        // One made at its own size is of the double below it.
+        assert_eq!(class(600 * MIB), class(512 * MIB));
+        assert_eq!(class(2 << 30), CLASSES - 2);
+        assert_eq!(class(4 << 30), CLASSES - 1);
+        assert_eq!(class(u64::MAX), CLASSES - 1);
+        // What `memory` makes, and which spare it takes.
+        assert_eq!(made_for(1), LEAST);
+        assert_eq!(made_for(30 * MIB), 32 * MIB);
+        assert_eq!(fit([64 * MIB, 16 * MIB, 32 * MIB].into_iter(), 12 * MIB), Some(1));
+        assert_eq!(fit([8 * MIB].into_iter(), 12 * MIB), None);
+    }
+
+    #[test]
+    fn in_use_counts_the_most_at_once_between_sweeps() {
+        let used = InUse::new();
+        used.lend(32 * MIB);
+        used.lend(32 * MIB);
+        used.lend(8 * MIB);
+        used.back(32 * MIB);
+        used.back(32 * MIB);
+        used.lend(32 * MIB);
+        let most = used.roll();
+        assert_eq!((most[class(32 * MIB)], most[class(8 * MIB)]), (2, 1));
+        // Still in use at the sweep: counted in the next one too.
+        let most = used.roll();
+        assert_eq!((most[class(32 * MIB)], most[class(8 * MIB)]), (1, 1));
+        used.back(32 * MIB);
+        used.back(8 * MIB);
+        // More given back than lent does not wrap.
+        used.back(8 * MIB);
+        let mut last = [0; CLASSES];
+        last[class(32 * MIB)] = 1;
+        last[class(8 * MIB)] = 1;
+        assert_eq!(used.roll(), last);
+        assert_eq!(used.roll(), [0; CLASSES]);
+    }
+
+    #[test]
+    fn the_window_wants_the_most_of_each_class_in_its_sweeps() {
+        let mut seen = VecDeque::new();
+        let (mut a, mut b) = ([0; CLASSES], [0; CLASSES]);
+        a[0] = 3;
+        a[2] = 1;
+        b[0] = 1;
+        b[3] = 2;
+        remember(&mut seen, a, 2);
+        remember(&mut seen, b, 2);
+        let w = wanted(&seen);
+        assert_eq!((w[0], w[2], w[3]), (3, 1, 2));
+        // The oldest sweep falls out.
+        remember(&mut seen, [0; CLASSES], 2);
+        let w = wanted(&seen);
+        assert_eq!((w[0], w[2], w[3]), (1, 0, 2));
+        // No window (`VICTORY_SEND_KEEP_SECONDS=0`): nothing is wanted.
+        let mut none = VecDeque::new();
+        remember(&mut none, a, 0);
+        assert_eq!(wanted(&none), [0; CLASSES]);
+        assert_eq!(wanted(&VecDeque::new()), [0; CLASSES]);
+    }
+
+    #[test]
+    fn a_trim_keeps_what_was_in_use_lately_or_the_hot_floor() {
+        let mut wanted = [0; CLASSES];
+        wanted[class(64 * MIB)] = 1;
+        wanted[class(32 * MIB)] = 1;
+        wanted[class(8 * MIB)] = 1;
+        // One of each wanted (104 MiB, past the floor), and nothing more.
+        let sizes = [32 * MIB, 64 * MIB, 8 * MIB, 32 * MIB, 16 * MIB, 8 * MIB];
+        assert_eq!(staying(&sizes, &wanted, HOT_FLOOR), [true, true, true, false, false, false]);
+        // What was wanted is under the floor: the smallest others fill it.
+        let mut small = [0; CLASSES];
+        small[class(8 * MIB)] = 1;
+        assert_eq!(staying(&[16 * MIB, 8 * MIB, 8 * MIB], &small, HOT_FLOOR), [false, true, true]);
+        // More wanted than there are: all stay.
+        let mut many = [0; CLASSES];
+        many[class(32 * MIB)] = 5;
+        assert_eq!(staying(&[32 * MIB, 32 * MIB], &many, 0), [true, true]);
+        // Of one class the biggest stay first (one made at its own size is
+        // of the class below it).
+        let mut one = [0; CLASSES];
+        one[class(512 * MIB)] = 1;
+        assert_eq!(staying(&[512 * MIB, 600 * MIB], &one, 0), [false, true]);
+    }
+
+    #[test]
+    fn with_nothing_in_use_lately_a_trim_is_the_hot_floor_of_158d3177() {
+        // The rule before: the biggest go while more than the floor is kept.
+        fn before(mut spare: Vec<u64>, floor: u64) -> Vec<u64> {
+            spare.sort_by_key(|&s| std::cmp::Reverse(s));
+            while spare.iter().sum::<u64>() > floor && !spare.is_empty() {
+                spare.remove(0);
+            }
+            spare
+        }
+        let seen = VecDeque::new();
+        for spare in [vec![64 * MIB, 32 * MIB, 16 * MIB, 8 * MIB], vec![8 * MIB; 5], vec![16 * MIB, 8 * MIB], vec![32 * MIB], vec![]] {
+            let mut now = trimmed(spare.clone(), false, &seen);
+            now.sort_by_key(|&s| std::cmp::Reverse(s));
+            assert_eq!(now, before(spare, HOT_FLOOR));
+        }
+    }
+
+    #[test]
+    fn critical_commit_lets_every_spare_go() {
+        let mut seen = VecDeque::new();
+        let mut most = [0; CLASSES];
+        most[class(32 * MIB)] = 4;
+        remember(&mut seen, most, 10);
+        assert_eq!(trim_line(true, &seen), ([0; CLASSES], 0));
+        assert!(trimmed(vec![32 * MIB, 8 * MIB], true, &seen).is_empty());
+        // Not critical: the one in use lately stays (the 8 MiB one is past
+        // the floor with it).
+        assert_eq!(trimmed(vec![32 * MIB, 8 * MIB], false, &seen), [32 * MIB]);
+    }
+
+    /// A frame's sends of ~46 MB in three submissions in the air at once (30,
+    /// 12 and 4 MB), 20 frames a second, under pressure that never clears and
+    /// a trim at each sweep, as `memory` and `give_back` take and give: the
+    /// send memories made in each second.
+    fn made_each_second(sweeps: usize) -> Vec<usize> {
+        let used = InUse::new();
+        let mut seen = VecDeque::new();
+        let mut spare: Vec<u64> = Vec::new();
+        let mut made = Vec::new();
+        for _second in 0..5 {
+            remember(&mut seen, used.roll(), sweeps);
+            spare = trimmed(spare, false, &seen);
+            let mut n = 0;
+            for _frame in 0..20 {
+                let mut out = Vec::new();
+                for size in [30 * MIB, 12 * MIB, 4 * MIB] {
+                    let memory = match fit(spare.iter().copied(), size) {
+                        Some(i) => spare.swap_remove(i),
+                        None => {
+                            n += 1;
+                            made_for(size)
+                        }
+                    };
+                    used.lend(memory);
+                    out.push(memory);
+                }
+                for memory in out {
+                    used.back(memory);
+                    spare.push(memory);
+                }
+            }
+            made.push(n);
+        }
+        made
+    }
+
+    #[test]
+    fn under_pressure_that_never_clears_a_steady_frame_makes_nothing_again() {
+        assert_eq!(made_each_second(10), [3, 0, 0, 0, 0]);
+        // `VICTORY_SEND_KEEP_SECONDS=0`, the hot floor alone (158d3177): the
+        // 32 and 16 MiB ones are made again every second.
+        assert_eq!(made_each_second(0), [3, 2, 2, 2, 2]);
+    }
+
+    #[test]
+    fn what_a_scene_left_behind_goes_once_the_window_has_passed() {
+        let used = InUse::new();
+        let mut seen = VecDeque::new();
+        used.lend(64 * MIB);
+        used.lend(8 * MIB);
+        used.back(64 * MIB);
+        used.back(8 * MIB);
+        let mut spare = vec![64 * MIB, 8 * MIB];
+        let mut left = Vec::new();
+        for _sweep in 0..4 {
+            remember(&mut seen, used.roll(), 2);
+            spare = trimmed(spare, false, &seen);
+            left.push(spare.len());
+            // Only small sends from here.
+            used.lend(8 * MIB);
+            used.back(8 * MIB);
+        }
+        assert_eq!(left, [2, 2, 1, 1]);
+    }
 
     /// A compiler that drops the embedded root signature must not silently
     /// turn submission-owned short uploads into missing writes.
