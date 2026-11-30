@@ -113,6 +113,8 @@ pub mod validator;
 #[cfg(all(test, windows))]
 mod probe_tests;
 #[cfg(all(test, windows))]
+mod rayquery_tests;
+#[cfg(all(test, windows))]
 mod size_tests;
 #[cfg(all(test, windows))]
 mod valu_tests;
@@ -135,7 +137,7 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
@@ -276,6 +278,64 @@ pub fn group_sync() -> u8 {
         Some("1") => 1,
         _ => 2,
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt`], for its thread only.
+    pub(crate) static TEST_HW_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_HW_RT=1` (off by default; being measured): hardware ray tracing.
+/// The console's traversal loops of the title's ray-tracing compute programs
+/// (`image_bvh64_intersect_ray`, `image_bvh_intersect_ray` pairs) are lifted
+/// to DXR 1.1 `RayQuery` where every value they leave behind is accounted for
+/// (`lower/rayquery.rs`); a loop that is not keeps the software traversal
+/// (`intersect.rs`). The host builds the acceleration structures from the
+/// title's `XboxBvhBuilder` calls (`victory-gpu` `hwrt.rs`) and reads this
+/// same variable (`victory_gpu::hwrt::requested`). Not with
+/// `VICTORY_BVH_BUILDER=1` (the host keeps hardware RT and says so). Part of
+/// the translation: the shader cache keys on it. (Ported from
+/// Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c/61e389e0; original by dakisback2
+/// 85b0b11b, ecc49d5b and 72f8316a.)
+pub fn hw_rt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1"))
+}
+
+/// What became of a compute program's ray queries with [`hw_rt`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RayQueries {
+    /// Root `RaytracingAccelerationStructure` SRVs of the lifted queries:
+    /// `(tlas_root_slot, table_root_slot, table_dword)`, `tlas_root_slot` in
+    /// `SLOT_TLAS_BASE..=SLOT_TLAS_MAX` (also in `root_srvs`). The host binds
+    /// there the host structure of the console structure whose address is in
+    /// the buffer descriptor at dword `table_dword` of the table of root
+    /// parameter `table_root_slot`.
+    pub tlas_srvs: Vec<(u8, u8, u32)>,
+    /// Traversal loops found: per-lane (`image_bvh64_intersect_ray`), and
+    /// wave-shared pairs (`image_bvh_intersect_ray`).
+    pub found: [u16; 2],
+    /// Of those, lifted to `RayQuery` (the others keep the software walk).
+    pub lifted: [u16; 2],
+    /// Why the first loop not lifted was not (short).
+    pub why: Option<String>,
+}
+
+impl RayQueries {
+    /// Traversal loops found.
+    pub fn found(&self) -> u32 {
+        u32::from(self.found[0]) + u32::from(self.found[1])
+    }
+
+    /// Of those, lifted.
+    pub fn lifted(&self) -> u32 {
+        u32::from(self.lifted[0]) + u32::from(self.lifted[1])
+    }
 }
 
 /// Whether buffer atomics of the ray-tracing structure builder stand between
@@ -529,6 +589,9 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// With [`hw_rt`]: its ray queries (empty otherwise, and for programs
+    /// without any).
+    pub ray_queries: RayQueries,
 }
 
 impl HostShader {
@@ -1868,6 +1931,7 @@ fn emit_program_plain(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        ray_queries: RayQueries { tlas_srvs: l.tlas_srvs, ..l.ray_queries },
     };
     Ok((shader, wave_size))
 }
@@ -2762,6 +2826,7 @@ mod tests {
             }
         };
         let ps = super::HostShader {
+            ray_queries: Default::default(),
             stage: crate::HwStage::Ps,
             dxil: constant_color(),
             user_data: Vec::new(),
@@ -2774,6 +2839,7 @@ mod tests {
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
+                ray_queries: Default::default(),
                 stage,
                 dxil: std::fs::read(p).unwrap(),
                 user_data: Vec::new(),
@@ -3519,6 +3585,7 @@ mod tests {
             return;
         };
         let cs = super::HostShader {
+            ray_queries: Default::default(),
             stage: super::HwStage::Cs,
             dxil,
             user_data: l.user_data,
@@ -3660,6 +3727,7 @@ mod tests {
         let dxil = l.dxil;
         let host = super::host::Host::new(false).expect("D3D12 adapter required for this test");
         let cs = super::HostShader {
+            ray_queries: Default::default(),
             stage: super::HwStage::Cs,
             dxil,
             user_data: l.user_data,
@@ -3808,6 +3876,7 @@ mod tests {
                 return;
             };
             let cs = super::HostShader {
+                ray_queries: Default::default(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -3967,6 +4036,7 @@ mod tests {
                 return;
             };
             let cs = super::HostShader {
+                ray_queries: Default::default(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -4108,6 +4178,7 @@ mod tests {
         #[cfg(windows)]
         if let Ok(host) = super::host::Host::new(false) {
             let cs = super::HostShader {
+                ray_queries: Default::default(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -4552,6 +4623,7 @@ mod barycentric_tests {
         }
         s.m.terminate(s.entry, Term::Ret);
         let vs = HostShader {
+            ray_queries: Default::default(),
             stage: HwStage::Vs,
             dxil: s.finish(),
             user_data: Vec::new(),
