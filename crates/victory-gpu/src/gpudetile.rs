@@ -63,9 +63,9 @@ pub(crate) fn on() -> bool {
 /// The root constants of one dispatch (see [`SOURCE`]'s cbuffer).
 pub(crate) const CONSTANTS: usize = 22;
 
-/// The shader. One thread writes one 32-bit word of a row of the linear
-/// subresource: a word of an element of 4 bytes or more, or the 4 or 2
-/// elements of 1 or 2 bytes the word holds. Root SRV: the staging buffer
+/// The shader. One thread writes a whole element of 4, 8 or 16 bytes,
+/// or packs the 4 or 2 smaller elements that fit in one word.
+/// Root SRV: the staging buffer
 /// (the tiled bytes, then the mask of held levels, then the pattern
 /// tables); root UAV: the linear buffer.
 pub(crate) const SOURCE: &str = r#"
@@ -90,7 +90,7 @@ cbuffer P : register(b0) {
     uint dst;         // byte offset of the subresource in the linear buffer
     uint row_pitch;
     uint depth_pitch;
-    uint words;       // 32-bit words a row of the subresource holds
+    uint columns;     // threads that write a row
     uint mask_at;     // byte offset of the held levels' mask
     uint mip;
 };
@@ -117,27 +117,38 @@ uint element(uint x, uint y, uint z) {
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= words || id.y >= height || id.z >= depth) return;
-    uint at = dst + id.z * depth_pitch + id.y * row_pitch + id.x * 4u;
+    if (id.x >= columns || id.y >= height || id.z >= depth) return;
+    uint at = dst + id.z * depth_pitch + id.y * row_pitch + id.x * max(n, 4u);
     uint held = src.Load(mask_at);
-    if (mip < 32u && ((held >> mip) & 1u) == 0u) {
-        out_buf.Store(at, 0u);
+    bool present = mip >= 32u || ((held >> mip) & 1u) != 0u;
+    // Wide elements are contiguous. Work out their tiled address once.
+    if (n == 16u) {
+        uint4 v = 0u;
+        if (present) v = src.Load4(element(id.x, id.y, id.z));
+        out_buf.Store4(at, v);
+        return;
+    }
+    if (n == 8u) {
+        uint2 v = 0u;
+        if (present) v = src.Load2(element(id.x, id.y, id.z));
+        out_buf.Store2(at, v);
         return;
     }
     uint v = 0u;
-    if (n >= 4u) {
-        uint per = n >> 2;
-        v = src.Load(element(id.x / per, id.y, id.z) + 4u * (id.x % per));
-    } else {
-        uint per = 4u / n;
-        uint keep = n == 1u ? 0xffu : 0xffffu;
-        [unroll]
-        for (uint k = 0u; k < 4u; k++) {
-            uint x = id.x * per + k;
-            if (k < per && x < width) {
-                uint a = element(x, id.y, id.z);
-                uint w = src.Load(a & ~3u);
-                v |= ((w >> ((a & 3u) * 8u)) & keep) << (k * n * 8u);
+    if (present) {
+        if (n == 4u) {
+            v = src.Load(element(id.x, id.y, id.z));
+        } else {
+            uint per = n == 1u ? 4u : 2u;
+            uint keep = n == 1u ? 0xffu : 0xffffu;
+            [unroll]
+            for (uint k = 0u; k < 4u; k++) {
+                uint x = id.x * per + k;
+                if (k < per && x < width) {
+                    uint a = element(x, id.y, id.z);
+                    uint w = src.Load(a & ~3u);
+                    v |= ((w >> ((a & 3u) * 8u)) & keep) << (k * n * 8u);
+                }
             }
         }
     }
@@ -311,7 +322,7 @@ pub(crate) fn jobs(
         {
             return None;
         }
-        let words = bytes.div_ceil(4) as u32;
+        let columns = if p.element_bytes >= 4 { p.width } else { bytes.div_ceil(4) as u32 };
         out.push(Job {
             constants: [
                 u32::from(p.linear),
@@ -333,11 +344,11 @@ pub(crate) fn jobs(
                 footprint.Offset as u32,
                 f.RowPitch,
                 depth_pitch as u32,
-                words,
+                columns,
                 mask_at,
                 mip,
             ],
-            groups: [words.div_ceil(64), p.height, p.depth],
+            groups: [columns.div_ceil(64), p.height, p.depth],
         });
     }
     Some(out)
@@ -604,7 +615,7 @@ mod tests {
         let t2 = |width, height, mips, format, swizzle| Case { dimension: Dimension::Tex2d, width, height, depth: 1, mips, format, swizzle };
         let cases = [
             t2(1024, 1024, 11, DXGI_FORMAT_BC7_UNORM, Swizzle::SW_64KB_S),
-            t2(512, 256, 10, DXGI_FORMAT_BC1_UNORM, Swizzle::SW_64KB_S),
+            t2(516, 264, 10, DXGI_FORMAT_BC1_UNORM, Swizzle::SW_64KB_S),
             t2(256, 256, 9, DXGI_FORMAT_BC3_UNORM, Swizzle::SW_4KB_S),
             t2(100, 60, 7, DXGI_FORMAT_BC5_UNORM, Swizzle::SW_4KB_S),
             t2(300, 200, 9, DXGI_FORMAT_R8G8B8A8_UNORM, Swizzle::SW_64KB_S),
@@ -619,6 +630,7 @@ mod tests {
             Case { depth: 6, ..t2(128, 128, 8, DXGI_FORMAT_BC1_UNORM, Swizzle::SW_4KB_S) },
             Case { depth: 3, ..t2(70, 70, 4, DXGI_FORMAT_R8G8B8A8_UNORM, Swizzle::SW_64KB_S) },
             Case { dimension: Dimension::Tex3d, depth: 16, ..t2(64, 32, 7, DXGI_FORMAT_R8G8B8A8_UNORM, Swizzle::SW_4KB_S) },
+            Case { dimension: Dimension::Tex3d, depth: 5, ..t2(67, 24, 6, DXGI_FORMAT_R16G16B16A16_FLOAT, Swizzle::SW_4KB_S) },
             Case { dimension: Dimension::Tex3d, depth: 40, ..t2(33, 20, 6, DXGI_FORMAT_R16_UNORM, Swizzle::SW_64KB_S) },
         ];
         let mut all = true;
@@ -627,6 +639,7 @@ mod tests {
         }
         // Levels on demand: levels 0 and 1 not the title's (zeros), the rest held.
         all &= both(&mut rig, &d, &cases[0], !0b11);
+        all &= both(&mut rig, &d, &cases[1], !0b10);
         all &= both(&mut rig, &d, &cases[4], !0b1);
         assert!(all, "the card's detiling differs from the CPU's (see above)");
     }
