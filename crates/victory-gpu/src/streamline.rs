@@ -32,7 +32,6 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 pub(crate) mod abi;
-mod exposure;
 pub mod plan;
 mod probe;
 pub use probe::verified_check;
@@ -74,10 +73,6 @@ pub struct Asked {
     pub mvec: [f32; 2],
     /// `VICTORY_DLSS_REACTIVE=0`: the reactive mask is not given to DLSS.
     pub reactive: bool,
-    /// The grey DLSS's exposure brings the scene to where the title gives
-    /// no exposure ([`exposure`]); `None` (`VICTORY_DLSS_EXPOSURE=0`) leaves
-    /// DLSS its own automatic exposure. A number is another grey.
-    pub exposure: Option<f32>,
     /// `VICTORY_STREAMLINE_LOG=<folder>`: Streamline's own log there, verbose.
     pub log_dir: Option<PathBuf>,
     /// `VICTORY_FRAMEGEN_HUDLESS=0`: with frame generation, no colour
@@ -130,11 +125,6 @@ impl Asked {
             jitter: plan::pair(var("VICTORY_DLSS_JITTER").as_deref()),
             mvec: plan::pair(var("VICTORY_DLSS_MV").as_deref()),
             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
-            exposure: match var("VICTORY_DLSS_EXPOSURE").as_deref().map(str::trim) {
-                Some("0") => None,
-                Some(grey) => Some(grey.parse().ok().filter(|g: &f32| g.is_finite() && *g > 0.0).unwrap_or(exposure::KEY)),
-                None => Some(exposure::KEY),
-            },
             log_dir: var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
             hudless: var("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0"),
             present_hook: on("VICTORY_STREAMLINE_PRESENT"),
@@ -2292,14 +2282,6 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     options.pre_exposure = if pre_exposure > 0.0 { pre_exposure } else { 1.0 };
     options.color_buffers_hdr = abi::boolean(camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0);
     options.use_auto_exposure = abi::boolean(textures[EXPOSURE].is_none());
-    // No exposure from the title: the scale that brings this scene to grey,
-    // once measured, in place of DLSS's own automatic exposure (#2117).
-    if let (None, Some((colour, state)), Some(grey)) = (&textures[EXPOSURE], &textures[COLOUR], plan.asked.exposure)
-        && let Some(scale) = exposure::measured(list, colour, *state, camera.render, grey)
-    {
-        options.use_auto_exposure = abi::boolean(false);
-        options.exposure_scale = scale;
-    }
     let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
     // SAFETY: filled options for our viewport.
     let code = unsafe { set_options(&viewport, &options) };
@@ -3520,13 +3502,12 @@ pub(crate) fn line(frames: f64) {
         [&EVALUATED, &FAILED, &FORWARDED, &FG_ON, &FG_OFF, &FG_SHOWN, &OVER_BUDGET].map(|c| c.swap(0, Relaxed));
     if plan.dlss || forwarded > 0 {
         tracing::info!(
-            "DLSS per frame: {:.2} upscalings by DLSS, {:.2} failed, {:.2} left to the title's FidelityFX ({} by DLSS so far){}{}",
+            "DLSS per frame: {:.2} upscalings by DLSS, {:.2} failed, {:.2} left to the title's FidelityFX ({} by DLSS so far){}",
             done as f64 / frames,
             failed as f64 / frames,
             forwarded as f64 / frames,
             EVALUATED_ALL.load(Relaxed),
-            past_budget(over_budget, frames),
-            exposure::scale_now().map_or_else(String::new, |s| format!("; exposure scale {s:.4} from the scene as measured (VICTORY_DLSS_EXPOSURE=0: DLSS's own)"))
+            past_budget(over_budget, frames)
         );
     }
     if plan.framegen {
