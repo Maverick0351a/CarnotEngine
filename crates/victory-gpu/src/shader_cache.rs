@@ -176,6 +176,11 @@ fn build() -> [u8; 32] {
         // `RayQuery`. Only when on, as above.
         if victory_shader::emit::hw_rt() {
             bytes.extend_from_slice(b"VICTORY_HW_RT=1\0");
+            // `VICTORY_HW_RT_LIFT=0` (diagnostic): no loop lifted. Only when
+            // set, so the lifted translations keep their key.
+            if !victory_shader::emit::hw_rt_lift() {
+                bytes.extend_from_slice(b"VICTORY_HW_RT_LIFT=0\0");
+            }
         }
         bytes
     });
@@ -1012,6 +1017,8 @@ mod tests {
             "VICTORY_PORT_CBV",
             // Hardware ray tracing: keyed only when on, as VICTORY_PORT_CBV.
             "VICTORY_HW_RT",
+            // Keyed only when 0 and hardware ray tracing is on (no loop lifted).
+            "VICTORY_HW_RT_LIFT",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,

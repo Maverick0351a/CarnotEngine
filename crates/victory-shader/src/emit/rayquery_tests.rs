@@ -87,6 +87,31 @@ fn a_node_test_outside_a_traversal_loop_keeps_the_software_walk_and_says_why() {
     assert_eq!(on, missed, "the program falls back to the software walk's miss form");
 }
 
+/// `VICTORY_HW_RT_LIFT=0` (#3706 diagnostic): with hardware ray tracing on,
+/// no loop is lifted and the program is the software walk's forced-miss
+/// form, both node-test forms.
+#[test]
+fn with_hw_rt_lift_0_the_program_is_the_fallback_miss_form() {
+    for wide in [true, false] {
+        let words = program(wide, WHOLE);
+        let missed = {
+            let _g = HwRt::on(false);
+            let _m = Miss::on();
+            lowered(&words).0
+        };
+        let (unlifted, rq) = {
+            let _g = HwRt::on(true);
+            let old = super::TEST_HW_RT_LIFT.replace(Some(false));
+            let out = lowered(&words);
+            super::TEST_HW_RT_LIFT.set(old);
+            out
+        };
+        assert_eq!(rq.lifted, [0, 0], "wide={wide}: nothing lifted");
+        assert!(rq.tlas_srvs.is_empty(), "wide={wide}: no structure bound");
+        assert_eq!(unlifted, missed, "wide={wide}: the fallback-miss form");
+    }
+}
+
 /// `TEST_MISS` set for the scope (as `VICTORY_BVH_MISS=1`).
 struct Miss(bool);
 

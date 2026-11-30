@@ -811,6 +811,14 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
         }
     }
 
+    // `VICTORY_HW_RT_LIFT=0` (`hw_rt_lift`): the loops found stay counted, none
+    // is lifted, so every one keeps the software walk, whose node test misses
+    // with hardware ray tracing (`intersect::bvh_miss`).
+    if !super::super::hw_rt_lift() {
+        plan.first_skip = Some("VICTORY_HW_RT_LIFT=0: no loop lifted".to_owned());
+        return plan;
+    }
+
     // Phase 2: Fixed-point live-out & attribute verification (Steps 8..9) across
     // all active candidates simultaneously!
     // Analyzing sequentially when Q0 feeds into Q1's software loop caused Q1's

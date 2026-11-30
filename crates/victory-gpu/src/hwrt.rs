@@ -69,6 +69,11 @@ pub fn requested() -> bool {
                 "VICTORY_BVH_MISS=0 overridden: with VICTORY_HW_RT=1 the console structures are never written, so loops left on the software walk miss every node"
             );
         }
+        if on && !victory_shader::emit::hw_rt_lift() {
+            tracing::warn!(
+                "VICTORY_HW_RT_LIFT=0 (diagnostic): structures built as usual, no traversal loop lifted, every ray misses"
+            );
+        }
         on
     })
 }

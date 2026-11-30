@@ -31,7 +31,13 @@ ecc49d5b and 72f8316a):
 
 `VICTORY_HW_RT_REFIT=0` builds dynamic bottom levels whole every time instead
 of refitting them; `VICTORY_HW_RT_WHY=1` (`=2`: more) logs why a loop is not
-lifted. On an RTX 4090 (house scene, 300 s): Series S 35 to 37 ms a frame
+lifted. `VICTORY_HW_RT_LIFT=0` (diagnostic, #3706) keeps all of the
+hardware path's structure work (the HLE builder, bottom/top level builds and
+refits, the instances' remap, the index/vertex copies) but lifts no loop, so
+every ray takes the software walk's forced miss: a device removal that stays
+with it is in the structure work, one that goes is in the lifted traversal
+(read in `victory-shader` `emit/mod.rs` `hw_rt_lift`, in the shader-cache key
+when set). On an RTX 4090 (house scene, 300 s): Series S 35 to 37 ms a frame
 against 43 to 94 for the builder and the software walk, Series X 1440p 46
 against 70.
 
