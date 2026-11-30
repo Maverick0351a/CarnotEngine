@@ -686,6 +686,18 @@ fn bvh_no_hit_policy_is_opt_in_and_blocked_when_builder_is_on() {
     assert!(!super::bvh_no_hit_for(Some(s("0")), Some(s("1"))));
 }
 
+/// Shadow-ray programs are told by name: the shadow programs, not the other
+/// tracers (reflections, probes, the collision rays).
+#[test]
+fn shadow_ray_programs_are_told_by_name() {
+    use super::lower::intersect::occlusion_program;
+    assert!(occlusion_program(b"..CS_RaytraceShadows_Mixed_22f3acbc_Wrapped.."));
+    assert!(!occlusion_program(b"..CS_RaytraceVBuffer_0a1b2c3d_Wrapped.."));
+    assert!(!occlusion_program(b"..CS_ScreenProbes_TraceRays_BVH.."));
+    assert!(!occlusion_program(b"..CS_CollisionRaytraced.."));
+    assert!(!occlusion_program(b"..CS_RayMiss_de6b91a6_Wrapped.."));
+}
+
 /// With `VICTORY_BVH_NO_HIT=1` a node test lowers and validates with zero
 /// `SLOT_MEMORY` loads and zero `SLOT_FAULTS` writes, and executes cleanly on
 /// D3D12 hardware and WARP without binding any memory directory.

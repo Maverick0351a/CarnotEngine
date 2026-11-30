@@ -572,6 +572,8 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     // VICTORY_WAVE_PAIR_NOT keeps the program out of the pair form)
     lower::pair::PROGRAM_KEY.set(program_key(container));
     lower::pair::keep_out(container);
+    // (whether its rays are shadow rays: occluded while the structures are not built)
+    lower::intersect::note_program(container);
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
