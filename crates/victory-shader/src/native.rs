@@ -618,6 +618,10 @@ pub fn loose_metadata(meta: &[u8]) -> Result<LooseMetadata, ShaderError> {
     let (head, from) = match version {
         2 => (0xc, 0x10),
         3 => (0x14, 0x38),
+        // u32 0x403, u32 size - 0x14, u32 code dwords, u32 0, u32 0, u8 0x40,
+        // u8 first user-data dword, u8 count of 0x41 records, u8 0; records
+        // from +0x18 (compute, issue 3831).
+        0x403 => (0x14, FSPX_RECORDS),
         _ => return Err(Malformed("unknown loose metadata version")),
     };
     if u32_at(meta, 4)? as usize + head != meta.len() {
@@ -1708,6 +1712,18 @@ mod tests {
         assert_eq!((m.version, m.code_dwords, m.used[0].kind), (2, 0x66, ResourceType::Cbv));
         v2.push(0);
         assert!(loose_metadata(&v2).is_err());
+    }
+
+    /// One the title handed over (0x118 bytes, a 0x60-dword compute program).
+    #[test]
+    fn loose_metadata_reads_version_0x403() {
+        const HEX: &str = "030400000401000060000000000000000000000040040400410000000104000000000000030000000000000004000b00ffffffff000000004100000000030000000000000a0100000400000008040000ffffffff00000000410000000303000008000000170000000400000008040000ffffffff000000004100000002030000100000001b0000000000000004040000ffffffff000000004200000000000000010007000a0100000100000000000000ffffffff00000000420000000000000001010700170000000100000000000000ffffffff00000000420000000000000001020d001b0000000100000000000000ffffffff0000000043000000bfce416ae648537f867adc1f5af0b6fd000000000000000000000000";
+        let meta: Vec<u8> =
+            (0..HEX.len()).step_by(2).map(|i| u8::from_str_radix(&HEX[i..i + 2], 16).unwrap()).collect();
+        let m = loose_metadata(&meta).unwrap();
+        assert_eq!((m.version, m.code_dwords, m.used.len()), (0x403, 0x60, 4));
+        assert_eq!(m.used.iter().map(|u| u.kind).collect::<Vec<_>>(),
+            [ResourceType::Sampler, ResourceType::Srv, ResourceType::Uav, ResourceType::Cbv]);
     }
 
     #[test]
