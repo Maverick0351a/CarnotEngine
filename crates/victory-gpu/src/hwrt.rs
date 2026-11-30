@@ -812,12 +812,326 @@ impl Drop for Lease {
 /// still used. (Idea from akimfomin/VIctory-NVIDIA-Lab issue #8 (TuxBox
 /// #455).)
 #[derive(Default)]
-struct BlasRefs(#[allow(dead_code)] Vec<ID3D12Resource>);
+struct BlasRefs {
+    #[allow(dead_code)]
+    held: Vec<ID3D12Resource>,
+    /// Their memory ([`BlasMemory`]): counted pinned while a TLAS or a
+    /// table in flight holds it.
+    #[allow(dead_code)]
+    memory: Vec<Arc<BlasMemory>>,
+    /// The console BLAS of each slot of the table (0: empty): what the
+    /// card's marks of use ([`Feedback`]) name.
+    slots: Vec<u64>,
+}
 
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for BlasRefs {}
 // SAFETY: as above.
 unsafe impl Sync for BlasRefs {}
+
+// ---------------------------------------------------------------------------
+// BLAS memory budget, least recently used out (#3706)
+// ---------------------------------------------------------------------------
+
+// #3706: BLASes went only when the title freed their memory. RTX 4090: AS
+// memory 370 MB at 3 min, 1,583 MB at 20 min (10.2k BLAS live); RTX 5070 Ti
+// 16 GB: the card's memory grew 1.1-1.2 GB per 3 min, past the budget within
+// 4 min, then a device loss. Past a budget, the BLASes no TLAS instance named
+// for longest go; one named again is built again from the title's last
+// request (through the per-frame budget, its instances masked meanwhile).
+// Which BLASes the instances name is known only on the card: the remap marks
+// the table slots it finds ([`REMAP_HLSL`], `g_used`), copied back and read
+// once the list is reset after its last execution ([`Feedback`]). (Point of
+// akimfomin on #3706: never free under a TLAS still in flight.)
+
+/// The BLAS budget: this share (percent) of the card's local budget (DXGI)...
+const BLAS_BUDGET_SHARE: u64 = 10;
+/// ...at most...
+const BLAS_BUDGET_MOST: u64 = 1536 << 20;
+/// ...and at least (before the budget is known too).
+const BLAS_BUDGET_LEAST: u64 = 256 << 20;
+/// Past the budget, BLASes go until live is this share (percent) of it.
+const BLAS_EVICT_DOWN_TO: u64 = 90;
+/// A BLAS named by an instance (or asked for by the title) in the last this
+/// many frames whose TLASes all came back stays.
+const BLAS_KEEP_FRAMES: u64 = 120;
+/// BLASes evicted per frame, at most.
+const BLAS_EVICT_PER_FRAME: usize = 512;
+/// A TLAS whose marks have not come back after this many frames (a list
+/// never reset) no longer holds the judgement back.
+const FEEDBACK_LOST_FRAMES: u64 = 600;
+/// Frames between two looks at the card's budget.
+const BUDGET_LOOK_FRAMES: u64 = 300;
+
+/// The BLAS budget for a card's local budget of `local` bytes (0: unknown).
+fn blas_budget(local: u64) -> u64 {
+    (local / 100 * BLAS_BUDGET_SHARE).clamp(BLAS_BUDGET_LEAST, BLAS_BUDGET_MOST)
+}
+
+/// BLAS memory since the start: made, and let go after the last fence that
+/// could see it (all, and of those evicted).
+#[derive(Default)]
+struct Ledger {
+    alive: AtomicU64,
+    freed: AtomicU64,
+    freed_evicted: AtomicU64,
+}
+
+static LEDGER: Ledger = Ledger {
+    alive: AtomicU64::new(0),
+    freed: AtomicU64::new(0),
+    freed_evicted: AtomicU64::new(0),
+};
+
+/// The bytes of one BLAS, from its making until no holder is left: the
+/// lookup table ([`HostAs`], retired past the fences at its drop) and every
+/// TLAS or table in flight that may name it ([`BlasRefs`], retired likewise).
+/// Counted freed at its drop, never before.
+struct BlasMemory {
+    bytes: u64,
+    evicted: std::sync::atomic::AtomicBool,
+    ledger: &'static Ledger,
+}
+
+impl BlasMemory {
+    fn new(bytes: u64, ledger: &'static Ledger) -> Self {
+        ledger.alive.fetch_add(bytes, Ordering::Relaxed);
+        BlasMemory { bytes, evicted: std::sync::atomic::AtomicBool::new(false), ledger }
+    }
+}
+
+impl Drop for BlasMemory {
+    fn drop(&mut self) {
+        self.ledger.alive.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.ledger.freed.fetch_add(self.bytes, Ordering::Relaxed);
+        if self.evicted.load(Ordering::Relaxed) {
+            self.ledger.freed_evicted.fetch_add(self.bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A BLAS of the lookup table as the eviction sees it: its console keys
+/// (copies share one structure) and bytes.
+struct LiveBlas {
+    keys: Vec<u64>,
+    bytes: u64,
+}
+
+/// When each BLAS was last named or asked for, the title's last request for
+/// each (what it is built again from), and those evicted.
+struct BlasLru {
+    keep: u64,
+    last: HashMap<u64, u64>,
+    recipes: HashMap<u64, OwnedBuild>,
+    evicted: HashMap<u64, OwnedBuild>,
+    /// TLAS builds whose marks have not come back: stamp, frame.
+    in_flight: std::collections::BTreeMap<u32, u64>,
+    stamp: u32,
+    /// Evicted BLASes an instance named: to build again.
+    wanted: Vec<u64>,
+    /// Queued to be built again; counted when given.
+    rebuilding: std::collections::HashSet<u64>,
+}
+
+impl BlasLru {
+    fn new(keep: u64) -> Self {
+        BlasLru {
+            keep,
+            last: HashMap::new(),
+            recipes: HashMap::new(),
+            evicted: HashMap::new(),
+            in_flight: std::collections::BTreeMap::new(),
+            stamp: 0,
+            wanted: Vec::new(),
+            rebuilding: std::collections::HashSet::new(),
+        }
+    }
+
+    /// The title asked for `b` at `frame`: in use, and its request is what
+    /// it is built again from (a full build: no update, no postbuild).
+    fn asked(&mut self, b: &OwnedBuild, frame: u64) {
+        let key = b.dest_va;
+        self.last.insert(key, frame);
+        self.evicted.remove(&key);
+        let mut recipe = b.clone();
+        recipe.flags &= !(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32);
+        recipe.source_va = 0;
+        recipe.postbuild = Vec::new();
+        self.recipes.insert(key, recipe);
+    }
+
+    /// `dest` is a copy of `src` at `frame`.
+    fn copied(&mut self, dest: u64, src: u64, frame: u64) {
+        let recipe = self.recipes.get(&src).or_else(|| self.evicted.get(&src)).cloned();
+        self.evicted.remove(&dest);
+        match recipe {
+            Some(mut r) => {
+                r.dest_va = dest;
+                self.recipes.insert(dest, r);
+            }
+            None => {
+                self.recipes.remove(&dest);
+            }
+        }
+        self.last.insert(dest, frame);
+    }
+
+    /// Forgets the BLASes `gone` names (the title freed their memory).
+    fn forget(&mut self, gone: impl Fn(u64) -> bool) {
+        self.last.retain(|&k, _| !gone(k));
+        self.recipes.retain(|&k, _| !gone(k));
+        self.evicted.retain(|&k, _| !gone(k));
+        self.rebuilding.retain(|&k| !gone(k));
+        self.wanted.retain(|&k| !gone(k));
+    }
+
+    /// A TLAS built at `frame` whose marks will come back: its stamp
+    /// (never 0, never one in flight).
+    fn submit(&mut self, frame: u64) -> u32 {
+        loop {
+            self.stamp = self.stamp.wrapping_add(1);
+            if self.stamp != 0 && !self.in_flight.contains_key(&self.stamp) {
+                break;
+            }
+        }
+        self.in_flight.insert(self.stamp, frame);
+        self.stamp
+    }
+
+    /// The marks of TLAS `stamp` came back: the instances named `used`.
+    fn complete(&mut self, stamp: u32, used: impl IntoIterator<Item = u64>) {
+        let Some(frame) = self.in_flight.remove(&stamp) else { return };
+        for key in used {
+            if key == 0 {
+                continue;
+            }
+            let last = self.last.entry(key).or_insert(frame);
+            *last = (*last).max(frame);
+            if self.evicted.contains_key(&key) && !self.rebuilding.contains(&key) && !self.wanted.contains(&key) {
+                self.wanted.push(key);
+            }
+        }
+    }
+
+    /// The newest frame up to which every TLAS's marks are known: nothing
+    /// is judged on a frame whose TLASes are still in flight.
+    fn horizon(&mut self, now: u64) -> u64 {
+        self.in_flight.retain(|_, &mut f| f.saturating_add(FEEDBACK_LOST_FRAMES) > now);
+        self.in_flight.values().copied().min().map_or(now, |f| f.min(now))
+    }
+
+    /// The BLASes of `live` to evict to free `excess` bytes, least recently
+    /// used first: only those with a recipe, not `skip`ped, and named by no
+    /// TLAS for [`Self::keep`] frames before the horizon.
+    fn victims(&mut self, now: u64, live: &[LiveBlas], excess: u64, most: usize, skip: impl Fn(u64) -> bool) -> Vec<usize> {
+        let horizon = self.horizon(now);
+        let mut old: Vec<(u64, usize)> = live
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| !b.keys.is_empty())
+            .filter(|(_, b)| b.keys.iter().all(|k| self.recipes.contains_key(k) && !skip(*k)))
+            .filter_map(|(i, b)| {
+                let last = b.keys.iter().map(|k| self.last.get(k).copied().unwrap_or(0)).max().unwrap_or(0);
+                (last.saturating_add(self.keep) <= horizon).then_some((last, i))
+            })
+            .collect();
+        old.sort_unstable();
+        let mut out = Vec::new();
+        let mut freed = 0u64;
+        for (_, i) in old {
+            if freed >= excess || out.len() >= most {
+                break;
+            }
+            freed = freed.saturating_add(live[i].bytes);
+            out.push(i);
+        }
+        out
+    }
+
+    /// `key` was evicted: kept to be built again when named.
+    fn evict(&mut self, key: u64) {
+        if let Some(recipe) = self.recipes.remove(&key) {
+            self.evicted.insert(key, recipe);
+        }
+    }
+
+    /// The evicted BLASes named since, with what to build them from.
+    fn take_wanted(&mut self) -> Vec<(u64, OwnedBuild)> {
+        let wanted = std::mem::take(&mut self.wanted);
+        let mut out = Vec::with_capacity(wanted.len());
+        for key in wanted {
+            if let Some(recipe) = self.evicted.remove(&key) {
+                self.rebuilding.insert(key);
+                self.recipes.insert(key, recipe.clone());
+                out.push((key, recipe));
+            }
+        }
+        out
+    }
+}
+
+/// The eviction, since the start: 0 BLASes evicted, 1 their bytes, 2 built
+/// again after eviction, 3 named again after eviction, 4 the budget (bytes),
+/// 5 TLAS marks read, 6 lost (a list dropped unread).
+static LRU: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// The card's marks of the BLASes a TLAS's instances named
+/// ([`REMAP_HLSL`]'s `g_used`, a `u32` per table slot equal to `stamp`
+/// where found), copied into `readback`. Held by the list
+/// ([`HostList::hold`]): read when it is reset after its last execution.
+struct Feedback {
+    stamp: u32,
+    cap: u32,
+    readback: Option<ID3D12Resource>,
+    bucket: u64,
+    /// The table the list was given at submission ([`BlasRefs::slots`]).
+    table: Arc<Mutex<Option<Arc<BlasRefs>>>>,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for Feedback {}
+
+/// The slots of `marks` equal to `stamp`, as the keys `slots` names.
+fn marked(marks: &[u32], stamp: u32, slots: &[u64]) -> Vec<u64> {
+    marks
+        .iter()
+        .zip(slots)
+        .filter(|&(&m, &k)| m == stamp && k != 0)
+        .map(|(_, &k)| k)
+        .collect()
+}
+
+impl Drop for Feedback {
+    fn drop(&mut self) {
+        let Some(mgr) = manager() else { return };
+        let table = self.table.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let mut used = Vec::new();
+        if let (Some(rb), Some(table)) = (&self.readback, &table) {
+            let n = (self.cap as usize).min(table.slots.len());
+            let mut ptr = std::ptr::null_mut();
+            let range = D3D12_RANGE { Begin: 0, End: n * 4 };
+            // SAFETY: a readback buffer of at least `cap` words, the list
+            // that copied into it reset after its last execution.
+            if unsafe { rb.Map(0, Some(&range), Some(&mut ptr)) }.is_ok() && !ptr.is_null() {
+                // SAFETY: mapped above, `n` words.
+                let marks = unsafe { std::slice::from_raw_parts(ptr.cast::<u32>(), n) };
+                used = marked(marks, self.stamp, &table.slots);
+                // SAFETY: mapped above; nothing written.
+                unsafe { rb.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
+                LRU[5].fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            LRU[6].fetch_add(1, Ordering::Relaxed);
+        }
+        mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).complete(self.stamp, used);
+        drop(table);
+        if let Some(rb) = self.readback.take()
+            && let Some(over) = mgr.readbacks.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, rb)
+        {
+            retire_resource(over);
+        }
+    }
+}
 
 /// The sanitised copies of one BLAS batch: pieces of [`LeasePool`] filled in
 /// turn, 16-byte aligned.
@@ -1149,18 +1463,20 @@ fn remap_lookup(entries: &[[u64; 2]], key: u64) -> Remap {
 /// probing hash table. Missing/zero BLASes get `InstanceMask = 0` and VA = 0
 /// so hardware traversal cleanly skips them without page faulting.
 const REMAP_HLSL: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
 
 cbuffer Params : register(b0) {
     uint num_instances;
     uint table_mask;
     uint src_bias;
-    uint _pad;
+    // This build's mark (never 0) in `g_used`, a word per table slot.
+    uint stamp;
 };
 ByteAddressBuffer g_src : register(t0);
 ByteAddressBuffer g_table : register(t1);
 RWByteAddressBuffer g_dst : register(u0);
 RWByteAddressBuffer g_stats : register(u1);
+RWByteAddressBuffer g_used : register(u2);
 
 uint hash_u64(uint lo, uint hi) {
     uint h = lo ^ (hi * 0x9e3779b9u);
@@ -1204,11 +1520,15 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
             // Probe up to 64 slots (table load factor <= 0.5).
             [loop]
             for (uint step = 0; step < 64; ++step) {
-                uint4 entry = g_table.Load4(((slot + step) & table_mask) * 16);
+                uint at = (slot + step) & table_mask;
+                uint4 entry = g_table.Load4(at * 16);
                 if ((entry.x | entry.y) == 0) {
                     break;
                 }
                 if (entry.x == c_lo && entry.y == c_hi) {
+                    // Named by an instance (built, waiting or evicted): the
+                    // LRU's mark, read back once the list has run.
+                    g_used.Store(at * 4, stamp);
                     h_lo = entry.z;
                     h_hi = entry.w;
                     // Host address 0: its build waits for a later frame
@@ -1365,6 +1685,8 @@ struct HostAs {
     num_descs: u32,
     /// A TLAS: the BLASes its last build may name ([`BlasRefs`]).
     refs: Mutex<Option<Arc<BlasRefs>>>,
+    /// A BLAS: its bytes in the budget's ledger ([`BlasMemory`]).
+    memory: Option<Arc<BlasMemory>>,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -1375,8 +1697,12 @@ unsafe impl Sync for HostAs {}
 impl Drop for HostAs {
     fn drop(&mut self) {
         STATS[14].fetch_sub(self.size, Ordering::Relaxed);
-        // Defer GPU resource release past in-flight submissions.
-        retire_resource(self.buffer.clone());
+        // Defer GPU resource release past in-flight submissions; a BLAS's
+        // bytes are counted freed then too.
+        match self.memory.take() {
+            Some(memory) => retire((self.buffer.clone(), memory)),
+            None => retire_resource(self.buffer.clone()),
+        }
         if let Some(refs) = self.refs.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
             retire(refs);
         }
@@ -1453,6 +1779,13 @@ struct HwRtManager {
     /// BLAS requests past the frame's budget (#3706). Lock order:
     /// `blas_table`, this, `as_map`.
     queue: Mutex<BlasQueue>,
+    /// The BLAS budget's LRU (#3706). Lock order: `blas_table`, `queue`,
+    /// this, `as_map`.
+    lru: Mutex<BlasLru>,
+    /// Readback buffers for the TLASes' marks ([`Feedback`]).
+    readbacks: Mutex<LeasePool<ID3D12Resource>>,
+    /// The BLAS budget in bytes and the frame it was looked at.
+    blas_budget: Mutex<(u64, u64)>,
 }
 
 // SAFETY: D3D12 devices, roots, PSOs and synchronized maps are free-threaded.
@@ -1596,6 +1929,36 @@ pub(crate) fn report_line(frames: f64) {
         b(3),
         b(4),
         b(5),
+    );
+    // The BLAS budget (#3706): live in the lookup table (each structure
+    // once), pinned (out of it, still held by a TLAS or a list in flight),
+    // freed only past the last fence that could see them.
+    let (live_n, live_bytes) = {
+        let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
+        let mut seen = std::collections::HashSet::new();
+        map.values()
+            .filter(|e| e.kind == AsKind::Blas && seen.insert(Arc::as_ptr(e) as usize))
+            .fold((0u64, 0u64), |(n, b), e| (n + 1, b + e.size))
+    };
+    let alive = LEDGER.alive.load(Ordering::Relaxed);
+    let (evicted_now, kept) = {
+        let lru = mgr.lru.lock().unwrap_or_else(|e| e.into_inner());
+        (lru.evicted.len(), lru.recipes.len())
+    };
+    let l = |i: usize| LRU[i].load(Ordering::Relaxed);
+    tracing::info!(
+        "hardware RT BLAS memory: budget {} MB, live {} MB ({live_n} BLAS), pinned {} MB; evicted {} ({} MB), {evicted_now}          evicted now, named again {}, rebuilt after eviction {}; bytes freed past their fence {} MB (of them evicted {} MB);          requests kept {kept}; TLAS marks read {}, lost {}",
+        l(4) >> 20,
+        live_bytes >> 20,
+        alive.saturating_sub(live_bytes) >> 20,
+        l(0),
+        l(1) >> 20,
+        l(3),
+        l(2),
+        LEDGER.freed.load(Ordering::Relaxed) >> 20,
+        LEDGER.freed_evicted.load(Ordering::Relaxed) >> 20,
+        l(5),
+        l(6),
     );
 }
 
@@ -1787,6 +2150,9 @@ impl HwRtManager {
                 stats_rb,
             }),
             queue: Mutex::new(BlasQueue { budget: Budget::new(CAPS), waiting: Backlog::new() }),
+            lru: Mutex::new(BlasLru::new(BLAS_KEEP_FRAMES)),
+            readbacks: Mutex::new(LeasePool::new()),
+            blas_budget: Mutex::new((BLAS_BUDGET_LEAST, u64::MAX)),
         })
     }
 
@@ -1861,6 +2227,7 @@ impl HwRtManager {
             geom_keys: Vec::new(),
             num_descs: 0,
             refs: Mutex::new(None),
+            memory: None,
         }))
     }
 
@@ -1890,6 +2257,111 @@ impl HwRtManager {
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
         list.hold(Box::new(Lease { buffer: Some(buffer.clone()), bucket }));
         Some((buffer, gpu_va))
+    }
+
+    /// A readback buffer of at least `bytes` (copy destination) for one
+    /// [`Feedback`], which gives it back: its buffer and size.
+    fn readback(&self, bytes: u64) -> Option<(ID3D12Resource, u64)> {
+        let bucket = LeasePool::<ID3D12Resource>::bucket(bytes);
+        if let Some(buffer) = self.readbacks.lock().unwrap_or_else(|e| e.into_inner()).take(bucket) {
+            return Some((buffer, bucket));
+        }
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: plain readback buffer creation.
+        unsafe {
+            self.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: bucket,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut res,
+            )
+        }
+        .ok()?;
+        res.map(|r| (r, bucket))
+    }
+
+    /// The BLAS budget (#3706): [`blas_budget`] of the card's local budget,
+    /// looked at every [`BUDGET_LOOK_FRAMES`] frames.
+    fn blas_budget_now(&self, frame: u64) -> u64 {
+        let mut b = self.blas_budget.lock().unwrap_or_else(|e| e.into_inner());
+        if b.1 == u64::MAX || frame.saturating_sub(b.1) >= BUDGET_LOOK_FRAMES {
+            if let Some([local, ..]) = host().and_then(|h| h.video_memory()) {
+                b.0 = blas_budget(local);
+            }
+            b.1 = frame;
+            LRU[4].store(b.0, Ordering::Relaxed);
+        }
+        b.0
+    }
+
+    /// Past the BLAS budget, the least recently named BLASes go from the
+    /// lookup table, down to [`BLAS_EVICT_DOWN_TO`] percent of it (#3706).
+    /// Their memory stays while a TLAS or a list in flight holds it
+    /// ([`BlasMemory`]); named again, they are built again (`blas_work`).
+    /// Never one waiting, nor one without a request to build it from.
+    fn evict_over_budget(&self, frame: u64, waiting: &std::collections::HashSet<u64>) {
+        let budget = self.blas_budget_now(frame);
+        let live: Vec<LiveBlas> = {
+            let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+            let mut by_buffer: HashMap<usize, LiveBlas> = HashMap::new();
+            for (&key, entry) in map.iter() {
+                if entry.kind != AsKind::Blas || key == 0 {
+                    continue;
+                }
+                by_buffer
+                    .entry(Arc::as_ptr(entry) as usize)
+                    .or_insert_with(|| LiveBlas { keys: Vec::new(), bytes: entry.size })
+                    .keys
+                    .push(key);
+            }
+            by_buffer.into_values().collect()
+        };
+        let total: u64 = live.iter().map(|b| b.bytes).sum();
+        if total <= budget {
+            return;
+        }
+        let excess = total - budget / 100 * BLAS_EVICT_DOWN_TO;
+        let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+        let victims = lru.victims(frame, &live, excess, BLAS_EVICT_PER_FRAME, |k| waiting.contains(&k));
+        if victims.is_empty() {
+            return;
+        }
+        let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+        let mut gone = Vec::new();
+        for i in victims {
+            let b = &live[i];
+            let mut bytes = 0;
+            for &key in &b.keys {
+                if let Some(entry) = map.get(&key)
+                    && entry.kind == AsKind::Blas
+                {
+                    if let Some(m) = &entry.memory {
+                        m.evicted.store(true, Ordering::Relaxed);
+                    }
+                    bytes = entry.size;
+                    gone.push(map.remove(&key));
+                    lru.evict(key);
+                    LRU[0].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            LRU[1].fetch_add(bytes, Ordering::Relaxed);
+        }
+        drop(map);
+        drop(lru);
+        self.as_map_version.fetch_add(1, Ordering::Release);
+        // (Dropped out of the locks: each structure retires past the fences.)
+        drop(gone);
     }
 
     /// `bytes` of [`Work`] (16-byte aligned): a new piece when the one being
@@ -2037,6 +2509,7 @@ impl HwRtManager {
             geom_keys,
             num_descs,
             refs: Mutex::new(None),
+            memory: (kind == AsKind::Blas).then(|| Arc::new(BlasMemory::new(alloc_size, &LEDGER))),
         });
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
@@ -2063,28 +2536,40 @@ impl HwRtManager {
             || cached.entries.len() != cap as usize
             || cached.refs.is_none()
         {
-            // Those waiting for their build: host address 0, masked.
-            let waiting: std::collections::HashSet<u64> =
-                self.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.keys().collect();
+            // Those waiting for their build, and those evicted (#3706):
+            // host address 0, masked; an evicted one named is marked, and
+            // built again.
+            let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let mut waiting: std::collections::HashSet<u64> = queue.waiting.keys().collect();
+            waiting.extend(self.lru.lock().unwrap_or_else(|e| e.into_inner()).evicted.keys().copied());
+            drop(queue);
             let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
             let mut live = Vec::new();
-            let mut buffers = Vec::new();
+            let mut entries_of = Vec::new();
             for (&c_va, entry) in map.iter() {
                 if entry.kind == AsKind::Blas && c_va != 0 {
                     live.push((c_va, entry.gpu_va));
-                    buffers.push(&entry.buffer);
+                    entries_of.push(entry);
                 }
             }
             let (entries, named) = table_entries(cap, &live, &waiting);
-            let refs: Vec<ID3D12Resource> = named.into_iter().map(|i| buffers[i].clone()).collect();
-            drop(buffers);
+            let mut held = Vec::with_capacity(named.len());
+            let mut memory = Vec::with_capacity(named.len());
+            for i in named {
+                held.push(entries_of[i].buffer.clone());
+                if let Some(m) = &entries_of[i].memory {
+                    memory.push(m.clone());
+                }
+            }
+            drop(entries_of);
             drop(map);
+            let slots = entries.iter().map(|e| e[0]).collect();
             cached.entries = entries;
             cached.version = ver;
             cached.cap = cap;
             // The snapshot it replaces may still be held by TLASes: retired
             // with them.
-            if let Some(old) = cached.refs.replace(Arc::new(BlasRefs(refs))) {
+            if let Some(old) = cached.refs.replace(Arc::new(BlasRefs { held, memory, slots })) {
                 retire(old);
             }
         }
@@ -2543,23 +3028,41 @@ impl HwRtManager {
     /// Given in chunks, each behind a DRED marker naming its counts.
     fn blas_work(&self, list: &HostList, bound: &mut bool, new: Vec<OwnedBuild>) {
         let mut go: Vec<(OwnedBuild, BlasJob, u64)> = Vec::new();
+        let frame = crate::frame::current();
         let moved = {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             let BlasQueue { budget, waiting } = &mut *q;
-            if let Some((given, deferred)) = budget.roll(crate::frame::current()) {
+            let mut moved = false;
+            if let Some((given, deferred)) = budget.roll(frame) {
                 BUDGET[6].fetch_max(u64::from(given), Ordering::Relaxed);
                 BUDGET[7].fetch_max(u64::from(deferred), Ordering::Relaxed);
                 if !waiting.is_empty() {
                     BUDGET[3].fetch_add(1, Ordering::Relaxed);
                 }
+                // Once a frame (#3706): the evicted BLASes an instance named
+                // wait for their build again, behind those waiting; then,
+                // past the BLAS budget, the least recently named go.
+                let wanted = self.lru.lock().unwrap_or_else(|e| e.into_inner()).take_wanted();
+                for (key, recipe) in wanted {
+                    LRU[3].fetch_add(1, Ordering::Relaxed);
+                    let (job, bytes) = (self.job_of(&recipe), input_bytes(&recipe));
+                    moved |= waiting.push(key, recipe, job, bytes);
+                }
+                let held: std::collections::HashSet<u64> = waiting.keys().collect();
+                self.evict_over_budget(frame, &held);
             }
-            let mut moved = false;
             let mut taken: HashMap<u64, usize> = HashMap::new();
             for (key, b, job) in waiting.take(budget) {
                 moved = true;
                 taken.insert(key, go.len());
                 let bytes = input_bytes(&b);
                 go.push((b, job, bytes));
+            }
+            {
+                let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+                for b in new.iter().filter(|b| b.dest_va != 0 && !b.is_tlas) {
+                    lru.asked(b, frame);
+                }
             }
             for b in new {
                 if b.dest_va == 0 || b.is_tlas {
@@ -2599,6 +3102,16 @@ impl HwRtManager {
                 }
             }
             BUDGET[8].fetch_max(waiting.len() as u64, Ordering::Relaxed);
+            {
+                let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+                if !lru.rebuilding.is_empty() {
+                    for (b, ..) in &go {
+                        if lru.rebuilding.remove(&b.dest_va) {
+                            LRU[2].fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
             moved
         };
         if moved {
@@ -3161,14 +3674,26 @@ impl HwRtManager {
                 // Rebuilt in cached CPU RAM only when `as_map_version` changes and
                 // sequentially copied into the upload chunk (zero WC memory reads).
                 let approx_blas = self.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.len()
+                    + self.lru.lock().unwrap_or_else(|e| e.into_inner()).evicted.len()
                     + self.as_map.read().unwrap_or_else(|e| e.into_inner()).len();
                 let cap = ((approx_blas + 1024) * 2).next_power_of_two().max(4096) as u32;
                 let table_bytes = u64::from(cap) * 16;
                 let tlas_va = b.dest_va;
+                // The marks of the BLASes its instances name (#3706): a
+                // word per slot, copied back, read when the list is reset.
+                let Some((used_buf, used_va)) = self.lease(list, u64::from(cap) * 4) else {
+                    return;
+                };
+                let Some((readback, rb_bucket)) = self.readback(u64::from(cap) * 4) else {
+                    return;
+                };
+                let given: Arc<Mutex<Option<Arc<BlasRefs>>>> = Arc::new(Mutex::new(None));
+                let given_fill = given.clone();
                 let Some(table_buf) = list.plane_upload(table_bytes, (0, 0), move |dst_ptr| {
                     let Some(mgr) = manager() else { return };
                     let t0 = std::time::Instant::now();
                     let refs = mgr.fill_blas_table(cap, dst_ptr as *mut [u64; 2]);
+                    *given_fill.lock().unwrap_or_else(|e| e.into_inner()) = Some(refs.clone());
                     // The TLAS keeps the BLASes the table names until its
                     // next build (those its builds in flight name are
                     // retired, past them).
@@ -3189,6 +3714,9 @@ impl HwRtManager {
                     return;
                 };
                 list.keep(&table_buf);
+                let stamp = self.lru.lock().unwrap_or_else(|e| e.into_inner()).submit(crate::frame::current());
+                list.keep(&readback);
+                list.hold(Box::new(Feedback { stamp, cap, readback: Some(readback.clone()), bucket: rb_bucket, table: given }));
 
                 let stats_buf = {
                     let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -3197,7 +3725,7 @@ impl HwRtManager {
                 };
 
                 // Run GPU instance-VA remapping compute shader right before TLAS build.
-                let params: [u32; 4] = [n, cap - 1, src_bias, 0];
+                let params: [u32; 4] = [n, cap - 1, src_bias, stamp];
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| format!("hardware RT: instance remap, {n} instances (table {cap})"));
                 let inst_to_read = D3D12_RESOURCE_BARRIER {
@@ -3222,8 +3750,22 @@ impl HwRtManager {
                     list4.SetComputeRootShaderResourceView(2, table_buf.GetGPUVirtualAddress());
                     list4.SetComputeRootUnorderedAccessView(3, dst_inst_buf.GetGPUVirtualAddress());
                     list4.SetComputeRootUnorderedAccessView(4, stats_buf.GetGPUVirtualAddress());
+                    list4.SetComputeRootUnorderedAccessView(5, used_va);
                     list4.Dispatch(n.div_ceil(64), 1, 1);
-                    list4.ResourceBarrier(&[inst_to_read]);
+                    list4.ResourceBarrier(&[
+                        inst_to_read,
+                        crate::host::transition(
+                            &used_buf,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        ),
+                    ]);
+                    list4.CopyBufferRegion(&readback, 0, &used_buf, 0, u64::from(cap) * 4);
+                    list4.ResourceBarrier(&[crate::host::transition(
+                        &used_buf,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
                     host_inst_va = dst_inst_buf.GetGPUVirtualAddress();
                 }
                 *bound = true;
@@ -3486,6 +4028,9 @@ impl HwRtManager {
         }
         if is_blas {
             self.as_map_version.fetch_add(1, Ordering::Release);
+        }
+        if is_blas {
+            self.lru.lock().unwrap_or_else(|e| e.into_inner()).copied(dest, src, crate::frame::current());
         }
     }
 }
@@ -3886,6 +4431,8 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     drop(map);
     // Requests waiting for a structure there go with it.
     removed += mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.retain(|va| !(lo <= va && va < hi));
+    // Nor are those evicted built again.
+    mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).forget(|va| lo <= va && va < hi);
     {
         let mut ibs = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
         ibs.retain(|&(ib_va, ..), _| !(lo <= ib_va && ib_va < hi));
@@ -4103,5 +4650,169 @@ mod tests {
         assert_eq!(lift_class(&q([2, 3], [2, 3])), Some(0), "all lifted");
         assert_eq!(lift_class(&q([2, 3], [1, 3])), Some(1), "partly");
         assert_eq!(lift_class(&q([0, 4], [0, 0])), Some(2), "none: the software walk");
+    }
+
+    // --- BLAS budget, least recently used out (#3706) ---
+
+    use super::{BlasLru, BlasMemory, Ledger, LiveBlas, OwnedBuild, OwnedGeometry, blas_budget, marked};
+
+    fn blas(dest: u64, flags: u32) -> OwnedBuild {
+        OwnedBuild {
+            dest_va: dest,
+            source_va: dest,
+            is_tlas: false,
+            is_rehydrate: false,
+            flags,
+            num_descs: 1,
+            instance_descs_va: 0,
+            geometries: vec![OwnedGeometry::Aabbs { flags: 0, count: 1, start_address: 0x1000, stride: 24 }],
+            postbuild: vec![(0x2000, 0)],
+        }
+    }
+
+    fn live(keys: &[u64]) -> Vec<LiveBlas> {
+        keys.iter().map(|&k| LiveBlas { keys: vec![k], bytes: 100 }).collect()
+    }
+
+    fn keys_of(live: &[LiveBlas], picked: Vec<usize>) -> Vec<u64> {
+        picked.into_iter().map(|i| live[i].keys[0]).collect()
+    }
+
+    #[test]
+    fn the_budget_is_a_tenth_of_the_cards_capped_at_1_5_gb() {
+        assert_eq!(blas_budget(0), 256 << 20, "unknown: the least");
+        assert_eq!(blas_budget(10_000 << 20), 1000 << 20);
+        assert_eq!(blas_budget(22_000 << 20), 1536 << 20, "RTX 4090: capped");
+    }
+
+    /// Nothing is judged on a frame whose TLASes have not come back: a BLAS
+    /// a TLAS in flight may name stays, however old its last known use.
+    #[test]
+    fn a_blas_a_tlas_in_flight_may_name_is_never_evicted() {
+        let mut lru = BlasLru::new(100);
+        lru.asked(&blas(0xA, 0), 5);
+        let l = live(&[0xA]);
+        let stamp = lru.submit(10);
+        assert!(lru.victims(300, &l, 1, 8, |_| false).is_empty(), "the TLAS of frame 10 is in flight");
+        // It came back naming 0xA: used at 10.
+        lru.complete(stamp, [0xA]);
+        let stamp2 = lru.submit(100);
+        assert!(lru.victims(300, &l, 1, 8, |_| false).is_empty(), "horizon 100: used at 10, kept 100 frames");
+        lru.complete(stamp2, []);
+        assert_eq!(keys_of(&l, lru.victims(300, &l, 1, 8, |_| false)), vec![0xA], "all back, unused since 10");
+        // One whose list was never reset stops holding the judgement back.
+        let mut lru = BlasLru::new(100);
+        lru.asked(&blas(0xA, 0), 5);
+        let _lost = lru.submit(10);
+        assert!(lru.victims(500, &l, 1, 8, |_| false).is_empty());
+        assert_eq!(lru.victims(10 + super::FEEDBACK_LOST_FRAMES, &l, 1, 8, |_| false).len(), 1);
+    }
+
+    #[test]
+    fn the_least_recently_named_go_first_and_only_as_many_as_needed() {
+        let mut lru = BlasLru::new(10);
+        for (k, f) in [(0xA, 50), (0xB, 20), (0xC, 30), (0xD, 95)] {
+            lru.asked(&blas(k, 0), f);
+        }
+        let l = live(&[0xA, 0xB, 0xC, 0xD]);
+        assert_eq!(keys_of(&l, lru.victims(100, &l, 250, 8, |_| false)), vec![0xB, 0xC, 0xA], "oldest first; 0xD too recent");
+        assert_eq!(keys_of(&l, lru.victims(100, &l, 150, 8, |_| false)), vec![0xB, 0xC], "enough bytes");
+        assert_eq!(keys_of(&l, lru.victims(100, &l, 1000, 1, |_| false)), vec![0xB], "at most one");
+        assert_eq!(keys_of(&l, lru.victims(100, &l, 1000, 8, |k| k == 0xB)), vec![0xC, 0xA], "one waiting stays");
+        // A mark of use moves one to the back.
+        let s = lru.submit(95);
+        lru.complete(s, [0xB]);
+        assert_eq!(keys_of(&l, lru.victims(100, &l, 1000, 8, |_| false)), vec![0xC, 0xA]);
+        // One with no request to build it from again never goes.
+        let mut l2 = live(&[0xE]);
+        l2[0].keys.push(0xC);
+        assert!(lru.victims(100, &l2, 1000, 8, |_| false).is_empty(), "0xE has no request");
+    }
+
+    /// Bytes stay counted (pinned) while the lookup table, a TLAS or a list
+    /// in flight holds them, and freed only once the last holder is let go
+    /// past its fence.
+    #[test]
+    fn memory_is_counted_freed_only_past_the_last_fence() {
+        let ledger: &'static Ledger = Box::leak(Box::default());
+        let memory = std::sync::Arc::new(BlasMemory::new(4096, ledger));
+        let in_tlas = memory.clone();
+        assert_eq!(ledger.alive.load(super::Ordering::Relaxed), 4096);
+        memory.evicted.store(true, super::Ordering::Relaxed);
+        // Out of the lookup table: retired with its buffer (here, a list of
+        // what waits for the fences).
+        let mut retired = vec![memory];
+        drop(in_tlas);
+        assert_eq!(ledger.freed.load(super::Ordering::Relaxed), 0, "still retired, under a fence");
+        assert_eq!(ledger.alive.load(super::Ordering::Relaxed), 4096);
+        retired.clear();
+        assert_eq!(ledger.alive.load(super::Ordering::Relaxed), 0);
+        assert_eq!(ledger.freed.load(super::Ordering::Relaxed), 4096);
+        assert_eq!(ledger.freed_evicted.load(super::Ordering::Relaxed), 4096);
+        // The other way round: the fence passes first, a TLAS holds it on.
+        let memory = std::sync::Arc::new(BlasMemory::new(512, ledger));
+        let in_tlas = memory.clone();
+        drop(memory);
+        assert_eq!(ledger.freed.load(super::Ordering::Relaxed), 4096, "the TLAS still holds it");
+        drop(in_tlas);
+        assert_eq!(ledger.freed.load(super::Ordering::Relaxed), 4096 + 512);
+        assert_eq!(ledger.freed_evicted.load(super::Ordering::Relaxed), 4096, "not evicted");
+    }
+
+    #[test]
+    fn an_evicted_blas_named_again_is_built_again_from_the_titles_last_request() {
+        let update = super::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+        let mut lru = BlasLru::new(10);
+        lru.asked(&blas(0xA, 0), 1);
+        // A refit later: its geometries are the newest.
+        let mut refit = blas(0xA, update | 4);
+        refit.geometries = vec![OwnedGeometry::Aabbs { flags: 0, count: 2, start_address: 0x3000, stride: 24 }];
+        lru.asked(&refit, 2);
+        lru.evict(0xA);
+        assert!(lru.take_wanted().is_empty(), "not named");
+        // The card marks the slot of 0xA (the table lists it masked).
+        let slots = [0, 0xA, 0xB, 0];
+        let s = lru.submit(50);
+        lru.complete(s, marked(&[0, s, s.wrapping_sub(1), s], s, &slots));
+        let wanted = lru.take_wanted();
+        assert_eq!(wanted.len(), 1);
+        let (key, r) = &wanted[0];
+        assert_eq!(*key, 0xA);
+        assert_eq!(r.flags, 4, "a full build, not an update");
+        assert_eq!(r.source_va, 0);
+        assert!(r.postbuild.is_empty(), "the title reads no postbuild of ours");
+        assert!(matches!(r.geometries[0], OwnedGeometry::Aabbs { count: 2, start_address: 0x3000, .. }));
+        assert!(lru.rebuilding.contains(&0xA));
+        // Its build goes through the frame's budget like any other.
+        let mut backlog = Backlog::new();
+        backlog.push(*key, r.clone(), BlasJob::Build, 48);
+        let mut budget = Budget::new(SMALL);
+        budget.roll(51);
+        assert_eq!(backlog.take(&mut budget).len(), 1);
+        // The title asking for it itself first replaces what was evicted.
+        lru.evict(0xA);
+        lru.asked(&blas(0xA, 0), 60);
+        let s = lru.submit(61);
+        lru.complete(s, [0xA]);
+        assert!(lru.take_wanted().is_empty(), "the title's own build, nothing to build again");
+        // Freed by the title: forgotten.
+        lru.evict(0xA);
+        lru.forget(|k| k == 0xA);
+        let s = lru.submit(70);
+        lru.complete(s, [0xA]);
+        assert!(lru.take_wanted().is_empty());
+    }
+
+    #[test]
+    fn a_copy_is_built_again_from_its_sources_request() {
+        let mut lru = BlasLru::new(10);
+        lru.asked(&blas(0xA, 0), 1);
+        lru.copied(0xC, 0xA, 2);
+        lru.evict(0xC);
+        let s = lru.submit(3);
+        lru.complete(s, [0xC]);
+        let wanted = lru.take_wanted();
+        assert_eq!(wanted.len(), 1);
+        assert_eq!(wanted[0].1.dest_va, 0xC);
     }
 }
