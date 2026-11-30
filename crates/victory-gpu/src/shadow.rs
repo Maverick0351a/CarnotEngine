@@ -8275,15 +8275,23 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// All live host copies (title buffer shadows and loose windows) whose title
 /// address range overlaps `[address, address + len)`.
 pub(crate) fn peek_overlapping(address: u64, len: u64) -> Vec<Arc<Shadow>> {
-    let Some(end) = address.checked_add(len.max(1)) else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
+    for_each_overlapping(address, len, |shadow| out.push(shadow.clone()));
+    out
+}
+
+/// [`peek_overlapping`]'s copies, one at a time: `f` runs under the tables'
+/// read locks, so it takes no lock of its own and only clones or keeps what it
+/// needs (a clone is the `AddRef` of the resource).
+pub(crate) fn for_each_overlapping(address: u64, len: u64, mut f: impl FnMut(&Arc<Shadow>)) {
+    let Some(end) = address.checked_add(len.max(1)) else {
+        return;
+    };
     {
         let state = buffers_read();
         for (_, entry) in state.map.range((address, 0)..(end, 0)) {
             if let Some(shadow) = &entry.shadow {
-                out.push(shadow.clone());
+                f(shadow);
             }
         }
         let lowest = address.saturating_sub(state.max_size());
@@ -8291,22 +8299,21 @@ pub(crate) fn peek_overlapping(address: u64, len: u64) -> Vec<Arc<Shadow>> {
             if entry.end > address
                 && let Some(shadow) = &entry.shadow
             {
-                out.push(shadow.clone());
+                f(shadow);
             }
         }
     }
     {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         for (_, shadow) in map.range((address, 0)..(end, 0)) {
-            out.push(shadow.clone());
+            f(shadow);
         }
         for (&(start, bytes), shadow) in map.range(..(address, 0)).rev().take(32) {
             if start.saturating_add(bytes) > address {
-                out.push(shadow.clone());
+                f(shadow);
             }
         }
     }
-    out
 }
 
 /// Maximum bytes bound by a root constant buffer view (D3D12 CBV limit).
@@ -10964,3 +10971,31 @@ mod buffer_lookup_tests {
 
 #[cfg(test)]
 mod file_backing_tests;
+
+#[cfg(test)]
+mod overlapping_tests {
+    use super::{for_each_overlapping, peek_overlapping};
+
+    /// No copy is named for an address no title buffer was taken at: the
+    /// walk gives the same answer both ways, and calls nothing.
+    #[test]
+    fn an_address_with_no_copy_names_none() {
+        let far = (1u64 << 46) - (1 << 20);
+        let mut seen = 0;
+        for_each_overlapping(far, 4096, |_| seen += 1);
+        assert_eq!(seen, 0);
+        assert!(peek_overlapping(far, 4096).is_empty());
+        for_each_overlapping(far, 0, |_| seen += 1);
+        assert_eq!(seen, 0, "a zero length names nothing");
+    }
+
+    /// A range that overflows its end is refused, as `peek_overlapping` refuses
+    /// it: neither panics nor walks.
+    #[test]
+    fn a_range_past_the_address_space_is_refused() {
+        let mut seen = 0;
+        for_each_overlapping(u64::MAX - 1, 4096, |_| seen += 1);
+        assert_eq!(seen, 0);
+        assert!(peek_overlapping(u64::MAX - 1, 4096).is_empty());
+    }
+}

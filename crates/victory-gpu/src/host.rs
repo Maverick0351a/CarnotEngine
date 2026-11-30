@@ -2122,6 +2122,10 @@ pub(crate) struct HostList {
     /// one, which keeps the most memory its list ever recorded into it, goes.
     allocator: Mutex<(ID3D12CommandAllocator, u64)>,
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// The same list as `ID3D12GraphicsCommandList7`, asked once when it was
+    /// made: the narrow barriers and the placed copies use it on every
+    /// submission, and each `.cast::<>()` there is a `QueryInterface`.
+    list7: Option<ID3D12GraphicsCommandList7>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -7507,6 +7511,7 @@ impl Host {
             let meter = crate::cardmeter::begin(&list, crate::cardmeter::Kind::Lists).raw();
             Ok(HostList {
                 allocator: Mutex::new((allocator, now_ms())),
+                list7: list.cast::<ID3D12GraphicsCommandList7>().ok(),
                 list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -10451,6 +10456,13 @@ impl Host {
 }
 
 impl HostList {
+    /// The list as `ID3D12GraphicsCommandList7`, asked when it was made: the
+    /// enhanced barriers of `VICTORY_NARROW_BARRIERS` and of the placed copies
+    /// would otherwise ask the host for the interface on every call.
+    pub(crate) fn list7(&self) -> Option<&ID3D12GraphicsCommandList7> {
+        self.list7.as_ref()
+    }
+
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
