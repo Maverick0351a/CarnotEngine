@@ -2281,22 +2281,48 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     let _ = (this, x, y, z, flags);
 }
 
-/// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
-/// resolved.
-extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
+extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    #[cfg(windows)]
+    if let Some((list, direct)) = occlusion_list(this, kind) {
+        if direct {
+            list.flush_indirect();
+        }
+        list.queries.lock().unwrap_or_else(|e| e.into_inner()).begin(list, heap, kind, index, direct);
+    }
+    let _ = (this, heap, kind, index);
+}
+
+extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    #[cfg(windows)]
+    if let Some((list, direct)) = occlusion_list(this, kind) {
+        if direct {
+            list.flush_indirect();
+        }
+        list.queries.lock().unwrap_or_else(|e| e.into_inner()).end(list, heap, kind, index);
+    }
+    let _ = (this, heap, kind, index);
+}
+
+#[cfg(windows)]
+fn occlusion_list<'a>(this: This, kind: u32) -> Option<(&'a crate::host::HostList, bool)> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
+    if kind > 1 || !crate::query::enabled() {
+        return None;
+    }
+    let list = host_list(this)?;
+    // SAFETY: a type query on our host list.
+    Some((list, unsafe { list.list.GetType() } == D3D12_COMMAND_LIST_TYPE_DIRECT))
+}
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Timestamps
-/// (type 2) are the GPU clock then; occlusion counts (0) say a million
-/// samples passed and binary occlusion (1) visible, so nothing is culled
-/// by a query.
-/// shortcut: no query runs on the host GPU; results are plausible values,
-/// not measured ones (time spans come out as the submission's length).
+/// (type 2) use the existing clock approximation. Occlusion uses measured
+/// results when enabled, otherwise a conservative visible result.
 extern "system" fn resolve_queries(
     this: This,
-    _heap: This,
+    heap: This,
     kind: u32,
-    _first: u32,
+    first: u32,
     count: u32,
     buffer: This,
     offset: u64,
@@ -2323,12 +2349,35 @@ extern "system" fn resolve_queries(
     if end > size {
         return;
     }
+    #[cfg(windows)]
+    let measured_occlusion = kind <= BINARY && crate::query::enabled();
+    #[cfg(windows)]
+    let host = measured_occlusion.then(|| host_list_held(this)).flatten();
+    #[cfg(windows)]
+    if measured_occlusion && count != 0
+        && let Some(list) = host
+    {
+        list.queries.lock().unwrap_or_else(|e| e.into_inner()).hold_destination(buffer);
+    }
+    let _ = (heap, first);
     for i in 0..u64::from(count) {
         // Wider results are written as 8-byte pieces.
         for piece in 0..bytes / 8 {
             // SAFETY: inside the buffer, checked above.
             let at = unsafe { data.add((offset + i * bytes + piece * 8) as usize) };
             let what = if piece == 0 { what } else { Written::Value(0) };
+            #[cfg(windows)]
+            let what = if measured_occlusion {
+                let visible = if kind == BINARY { 1 } else { 1 << 20 };
+                let slot = host.zip(first.checked_add(i as u32)).and_then(|(list, index)| {
+                    list.queries.lock().unwrap_or_else(|e| e.into_inner()).result_slot(heap, index)
+                });
+                slot.map_or(Written::OcclusionFallback(visible), |slot| {
+                    Written::ResolveOcclusion { slot, kind, visible }
+                })
+            } else {
+                what
+            };
             defer_write(this, at as u64, what, 8);
         }
     }
@@ -2724,6 +2773,9 @@ mod state {
     ) {
         super::count_draw();
         if indirect != 0 {
+            if let Some(list) = super::host_list(this) {
+                list.taint_queries();
+            }
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
             return;
@@ -2844,6 +2896,10 @@ extern "system" fn execute_indirect(
         return;
     }
     let Some((stride, args)) = crate::signature::layout(signature) else {
+        #[cfg(windows)]
+        if let Some(list) = host_list(this) {
+            list.taint_queries();
+        }
         return;
     };
     let address = indirect_record_bytes(args, stride, max).and_then(|bytes| {
@@ -2873,6 +2929,10 @@ extern "system" fn execute_indirect(
     }
     if ran {
         return;
+    }
+    #[cfg(windows)]
+    if let Some(list) = host_list(this) {
+        list.taint_queries();
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
@@ -3878,8 +3938,8 @@ const METHODS: [(usize, *const ()); 54] = [
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [
-    (28, query_mark as *const ()),             // 0xe0 BeginQuery
-    (29, query_mark as *const ()),             // 0xe8 EndQuery
+    (28, begin_query as *const ()),            // 0xe0 BeginQuery
+    (29, end_query as *const ()),              // 0xe8 EndQuery
     (30, resolve_queries as *const ()),        // 0xf0
     (78, dispatch_x as *const ()),             // 0x270
     (98, state::dispatch_mesh_x as *const ()), // 0x310
@@ -3985,8 +4045,8 @@ mod tests {
             (0xc0, state::stencil_ref as *const (), "OMSetStencilRef"),
             (0xc8, set_pipeline as *const (), "SetPipelineState"),
             (0xd0, barrier as *const (), "ResourceBarrier"),
-            (0xe0, query_mark as *const (), "BeginQuery"),
-            (0xe8, query_mark as *const (), "EndQuery"),
+            (0xe0, begin_query as *const (), "BeginQuery"),
+            (0xe8, end_query as *const (), "EndQuery"),
             (0xf0, resolve_queries as *const (), "ResolveQueryData"),
             (0x100, state::heaps as *const (), "SetDescriptorHeaps"),
             (0x108, ignored_state as *const (), "SetComputeRootSignature"),
