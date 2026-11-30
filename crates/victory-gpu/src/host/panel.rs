@@ -354,7 +354,15 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u3
         Some((_, scene, out, _)) => format!("SCENE {}  OUTPUT {}", size(scene), size(out)),
         None => format!("OUTPUT {}", size([output.0, output.1])),
     };
-    let rays = if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") { "RAY TRACING ON" } else { "RAY TRACING OFF" };
+    // Which ray tracing runs: the card's own (DXR, `VICTORY_HW_RT=1`), ours
+    // in shaders (`VICTORY_BVH_BUILDER=1`), or none.
+    let rays = if crate::hwrt::active() {
+        "RAY TRACING HARDWARE (DXR)"
+    } else if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") {
+        "RAY TRACING SOFTWARE"
+    } else {
+        "RAY TRACING OFF"
+    };
     let [cpu, free] = pc_lines(pc);
     vec![
         format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"),

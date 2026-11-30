@@ -561,6 +561,7 @@ pub extern "system" fn XMemVirtualAlloc(
     // makes a placeholder of it all the same.)
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
+        tracing::info!(at = format_args!("{:#x}", at as usize), size, "renderer port 1: a 32-bit graphics reservation of the title (its pages are arranged in address order when mapped)");
     }
     note_protection(asked, kind, flags, at as usize, size);
     at
@@ -1973,6 +1974,17 @@ fn arrange(base: usize, pages: &[usize]) {
         }
         owner.insert(want, *number);
         moved += 1;
+    }
+    if moved == 0 {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::info!(
+                at = format_args!("{base:#x}"),
+                pages = pages.len(),
+                not_fresh = ARRANGED[1].load(Ordering::Relaxed),
+                "renderer port 1: pages mapped into the 32-bit heap: none given another slice (in order already, or not fresh)"
+            );
+        }
     }
     if moved > 0 {
         let all = ARRANGED[0].fetch_add(moved, Ordering::Relaxed) + moved;
