@@ -1714,16 +1714,46 @@ mod tests {
         assert!(loose_metadata(&v2).is_err());
     }
 
-    /// One the title handed over (0x118 bytes, a 0x60-dword compute program).
+    /// Version 0x403 metadata shaped as issue 3831 describes (built here, not
+    /// taken from a title): the 0x18-byte header, a sampler, SRV and UAV
+    /// table, a CBV, a declaration, an immediate sampler, the end.
+    fn loose_v403() -> Vec<u8> {
+        let mut m = vec![0u8; FSPX_RECORDS];
+        m[0..4].copy_from_slice(&0x403u32.to_le_bytes());
+        m[8..12].copy_from_slice(&0x60u32.to_le_bytes());
+        m[20..24].copy_from_slice(&[0x40, 2, 5, 0]);
+        m.extend(record(0x41, 1, 3, 0, 3, 8, 2, 0));
+        m.extend(record(0x41, 0, 3, 0, 17, 8, 3, 1));
+        m.extend(record(0x41, 3, 3, 0, 5, 8, 4, 2));
+        m.extend(record(0x42, 0, 0, 0, 17, 0, 0, 0));
+        m.extend(record(0x41, 2, 1, 0, 0, 4, 5, 3));
+        // The root signature fixes this one: no user data, no root parameter.
+        m.extend(record(0x41, 1, 4, 0, 5, 4, 0, 9));
+        m.extend(record(0x43, 0, 0, 0, 0, 0, 0, 0));
+        let size = (m.len() - 0x14) as u32;
+        m[4..8].copy_from_slice(&size.to_le_bytes());
+        m
+    }
+
     #[test]
     fn loose_metadata_reads_version_0x403() {
-        const HEX: &str = "030400000401000060000000000000000000000040040400410000000104000000000000030000000000000004000b00ffffffff000000004100000000030000000000000a0100000400000008040000ffffffff00000000410000000303000008000000170000000400000008040000ffffffff000000004100000002030000100000001b0000000000000004040000ffffffff000000004200000000000000010007000a0100000100000000000000ffffffff00000000420000000000000001010700170000000100000000000000ffffffff00000000420000000000000001020d001b0000000100000000000000ffffffff0000000043000000bfce416ae648537f867adc1f5af0b6fd000000000000000000000000";
-        let meta: Vec<u8> =
-            (0..HEX.len()).step_by(2).map(|i| u8::from_str_radix(&HEX[i..i + 2], 16).unwrap()).collect();
+        let meta = loose_v403();
         let m = loose_metadata(&meta).unwrap();
-        assert_eq!((m.version, m.code_dwords, m.used.len()), (0x403, 0x60, 4));
+        assert_eq!((m.version, m.code_dwords, m.used.len()), (0x403, 0x60, 5));
         assert_eq!(m.used.iter().map(|u| u.kind).collect::<Vec<_>>(),
-            [ResourceType::Sampler, ResourceType::Srv, ResourceType::Uav, ResourceType::Cbv]);
+            [ResourceType::Sampler, ResourceType::Srv, ResourceType::Uav, ResourceType::Cbv, ResourceType::Sampler]);
+        assert_eq!(m.used.iter().map(|u| u.lower_bound).collect::<Vec<_>>(), [3, 17, 5, 0, 5]);
+        assert_eq!((m.used[4].root, m.used[4].slot), (RootType::ImmediateSampler, 9));
+        // The immediate sampler is read but takes no root parameter.
+        assert_eq!(m.layout.iter().map(|p| (p.root, p.sgprs, p.user_data)).collect::<Vec<_>>(),
+            [(RootType::Table, 1, 2), (RootType::Table, 1, 3), (RootType::Table, 1, 4), (RootType::Descriptor, 2, 5)]);
+        // A 0x60-dword program with this metadata makes a container.
+        let mut code = vec![0u8; 0x60 * 4];
+        code[0x17c..].copy_from_slice(&0xbf81_0000u32.to_le_bytes());
+        assert!(loose_compute(&packet([64, 1, 1], 0x8c), &code, &meta).is_ok());
+        let mut long = meta.clone();
+        long.push(0);
+        assert!(loose_metadata(&long).is_err());
     }
 
     #[test]
