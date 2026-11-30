@@ -8668,6 +8668,8 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(each3[0].offset, 0);
         assert_eq!(each3[1].offset, buf_off);
         assert_eq!(each3[2].offset, lin_off);
+    }
+
     /// A copy into title subresource `sub` lands in the host copy's level
     /// `level - base` of the same slice, or nowhere: a 1024x1024 BC7
     /// texture of 11 levels whose copy begins at level 3 (128x128, 8
