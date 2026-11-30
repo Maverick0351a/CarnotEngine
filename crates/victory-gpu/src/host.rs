@@ -5089,7 +5089,7 @@ mod relay_tests {
             seed ^= seed << 13;
             seed ^= seed >> 17;
             seed ^= seed << 5;
-            if seed % 3 == 0 && !held.is_empty() {
+            if seed.is_multiple_of(3) && !held.is_empty() {
                 ring.give_back(held.pop_front().unwrap());
                 continue;
             }
