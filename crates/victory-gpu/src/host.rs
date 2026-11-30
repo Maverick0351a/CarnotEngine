@@ -14389,7 +14389,9 @@ impl Batch {
         }
         let many = light && self.refreshes.len() > FEW;
         let mut lap = std::time::Instant::now();
-        let sifted = many && !batch && flush_sift();
+        // With an asking kept for the whole submission, the parallel update
+        // does the no-op checks itself (PR 3762).
+        let sifted = many && !batch && flush_sift() && (!kept || !wide_refresh());
         if sifted {
             let started = std::time::Instant::now();
             if !snapped {
@@ -18984,6 +18986,55 @@ mod refresh_tests {
             batch.flush();
         }
         crate::watch::ask_once_end();
+    }
+
+    /// Time write-watched CPU refreshes on the host's submission path. The
+    /// wide case has 512 candidates per flush, of which one in eight changes.
+    /// The small case exercises the serial filter as a control.
+    #[test]
+    #[ignore = "benchmark; run in its own process"]
+    fn write_watched_submission_throughput() {
+        const SPANS: usize = 4096;
+        const WARM: usize = 8;
+        const SAMPLES: usize = 64;
+        let source = title(SPANS * PAGE, false);
+        let copy = memory(SPANS * PAGE);
+        assert!(!copy.is_null());
+        let ranges: Vec<_> = (0..SPANS)
+            .map(|i| {
+                let start = source + i * PAGE;
+                // SAFETY: this lies in the test's own host copy.
+                let data = unsafe { copy.add(i * PAGE) };
+                (Shadow::unbacked(start as u64, data, PAGE as u64, false), start, PAGE)
+            })
+            .collect();
+
+        for (label, flushes) in [("wide", 8), ("small", 64)] {
+            let mut samples = Vec::with_capacity(SAMPLES);
+            for round in 0..WARM + SAMPLES {
+                for (_, at, _) in ranges.iter().skip(round % 8).step_by(8) {
+                    // SAFETY: the test owns these bytes and all refresh workers
+                    // from the preceding submission have finished.
+                    unsafe { (*at as *mut u8).write_volatile((round + 1) as u8) };
+                }
+                let began = std::time::Instant::now();
+                submission(&ranges, flushes);
+                let took = began.elapsed().as_secs_f64() * 1000.0;
+                if round >= WARM {
+                    samples.push(took);
+                }
+                for (i, &(_, at, _)) in ranges.iter().enumerate() {
+                    // SAFETY: both allocations are live and no worker is writing.
+                    unsafe { assert_eq!(copy.add(i * PAGE).read_volatile(), (at as *const u8).read_volatile()) };
+                }
+            }
+            samples.sort_by(f64::total_cmp);
+            println!(
+                "{label}: {SPANS} spans, {flushes} flushes, {SAMPLES} submissions, median {:.3} ms, p95 {:.3} ms",
+                samples[SAMPLES / 2],
+                samples[(SAMPLES * 95).div_ceil(100) - 1]
+            );
+        }
     }
 
     /// Whatever is written where, by the title or by us, and whichever
