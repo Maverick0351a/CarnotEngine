@@ -912,6 +912,9 @@ fn sweep() {
         crate::resource::let_go_idle();
         reclaimed_request = true;
     }
+    // Slot eviction chosen off this thread since the last sweep: carried out
+    // here, at every submission's sweep (`VICTORY_SLOT_EVICT_ASIDE`).
+    crate::resource::slot_evict_ready();
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);

@@ -4626,26 +4626,43 @@ impl HostHeap {
         raws: &std::collections::HashSet<usize>,
         frame: u64,
         cutoff: u64,
-    ) -> Vec<(u32, usize, bool, bool, bool)> {
+    ) -> Vec<(u32, usize, u64, bool, bool, bool)> {
         self.kept
             .iter()
             .enumerate()
             .filter_map(|(i, slot)| {
-                // (A lock to a slot: see `kept`.)
-                let raw = {
+                let i = i as u32;
+                let (raw, key) = {
                     let r = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    windows::core::Interface::as_raw(r.as_ref()?) as usize
+                    let raw = windows::core::Interface::as_raw(r.as_ref()?) as usize;
+                    if !raws.contains(&raw) {
+                        return None;
+                    }
+                    // A concurrent write may still be in progress. The
+                    // commit checks both fields under the Made lock.
+                    (raw, self.made.get(i)?)
                 };
-                raws.contains(&raw).then(|| {
-                    let i = i as u32;
-                    let title = i < self.count && !self.sampler;
-                    let ok = title && tabled_out() && self.tabled_stamp(i) != 0;
-                    // The fifth: a title slot shaders pick by index (no
-                    // table showed it lately).
-                    (i, raw, ok, seen_since(self.tabled_stamp(i), cutoff, frame), title && !ok)
-                })
+                let title = i < self.count && !self.sampler;
+                let ok = title && tabled_out() && self.tabled_stamp(i) != 0;
+                Some((i, raw, key, ok, seen_since(self.tabled_stamp(i), cutoff, frame), title && !ok))
             })
             .collect()
+    }
+
+    /// [`HostHeap::slots_showing`] again for one slot found there, when the
+    /// look ran a while ago (`crate::resource` slot eviction aside,
+    /// `VICTORY_SLOT_EVICT_ASIDE`; memory stack by skornuta,
+    /// skornuta/victory-memory-stack 57fb136, GPL-3.0): it still keeps the
+    /// host texture `raw`, no draw's table showed it after frame `cutoff`,
+    /// and it is still of the kind it was found to be: a title slot a draw
+    /// makes again by itself, or (`indexed`) one shaders pick by index.
+    pub(crate) fn slot_still_evictable(&self, slot: &super::EvictionSlot, raw: usize, frame: u64, cutoff: u64) -> bool {
+        let index = slot.index;
+        let title = index < self.count && !self.sampler;
+        let stamp = self.tabled_stamp(index);
+        let ok = title && tabled_out() && stamp != 0;
+        self.id == slot.heap_id && self.made.get(index) == Some(slot.key) && self.raw_in(index) == Some(raw)
+            && !seen_since(stamp, cutoff, frame) && if slot.indexed { title && !ok } else { ok }
     }
 
     /// Title slot `index`, picked by index, was put back to null by slot
@@ -4658,12 +4675,17 @@ impl HostHeap {
         self.queue(super::queue_site::WRITE).written(index, frame, 0, false);
     }
 
+    #[cfg(test)]
+    pub(crate) fn lock_made_for_test(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
+        self.made.lock(index)
+    }
+
     /// Title slot `index` goes back to null at once, its host copy about to
     /// be let go by `crate::resource::slot_evict` (memory stack by skornuta,
     /// skornuta/victory-memory-stack 57fb136, GPL-3.0): as
     /// [`HostHeap::texture_slot_gone`] without its wait, for the copy is
-    /// there and goes now. True if the slot was made; `None` if another
-    /// thread holds the slot's lock, and nothing was done.
+    /// there and goes now. True if the slot was reset. `None` if another
+    /// thread holds the slot's lock or the slot no longer matches the plan.
     ///
     /// Not waited for: the caller holds the table of textures
     /// (`crate::resource::textures`), and a thread making a slot takes that
@@ -4673,10 +4695,32 @@ impl HostHeap {
     /// twice (2026-11-28, `VICTORY_SAMPLED_EVICT=1`; the stacks of the second
     /// had `victory-submit` here and `victory-views-1` in `hand_out_resource`).
     /// A slot being made is in use, so it is not one to let go.
+    pub(crate) fn texture_slot_evicted(&self, slot: &super::EvictionSlot, raw: usize) -> Option<bool> {
+        if self.id != slot.heap_id {
+            return None;
+        }
+        let index = slot.index;
+        let _made = self.made.try_lock(index)?;
+        let key = self.made.get(index).unwrap_or(0);
+        if key == 0 {
+            // make_again can invalidate the key while retaining the old view.
+            return (self.raw_in(index) != Some(raw)).then_some(false);
+        }
+        if key != slot.key || self.raw_in(index) != Some(raw) {
+            return None;
+        }
+        // (A wait of `texture_slot_gone` begun for this slot is over.)
+        self.texture_slot_here(index);
+        self.unmake(index);
+        Some(true)
+    }
+
+    /// [`HostHeap::texture_slot_evicted`] by index alone, for dead render
+    /// targets' slots (`evict_dead_rt_slots`).
     /// When `expected_raw` is `Some(raw)`, the slot is only unmade if it still
     /// holds that exact `ID3D12Resource` pointer, preventing eviction of a new
     /// texture that concurrently reused the descriptor slot.
-    pub(crate) fn texture_slot_evicted(&self, index: u32, expected_raw: Option<usize>) -> Option<bool> {
+    pub(crate) fn texture_slot_evicted_raw(&self, index: u32, expected_raw: Option<usize>) -> Option<bool> {
         let _made = self.made.try_lock(index)?;
         if self.made.get(index).is_none_or(|key| key == 0) {
             return Some(false);
@@ -6178,8 +6222,13 @@ impl HostHeap {
     /// heap makes it again when it does not).
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
         use windows::core::Interface;
+        Some(self.raw_in(index)? == buffer.as_raw() as usize)
+    }
+
+    fn raw_in(&self, index: u32) -> Option<usize> {
+        use windows::core::Interface;
         let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
-        Some(kept.as_ref()?.as_raw() == buffer.as_raw())
+        Some(kept.as_ref()?.as_raw() as usize)
     }
 
     /// What slot `index` views (diagnostics).
