@@ -228,6 +228,16 @@ pub(crate) fn external(this: This, work: External) -> bool {
     true
 }
 
+/// A hardware ray-tracing structure operation (`VICTORY_HW_RT=1`,
+/// [`crate::hwrt`]) at this place of title list `this`: [`external`] work, so
+/// it runs in the list's order with `VICTORY_THIN=1` and the title's binding
+/// is set again after the instance remapping's dispatch. (Ported from
+/// Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0, which gave it an op of its own.)
+#[cfg(windows)]
+pub(crate) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
+    external(this, Box::new(move |host| crate::hwrt::execute_op(host, op)));
+}
+
 /// [`external`]'s work on the list that records `this`'s calls.
 #[cfg(windows)]
 fn run_external(this: This, work: External) {

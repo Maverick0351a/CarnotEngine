@@ -1168,6 +1168,29 @@ pub(crate) fn constant_slot(
     }
 }
 
+/// Hardware ray tracing: points the shader-visible heaps' slots that view the
+/// console structure at `console_va` at the host structure `host_va`, just
+/// built or made again elsewhere ([`host::HostHeap::refresh_tlas`]). (Ported
+/// from Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0; original by dakisback2 ecc49d5b.)
+#[cfg(windows)]
+pub(crate) fn refresh_tlas_views(
+    console_va: u64,
+    host_va: u64,
+    kept: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
+        // the write lock on `SHADER_HEAPS`.
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            host.refresh_tlas(console_va, host_va, kept);
+        }
+    }
+}
+
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {

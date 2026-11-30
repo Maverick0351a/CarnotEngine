@@ -269,6 +269,8 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
     Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1", "1"), ("1.5", "1.5"), ("2", "2"), ("", "NONE")], live: false },
     Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING", values: UNSET_ON, live: false },
+    // Being measured: off by default (crate::hwrt).
+    Item { var: "VICTORY_HW_RT", label: "HARDWARE RAY TRACING", values: UNSET_ON, live: false },
     // On unless "0": a file saved by an earlier version holds an empty value (its OFF) or "1",
     // and both start it on, so nobody keeps it off from before by accident (2026-11-27).
     Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: &[("", "ON"), ("0", "OFF")], live: false },
@@ -419,6 +421,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "THE RAY TRACING OF THE GAME: LIGHT, SHADOWS, REFLECTIONS.",
             "LOOKS BEST, BUT SLOWER, AND IT NEEDS MORE CARD MEMORY.",
             "OFF: LIGHT ESTIMATE STANDS IN.",
+        ],
+        "VICTORY_HW_RT" => [
+            "THE RAYS OF THE GAME ON THE RAY TRACING CORES OF THE CARD.",
+            "A TRIAL: IN PLACE OF RAY TRACING ABOVE, NOT WITH IT.",
+            "THE RAY TRACING SHADERS ARE TRANSLATED AGAIN.",
         ],
         "VICTORY_WATER_LIGHT" => [
             "ON: THE WATER GETS THE LIGHT OF ITS OWN DEPTH. OFF: THE",
