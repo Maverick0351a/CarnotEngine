@@ -232,6 +232,25 @@ fn from_pool(len: usize) -> Option<usize> {
     })
 }
 
+/// Serialise only the slow window search, not allocations from the pools.
+/// If it fails, other threads see the cooldown before entering the kernel.
+/// Time the cooldown from completion: a failed search can itself take seconds.
+fn search_after_backoff<T>(
+    last_failure: &Mutex<u64>,
+    now: impl Fn() -> u64,
+    search: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    let mut last = last_failure.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != 0 && now().saturating_sub(*last) < 1000 {
+        return None;
+    }
+    let result = search();
+    if result.is_none() {
+        *last = now();
+    }
+    result
+}
+
 /// Fresh zeroed memory in [4 GiB, 2^37) (where the directory of memory by
 /// address reaches, `MEMORY_PAGES`), write-watched as the title's own
 /// pools are (copies then take only written pages). From [`EARLY`], then
@@ -242,22 +261,17 @@ fn from_pool(len: usize) -> Option<usize> {
 pub(crate) fn reserve(len: usize) -> Option<usize> {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE};
-    static FAILED_AT_MS: AtomicU64 = AtomicU64::new(0);
+    static FAILED_AT_MS: Mutex<u64> = Mutex::new(0);
     static FAILURES: AtomicU64 = AtomicU64::new(0);
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     reserve_space();
     if let Some(at) = from_early(len).or_else(|| from_pool(len)) {
         return Some(at);
     }
-    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
-    let failed = FAILED_AT_MS.load(Relaxed);
-    if failed != 0 && now < failed + 1000 {
-        return None;
-    }
-    match allocate_in_window(len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH) {
+    let now = || START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    search_after_backoff(&FAILED_AT_MS, now, || match allocate_in_window(len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH) {
         Ok(at) => Some(at),
         Err(error) => {
-            FAILED_AT_MS.store(now, Relaxed);
             let n = FAILURES.fetch_add(1, Relaxed) + 1;
             if n.is_power_of_two() {
                 tracing::warn!(
@@ -269,7 +283,7 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
             }
             None
         }
-    }
+    })
 }
 
 impl Upload {
@@ -342,6 +356,37 @@ pub(crate) fn block(address: usize) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cooldown_starts_when_the_failed_search_finishes() {
+        let last = Mutex::new(0);
+        let clock = std::cell::Cell::new(1);
+        assert_eq!(search_after_backoff::<usize>(&last, || clock.get(), || {
+            clock.set(5001);
+            None
+        }), None);
+        clock.set(6000);
+        assert_eq!(search_after_backoff::<usize>(&last, || clock.get(), || panic!("still cooling down")), None);
+        clock.set(6001);
+        assert_eq!(search_after_backoff(&last, || clock.get(), || Some(42)), Some(42));
+    }
+
+    #[test]
+    fn simultaneous_failed_searches_enter_the_kernel_only_once() {
+        let last = Mutex::new(0);
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    assert_eq!(search_after_backoff::<usize>(&last, || 1, || {
+                        attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        None
+                    }), None);
+                });
+            }
+        });
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn a_failed_commit_can_retry_the_same_reservation() {
