@@ -936,7 +936,7 @@ fn sweep() {
             crate::list::trim_idle(now);
         }
         trim_spare_uploads();
-        trim_spare_chunks();
+        sweep_spare_chunks();
         crate::texback::sweep_read_backs();
         send::trim();
         crate::texture::trim_spare_linear();
@@ -3766,12 +3766,20 @@ fn give_uploads(pooled: Vec<(Chunk, u64, bool)>) {
 
 /// Under memory pressure: the kept copy sources down to [`SPARE_MOST`] of
 /// each kind, the ones given last kept, while plenty of the PC's memory is
-/// free ([`keeps_under_pressure`]); else down to a hot floor, all of them
-/// gone only when commit is critical ([`spare_trim_to`]).
+/// free ([`keeps_under_pressure`]); else the unborrowed low-water surplus
+/// down to a hot floor, all of them gone only when commit is critical
+/// ([`spare_trim_to`]).
 fn trim_spare_uploads() {
-    let most = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
+    let critical = crate::residency::critical_commit();
+    let most = spare_trim_to(keeps_under_pressure(), critical);
     for spare in &UPLOAD_SPARE {
-        let freed = spare.lock().unwrap_or_else(|e| e.into_inner()).trim_to(most);
+        let mut s = spare.lock().unwrap_or_else(|e| e.into_inner());
+        let freed = if critical {
+            s.trim_to(0)
+        } else {
+            s.trim_above(most)
+        };
+        drop(s);
         drop(freed); // Release D3D12 objects outside the lock.
     }
 }
@@ -3809,6 +3817,35 @@ fn keeps_under_pressure() -> bool {
 /// [`trim_spare_chunks`] for a hard flush (F7).
 pub(crate) fn drop_spare_chunks() {
     trim_spare_chunks();
+}
+
+/// 1 Hz sweep trim of spare scratch chunks under host memory pressure:
+/// trims only the unborrowed low-water surplus above [`spare_trim_to`] across
+/// the 1-second sweep window unless commit is critical, so active per-frame
+/// scratch chunks returned at `!behind` are not destroyed and recreated every second.
+fn sweep_spare_chunks() {
+    let critical = crate::residency::critical_commit();
+    if critical {
+        trim_spare_chunks();
+        return;
+    }
+    let mut left = spare_trim_to(keeps_under_pressure(), false);
+    let mut freed: Vec<(Chunk, u64)> = Vec::new();
+    for pool in [&SPARE, &SPARE_SHARED] {
+        let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
+        freed.extend(spare.trim_above(left));
+        left = left.saturating_sub(spare.bytes);
+    }
+    if freed.is_empty() {
+        return;
+    }
+    let count = freed.len() as u64;
+    let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
+    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    drop(freed);
 }
 
 /// Drops spare scratch chunks kept idle when host memory is pressured (down

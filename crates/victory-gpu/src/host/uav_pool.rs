@@ -235,13 +235,15 @@ pub(super) fn trim_uav_spare_pressure() {
 /// and advances the 10-second idle-watermark window when `allocator_trim` is on.
 pub(super) fn sweep_uav_spare() {
     let (vram_high, vram_critical) = high_vram_usage();
-    if crate::residency::critical_commit()
-        || vram_critical
-        || (crate::residency::pressured() && !keeps_under_pressure())
-    {
+    if crate::residency::critical_commit() || vram_critical {
         trim_uav_spare_to(0);
     } else if crate::residency::pressured() || vram_high {
-        trim_uav_spare_to(UAV_SPARE_WARM_FLOOR);
+        let floor = if vram_high || !keeps_under_pressure() {
+            0
+        } else {
+            UAV_SPARE_WARM_FLOOR
+        };
+        window_trim_uav_spare(floor);
     } else {
         maybe_window_trim();
     }
