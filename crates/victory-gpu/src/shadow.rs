@@ -3724,7 +3724,14 @@ fn unified_back() -> Option<[bool; mem_class::COUNT]> {
 /// (`VICTORY_WC_NO_BACK`): its write-combined pieces stay there even when
 /// the class is kept (small write-combined copies hold results the title
 /// reads back, such as exposure: leaving all of them overexposed the opening).
-fn unified_pieces(address: u64, len: u64, left: bool, wc_left: bool) -> Vec<(u64, u64)> {
+///
+/// `owner`: the copy the shaders write. A piece another host copy also holds
+/// is copied back whatever its class (`VICTORY_UNIFIED_ALIAS`, on unless 0):
+/// that copy is brought up to date from title memory, so a write left on
+/// the card is lost to it. Faces came out with vertices pulled to one point
+/// without this: data a pass writes into small write-combined buffers is
+/// read by a later pass through another copy.
+fn unified_pieces(address: u64, len: u64, left: bool, wc_left: bool, owner: Option<&Shadow>) -> Vec<(u64, u64)> {
     let keep = unified_back();
     if keep.is_none() && !unified_stats() {
         return if left { Vec::new() } else { vec![(address, address + len)] };
@@ -3734,7 +3741,14 @@ fn unified_pieces(address: u64, len: u64, left: bool, wc_left: bool) -> Vec<(u64
     for (a, b, c) in pieces {
         CLASS_BYTES[0][c].fetch_add(b - a, Ordering::Relaxed);
         let left_here = left || !keep.is_none_or(|k| k[c]) || wc_left && c == mem_class::WRITE_COMBINED;
-        if !left_here {
+        let aliased = left_here
+            && !left
+            && unified_alias()
+            && owner.is_some_and(|o| o.len < unified_alias_max() && shared_with_others(o, a, b));
+        if aliased {
+            ALIASED_BACK.fetch_add(b - a, Ordering::Relaxed);
+        }
+        if !left_here || aliased {
             CLASS_BYTES[1][c].fetch_add(b - a, Ordering::Relaxed);
             out.push((a, b));
         } else {
@@ -3744,9 +3758,38 @@ fn unified_pieces(address: u64, len: u64, left: bool, wc_left: bool) -> Vec<(u64
     out
 }
 
+/// Whether [`unified_pieces`] copies back what another copy holds
+/// (`VICTORY_UNIFIED_ALIAS`, on unless `0`).
+fn unified_alias() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UNIFIED_ALIAS").is_none_or(|v| v != "0"))
+}
+
+/// The copies [`unified_pieces`] looks for other holders of
+/// (`VICTORY_UNIFIED_ALIAS_MAX`, bytes, 1 MiB unless given): smaller ones.
+/// What lies over a skipped piece is always a window of 1 MiB or more; the
+/// write-combined rule has left copies of 1 MiB and more under windows on
+/// the card without a fault in the picture, the small ones under them carry
+/// what faces are skinned with.
+fn unified_alias_max() -> u64 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_UNIFIED_ALIAS_MAX").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1 << 20)
+    })
+}
+
+/// Whether a host copy other than `owner` holds any of `[a, b)`.
+fn shared_with_others(owner: &Shadow, a: u64, b: u64) -> bool {
+    peek_overlapping(a, b - a).iter().any(|s| !std::ptr::eq(Arc::as_ptr(s), owner))
+}
+
+/// Bytes declared written that the class rule would have left on the card
+/// but another copy holds, so they were copied back ([`unified_pieces`]).
+static ALIASED_BACK: AtomicU64 = AtomicU64::new(0);
+
 /// For the frame-rate line (`VICTORY_UNIFIED_STATS=1`): shader writes per
 /// memory class, MB a frame: declared, given to the copy-back, left on the
-/// host side.
+/// host side; and those copied back because another copy holds them.
 pub(crate) fn class_line(frames: f64) {
     if !unified_stats() {
         return;
@@ -3755,6 +3798,7 @@ pub(crate) fn class_line(frames: f64) {
         CLASS_BYTES[k].iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames / 1e6).collect()
     };
     let (declared, back, left) = (take(0), take(1), take(2));
+    let aliased = ALIASED_BACK.swap(0, Ordering::Relaxed) as f64 / frames / 1e6;
     if declared.iter().all(|&v| v == 0.0) {
         return;
     }
@@ -3762,7 +3806,7 @@ pub(crate) fn class_line(frames: f64) {
         mem_class::NAMES.iter().zip(v).map(|(n, v)| format!("{n} {v:.1}")).collect::<Vec<_>>().join(", ")
     };
     tracing::info!(
-        "unified memory: shader writes per frame by memory class, MB: declared [{}]; to copy back [{}]; left on the host side [{}]",
+        "unified memory: shader writes per frame by memory class, MB: declared [{}]; to copy back [{}]; left on the host side [{}]; copied back as another copy holds them {aliased:.1}",
         row(&declared),
         row(&back),
         row(&left)
@@ -4065,14 +4109,47 @@ fn wc_no_back() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
 }
 
+/// With `VICTORY_UNIFIED_BACK`: whether the write-combined size rule takes
+/// the write-combined pieces of any copy it applies to, not only copies all
+/// of whose memory is write-combined (`VICTORY_WC_PIECES=1`). The title's
+/// main graphics pool is one buffer over shader code, write-combined and
+/// non-coherent regions: its copies were never left on the card.
+fn wc_pieces() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_PIECES").is_some_and(|v| v == "1" || v == "2"))
+}
+
+/// `VICTORY_WC_PIECES=2`: the size rule takes write-combined pieces of any
+/// copy at least that big, in the card's memory or not.
+fn wc_pieces_any() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_PIECES").is_some_and(|v| v == "2"))
+}
+
+/// Whether [`wc_no_back`]'s size rule also takes copies in the PC's memory
+/// (`VICTORY_WC_NO_BACK_PC=1`; off: only copies in the card's memory, as
+/// before). What shaders write there stays in the copy as it does on the
+/// card; the title's CPU does not see it.
+fn wc_no_back_pc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK_PC").is_some_and(|v| v == "1"))
+}
+
 /// The smallest copy whose shader writes [`wc_no_back`] leaves on the card,
-/// in bytes (`VICTORY_WC_NO_BACK_MIN_KB`, 0 unset: all). With every copy
+/// in bytes (`VICTORY_WC_NO_BACK_MIN_KB`, or `VICTORY_WC_NO_BACK_MIN_BYTES`; 0 unset: all). With every copy
 /// left, the 4070 SUPER's cutscenes went near black (run xd-wcnoback,
 /// 2026-11-26: small results the title reads back, such as exposure, came
 /// back stale) while most of the saving is in a few ranges of hundreds of MB.
 fn wc_no_back_min() -> u64 {
     static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MIN.get_or_init(|| {
+        // `VICTORY_WC_NO_BACK_MIN_BYTES` takes precedence: what the title
+        // reads back from write-combined memory (exposure) lies in copies of
+        // 64-256 bytes, so a floor of 256 bytes or more keeps it coming back
+        // while the many small copies above it stay on the card.
+        if let Some(bytes) = std::env::var("VICTORY_WC_NO_BACK_MIN_BYTES").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            return bytes;
+        }
         std::env::var("VICTORY_WC_NO_BACK_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) * 1024
     })
 }
@@ -5598,10 +5675,14 @@ impl Shadow {
         // `VICTORY_UNIFIED_BACK`: the memory class of each piece decides.
         if unified_back().is_some() {
             self.written.store(true, Ordering::Relaxed);
-            let wc_left = (self.card.is_some() && wc_no_back_cutoff().is_some_and(|min| self.len >= min)
-                || self.mapped && !self.window)
-                && self.write_combined();
-            for (a, b) in unified_pieces(address, len.min(self.left(address)), false, wc_left) {
+            let wc_left = if wc_pieces_any() {
+                wc_no_back_cutoff().is_some_and(|min| self.len >= min) || self.mapped && !self.window
+            } else {
+                (self.card.is_some() && wc_no_back_cutoff().is_some_and(|min| self.len >= min)
+                    || self.mapped && !self.window)
+                    && (wc_pieces() || self.write_combined())
+            };
+            for (a, b) in unified_pieces(address, len.min(self.left(address)), false, wc_left, Some(self)) {
                 list.defer_gpu_write(self, a as usize, (b - a) as usize);
             }
             return;
@@ -5610,20 +5691,22 @@ impl Shadow {
         // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
         // on the card.
-        if (self.card.is_some() && wc_no_back_cutoff().is_some_and(|min| self.len >= min) || self.mapped && !self.window)
+        if (self.card.is_some() && wc_no_back_cutoff().is_some_and(|min| self.len >= min)
+            || wc_no_back_pc() && self.card.is_none() && !self.mapped && wc_no_back_cutoff().is_some_and(|min| self.len >= min)
+            || self.mapped && !self.window)
             && self.write_combined()
         {
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
             if unified_stats() {
-                unified_pieces(address, len.min(self.left(address)), true, false);
+                unified_pieces(address, len.min(self.left(address)), true, false, None);
             }
             return;
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
         if unified_stats() {
-            unified_pieces(address, len, false, false);
+            unified_pieces(address, len, false, false, None);
         }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
@@ -5645,22 +5728,28 @@ impl Shadow {
                 return;
             }
             self.written.store(true, Ordering::Relaxed);
-            let wc_left = (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
-                && self.write_combined();
-            for (a, b) in unified_pieces(address, len, false, wc_left) {
+            let wc_left = if wc_pieces_any() {
+                wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window
+            } else {
+                (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
+                    && (wc_pieces() || self.write_combined())
+            };
+            for (a, b) in unified_pieces(address, len, false, wc_left, Some(self)) {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, b - a, pipeline);
                 list.defer_gpu_write(self, a as usize, (b - a) as usize);
             }
             return;
         }
-        if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
+        if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min()
+            || wc_no_back_pc() && self.card.is_none() && !self.mapped && wc_no_back() && self.len >= wc_no_back_min()
+            || self.mapped && !self.window)
             && self.write_combined()
         {
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
             if unified_stats() {
-                unified_pieces(address, len.min(self.left(address)), true, false);
+                unified_pieces(address, len.min(self.left(address)), true, false, None);
             }
             return;
         }
@@ -5669,7 +5758,7 @@ impl Shadow {
             return;
         }
         if unified_stats() {
-            unified_pieces(address, len, false, false);
+            unified_pieces(address, len, false, false, None);
         }
         if gpu_ro_skip()
             && let Some(ranges) = writable_subranges(address, len)
