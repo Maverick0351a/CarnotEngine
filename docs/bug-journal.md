@@ -11,10 +11,16 @@
   went from 3.4 to 6.6 ms a frame, with the fresh buffers counted there, and page-ins were
   2-4 times as many. Under pressure the spares now keep, of each size, as many as were in
   use at once in the last 10 sweeps (`VICTORY_SEND_KEEP_SECONDS`; `0` is the floor alone,
-  as before), or the hot floor if that keeps more; all go at critical commit as before, and
-  the small host's cap (`kept`) is unchanged. Those let go are released on a thread of their
-  own (`victory-send-free`), not on the submitting thread, and a line at the sweep says what
-  was made and let go when anything was.
+  as before), within a line of bytes: what the last sweep's frames needed at once (which
+  the next frames make again if it goes), and of what the window's busiest moment needed
+  beyond that only `kept` scaled by the share of 8 GiB of RAM that is free; or the hot floor
+  if that keeps more. A first cut without the line kept a burst's two buffers (640 MiB made
+  in one sweep of a walk) for the whole window on a 32 GB PC that paged heavily. Past
+  64 MiB send memory is made in 64 MiB steps, not by doubles (512 MiB for a request just
+  past 256). All go at critical commit as before, and the small host's cap (`kept`) is
+  unchanged. Those let go are released on a thread of their own (`victory-send-free`), not
+  on the submitting thread, and a line at the sweep says what was made and let go when
+  anything was.
 
 ## 2026-11-29, local time
 
