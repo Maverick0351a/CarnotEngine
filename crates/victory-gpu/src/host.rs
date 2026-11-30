@@ -2131,6 +2131,8 @@ pub(crate) struct HostList {
     list7: Option<ID3D12GraphicsCommandList7>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    pub(crate) queries: Mutex<crate::query::Recording>,
+    query_readback: OnceLock<Option<(ID3D12Resource, usize)>>,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -7774,6 +7776,8 @@ impl Host {
                 indirects,
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
+                queries: Mutex::default(),
+                query_readback: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
@@ -11011,6 +11015,9 @@ impl HostList {
         self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
         self.leave_mesh();
+        if crate::query::enabled() {
+            self.queries.lock().unwrap_or_else(|e| e.into_inner()).close(&self.list);
+        }
         self.twins_to_depth(false);
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -11201,6 +11208,9 @@ impl HostList {
         self.recycle_read_backs();
         self.deferred().clear();
         self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
+        if crate::query::enabled() {
+            *self.queries.lock().unwrap_or_else(|e| e.into_inner()) = crate::query::Recording::default();
+        }
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.alias_tracker.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -12213,6 +12223,16 @@ impl HostList {
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
         self.deferred().writes.push((dst as usize, what, bytes));
+    }
+
+    pub(crate) fn query_readback(&self) -> Option<(&ID3D12Resource, usize)> {
+        self.query_readback.get_or_init(crate::query::readback).as_ref().map(|(buffer, data)| (buffer, *data))
+    }
+
+    pub(crate) fn taint_queries(&self) {
+        if crate::query::enabled() {
+            self.queries.lock().unwrap_or_else(|e| e.into_inner()).taint();
+        }
     }
 
     /// A mapped upload buffer of at least `size` bytes, alive until the list

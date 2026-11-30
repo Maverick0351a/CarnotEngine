@@ -1128,6 +1128,15 @@ extern "system" fn resume_x(_: This) -> HRESULT {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Written {
     Value(u64),
+    #[cfg(windows)]
+    OcclusionFallback(u64),
+    #[cfg(windows)]
+    InvalidateOcclusion,
+    /// Address in the originating host list's retained readback buffer.
+    #[cfg(windows)]
+    PublishOcclusion { address: usize, kind: u32 },
+    #[cfg(windows)]
+    ResolveOcclusion { slot: usize, kind: u32, visible: u64 },
     /// The GPU clock: [`TIMESTAMP_FREQUENCY`] ticks per second since the
     /// process started (our GPU work is done on the CPU's timeline).
     GpuTimestamp,
@@ -1157,6 +1166,38 @@ impl Written {
                 return;
             }
             Written::Value(v) => v,
+            #[cfg(windows)]
+            Written::OcclusionFallback(v) => {
+                crate::query::note_result(false);
+                v
+            }
+            #[cfg(windows)]
+            Written::InvalidateOcclusion => {
+                // SAFETY: this list retains the slot until its completion writes run.
+                unsafe { &*at.cast::<crate::query::Slot>() }.invalidate();
+                return;
+            }
+            #[cfg(windows)]
+            Written::PublishOcclusion { address, kind } => {
+                let healthy = crate::host::host_made().is_some_and(|host| {
+                    // SAFETY: read-only status query on our live device.
+                    unsafe { host.device.GetDeviceRemovedReason() }.is_ok()
+                });
+                if healthy {
+                    // SAFETY: the submission has completed and its list owns the mapped slot.
+                    let value = unsafe { (address as *const u64).read() };
+                    // SAFETY: the list retains the result slot through completion as well.
+                    unsafe { &*at.cast::<crate::query::Slot>() }.publish(kind, value);
+                }
+                return;
+            }
+            #[cfg(windows)]
+            Written::ResolveOcclusion { slot, kind, visible } => {
+                // SAFETY: the resolving list retains the slot through completion.
+                let measured = unsafe { &*(slot as *const crate::query::Slot) }.result(kind);
+                crate::query::note_result(measured.is_some());
+                measured.unwrap_or(visible)
+            }
             Written::GpuTimestamp => {
                 let now = gpu_clock();
                 #[cfg(all(windows, feature = "diagnostics"))]
