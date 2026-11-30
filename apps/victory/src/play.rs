@@ -132,6 +132,27 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SAMPLED_EVICT", "0"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
+    // The set the 2026-11-30 native 1440p route benches ran with (route2,
+    // DLAA, every run recorded and checked frame by frame): 15.7 fps without
+    // it, 17.4-18.4 with it (stack9), dips 12.7-15.7 instead of 8.8-10.
+    ("VICTORY_CARD_ALL", "1"),
+    ("VICTORY_UAV_FOLD", "1"),
+    ("VICTORY_WAIT_SHARE", "1"),
+    ("VICTORY_QUIET_WAITS", "1"),
+    ("VICTORY_COMPILE_MEMORY", "0"),
+    ("VICTORY_TEXTURE_SOFT_MB", "3000"),
+    ("VICTORY_LAZY_COMPARE_MB", "64"),
+    ("VICTORY_LAZY_NARROW", "1"),
+    ("VICTORY_TABLE_SAME", "1"),
+    ("VICTORY_CARD_CPU_FILE", "1"),
+    // Shader writes copied back only in these memory classes (#3838): copy-back
+    // 12.9 -> 10 ms, +1 fps here, confirmed on a 5070 Ti, 5090 and 4080 SUPER.
+    // Not used with hardware ray tracing (DXR lighting swapped every frame).
+    // MIN_BYTES 1024: smaller write-combined results (exposure) still come back.
+    ("VICTORY_UNIFIED_BACK", "wc,coherent,cpu-only,unknown"),
+    ("VICTORY_WC_PIECES", "2"),
+    ("VICTORY_WC_NO_BACK_PC", "1"),
+    ("VICTORY_WC_NO_BACK_MIN_BYTES", "1024"),
 ];
 
 /// Settings a start keeps from its surroundings; every other
