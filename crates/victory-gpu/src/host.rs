@@ -12759,6 +12759,105 @@ impl HostList {
         self.deferred().retired_uavs.extend(between);
     }
 
+    /// Records a cross-family texture-to-texture copy through a pooled
+    /// `D3D12_HEAP_TYPE_DEFAULT` scratch buffer (`UAV_SPARE`) when two textures
+    /// share block size and layout (e.g. `BC3_TYPELESS` into a `BC7_TYPELESS`
+    /// placed twin) but belong to different DXGI typeless families, which D3D12
+    /// `CopyTextureRegion` forbids directly (`0x80070057` on `Close`).
+    ///
+    /// The buffer starts in `COMMON`, transitions `COMMON -> COPY_DEST ->
+    /// COPY_SOURCE`, and is pushed onto `between_uavs` so [`HostList::close`]
+    /// returns it to `COMMON` before recycling into `UAV_SPARE`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn copy_texture_via_bounce(
+        &self,
+        host: &Host,
+        dst: &ID3D12Resource,
+        dst_sub: u32,
+        x: u32,
+        y: u32,
+        z: u32,
+        src: &ID3D12Resource,
+        src_sub: u32,
+        source_box: Option<*const D3D12_BOX>,
+        src_typed: u32,
+        dst_typed: u32,
+        width: u32,
+        height: u32,
+        depth: u32,
+        row_pitch: u32,
+        total_bytes: u64,
+    ) -> bool {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        if total_bytes == 0 || width == 0 || height == 0 || depth == 0 || row_pitch == 0 {
+            return false;
+        }
+        let alloc = uav_pool::uav_bucket_size(total_bytes);
+        let Some(scratch) = uav_pool::take_uav(host, alloc) else {
+            return false;
+        };
+        let to_scratch = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed COM handle for the synchronous CopyTextureRegion call;
+            // `scratch` stays alive until pushed onto `between_uavs` below.
+            pResource: unsafe { std::mem::transmute_copy(&scratch) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT(src_typed as i32),
+                        Width: width,
+                        Height: height,
+                        Depth: depth,
+                        RowPitch: row_pitch,
+                    },
+                },
+            },
+        };
+        let from_src = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed COM handle; `src` is live for the duration of the call.
+            pResource: unsafe { std::mem::transmute_copy(src) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: src_sub },
+        };
+        let to_dst = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed COM handle; `dst` is live for the duration of the call.
+            pResource: unsafe { std::mem::transmute_copy(dst) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: dst_sub },
+        };
+        let from_scratch = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed COM handle; `scratch` is live until `HostList::reset`.
+            pResource: unsafe { std::mem::transmute_copy(&scratch) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT(dst_typed as i32),
+                        Width: width,
+                        Height: height,
+                        Depth: depth,
+                        RowPitch: row_pitch,
+                    },
+                },
+            },
+        };
+        let to_dest = [transition(&scratch, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)];
+        let to_src = [transition(&scratch, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)];
+        // SAFETY: an open command list, live resources in matching states
+        // (`src` in COPY_SOURCE, `dst` in COPY_DEST, `scratch` transitioned
+        // COMMON -> COPY_DEST -> COPY_SOURCE), and validated footprint bounds.
+        unsafe {
+            self.list.ResourceBarrier(&to_dest);
+            self.list.CopyTextureRegion(&to_scratch, 0, 0, 0, &from_src, source_box);
+            self.list.ResourceBarrier(&to_src);
+            self.list.CopyTextureRegion(&to_dst, x, y, z, &from_scratch, None);
+        }
+        self.deferred().between_uavs.push((scratch, alloc));
+        true
+    }
+
     /// Before the list closes: the scratch buffers of the batched clamps go
     /// back to the common state, where the next recording expects them.
     fn batches_common(&self) {
