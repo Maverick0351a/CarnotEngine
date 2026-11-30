@@ -1962,7 +1962,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     for (shadow, from, to) in ranges.ranges() {
         views += 1;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
+        let span = spans.entry(key).or_insert_with(|| {
+            crate::shadow::heap_used(shadow);
+            (shadow.clone(), *from, *to)
+        });
         span.1 = span.1.min(*from);
         span.2 = span.2.max(*to);
     }

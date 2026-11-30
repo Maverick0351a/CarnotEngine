@@ -389,7 +389,7 @@ impl Pending {
     /// Whether it goes to the screen list and waits up to the screen's
     /// budget.
     fn waits_as_screen(&self) -> bool {
-        (self.screen || self.character) && screens_first()
+        (self.screen || self.character || (self.graphics.is_some() && wait_all())) && screens_first()
     }
 
     fn make(&self) {
@@ -584,6 +584,20 @@ fn screens_first() -> bool {
 fn character_wait() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CHARACTER_WAIT").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_PIPELINE_WAIT_ALL` (on; `0` off): every draw waits for its
+/// pipeline as passes over the screen do ([`screen_budget`], 10 s a frame),
+/// instead of being dropped once the frame's half second of budget is spent.
+/// Dropped, a draw is missing from the picture until a worker has made its
+/// pipeline: whole stands of trees went from the islands for about a second
+/// and came back (user's clip, 2026-11-30), as bodies did before
+/// [`character_wait`]. A hitch once (the library has the pipeline the next
+/// run) against a picture with things missing. While it is on, waits stop
+/// once a frame is held 20 s ([`held_limit`]), under the title's 30 s watchdog.
+fn wait_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_ALL").is_none_or(|v| v != "0"))
 }
 
 /// Skinned pipelines seen ([`character_wait`]).
@@ -984,11 +998,12 @@ pub(crate) fn presented() {
 fn held_limit() -> Option<Duration> {
     static LIMIT: OnceLock<Option<Duration>> = OnceLock::new();
     *LIMIT.get_or_init(|| {
-        let millis = std::env::var("VICTORY_HELD_FRAME_MS")
-            .ok()?
-            .trim()
-            .parse::<u64>()
-            .ok()?;
+        // With every draw waiting ([`wait_all`]): 20 s unless set.
+        let millis = match std::env::var("VICTORY_HELD_FRAME_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            Some(ms) => ms,
+            None if wait_all() => 20_000,
+            None => return None,
+        };
         tracing::info!(millis, "pipeline waits stop once a frame is held this long");
         (millis > 0).then(|| Duration::from_millis(millis))
     })

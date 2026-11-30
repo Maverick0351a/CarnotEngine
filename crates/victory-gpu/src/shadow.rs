@@ -9501,6 +9501,29 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// A window the pass over the heap brought up to date for slots that shaders
+/// pick by index (`draw.rs`, `heap_buffer_pass`) counts as asked for in this
+/// frame, as one a draw names does ([`loose`]'s note). The pass keeps the
+/// copies it found from pass to pass and looks a slot up again only when it
+/// is written (or every 16 passes), so without this the windows read only
+/// through the heap looked cold to [`card_late`] and [`let_go_idle`] however
+/// often the mesh shaders read them (issue 4036: 266 windows, 1,140 MB, all
+/// left in the PC's memory). `VICTORY_HEAP_WINDOWS_USED=0` leaves it out.
+pub(crate) fn heap_used(shadow: &Shadow) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_WINDOWS_USED").is_none_or(|v| v != "0")) || !shadow.window {
+        return;
+    }
+    let now = crate::host::moment();
+    let was = shadow.used.load(Ordering::Relaxed);
+    if was != now {
+        shadow.used.store(now, Ordering::Relaxed);
+        if was >> 32 != now >> 32 {
+            shadow.frames.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = named_window(address, end, unsized_ask, window(), reach());
