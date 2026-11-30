@@ -4284,6 +4284,27 @@ impl HostHeap {
             .collect()
     }
 
+    /// [`HostHeap::slots_showing`] again for one slot found there, when the
+    /// look ran a while ago (`crate::resource` slot eviction aside,
+    /// `VICTORY_SLOT_EVICT_ASIDE`; memory stack by skornuta,
+    /// skornuta/victory-memory-stack 57fb136, GPL-3.0): it still keeps the
+    /// host texture `raw`, no draw's table showed it after frame `cutoff`,
+    /// and it is still of the kind it was found to be: a title slot a draw
+    /// makes again by itself, or (`indexed`) one shaders pick by index.
+    pub(crate) fn slot_still_evictable(&self, index: u32, raw: usize, indexed: bool, frame: u64, cutoff: u64) -> bool {
+        let Some(slot) = self.kept.get(index as usize) else {
+            return false;
+        };
+        let keeps = {
+            // (A lock to a slot: see `kept`.)
+            let r = slot.lock().unwrap_or_else(|e| e.into_inner());
+            r.as_ref().is_some_and(|r| windows::core::Interface::as_raw(r) as usize == raw)
+        };
+        let title = index < self.count && !self.sampler;
+        let ok = title && tabled_out() && self.tabled_stamp(index) != 0;
+        keeps && !seen_since(self.tabled_stamp(index), cutoff, frame) && if indexed { title && !ok } else { ok }
+    }
+
     /// Title slot `index`, picked by index, was put back to null by slot
     /// eviction and a shader has read it since (`crate::sampled`): it is
     /// queued as a title write now is, so that the pass over textures

@@ -2039,6 +2039,37 @@ pub(crate) fn evictable_slots(
     )
 }
 
+/// For slot eviction aside (`crate::resource`, `VICTORY_SLOT_EVICT_ASIDE`):
+/// whether every one of `slots` (heap, index, picked by index), found by
+/// [`evictable_slots`] a while ago to show host texture `raw`, still does
+/// and may still be put back to waiting
+/// ([`host::HostHeap::slot_still_evictable`]); with a slot picked by index
+/// among them, also that no shader marked any of them since `cutoff`
+/// (`crate::sampled`), as [`evictable_slots`] asked. A heap gone since: no.
+#[cfg(windows)]
+pub(crate) fn slots_still_evictable(raw: usize, slots: &[(usize, u32, bool)], frame: u64, cutoff: u64) -> bool {
+    let indexed = slots.iter().any(|&(_, _, indexed)| indexed);
+    if indexed && !crate::sampled::evict_on() {
+        return false;
+    }
+    // (The heaps stay while the lock is held: `mirror`.)
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    slots.iter().all(|&(at, index, by_index)| {
+        if !heaps.iter().any(|&(_, _, h)| h == at) {
+            return false;
+        }
+        if indexed && crate::sampled::sampled_since(index, cutoff).unwrap_or(true) {
+            return false;
+        }
+        // SAFETY: a registered heap, live while the lock is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        heap.host
+            .get()
+            .and_then(|h| h.as_ref())
+            .is_some_and(|host| host.slot_still_evictable(index, raw, by_index, frame, cutoff))
+    })
+}
+
 /// Puts the slots of title texture `resource` back to waiting for its host
 /// copy ([`evictable_slots`]): null now, made again when the texture is
 /// ([`make_waiting`]) or after the draw that reads them through a table.
