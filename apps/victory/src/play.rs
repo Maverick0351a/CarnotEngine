@@ -139,20 +139,20 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_UAV_FOLD", "1"),
     ("VICTORY_WAIT_SHARE", "1"),
     ("VICTORY_QUIET_WAITS", "1"),
-    ("VICTORY_COMPILE_MEMORY", "0"),
+    // Not VICTORY_COMPILE_MEMORY=0 (it was in v2026.11.30.01): without the
+    // memory admission the warm-up's 8 processes compile at once on 16 GB PCs
+    // (issue 4017 suspect); its gain here was within noise (16.2 vs 15.7 fps).
     ("VICTORY_TEXTURE_SOFT_MB", "3000"),
     ("VICTORY_LAZY_COMPARE_MB", "64"),
     ("VICTORY_LAZY_NARROW", "1"),
     ("VICTORY_TABLE_SAME", "1"),
     ("VICTORY_CARD_CPU_FILE", "1"),
-    // Shader writes copied back only in these memory classes (#3838): copy-back
-    // 12.9 -> 10 ms, +1 fps here, confirmed on a 5070 Ti, 5090 and 4080 SUPER.
-    // Not used with hardware ray tracing (DXR lighting swapped every frame).
-    // MIN_BYTES 1024: smaller write-combined results (exposure) still come back.
-    ("VICTORY_UNIFIED_BACK", "wc,coherent,cpu-only,unknown"),
-    ("VICTORY_WC_PIECES", "2"),
-    ("VICTORY_WC_NO_BACK_PC", "1"),
-    ("VICTORY_WC_NO_BACK_MIN_BYTES", "1024"),
+    // Not the #3838 copy-back classes (VICTORY_UNIFIED_BACK with WC_PIECES=2,
+    // WC_NO_BACK_PC=1, WC_NO_BACK_MIN_BYTES=1024; on in v2026.11.30.01): shader
+    // writes left on the card in write-combined memory pulled faces and hair
+    // to a point on every card, Series S and X, RT on and off (#4028 #4055
+    // #4012 #4024 #4038 #4058; none on .29.05), the fault the UNIFIED_ALIAS
+    // note in shadow.rs describes. Their gain was 1 fps.
 ];
 
 /// Settings a start keeps from its surroundings; every other
