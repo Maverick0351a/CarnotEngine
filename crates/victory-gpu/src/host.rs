@@ -3549,6 +3549,25 @@ pub(crate) fn scratch_wb(host: &Host) -> bool {
     })
 }
 
+/// Whether a list's own scratch chunks (the constants and small data its
+/// commands read, [`HostList::scratch`]) lie in card memory the CPU maps
+/// (`D3D12_HEAP_TYPE_GPU_UPLOAD`, a resizable BAR) where the host has it
+/// (`VICTORY_SCRATCH_CARD=1`; off by default).
+///
+/// The CPU writes scratch and only shaders read it. In the PC's memory, as
+/// [`scratch_wb`] puts it on discrete NVIDIA cards, every load a shader does
+/// of it crosses the bus. On an RTX 5080 (`host::bus`) shaders read the PC's
+/// memory at 32 GB/s and card memory the CPU maps at 925 GB/s, while the CPU
+/// writes either at 29-32 GB/s. Replayed (capture of a frame of play, Series
+/// X), the 196 scratch chunks of the frame (162 of 256 KiB, 34 of 4 MiB) in
+/// the card's memory took the card's time from 27.52 to 25.19 ms. The CPU
+/// must not read the chunks back: it reads card memory at 0.09 GB/s.
+/// Shared scratch, which the card's own steps fill, and the write-combined
+/// chunks of streaming callers stay where they were.
+fn scratch_card(host: &Host) -> bool {
+    crate::asked_for!("VICTORY_SCRATCH_CARD") && host.mapped_card_memory()
+}
+
 /// Picks a kept chunk of `size` bytes from `spare`: write-combined callers
 /// (`wb == false`) only take write-combined chunks; write-back callers prefer
 /// write-back chunks and reuse write-combined fallback chunks when none exist.
@@ -3591,7 +3610,12 @@ fn take_chunk_kind(host: &Host, size: u64, wb: bool, shared: bool) -> Option<(Ch
             return Some((chunk, size));
         }
     }
-    let (buffer, data, actual_wb) = if shared {
+    // (Write-combined chunks, `wb` false, are streaming callers' copy
+    // sources, read once: they stay in upload memory.)
+    let card = if wb && !shared && scratch_card(host) { host.mapped_card_buffer(size, false) } else { None };
+    let (buffer, data, actual_wb) = if let Some((b, d)) = card {
+        (b, d, wb)
+    } else if shared {
         let (b, d) = host.shared_buffer(size)?;
         (b, d, false)
     } else {
@@ -12557,7 +12581,12 @@ impl HostList {
         if len > SCRATCH_CHUNK {
             drop(s);
             // One-shot streaming allocation (>4 MiB): stay write-combined for upload scratch to avoid L3 eviction.
-            let (buffer, data) = if shared { host.shared_buffer(len)? } else { host.upload_buffer(len)? };
+            let card = if shared || !scratch_card(host) { None } else { host.mapped_card_buffer(len, false) };
+            let (buffer, data) = match card {
+                Some(made) => made,
+                None if shared => host.shared_buffer(len)?,
+                None => host.upload_buffer(len)?,
+            };
             name(&buffer, || format!("list {}scratch {len:#x}", if shared { "shared " } else { "" }));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
