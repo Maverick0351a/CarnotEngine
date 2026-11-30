@@ -1,5 +1,29 @@
 # GPU residency bug journal
 
+## 2026-11-30, local time
+
+- **The submission send spares were made again every second on a 32 GB PC.** 158d3177
+  trimmed them to the 16 MiB hot floor at every sweep under host memory pressure, and with
+  the title at ~31 GB private a 32 GB PC is under pressure for good (free RAM under 5 GB),
+  while a frame sends ~46 MB (`VICTORY_SEND_OWN`): the next frames made the upload buffers
+  of 8-64 MiB again. Walking (RTX 5080, 9800X3D, Series X at 1440p) the trim took ~71 ms of
+  the sweep each second, single sweeps 79-98 ms of the submitting thread; the card copies
+  went from 3.4 to 6.6 ms a frame, with the fresh buffers counted there, and page-ins were
+  2-4 times as many. Under pressure the spares now keep, whatever RAM is free, of each size
+  as many as were in use at once in the last 10 sweeps (`VICTORY_SEND_KEEP_SECONDS`; `0` is
+  the floor alone, as before), so a size shrinks only when it went unused for the whole
+  window, and at least what the window's busiest moment needed at once less what is in use
+  at the sweep, or the hot floor; only spares beyond that are held to `kept` scaled by the
+  share of 8 GiB of RAM that is free. Holding all of them to that scaled line brought the
+  churn back, since play leaves 0.1-0.8 GB free on that PC: 524 buffers made and 522 let go
+  in 300 s (19.5 GiB each way) against 7 and 6, card copies 3.4 to 5.0 ms. Send memory past
+  256 MiB (world load: one of 2112 MiB) is made at its own size and let go as soon as its
+  submission has run, never kept: kept, a burst's buffers held 640 MiB for the window on a
+  PC that paged heavily. From 64 to 256 MiB it is made in 64 MiB steps, not by doubles. All
+  go at critical commit as before, and the small host's cap (`kept`) is unchanged. Those
+  let go are released on a thread of their own (`victory-send-free`), not on the submitting
+  thread, and a line at the sweep says what was made and let go when anything was.
+
 ## 2026-11-29, local time
 
 - **#1496, a refused first upload does not spend the window.** The first-upload window set

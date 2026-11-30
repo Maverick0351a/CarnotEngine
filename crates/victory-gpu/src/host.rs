@@ -928,6 +928,8 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
+    // (Every sweep: the send memory in use lately, which its trim keeps.)
+    send::tick();
     let pressured = crate::residency::pressured();
     if pressured {
         if idle_reclaim() {
