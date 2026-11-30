@@ -3801,7 +3801,7 @@ impl State {
         n[0] = 1;
         for index in self.bake_sources(p, heap) {
             let Some(handle) = heap.handle(index) else { continue };
-            let Some((view, key)) = host.prepare_bake_slot(index, handle) else { continue };
+            let Some((view, key)) = host.prepare_texture_slot(index, handle) else { continue };
             n[1] += 1;
             let placed = crate::descriptor::host::placed_texture(&view);
             let resource = match placed.as_ref().or(Some(&view)) {
@@ -4532,7 +4532,10 @@ impl State {
             let mut is_texture = false;
             let mut first_upload = false;
             // The view the slot holds now, read once for the looks below.
-            let held = rest(1, || heap.handle(index).and_then(crate::descriptor::view));
+            let (held, held_key) = rest(1, || {
+                heap.handle(index).and_then(|handle| host.prepare_texture_slot(index, handle))
+                    .map_or((None, None), |(view, key)| (Some(view), Some(key)))
+            });
             if let Some(View::Placed(false, resource, desc)) = &held && resource[0] != 1 {
                 is_texture = true;
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
@@ -4713,20 +4716,21 @@ impl State {
                 && !sync_bake
                 && crate::descriptor::host::show_after()
                 && rest(1, || heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle)));
-            let (view, bake_key) = timed(6, || {
+            let (view, upload_key) = timed(6, || {
                 if sync_bake {
-                    match heap.handle(index).and_then(|handle| host.prepare_bake_slot(index, handle)) {
+                    match heap.handle(index).and_then(|handle| host.prepare_texture_slot(index, handle)) {
                         Some((view, key)) => (Some(view), Some(key)),
                         None => (None, None),
                     }
                 } else if shows_other || late {
                     // The view read at the start of this slot's turn (read
                     // again, the views' table was asked twice a slot).
-                    (held.clone(), None)
+                    (held, held_key)
                 } else {
                     (heap.handle(index).and_then(|handle| host.mirror(index, handle, true)), None)
                 }
             });
+            let bake_key = if sync_bake { upload_key } else { None };
             // (`nothing`: the slot has nothing to bring up to date.)
             let at_once = |nothing: bool| {
                 if (late || bake_key.is_some()) && let Some(handle) = heap.handle(index) {
@@ -4797,8 +4801,8 @@ impl State {
                     }
                     // Its bytes are in, or on the way there in a list before.
                     if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
-                        if let Some(handle) = heap.handle(index) {
-                            shown(1, || host.texture_slot_show_after(list, index, handle));
+                        if let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
+                            shown(1, || host.texture_slot_show_after(list, index, handle, key));
                         }
                     } else {
                         at_once(false);
@@ -4831,8 +4835,8 @@ impl State {
                 use crate::texture::ahead::Taken;
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
                 rest(3, || {
-                    if let Some(handle) = heap.handle(index) {
-                        host.texture_slot_show_ahead(job, index, handle);
+                    if let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
+                        host.texture_slot_show_ahead(job, index, handle, key);
                     }
                     if let Taken::New(job) = ahead {
                         crate::texture::ahead::send(job);
@@ -4869,11 +4873,11 @@ impl State {
                 }
                 sync.publish.push((index, handle, key));
             }
-            if shows_other && let Some(handle) = heap.handle(index) {
-                shown(2, || host.texture_slot_flip(list, index, handle));
+            if shows_other && let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
+                shown(2, || host.texture_slot_flip(list, index, handle, key));
             }
-            if late && let Some(handle) = heap.handle(index) {
-                shown(1, || host.texture_slot_show_after(list, index, handle));
+            if late && let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
+                shown(1, || host.texture_slot_show_after(list, index, handle, key));
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()

@@ -4286,28 +4286,27 @@ impl HostHeap {
         matches!((view(shown), view(key)), (Some(a), Some(b)) if same_placed_texture(&a, &b))
     }
 
-    /// Slot `index` is made from the record at `handle` (what it is now)
+    /// Slot `index` is made from the record `key` at `handle`
     /// when `list`, which holds the upload of what that view shows, has run:
     /// until then it shows what it showed. (Made at once, the frames on the
     /// card read the new view before its levels were filled.)
-    pub(crate) fn texture_slot_flip(&self, list: &crate::host::HostList, index: u32, handle: u64) {
-        self.flip(list, index, handle, None);
+    pub(crate) fn texture_slot_flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64) {
+        self.flip(list, index, handle, key, None);
     }
 
     /// The same of a slot that shows nothing of the texture the record at
     /// `handle` views, or something else: until then it shows the neutral
     /// texture ([`show_after`]).
-    pub(crate) fn texture_slot_show_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
-        if self.show_later(index, handle) {
-            self.flip(list, index, handle, Some(crate::frame::current()));
+    pub(crate) fn texture_slot_show_after(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64) {
+        if self.show_later(index, handle, key) {
+            self.flip(list, index, handle, key, Some(crate::frame::current()));
         }
     }
 
-    /// What slot `index` shows until the texture the record at `handle` views
-    /// is shown. False: it shows it, or there is none.
-    fn show_later(&self, index: u32, handle: u64) -> bool {
+    /// What slot `index` shows until the uploaded record `key` is shown.
+    /// A changed record leaves the slot and its pending work alone.
+    fn show_later(&self, index: u32, handle: u64, key: u64) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        let key = record_key(handle);
         let view = view_at(key as u32, (key >> 32) as u32);
         let (true, Some(view)) = (key != 0, view) else {
             return false;
@@ -4317,7 +4316,7 @@ impl HostHeap {
             let Some(shown) = self.made.get(index) else {
                 return false;
             };
-            if shown == key {
+            if shown == key || record_key(handle) != key {
                 return false;
             }
             // (As `mirror`.)
@@ -4343,11 +4342,11 @@ impl HostHeap {
 
     /// [`HostHeap::texture_slot_show_after`] of a texture whose upload `job`
     /// makes: shown when that has run.
-    pub(crate) fn texture_slot_show_ahead(&self, job: &crate::texture::ahead::Job, index: u32, handle: u64) {
-        if !self.show_later(index, handle) {
+    pub(crate) fn texture_slot_show_ahead(&self, job: &crate::texture::ahead::Job, index: u32, handle: u64, key: u64) {
+        if !self.show_later(index, handle, key) {
             return;
         }
-        let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
+        let heap = std::ptr::from_ref(self) as usize;
         let late = Some(crate::frame::current());
         job.then(move || {
             let flip = Flip { after: 0, heap, index, handle, key, late };
@@ -4363,20 +4362,20 @@ impl HostHeap {
             && !crate::texture::BAKING.get()
             && index < self.count
             && !self.texture_slot_made_from(index, handle)
-            && let Some(view) = super::view(handle)
+            && let Some((view, key)) = self.prepare_texture_slot(index, handle)
             && let Some(View::Shader(resource, _)) = placed_texture(&view).or(Some(view))
             && crate::resource::buffer_bytes(resource as crate::object::This).is_none()
             && crate::resource::host_resource(resource as crate::object::This).is_some_and(crate::pool::fresh)
             && !crate::texture::ahead::there(resource as crate::object::This)
         {
-            return self.texture_slot_show_after(list, index, handle);
+            return self.texture_slot_show_after(list, index, handle, key);
         }
         self.mirror(index, handle, true);
     }
 
-    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, late: Option<u64>) {
+    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, late: Option<u64>) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
-        let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
+        let heap = std::ptr::from_ref(self) as usize;
         let id = NEXT_PENDING_FLIP.fetch_add(1, Relaxed);
         let origin = (std::ptr::from_ref(list) as usize, list.epoch());
         {
@@ -4465,11 +4464,9 @@ impl HostHeap {
         key != 0 && record_key(handle) == key
     }
 
-    /// Looks up `(view, key)` for slot `index` prior to a synchronous bake
-    /// upload without replacing its current host descriptor with `neutral()`;
-    /// [`HostHeap::publish_uploaded_slot`] exposes the real descriptor and
-    /// updates `Spans`/stride tracking once the GPU copy finishes.
-    pub(crate) fn prepare_bake_slot(&self, index: u32, handle: u64) -> Option<(View, u64)> {
+    /// Reads one record for both preparing an upload and publishing its view.
+    /// The key identifies that upload even if the title later rewrites `handle`.
+    pub(crate) fn prepare_texture_slot(&self, index: u32, handle: u64) -> Option<(View, u64)> {
         if index >= self.count {
             return None;
         }
@@ -11611,6 +11608,87 @@ mod zero_alloc_tests {
 #[cfg(test)]
 mod bake_flip_tests {
     use super::*;
+
+    #[test]
+    fn stale_show_later_keeps_the_replacement_and_the_upload_key() {
+        use crate::descriptor::{HEAP_IIDS, HeapDesc, Placement, SHADER_VISIBLE, VIEWS_KIND, create_heap, release};
+        use crate::object::{S_OK, This};
+
+        #[repr(C)]
+        struct Extended(HeapDesc, Placement);
+
+        struct TitleHeap(This);
+        impl Drop for TitleHeap {
+            fn drop(&mut self) {
+                release(self.0);
+            }
+        }
+
+        // This small null limit leaves one title slot and 14 dynamic slots.
+        let (Some(device), Some(host_heap)) = (host(), HostHeap::new_with(false, 1, Some(15), None)) else {
+            eprintln!("no host adapter or descriptor heap; skipped");
+            return;
+        };
+        let extended = Extended(
+            HeapDesc { kind: VIEWS_KIND, count: 1, flags: SHADER_VISIBLE, nodes: 1 },
+            Placement { address: 0, size: 0 },
+        );
+        let mut raw = std::ptr::null();
+        assert_eq!(create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], &mut raw), S_OK);
+        let title = TitleHeap(raw);
+        let guest = crate::descriptor::heap(title.0);
+        let index = 0;
+        let handle = guest.handle(index).expect("registered descriptor slot");
+
+        // Two synthetic 2D views of equal shape, with different title backing.
+        let view = |address: u32| {
+            let mut desc = [0; 16];
+            (desc[0], desc[1], desc[2], desc[5], desc[10]) = (98, 4, 5768, 1, address);
+            View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc)
+        };
+        crate::descriptor::record(handle, view(0x10000));
+        assert_eq!(crate::descriptor::view(handle), Some(view(0x10000)));
+        let (_, uploaded) = host_heap.prepare_texture_slot(index, handle).expect("first placed view");
+        crate::descriptor::record(handle, view(0x20000));
+        assert_eq!(crate::descriptor::view(handle), Some(view(0x20000)));
+        let (_, replacement) = host_heap.prepare_texture_slot(index, handle).expect("replacement placed view");
+        assert_ne!(uploaded, replacement);
+
+        // The title recorded both descriptors while its deferred host slot was empty.
+        assert!(guest.host.set(Some(host_heap)).is_ok());
+        let heap = guest.host().expect("test host heap");
+        let list = device.new_list().expect("host list for a deferred flip");
+        let owner = std::ptr::from_ref(heap) as usize;
+        let list_address = std::ptr::from_ref(&list) as usize;
+        let pending_flip = || {
+            let pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            pending.iter().find(|p| p.origin.0 == list_address && p.flip.heap == owner && p.flip.index == index)
+                .map(|p| (p.id, p.flip.key))
+        };
+
+        // A newer guest record with an empty host slot must not inherit the old upload.
+        assert_eq!(heap.made.get(index), Some(0));
+        heap.texture_slot_show_after(&list, index, handle, uploaded);
+        assert_eq!(pending_flip(), None);
+        {
+            let _made = heap.made.lock(index);
+            heap.made.set(index, replacement);
+            heap.quick_is(index, replacement);
+        }
+        heap.texture_slot_show_after(&list, index, handle, uploaded);
+        assert_eq!(heap.made.get(index), Some(replacement));
+        assert_eq!(heap.quick[index as usize].load(Ordering::Acquire), replacement);
+        assert_eq!(pending_flip(), None);
+
+        // An upload that only schedules a flip still belongs to the first key.
+        heap.texture_slot_flip(&list, index, handle, uploaded);
+        let (id, key) = pending_flip().expect("pending upload flip");
+        assert_eq!(key, uploaded);
+        let landed = take_pending_list_flip(id).expect("upload flip");
+        FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(landed);
+        assert_eq!(heap.texture_slots_flip(), 0);
+        assert_eq!(heap.made.get(index), Some(replacement));
+    }
 
     #[test]
     fn pending_list_flips_promote_once_and_clean_up() {
