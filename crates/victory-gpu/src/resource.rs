@@ -3570,7 +3570,7 @@ struct SlotLook {
 struct SlotVictim {
     at: usize,
     raw: usize,
-    slots: Vec<(usize, u32, bool)>,
+    slots: Vec<crate::descriptor::EvictionSlot>,
 }
 
 /// [`slot_evict`]'s look at title texture `at`; the caller holds the table.
@@ -3793,9 +3793,9 @@ fn slot_apply(victims: Vec<SlotVictim>, job: &SlotJob, again: bool) -> (u64, u64
             continue;
         }
         let SlotVictim { at, raw, slots } = victim;
-        // Do not wait for a slot being made. Keep its texture even if
-        // some of its other slots were already reset.
-        let (reset, busy) = crate::descriptor::evict_slots(at, &slots);
+        // Keep the texture if a slot is busy or has changed, even if some
+        // of its other slots were already reset.
+        let (reset, changed) = crate::descriptor::evict_slots(at, raw, &slots);
         SLOT_EVICT[2].fetch_add(reset, Relaxed);
         let outcome = {
             let all = textures();
@@ -3806,10 +3806,10 @@ fn slot_apply(victims: Vec<SlotVictim>, job: &SlotJob, again: bool) -> (u64, u64
                 let r = unsafe { &*(at as *const Resource) };
                 let gone = {
                     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-                    let idle = !busy && made.as_ref().is_some_and(|(host, _)| {
+                    let idle = !changed && made.as_ref().is_some_and(|(host, _)| {
                         crate::host::long_ago(r.host.used.load(Relaxed), evict_idle_ms, frames)
                             && std::sync::Arc::strong_count(host) == 1
-                            && (!again || windows::core::Interface::as_raw(&host.texture) as usize == raw)
+                            && windows::core::Interface::as_raw(&host.texture) as usize == raw
                     });
                     if idle {
                         // As the sweep lets a copy go (`let_go_idle`).
@@ -5454,7 +5454,8 @@ mod tests {
         let kept = super::SLOT_ASIDE[4].load(Relaxed);
         let gone = super::SLOT_ASIDE[3].load(Relaxed);
         // (An address no resource has: it must not be read.)
-        let victim = super::SlotVictim { at: 0x10, raw: 0x20, slots: vec![(0x30, 1, false)] };
+        let slot = crate::descriptor::EvictionSlot { heap: 0x30, heap_id: 1, index: 1, indexed: false, key: 1 };
+        let victim = super::SlotVictim { at: 0x10, raw: 0x20, slots: vec![slot] };
         assert_eq!(super::slot_apply(vec![victim], &job, true), (0, 0));
         assert!(super::SLOT_ASIDE[4].load(Relaxed) > kept);
         assert_eq!(super::SLOT_ASIDE[3].load(Relaxed), gone);
@@ -5487,8 +5488,10 @@ mod tests {
             protect_ms: 0,
             flush: 0,
         };
-        let result = crate::descriptor::with_busy_texture_slot(|heap| {
-            let victim = super::SlotVictim { at: image as usize, raw, slots: vec![(heap, 0, false)] };
+        let result = crate::descriptor::with_texture_eviction_heap(|heap, host| {
+            let _busy = host.lock_made_for_test(0);
+            let slot = crate::descriptor::EvictionSlot { heap, heap_id: host.id(), index: 0, indexed: false, key: 0 };
+            let victim = super::SlotVictim { at: image as usize, raw, slots: vec![slot] };
             super::slot_apply(vec![victim], &job, false)
         });
         let still_made = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
@@ -5496,6 +5499,79 @@ mod tests {
         assert_eq!(resource_release(image), 0);
         assert_eq!(result, (0, 0), "a busy descriptor must retain the host texture");
         assert!(still_made);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_rewritten_texture_descriptor_survives_a_stale_eviction() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::core::Interface;
+        if crate::host::host().is_none() {
+            return;
+        }
+        let null = std::ptr::null();
+        let make = || {
+            let desc = texture(8, 8, 28, 2);
+            let mut title = null;
+            assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut title), S_OK);
+            title
+        };
+        // The same host object can also survive a rewrite to a different mip.
+        let mip1 = [28, 4, 0x1688, 0, 1, 1, 0, 0, 0, 0];
+        for same_texture in [false, true] {
+            let original = make();
+            let replacement = if same_texture { original } else { make() };
+            let (result, preserved) = crate::descriptor::with_texture_eviction_heap(|heap, host| {
+                let handle = crate::descriptor::heap(heap as This).start;
+                crate::descriptor::create_srv(null, original, null.cast(), handle);
+                assert!(host.mirror(0, handle, true).is_some());
+                let raw = {
+                    let (texture, _) = super::hosted(original, false).expect("first host texture");
+                    assert_eq!(host.shows(0, &texture.texture), Some(true));
+                    texture.texture.as_raw() as usize
+                };
+                let before = crate::descriptor::record_at(handle).unwrap();
+                let found = host.slots_showing(&std::collections::HashSet::from([raw]), 0, 0);
+                assert_eq!(found.len(), 1);
+                let (index, _, key, _, _, _) = found[0];
+                let slot = crate::descriptor::EvictionSlot { heap, heap_id: host.id(), index, indexed: false, key };
+                let victim = super::SlotVictim { at: original as usize, raw, slots: vec![slot] };
+
+                let next_view: *const [u32; 10] = if same_texture { &mip1 } else { null.cast() };
+                crate::descriptor::create_srv(null, replacement, next_view, handle);
+                assert!(host.mirror(0, handle, true).is_some());
+                assert_ne!(crate::descriptor::record_at(handle).unwrap(), before);
+                super::resource(original).host.used.store(crate::host::moment().max(1), Relaxed);
+                let job = super::SlotJob { need: 1, evict_idle_ms: 0, frames: 0, frame: 0, cutoff: 0, protect_ms: 0, flush: 0 };
+                let result = super::slot_apply(vec![victim], &job, false);
+                let (texture, _) = super::hosted(replacement, false).expect("replacement host texture");
+                let preserved = host.texture_slot_made_from(0, handle)
+                    && host.shows(0, &texture.texture) == Some(true);
+
+                let [_, view, generation] = crate::descriptor::record_at(handle).unwrap();
+                let current = crate::descriptor::EvictionSlot {
+                    heap,
+                    heap_id: host.id(),
+                    index: 0,
+                    indexed: false,
+                    key: u64::from(generation) << 32 | u64::from(view),
+                };
+                let replacement_raw = texture.texture.as_raw() as usize;
+                host.make_again(0);
+                assert!(!host.made(0));
+                assert_eq!(host.shows(0, &texture.texture), Some(true));
+                assert_eq!(crate::descriptor::evict_slots(replacement as usize, replacement_raw, std::slice::from_ref(&current)), (0, true));
+                assert!(host.mirror(0, handle, true).is_some());
+                assert_eq!(crate::descriptor::evict_slots(replacement as usize, replacement_raw, &[current]), (1, false));
+                assert!(!host.made(0));
+                (result, preserved)
+            });
+            if !same_texture {
+                assert_eq!(resource_release(replacement), 0);
+            }
+            assert_eq!(resource_release(original), 0);
+            assert_eq!((result, preserved), ((0, 0), true), "same texture: {same_texture}");
+        }
     }
 
     /// Between the lines nothing starts; over the high one eviction starts
