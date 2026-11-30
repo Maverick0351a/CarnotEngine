@@ -3990,6 +3990,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
         0
     };
     crate::shadow::write_combined_freed(at, len);
+    crate::shadow::protection_freed(at, len);
     crate::shadow::gpu_readonly_freed(at, ro_len);
     // What is in place there (`crate::inplace`) is let go as well: the
     // tables forgot it only when the runtime mapped other pages, so after a

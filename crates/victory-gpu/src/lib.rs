@@ -255,7 +255,7 @@ fn world_reached(before: u64, drawn: u64) -> bool {
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
 pub use shadow::{
-    title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_write_combined,
+    title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_protection, title_memory_write_combined,
 };
 #[cfg(windows)]
 pub use watch::{
