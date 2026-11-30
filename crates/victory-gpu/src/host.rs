@@ -802,12 +802,18 @@ fn memory_now(video: Option<[u64; 4]>) {
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
     let [budget, used, _, shared] = video.unwrap_or_default();
+    let breakdown = if std::env::var_os("VICTORY_CARD_BREAKDOWN").is_some() {
+        format!("; {}", crate::resource::breakdown())
+    } else {
+        String::new()
+    };
     tracing::info!(
-        "memory now: committed {} MB, the card's own {} MB in use of a budget of {} MB, the PC's shared with the card {} MB in use",
+        "memory now: committed {} MB, the card's own {} MB in use of a budget of {} MB, the PC's shared with the card {} MB in use{}",
         c.PagefileUsage >> 20,
         used >> 20,
         budget >> 20,
-        shared >> 20
+        shared >> 20,
+        breakdown
     );
 }
 
