@@ -5487,6 +5487,83 @@ pub(crate) fn placed_copied() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_COPIED").is_none_or(|v| v != "0"))
 }
 
+/// The subresource of a host copy that holds title subresource `sub` of a
+/// texture of `levels` levels a slice, when the copy begins at title level
+/// `base` ([`HostTexture::base`]: held levels) and holds
+/// `host_levels` levels a slice: level − base of the same slice. `None`
+/// where the copy does not hold that level (below its base, or past its
+/// last level).
+pub(crate) fn host_subresource(sub: u32, levels: u32, base: u32, host_levels: u32) -> Option<u32> {
+    let (levels, host_levels) = (levels.max(1), host_levels.max(1));
+    let (level, slice) = (sub % levels, sub / levels);
+    let held = level.checked_sub(base)?;
+    (held < host_levels).then_some(held + slice * host_levels)
+}
+
+/// Whether level `host_level` of a host texture of `host` (width, height)
+/// is as large as level `level` of a title texture of `title`: a copy the
+/// title made into that level then fits it as it fits the title's.
+pub(crate) fn same_extent(title: (u64, u32), level: u32, host: (u64, u32), host_level: u32) -> bool {
+    let side = |v: u64, l: u32| (v >> l.min(63)).max(1);
+    side(title.0, level) == side(host.0, host_level)
+        && side(u64::from(title.1), level) == side(u64::from(host.1), host_level)
+}
+
+/// The host copy of title texture `this` (made now if need be) and its
+/// subresource that holds the title's subresource `sub`
+/// ([`host_subresource`]), when that subresource is as large as the
+/// title's ([`same_extent`]). `None`: no copy, or the copy does not hold
+/// that level (a copy made into it would be one D3D12 refuses: the list
+/// does not close, 0x80070057). Title level L of a copy that begins at
+/// level B is its level L − B, not L.
+#[cfg(windows)]
+pub(crate) fn host_target<'a>(this: This, sub: u32) -> Option<(&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)> {
+    use windows::core::Interface;
+    let texture = host_resource(this)?;
+    let copy = made_copy(this)?;
+    // (Replaced between the two: asked again at the next copy.)
+    if copy.texture.as_raw() != texture.as_raw() {
+        return None;
+    }
+    let r = resource(this);
+    let levels = u32::from(r.desc.mip_levels).max(1);
+    // SAFETY: a live texture.
+    let d = unsafe { texture.GetDesc() };
+    let host_levels = u32::from(d.MipLevels).max(1);
+    let slices = if d.Dimension == windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(d.DepthOrArraySize).max(1)
+    };
+    let host_sub = host_subresource(sub, levels, copy.base, host_levels)?;
+    (host_sub / host_levels < slices
+        && same_extent((r.desc.width, r.desc.height), sub % levels, (d.Width, d.Height), host_sub % host_levels))
+    .then_some((texture, host_sub))
+}
+
+/// Copies into views placed over a texture the host copied into
+/// ([`placed_twins`]) left out because the view's host copy does not hold
+/// the level (it begins at a later one) or is laid out otherwise: since
+/// the start.
+pub(crate) static TWIN_COPIES_LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Notes one [`TWIN_COPIES_LEFT_OUT`], said for the first few.
+#[cfg(windows)]
+pub(crate) fn twin_copy_left_out(twin: This, sub: u32, why: &str) {
+    let n = TWIN_COPIES_LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_multiple_of(1024) {
+        let base = made_copy(twin).map(|c| c.base);
+        tracing::info!(
+            twin = ?twin,
+            subresource = sub,
+            base = ?base,
+            left_out = n,
+            why,
+            "a copy into a view placed over a texture the host copied into is left out: its host copy does not hold that level as the title's"
+        );
+    }
+}
+
 /// The resources [`texture_at`] made for views placed where title texture
 /// `this` lies, before the host copied into `this`, laid out alike: the same
 /// width, height and layers, the same bytes per element or block, and no
@@ -8591,5 +8668,30 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(each3[0].offset, 0);
         assert_eq!(each3[1].offset, buf_off);
         assert_eq!(each3[2].offset, lin_off);
+    /// A copy into title subresource `sub` lands in the host copy's level
+    /// `level - base` of the same slice, or nowhere: a 1024x1024 BC7
+    /// texture of 11 levels whose copy begins at level 3 (128x128, 8
+    /// levels) took a copy into title level 0 at its own level 0, which
+    /// D3D12 refuses (the list did not close, 0x80070057).
+    #[test]
+    fn a_copy_into_a_held_copy_takes_its_own_level() {
+        // Whole copies: the title's index.
+        assert_eq!(host_subresource(0, 11, 0, 11), Some(0));
+        assert_eq!(host_subresource(5, 11, 0, 11), Some(5));
+        // Begins at level 3: level 0..2 are not held, level 3 is its 0.
+        assert_eq!(host_subresource(0, 11, 3, 8), None);
+        assert_eq!(host_subresource(2, 11, 3, 8), None);
+        assert_eq!(host_subresource(3, 11, 3, 8), Some(0));
+        assert_eq!(host_subresource(10, 11, 3, 8), Some(7));
+        // Slices: the same slice of the copy (title 11 levels a slice, the
+        // copy 8): slice 2, level 4 is title 26, the copy's 2 * 8 + 1.
+        assert_eq!(host_subresource(26, 11, 3, 8), Some(17));
+        // A copy with fewer levels than the title's past its base.
+        assert_eq!(host_subresource(10, 11, 3, 5), None);
+        // Sizes: title level 3 of 1024 is the copy's level 0 of 128.
+        assert!(same_extent((1024, 1024), 3, (128, 128), 0));
+        assert!(!same_extent((1024, 1024), 0, (128, 128), 0), "the refused copy");
+        assert!(same_extent((1024, 512), 10, (128, 64), 7), "both 1x1");
+        assert!(!same_extent((1024, 1024), 3, (256, 256), 0));
     }
 }

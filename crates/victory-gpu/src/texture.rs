@@ -1031,7 +1031,13 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
     let (of_to, of_from) = unsafe { (to.GetDesc(), from.GetDesc()) };
     let layers = u32::from(of_to.DepthOrArraySize.max(1));
     let (levels_to, levels_from) = (u32::from(of_to.MipLevels.max(1)), u32::from(of_from.MipLevels.max(1)));
-    if levels_to > levels_from || layers != u32::from(of_from.DepthOrArraySize.max(1)) {
+    // Either host copy may begin at a later level than the title's (held
+    // levels): the view's level k is title level k + its base, the
+    // source's level of that is title level - its base.
+    let base = |r: This| crate::resource::made_copy(r).map_or(0, |c| c.base);
+    let (base_to, base_from) = (base(view), base(source));
+    let Some(shift) = base_to.checked_sub(base_from) else { return false };
+    if levels_to + shift > levels_from || layers != u32::from(of_from.DepthOrArraySize.max(1)) {
         return false;
     }
     let mut parts = Vec::new();
@@ -1040,7 +1046,7 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
         for level in 0..levels_to {
             let (mut a, mut b) = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(), D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default());
             let (mut rows, mut total) = (0u32, 0u64);
-            let (sf, st) = (level + layer * levels_from, level + layer * levels_to);
+            let (sf, st) = (level + shift + layer * levels_from, level + layer * levels_to);
             // SAFETY: plain queries of one subresource each.
             unsafe {
                 host.device.GetCopyableFootprints(&of_from, sf, 1, 0, Some(&mut a), Some(&mut rows), None, Some(&mut total));
