@@ -1141,3 +1141,110 @@ fn divergent_broadcast_quad_read_is_guarded() {
     l.quad_read(x, [0, 1, 2, 3]);
     assert_eq!(l.s.m.call_args(ballot).count(), 1, "the identity path added a guard");
 }
+
+/// Lowers a pixel program of `words` (wave32, no inputs or outputs).
+fn lower_pixel(words: &[u32]) -> Result<Lowered, crate::ShaderError> {
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, false, 8).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let io = io::raise(&p, &native).unwrap();
+    lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    })
+}
+
+/// `s_mov_b32 s2, 0`, then a loop adding 1 to s2 `adds` times an iteration
+/// and leaving once `s_cmpk_eq_i32 s2, bound` (PS_IntegrateEnvBRDF
+/// a467d848ace5810d's shape: four adds, 0x400).
+fn counted_loop(adds: usize, bound: u16) -> Vec<u32> {
+    let mut w = vec![0xBE82_0380]; // s_mov_b32 s2, 0
+    w.extend(std::iter::repeat_n(0x8102_8102, adds)); // s_add_i32 s2, s2, 1
+    w.push(0xB182_0000 | u32::from(bound)); // s_cmpk_eq_i32 s2, bound
+    let back = -(adds as i16 + 2); // s_cbranch_scc0 to the first add
+    w.extend([0xBF84_0000 | u32::from(back as u16), S_ENDPGM]);
+    w
+}
+
+/// A pixel loop whose count the program fixes runs it in full, above the
+/// pixel cap of 128: the 256 and 512 of PS_IntegrateEnvBRDF.
+#[test]
+fn a_loop_of_constant_trip_count_runs_every_iteration() {
+    for (adds, bound, trips) in [(4, 0x400, 256), (2, 0x400, 512), (1, 0x100, 256), (1, 0x40, 128)] {
+        let l = lower_pixel(&counted_loop(adds, bound)).unwrap();
+        assert_eq!(l.loop_caps, [trips], "{adds} adds to {bound:#x}");
+    }
+    // Below the cap the cap stays.
+    assert_eq!(lower_pixel(&counted_loop(1, 10)).unwrap().loop_caps, [128]);
+    // Up to the ceiling (2^16) the loop's own count.
+    assert_eq!(lower_pixel(&counted_loop(1, 0x7FFF)).unwrap().loop_caps, [0x7FFF]);
+    // Never meeting the bound (2 at a time to an odd 0x401), or past the ceiling: the cap.
+    assert_eq!(lower_pixel(&counted_loop(2, 0x401)).unwrap().loop_caps, [128]);
+    let past = [
+        0xBE82_0380, // s_mov_b32 s2, 0
+        0x8102_8102, // s_add_i32 s2, s2, 1
+        0xBF06_FF02, // s_cmp_eq_u32 s2, 0x10001
+        0x0001_0001,
+        0xBF84_FFFC, // s_cbranch_scc0 to the add
+        S_ENDPGM,
+    ];
+    assert_eq!(lower_pixel(&past).unwrap().loop_caps, [128]);
+    let mut at = past;
+    at[3] = 0x0001_0000; // 2^16 exactly
+    assert_eq!(lower_pixel(&at).unwrap().loop_caps, [1 << 16]);
+}
+
+/// A loop whose bound is data keeps the cap: read from a buffer, or from user data.
+#[test]
+fn a_loop_bounded_by_data_keeps_the_cap() {
+    let from = |head: &[u32], cmp: u32| {
+        let mut w = head.to_vec();
+        w.extend([
+            0xBE82_0380, // s_mov_b32 s2, 0
+            0x8102_8102, // s_add_i32 s2, s2, 1
+            cmp,
+            0xBF84_FFFD, // s_cbranch_scc0 to the add
+            S_ENDPGM,
+        ]);
+        w
+    };
+    // s_load_dword s3, s[0:1], 0; s_cmp_eq_u32 s2, s3
+    let loaded = from(&[0xF400_00C0, 0xFA00_0000, 0xBF8C_C07F], 0xBF06_0302);
+    let p = ir::build(&loaded.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>(), false, 8)
+        .unwrap();
+    let defs = super::trips::defs(&p);
+    let header = p.blocks.iter().position(|b| b.preds.len() == 2).expect("a loop");
+    let latch = p.blocks[header].preds.iter().copied().find(|&q| q >= header).unwrap();
+    let entries: Vec<usize> = p.blocks[header].preds.iter().copied().filter(|&q| q != latch).collect();
+    assert_eq!(super::trips::constant_trip(&p, &defs, header, latch, &entries), None);
+    // A root constant (s0) as the bound, in compute: the compute cap.
+    let constants = || vec![root(RootType::Constants, 0, 0)];
+    let rooted = lower_with(&from(&[], 0xBF06_0002), constants(), vec![]).unwrap(); // s_cmp_eq_u32 s2, s0
+    assert_eq!(rooted.loop_caps, [4096]);
+    // The same loop to a constant in an SGPR (s_movk_i32 s3, 0x2000) runs it.
+    let moved = lower_with(&from(&[0xB003_2000], 0xBF06_0302), constants(), vec![]).unwrap();
+    assert_eq!(moved.loop_caps, [0x2000]);
+    let moved = lower_pixel(&from(&[0xB003_0100], 0xBF06_0302)).unwrap();
+    assert_eq!(moved.loop_caps, [256]);
+}
