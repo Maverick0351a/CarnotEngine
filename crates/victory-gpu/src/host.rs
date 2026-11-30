@@ -7699,7 +7699,8 @@ fn read_backs(list: &HostList) {
     // ([`crate::texback`]). If multiple readbacks in the same list target
     // the exact same title allocation `(at, end)`, only the final one needs
     // to be tiled into title memory.
-    let tex_backs = &list.deferred().texture_backs;
+    let deferred = list.deferred();
+    let tex_backs = &deferred.texture_backs;
     for (idx, back) in tex_backs.iter().enumerate() {
         let range = back.range();
         if tex_backs[idx + 1..].iter().any(|later| later.range() == range) {
@@ -7707,7 +7708,7 @@ fn read_backs(list: &HostList) {
         }
         crate::texback::land(back);
     }
-    for (buffer, at, shape) in &list.deferred().backs {
+    for (buffer, at, shape) in &deferred.backs {
         let crate::resource::ReadbackRows { row, rows, depth, pitch, slice_pitch } = *shape;
         let stride = row.next_multiple_of(256);
         let needed = (rows * depth - 1) * stride + row;
