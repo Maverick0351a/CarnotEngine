@@ -3952,6 +3952,16 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
 
+/// Runs `f`, in which this thread changes many mappings of title memory
+/// with [`Remapping`] held throughout (the runtime's page-mapping copies,
+/// `VICTORY_MAP_ONCE=1`): what [`title_memory_remapped`] and
+/// [`title_memory_unmapping`] note for the texture pass is recorded at its
+/// end at once (`crate::descriptor::host::remapped_gathered`). Everything
+/// else they do is done at once, as without it.
+pub fn title_memory_notes_gathered<R>(f: impl FnOnce() -> R) -> R {
+    crate::descriptor::host::remapped_gathered(f)
+}
+
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
 /// nothing of ours any more. Its protection goes with it. Until the change
 /// is done ([`Remapping`]) no refresh guards what is there: one that did
