@@ -516,8 +516,116 @@ pub(crate) fn with_copy_queue_sync(
     Ok(())
 }
 
+/// Whether new memory the card writes is given a high residency priority
+/// (`VICTORY_RESIDENCY_PRIORITY=1`; off otherwise, all of it normal).
+///
+/// What it does: `D3D12_RESIDENCY_PRIORITY_HIGH` on committed render targets,
+/// depth and unordered-access memory on the card, and on the heaps aliased
+/// render targets are placed in (`VICTORY_ALIAS_TARGETS=1`, which is the only
+/// way those heaps exist since upstream 4ffb47bb).
+///
+/// Why: past its DXGI budget Windows moves some of the card's memory into the
+/// PC's, and with every priority normal it moved render targets too, which
+/// every frame reads and writes again. With this, textures the title fills
+/// (normal: blocks and copies of their own) go first and what shaders write
+/// stays.
+///
+/// Measured on an RTX 4060 Ti 8 GB, Ryzen 9 5900X, 64 GB of
+/// RAM, the same places one after the other for 7 to 9 minutes each: 3.4 fps
+/// and 181 ms of GPU a frame off, 14.9 fps and 2.3 ms on. Against
+/// `VICTORY_RESIDENCY_HIGH` (#1733), with the clock held: 14.7 against 13.0
+/// fps, GPU 57 against 70 ms. On an RTX 5060 Ti 8 GB with 32 GB of RAM (a
+/// tester): an even median and a lower P99 in three pairs.
+///
+/// Why it is opt-in: on an RTX 4060 Laptop 8 GB with 16 GB of RAM a tester
+/// saw the device removed after a 9 s frame with it on, because what Windows
+/// pages then goes to the PC's memory, which a small PC cannot absorb.
+///
+/// A hint only: nothing reads or writes differently, and a card under its
+/// budget pages nothing.
+fn residency_priority_on() -> bool {
+    let on = crate::asked_for!("VICTORY_RESIDENCY_PRIORITY");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if on {
+        SAID.call_once(|| tracing::info!("VICTORY_RESIDENCY_PRIORITY=1: render targets, depth and memory shaders write get a high residency priority"));
+    }
+    on
+}
+
+/// The residency priority [`residency_priority_on`] gives a resource of
+/// `flags` in a heap of `kind` and memory pool `pool`, if not normal: high
+/// for render targets, depth and unordered access in the card's own memory.
+fn residency_priority(
+    flags: D3D12_RESOURCE_FLAGS,
+    kind: D3D12_HEAP_TYPE,
+    pool: D3D12_MEMORY_POOL,
+) -> Option<D3D12_RESIDENCY_PRIORITY> {
+    let written = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+        | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let on_card = kind == D3D12_HEAP_TYPE_DEFAULT || (kind == D3D12_HEAP_TYPE_CUSTOM && pool == D3D12_MEMORY_POOL_L1);
+    (on_card && (flags & written).0 != 0).then_some(D3D12_RESIDENCY_PRIORITY_HIGH)
+}
+
+/// Gives new memory its residency priority ([`residency_priority`]): only
+/// committed resources (a heap's pieces share its priority, and blocks of
+/// textures stay normal). Failures change nothing and are not errors.
+fn prioritise(device: &ID3D12Device, object: &impl Interface) {
+    static GIVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !residency_priority_on() {
+        return;
+    }
+    let Ok(resource) = object.cast::<ID3D12Resource>() else { return };
+    let mut heap = D3D12_HEAP_PROPERTIES::default();
+    // SAFETY: a live resource; fails for placed and reserved ones.
+    if unsafe { resource.GetHeapProperties(Some(&mut heap), None) }.is_err() {
+        return;
+    }
+    // SAFETY: a live resource.
+    let flags = unsafe { resource.GetDesc() }.Flags;
+    let Some(priority) = residency_priority(flags, heap.Type, heap.MemoryPoolPreference) else { return };
+    let (Ok(device1), Ok(pageable)) = (device.cast::<ID3D12Device1>(), resource.cast::<ID3D12Pageable>()) else {
+        return;
+    };
+    let objects = [Some(pageable)];
+    // SAFETY: one live object and one priority.
+    if unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), &priority) }.is_ok()
+        && GIVEN.fetch_add(1, Ordering::Relaxed) == 0
+    {
+        tracing::info!("render targets, depth and memory shaders write: high residency priority");
+    }
+}
+
+/// [`prioritise`] for a heap that holds render targets only: the physical
+/// chunks behind the aliased render targets (alias_rt.rs, with
+/// `VICTORY_ALIAS_TARGETS=1`).
+/// [`prioritise`] gives a priority to committed resources only, so with
+/// target aliasing on, the render targets placed in these heaps kept a
+/// normal one and could be paged out before the textures. The heap's
+/// priority is its pieces', and nothing the title fills
+/// lives in these heaps. Failures change nothing and are not errors.
+pub(crate) fn prioritise_target_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
+    static GIVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !residency_priority_on() {
+        return;
+    }
+    let (Ok(device1), Ok(pageable)) = (device.cast::<ID3D12Device1>(), heap.cast::<ID3D12Pageable>()) else {
+        return;
+    };
+    let objects = [Some(pageable)];
+    let priority = D3D12_RESIDENCY_PRIORITY_HIGH;
+    // SAFETY: one live object and one priority.
+    if unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), &priority) }.is_ok()
+        && GIVEN.fetch_add(1, Ordering::Relaxed) == 0
+    {
+        tracing::info!("aliased render targets' heaps: high residency priority");
+    }
+}
+
 /// New memory (made with [`not_resident`]) is resident when this returns.
+/// It is given its residency priority first ([`prioritise`]).
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+    prioritise(device, object);
     if !wait_resident() {
         return Ok(());
     }
@@ -1882,6 +1990,31 @@ mod tests {
         let recovered = start + Duration::from_secs(2);
         assert_eq!(retry.attempt(recovered, || Ok::<_, ()>(42)), Some(Ok(42)));
         assert_eq!(retry.attempt(recovered, || Ok::<_, ()>(43)), Some(Ok(43)));
+    }
+
+    /// High residency priority for what the card writes in its own memory;
+    /// normal (none given) for what it only reads and for the PC's memory.
+    #[test]
+    fn memory_the_card_writes_is_kept_first() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let high = Some(D3D12_RESIDENCY_PRIORITY_HIGH);
+        let own = (D3D12_HEAP_TYPE_DEFAULT, D3D12_MEMORY_POOL_UNKNOWN);
+        for flags in [
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
+        ] {
+            assert_eq!(super::residency_priority(flags, own.0, own.1), high);
+        }
+        // A texture the title fills: read only.
+        assert_eq!(super::residency_priority(D3D12_RESOURCE_FLAG_NONE, own.0, own.1), None);
+        // The PC's memory, shared with the card or for uploads.
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        assert_eq!(super::residency_priority(uav, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0), None);
+        assert_eq!(super::residency_priority(D3D12_RESOURCE_FLAG_NONE, D3D12_HEAP_TYPE_UPLOAD, D3D12_MEMORY_POOL_UNKNOWN), None);
+        // The card's own memory named as a custom heap.
+        assert_eq!(super::residency_priority(uav, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L1), high);
     }
 
     /// A list of ours is found by its name, with the debug layer's note or not.
