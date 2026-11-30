@@ -4296,6 +4296,8 @@ pub fn title_memory_notes_gathered<R>(f: impl FnOnce() -> R) -> R {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    #[cfg(windows)]
+    crate::hwrt::title_memory_freed(at, len);
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
         CHANGING.set((true, true));

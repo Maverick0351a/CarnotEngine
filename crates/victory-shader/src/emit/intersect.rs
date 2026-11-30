@@ -150,6 +150,15 @@ pub(in crate::emit) fn bvh_miss() -> bool {
     if TEST_MISS.get() {
         return true;
     }
+    // With `VICTORY_HW_RT=1` (`hw_rt`) the title's builder is ours and never
+    // runs: the console-format structures are never written, and a loop left
+    // unlifted that walked them would read memory nobody filled (garbage
+    // nodes, a walk that may not end: a device removal). So it always misses,
+    // whatever `VICTORY_BVH_MISS` says (`victory-gpu`'s `hwrt::requested`
+    // says so once if `VICTORY_BVH_MISS=0` was asked).
+    if crate::emit::hw_rt() {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Never while the title's own builder runs (VICTORY_BVH_BUILDER=1, the F1
     // menu's ray tracing): then the structures are real.

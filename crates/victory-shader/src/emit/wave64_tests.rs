@@ -133,6 +133,7 @@ fn lowered_counted(
     lower::TEST_HOST_WAVE.set(was);
     let lowered = lowered?;
     Ok(HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -403,6 +404,7 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
     let lowered = lowered.expect("lower");
     assert_eq!(lowered.wave_size, Some(64));
     let shader = HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -935,6 +937,7 @@ fn lowered_with_wave(
     lower::TEST_HOST_WAVE.set(was);
     let lowered = lowered.expect("lower");
     let shader = HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -1640,6 +1643,7 @@ fn run_wave32_lds_on_hardware(
         v.validate(&mut copy).expect("DXIL validation failed");
     }
     let shader = HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: low.dxil,
         user_data: low.user_data,
@@ -2537,6 +2541,7 @@ fn threads_past_a_dispatch_x_count_do_nothing() {
             "waves of {host_wave}: the program does not take the thread count of x"
         );
         let shader = HostShader {
+            ray_queries: Default::default(),
             stage: HwStage::Cs,
             dxil: lowered.dxil,
             user_data: lowered.user_data,

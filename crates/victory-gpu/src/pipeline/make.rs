@@ -169,8 +169,10 @@ impl DeadRtPolicy {
     fn current() -> Self {
         static POLICY: OnceLock<DeadRtPolicy> = OnceLock::new();
         *POLICY.get_or_init(|| {
+            // (hardware ray tracing, `VICTORY_HW_RT`, has real structures too)
+            let hw = crate::hwrt::requested().then(|| std::ffi::OsString::from("1"));
             let policy = Self::from_env(
-                std::env::var_os("VICTORY_BVH_BUILDER").as_deref(),
+                hw.as_deref().or(std::env::var_os("VICTORY_BVH_BUILDER").as_deref()),
                 std::env::var_os("VICTORY_RT_SKIP_DEAD").as_deref(),
                 std::env::var_os("VICTORY_RT_SKIP_GATHER_COPY").as_deref(),
             );
@@ -261,7 +263,8 @@ fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static s
     }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
-        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
+            || crate::hwrt::requested();
         if builder {
             return false;
         }

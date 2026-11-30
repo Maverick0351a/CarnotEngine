@@ -261,7 +261,7 @@ impl Pass {
 /// nothing was recorded.
 pub(crate) fn light(list: &HostList, lit: This, colour: This, rect: RECT) -> bool {
     let multiple = level();
-    if multiple == 0.0 || crate::pipeline::builder_runs() {
+    if multiple == 0.0 || crate::pipeline::rays_found() {
         return false;
     }
     let Some((cells, points, share, constant)) = crate::ambient::around() else {

@@ -105,6 +105,8 @@ pub(crate) struct Usage {
     pub heap_samplers: bool,
     /// A 64-bit atomic.
     pub atomic64: bool,
+    /// DXR 1.1 inline ray tracing (`RayQuery`, `VICTORY_HW_RT`).
+    pub raytracing_tier_1_1: bool,
 }
 
 /// What makes two instructions without an effect the same value.
@@ -3761,6 +3763,8 @@ impl Module {
                     u.rovs |= annotation(V::Inst(i)).is_some_and(|(kind, _)| kind & 0x2000 != 0);
                 } else if name.starts_with("atomic") && name.ends_with(".i64") {
                     u.atomic64 = true;
+                } else if name == "allocateRayQuery" || name.starts_with("rayQuery_") {
+                    u.raytracing_tier_1_1 = true;
                 } else if name.starts_with("textureLoad") || name.starts_with("bufferLoad") {
                     u.typed_uav_loads |= args.get(1).and_then(|&h| annotation(h)).is_none_or(
                         |(kind, components)| kind & 0x1000 != 0 && components >> 8 & 0xff > 1,
@@ -6761,6 +6765,7 @@ mod tests {
             });
             let elapsed = t0.elapsed();
             let shader = HostShader {
+                ray_queries: Default::default(),
                 stage: HwStage::Cs,
                 dxil,
                 user_data: (0..4)
@@ -6862,6 +6867,7 @@ mod tests {
             });
             let elapsed = t0.elapsed();
             let shader = HostShader {
+                ray_queries: Default::default(),
                 stage: HwStage::Cs,
                 dxil,
                 user_data: (0..4)
@@ -6989,6 +6995,7 @@ mod tests {
             });
             let elapsed = t0.elapsed();
             let shader = HostShader {
+                ray_queries: Default::default(),
                 stage: HwStage::Cs,
                 dxil: lowered.dxil,
                 user_data: lowered.user_data,
@@ -7383,6 +7390,7 @@ mod tests {
                     .unwrap()
                 });
                 let shader = HostShader {
+                    ray_queries: Default::default(),
                     stage: HwStage::Cs,
                     dxil: lowered.dxil,
                     user_data: lowered.user_data,
@@ -7564,6 +7572,7 @@ mod tests {
                 });
                 assert_eq!(lowered.wave_size, Some(32), "expected Wave32 split_lds lowering");
                 let shader = HostShader {
+                    ray_queries: Default::default(),
                     stage: HwStage::Cs,
                     dxil: lowered.dxil,
                     user_data: lowered.user_data,
@@ -7853,6 +7862,7 @@ mod tests {
                 });
                 validate_dxil(&dxil);
                 let shader = HostShader {
+                    ray_queries: Default::default(),
                     stage: HwStage::Cs,
                     dxil,
                     user_data: Vec::new(),
@@ -8057,6 +8067,7 @@ mod tests {
                 let insts = crate::emit::census::take(&lowered.dxil).map(|c| c.counts[0]);
                 validate_dxil(&lowered.dxil);
                 let wf_shader = HostShader {
+                    ray_queries: Default::default(),
                     stage: HwStage::Cs,
                     dxil: lowered.dxil,
                     user_data: lowered.user_data,
