@@ -56,7 +56,14 @@ pub(super) fn size() -> (u32, u32) {
         });
         match asked {
             Some(size) if usable(size) => size,
-            _ => monitor_size().map_or(DEFAULT, for_monitor),
+            // The monitor's shape only with VICTORY_NATIVE_WIDE=1: a wider
+            // output (3440x1440) breaks the picture past 2560 columns (the
+            // title's upscaler and window stay 2560 wide: a seam at 74.4%,
+            // a ghosted half-head; issues 4015 4044 4058 3735 3707 3246).
+            _ if std::env::var("VICTORY_NATIVE_WIDE").as_deref() == Ok("1") => {
+                monitor_size().map_or(DEFAULT, for_monitor)
+            }
+            _ => DEFAULT,
         }
     })
 }
