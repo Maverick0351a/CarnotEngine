@@ -158,6 +158,7 @@ static TITLE_SPARE: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 
 /// Reserves [`TITLE_SPARE`] (address space only); call it first thing.
 pub fn reserve_title_spare() {
+    reserve_low_spare();
     const MEM_TOP_DOWN: u32 = 0x10_0000;
     let mb = std::env::var("VICTORY_TITLE_SPARE_MB")
         .ok()
@@ -196,15 +197,53 @@ pub fn reserve_title_spare() {
     tracing::info!(mb, at = format_args!("{at:p}"), "address space kept for the title (VICTORY_TITLE_SPARE_MB)");
 }
 
-/// Gives [`TITLE_SPARE`] back: whether there was one.
-fn release_title_spare() -> bool {
-    let mut spare = TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    if *spare == 0 {
-        return false;
+/// Address space below 4 GiB kept for the title's 32-bit reservations
+/// (`VICTORY_LOW_SPARE_MB`, 512 by default, 0: none), as [`TITLE_SPARE`] is
+/// above. With frame generation on, Streamline, NGX and the driver load and
+/// allocate before the title's first reservations, and on one PC (#4043,
+/// Series S, RTX 4080) they left 81 free runs below 4 GiB, the largest 9 MB:
+/// the title's 185 MB 32-bit reservation was refused and it stopped at its
+/// breakpoint (+0x19f4f58) before its window opened. Taken from the top
+/// (MEM_TOP_DOWN): the title's own walk fills from the bottom. Given back on a
+/// refusal.
+static LOW_SPARE: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+
+/// Reserves [`LOW_SPARE`]; called by [`reserve_title_spare`].
+fn reserve_low_spare() {
+    let mb = std::env::var("VICTORY_LOW_SPARE_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(512);
+    if mb == 0 {
+        return;
     }
-    // SAFETY: our own reservation, nothing in it.
-    let freed = unsafe { VirtualFree(*spare as *mut c_void, 0, MEM_RELEASE) } != 0;
-    *spare = 0;
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: 0x1_0000 as *mut c_void,
+        HighestEndingAddress: u32::MAX as usize as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: a fresh reservation; the parameter points at `requirements`,
+    // which outlives the call.
+    let at = unsafe { VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), mb << 20, MEM_RESERVE | 0x10_0000, PAGE_NOACCESS, &mut parameter, 1) };
+    if at.is_null() {
+        tracing::warn!(mb, error = %std::io::Error::last_os_error(), "no address space below 4 GiB kept for the title (VICTORY_LOW_SPARE_MB)");
+        return;
+    }
+    *LOW_SPARE.lock().unwrap_or_else(|e| e.into_inner()) = at as usize;
+    tracing::info!(mb, at = format_args!("{at:p}"), "address space below 4 GiB kept for the title (VICTORY_LOW_SPARE_MB)");
+}
+
+/// Gives [`TITLE_SPARE`] and [`LOW_SPARE`] back: whether there was one.
+fn release_title_spare() -> bool {
+    let mut freed = false;
+    for spare in [&TITLE_SPARE, &LOW_SPARE] {
+        let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
+        if *spare != 0 {
+            // SAFETY: our own reservation, nothing in it.
+            freed |= unsafe { VirtualFree(*spare as *mut c_void, 0, MEM_RELEASE) } != 0;
+            *spare = 0;
+        }
+    }
     freed
 }
 
