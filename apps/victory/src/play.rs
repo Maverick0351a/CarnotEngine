@@ -313,11 +313,15 @@ const TRANSLATOR_MARK: &str = "translator.txt";
 
 /// At a start: a cache whose shaders were made by another translator (an
 /// update that changed how shaders are translated, or a cache from before
-/// this check) holds nothing this build reads, only disk space; its
-/// `SHADER_FOLDERS` are deleted, and the mark names this build's translator.
-/// A cache from a build with the same translator is kept. Not done for a
-/// cache folder the caller named (`VICTORY_CACHE_DIR`: benches and A/B runs
-/// share one between builds), nor with `VICTORY_KEEP_OLD_SHADERS=1`.
+/// this check) holds nothing this build reads, only disk space; its translated
+/// shaders (`shaders/`) and compiled host pipeline artifacts inside `pipelines/`
+/// are deleted, while the title's translator-independent pipeline book
+/// (`known-pipelines.bin`, `known-shaders.bin`, `early-pipelines.txt`,
+/// `slow-pipelines.txt`, `static-samplers.txt`) stays so `preload` can rebuild
+/// host pipelines for the new translator. The mark then names this build's
+/// translator. A cache from a build with the same translator is kept. Not done
+/// for a cache folder the caller named (`VICTORY_CACHE_DIR`: benches and A/B
+/// runs share one between builds), nor with `VICTORY_KEEP_OLD_SHADERS=1`.
 pub(crate) fn clear_stale_shaders(named_cache: bool) {
     if named_cache || std::env::var_os("VICTORY_KEEP_OLD_SHADERS").is_some_and(|v| v == "1") {
         return;
@@ -334,42 +338,89 @@ pub(crate) fn clear_stale_shaders(named_cache: bool) {
     }
 }
 
-/// `Some(bytes freed)` when `cache` held shaders of another translator than
-/// `id` (or had no mark) and they were deleted; the mark then names `id`.
+/// `Some(bytes freed)` when `cache` held translated shaders or host pipeline
+/// artifacts of another translator than `id` (or had no mark) and they were
+/// deleted; the mark then names `id`.
 fn clear_stale_in(cache: &Path, id: &str) -> std::io::Result<Option<u64>> {
     let mark = cache.join(TRANSLATOR_MARK);
     let old = std::fs::read_to_string(&mark).ok();
     if old.as_deref().map(str::trim) == Some(id) {
         return Ok(None);
     }
-    let had = SHADER_FOLDERS.iter().any(|f| cache.join(f).is_dir());
-    let freed = if had { Some(clear_shaders_in(cache)?) } else { None };
+    let freed = clear_stale_artifacts_in(cache)?;
     std::fs::create_dir_all(cache)?;
     std::fs::write(&mark, id)?;
     Ok(freed)
 }
 
+/// Whether a direct entry in `cache/pipelines` is a translator-dependent host
+/// build artifact rather than part of the title's recorded pipeline book.
+fn is_stale_pipeline_entry(name: &str) -> bool {
+    name == "adapters"
+        || name == "warm-done.txt"
+        || name == "warm-bad.txt"
+        || name.starts_with("host-pipelines.")
+}
+
+/// Deletes translated shaders (`shaders/`) and compiled host pipeline
+/// artifacts in `pipelines/`, keeping the title's translator-independent
+/// pipeline book (`known-*.bin`, `early-pipelines.txt`, `slow-pipelines.txt`,
+/// `static-samplers.txt`). Returns `Some(bytes freed)` if any stale entry was
+/// present and removed.
+fn clear_stale_artifacts_in(cache: &Path) -> std::io::Result<Option<u64>> {
+    let mut removed = false;
+    let mut freed = 0u64;
+    let shaders = cache.join("shaders");
+    if shaders.is_dir() {
+        freed += dir_size(&shaders);
+        std::fs::remove_dir_all(&shaders)?;
+        removed = true;
+    }
+    let pipelines = cache.join("pipelines");
+    if pipelines.is_dir() {
+        for entry in std::fs::read_dir(&pipelines)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !is_stale_pipeline_entry(name) {
+                continue;
+            }
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                freed += dir_size(&path);
+                std::fs::remove_dir_all(&path)?;
+            } else {
+                freed += entry.metadata().map_or(0, |m| m.len());
+                std::fs::remove_file(&path)?;
+            }
+            removed = true;
+        }
+    }
+    Ok(removed.then_some(freed))
+}
+
+fn dir_size(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_size(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map_or(0, |m| m.len()),
+            _ => 0,
+        })
+        .sum()
+}
+
 /// Deletes `SHADER_FOLDERS` in `cache` and returns how many bytes their files
 /// held. A folder that is not there is not an error.
 fn clear_shaders_in(cache: &Path) -> std::io::Result<u64> {
-    fn size(dir: &Path) -> u64 {
-        let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
-        entries
-            .flatten()
-            .map(|e| match e.file_type() {
-                Ok(t) if t.is_dir() => size(&e.path()),
-                Ok(t) if t.is_file() => e.metadata().map_or(0, |m| m.len()),
-                _ => 0,
-            })
-            .sum()
-    }
     let mut freed = 0;
     for folder in SHADER_FOLDERS {
         let dir = cache.join(folder);
         if !dir.is_dir() {
             continue;
         }
-        let held = size(&dir);
+        let held = dir_size(&dir);
         std::fs::remove_dir_all(&dir)?;
         freed += held;
     }
@@ -1548,24 +1599,69 @@ mod tests {
     fn shaders_of_another_translator_are_deleted_once() {
         let cache = std::env::temp_dir().join(format!("victory-stale-shaders-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cache);
-        let put = |file: &str| {
+        let put = |file: &str, bytes: usize| {
             let path = cache.join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, [0u8; 4]).unwrap();
+            std::fs::write(&path, vec![0u8; bytes]).unwrap();
         };
-        // A cache from before the mark: deleted, the translated title kept.
-        put("shaders/00/a.bin");
-        put("images/title.dll");
-        assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), Some(4));
+        // A cache from before the mark: translated shaders and compiled host
+        // pipeline artifacts are deleted; the title's pipeline book and
+        // translated image stay so `preload` can rebuild host pipelines.
+        put("shaders/00/a.bin", 4);
+        put("pipelines/host-pipelines.bin", 6);
+        put("pipelines/host-pipelines.next", 2);
+        put("pipelines/host-pipelines.lock", 0);
+        put("pipelines/host-pipelines.tmp-1", 3);
+        put("pipelines/adapters/gpu0/host-pipelines.bin", 8);
+        put("pipelines/warm-done.txt", 5);
+        put("pipelines/warm-bad.txt", 1);
+        let book = [
+            "pipelines/known-pipelines.bin",
+            "pipelines/known-shaders.bin",
+            "pipelines/early-pipelines.txt",
+            "pipelines/slow-pipelines.txt",
+            "pipelines/static-samplers.txt",
+        ];
+        for file in book {
+            put(file, 9);
+        }
+        put("images/title.dll", 7);
+        assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), Some(29));
         assert!(!cache.join("shaders").exists());
+        for gone in [
+            "pipelines/host-pipelines.bin",
+            "pipelines/host-pipelines.next",
+            "pipelines/host-pipelines.lock",
+            "pipelines/host-pipelines.tmp-1",
+            "pipelines/adapters",
+            "pipelines/warm-done.txt",
+            "pipelines/warm-bad.txt",
+        ] {
+            assert!(!cache.join(gone).exists(), "{gone} should be deleted");
+        }
+        for kept in book {
+            assert!(cache.join(kept).is_file(), "{kept} should be kept");
+        }
         assert!(cache.join("images/title.dll").is_file());
         // The same translator: what it made is kept.
-        put("shaders/00/b.bin");
+        put("shaders/00/b.bin", 4);
+        put("pipelines/adapters/gpu0/host-pipelines.bin", 8);
         assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), None);
         assert!(cache.join("shaders/00/b.bin").is_file());
-        // Another one: deleted again, and the mark names it.
-        assert_eq!(clear_stale_in(&cache, "newer 1").unwrap(), Some(4));
+        assert!(cache.join("pipelines/adapters/gpu0/host-pipelines.bin").is_file());
+        // Another one: deleted again, the pipeline book still kept, and the mark names it.
+        assert_eq!(clear_stale_in(&cache, "newer 1").unwrap(), Some(12));
+        for kept in book {
+            assert!(cache.join(kept).is_file(), "{kept} should survive a second translator change");
+        }
         assert_eq!(std::fs::read_to_string(cache.join(TRANSLATOR_MARK)).unwrap(), "newer 1");
+        // Only the pipeline book present (no stale artifacts): nothing deleted, mark written.
+        let _ = std::fs::remove_file(cache.join(TRANSLATOR_MARK));
+        assert_eq!(clear_stale_in(&cache, "newest 1").unwrap(), None);
+        assert_eq!(std::fs::read_to_string(cache.join(TRANSLATOR_MARK)).unwrap(), "newest 1");
+        for kept in book {
+            assert!(cache.join(kept).is_file());
+        }
         // No cache yet: nothing to delete, the mark is written.
         let _ = std::fs::remove_dir_all(&cache);
         assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), None);
