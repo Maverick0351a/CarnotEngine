@@ -647,10 +647,16 @@ fn main() -> Result<()> {
         }
         return done;
     }
-    // Their shader cache key and pipelines must be the ones a start uses.
+    // Their shader cache key and pipelines must be the ones a start uses,
+    // and standalone shaders/warm/preload clear stale translator artifacts and
+    // stamp `translator.txt` so the next `victory play` keeps what they built.
     #[cfg(windows)]
     if matches!(cli.command, Command::Shaders { .. } | Command::Warm { .. } | Command::Preload { .. }) {
+        let named_cache = std::env::var_os("VICTORY_CACHE_DIR").is_some();
         play::apply_defaults();
+        if !matches!(cli.command, Command::Warm { these: Some(_), .. }) {
+            play::clear_stale_shaders(named_cache);
+        }
     }
     victory_core::logging::init("info");
     match cli.command {
