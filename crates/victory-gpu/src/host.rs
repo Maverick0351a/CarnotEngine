@@ -826,6 +826,7 @@ fn sweep() {
         trim_spare_chunks();
         crate::texback::trim_read_backs();
         send::trim();
+        crate::texture::trim_spare_linear();
     }
     crate::shadow::trim_snapshot_pool(pressured);
     uav_pool::sweep_uav_spare();
