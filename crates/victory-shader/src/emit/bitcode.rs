@@ -375,6 +375,17 @@ impl Module {
         })
     }
 
+    /// Whether `v` is computed from a value masked with `!3` (a test's look at an address).
+    #[cfg(test)]
+    pub(super) fn clears_low_bits(&self, v: V) -> bool {
+        let V::Inst(i) = v else { return false };
+        match &self.insts[i as usize].op {
+            Op::Bin(Bin::And, _, b) if self.int_value(*b) == Some(-4) => true,
+            Op::Bin(_, a, b) => self.clears_low_bits(*a) || self.clears_low_bits(*b),
+            _ => false,
+        }
+    }
+
     /// Evaluate the integer address arithmetic of a synthetic test shader with known user data.
     #[cfg(test)]
     pub(super) fn address_value(&self, v: V, user: &[u32]) -> Option<u32> {

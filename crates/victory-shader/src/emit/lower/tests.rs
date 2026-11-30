@@ -553,6 +553,36 @@ fn scalar_table_load_uses_the_base_index_and_computed_soffset() {
     assert!(INSPECT_OFFSETS.get().is_none());
 }
 
+/// A scalar load at an offset of 4k+2 reads the dword the console reads:
+/// the final address loses its two low bits (RDNA2 ISA 7).
+#[test]
+fn scalar_load_clears_the_two_low_address_bits() {
+    let words = [
+        0xF400_0180,
+        0xFA00_0012, // s_load_dword s6, s[0:1], 0x12
+        0xBF8C_007F, // s_waitcnt lgkmcnt(0)
+        0x7E02_0206, // v_mov_b32 v1, s6
+        0xD834_0000,
+        0x0000_0100, // ds_write_b32 v0, v1
+        S_ENDPGM,
+    ];
+    INSPECT_OFFSETS.set(Some(|m| {
+        let loads: Vec<_> = m.call_args("dx.op.rawBufferLoad.f32").collect();
+        // The first read is the page directory's; the last one is the title's data.
+        assert!(m.clears_low_bits(loads.last().unwrap()[2]));
+    }));
+    lower_with(
+        &words,
+        vec![RootParam {
+            sgprs: 2,
+            ..root(RootType::Constants, 0, 0)
+        }],
+        vec![],
+    )
+    .unwrap();
+    assert!(INSPECT_OFFSETS.get().is_none());
+}
+
 #[test]
 fn global_load_adds_the_root_view_index_and_computed_vgpr_offset() {
     let words = [
