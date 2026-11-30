@@ -1078,6 +1078,15 @@ fn log_memory() {
             gone[0],
             gone[1],
         );
+        let stood = crate::descriptor::host::NEUTRAL_KINDS.each_ref().map(|n| n.load(Relaxed));
+        tracing::info!(
+            "texture slots shown a gray stand-in since the start, by kind: 2D {} 1D {} 3D {} cube {} \
+             (VICTORY_NEUTRAL_ALL_KINDS=0: 1D, 3D and cubes a null view, as before)",
+            stood[0],
+            stood[1],
+            stood[2],
+            stood[3],
+        );
         tracing::info!(
             "texture memory kept: soft budget {} (VICTORY_TEXTURE_SOFT_MB), sweeps past it {}; empty texture blocks kept now at most {} (VICTORY_SPARE_BLOCKS)",
             crate::resource::soft_budget().map_or("off".to_owned(), |b| format!("{} MB", b >> 20)),
