@@ -406,7 +406,7 @@ fn align_stage(stage: &mut Vec<u8>) -> u64 {
     stage.len() as u64
 }
 
-/// Decodes a Rockstar meshlet-compressed index buffer (`IndexFormat == 53`,
+/// Decodes the title's meshlet-compressed index buffer (`IndexFormat == 53`,
 /// `DXGI_FORMAT_R16_TYPELESS`) into standard `DXGI_FORMAT_R16_UINT` indices
 /// appended into `stage`.
 ///
@@ -418,7 +418,7 @@ fn align_stage(stage: &mut Vec<u8>) -> u64 {
 /// - `[packed_tris_off .. packed_tris_off + num_packed_tris*4]`: 4-byte packed
 ///   triangles `(i0_loc:7, i1_loc:7, i2_loc:7, meshlet_id:11)`
 /// - `[vertex_indices_off ..]`: `u16` vertex indices referenced by `base_vi + i_loc`
-fn decode_rockstar_meshlet_ib(
+fn decode_title_meshlet_ib(
     ib_va: u64,
     icount: u32,
     vertex_count: u32,
@@ -525,7 +525,7 @@ fn decode_rockstar_meshlet_ib(
     Some((stage_off, tris * 3))
 }
 
-/// Decodes a Rockstar 24-24-16 quantized 3D vertex buffer (`VertexFormat == 16`,
+/// Decodes the title's 24-24-16 quantized 3D vertex buffer (`VertexFormat == 16`,
 /// `DXGI_FORMAT_R32G32_FLOAT`, 8 bytes/vertex) into standard
 /// `DXGI_FORMAT_R32G32B32_FLOAT` (`stride = 12`) appended into `stage`.
 ///
@@ -533,7 +533,7 @@ fn decode_rockstar_meshlet_ib(
 /// `vb_va - 0x80` and reads `+0x60` and `+0x70`):
 /// - `vb - 0x20`: `bias: [f32; 3]`, `swizzle: u32` (`0`, `1`, `2`)
 /// - `vb - 0x10`: `scale: [f32; 3]`
-fn decode_rockstar_quant24_vb(
+fn decode_title_quant24_vb(
     vb_va: u64,
     vcount: u32,
     stride: u64,
@@ -876,7 +876,7 @@ struct HwRtManager {
     /// mapping is inserted, replaced with a new GPU VA, copied, or evicted.
     as_map_version: AtomicU64,
     blas_table: Mutex<CachedBlasTable>,
-    /// Cache of decoded Rockstar meshlet index buffers (`(ib_va, icount, vcount, flip)` -> UPLOAD buffer).
+    /// Cache of decoded title meshlet index buffers (`(ib_va, icount, vcount, flip)` -> UPLOAD buffer).
     /// Skinned dynamic BLAS updates reuse the same immutable meshlet IB every frame.
     decoded_ibs: RwLock<HashMap<(u64, u32, u32, bool), Arc<DecodedIb>>>,
     /// Cache of scanned `max_idx` for standard (non-meshlet) index buffers so
@@ -1350,7 +1350,7 @@ impl HwRtManager {
         }
     }
 
-    /// Looks up or decodes a Rockstar meshlet index buffer (`IndexFormat == 53`)
+    /// Looks up or decodes a title meshlet index buffer (`IndexFormat == 53`)
     /// into a cached host `UPLOAD` buffer (in system RAM under `no_upload_hvv`),
     /// avoiding repeated CPU decodes on per-frame skinned BLAS updates.
     fn cached_meshlet_ib(
@@ -1371,7 +1371,7 @@ impl HwRtManager {
         }
         let mut bytes = Vec::new();
         let (_, decoded_icount) =
-            decode_rockstar_meshlet_ib(ib_va, icount, vertex_count, flip_winding, &mut bytes)?;
+            decode_title_meshlet_ib(ib_va, icount, vertex_count, flip_winding, &mut bytes)?;
         STATS[15].fetch_add(bytes.len() as u64, Ordering::Relaxed);
         let width = (bytes.len() as u64).max(256).next_multiple_of(256);
         let mut res: Option<ID3D12Resource> = None;
@@ -1774,7 +1774,7 @@ impl HwRtManager {
                         if vertex_buffer == 0 || vertex_count == 0 {
                             continue;
                         }
-                        // Bit 15 of StrideInBytes is Rockstar's winding-flip flag
+                        // Bit 15 of StrideInBytes is title's winding-flip flag
                         // for meshlet index buffers (`LoadTriangles`: `s14 >> 15`).
                         let flip_winding = (vertex_stride & 0x8000) != 0;
                         let actual_stride = vertex_stride & 0x7FFF;
@@ -1782,7 +1782,7 @@ impl HwRtManager {
                         let (vfmt, host_vb, vstride, vb_staged) =
                             if vertex_format == TITLE_QUANT24_VFMT {
                                 let Some((vb_off, bias, scale, swizzle, first_pos)) =
-                                    decode_rockstar_quant24_vb(
+                                    decode_title_quant24_vb(
                                         vertex_buffer,
                                         vertex_count,
                                         actual_stride,
@@ -1880,7 +1880,7 @@ impl HwRtManager {
                                                 ib = format_args!("{index_buffer:#x}"),
                                                 index_count,
                                                 vertex_count,
-                                                "hwrt: failed to decode Rockstar meshlet IB; skipping geometry"
+                                                "hwrt: failed to decode title meshlet IB; skipping geometry"
                                             );
                                         }
                                         continue;
@@ -1889,7 +1889,7 @@ impl HwRtManager {
                                 } else {
                                     // Static rehydrated BLASes are built once: pack into the
                                     // shared batch upload chunk without allocating per-mesh buffers.
-                                    let Some((ib_off, decoded_icount)) = decode_rockstar_meshlet_ib(
+                                    let Some((ib_off, decoded_icount)) = decode_title_meshlet_ib(
                                         index_buffer,
                                         index_count,
                                         vertex_count,
@@ -1904,7 +1904,7 @@ impl HwRtManager {
                                                 ib = format_args!("{index_buffer:#x}"),
                                                 index_count,
                                                 vertex_count,
-                                                "hwrt: failed to decode Rockstar meshlet IB; skipping geometry"
+                                                "hwrt: failed to decode title meshlet IB; skipping geometry"
                                             );
                                         }
                                         continue;
