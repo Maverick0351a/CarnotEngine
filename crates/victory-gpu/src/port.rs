@@ -145,8 +145,9 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     }
     let host = crate::host::host()?;
     match place_in(&host.device, start, len) {
-        Ok(placed) => {
-            crate::inplace::counted(window, len);
+        Ok(mut placed) => {
+            placed.cap_bytes = len;
+            crate::inplace::counted(window, len, len);
             let n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 32 || n.is_power_of_two() {
                 tracing::info!(
@@ -198,7 +199,7 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
     let buffer = crate::inplace::place(device, &region.heap, at - region.start, end - at).map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at, keep: Some(region.view.clone()) })
+    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at, cap_bytes: 0, keep: Some(region.view.clone()) })
 }
 
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
@@ -257,15 +258,17 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
 fn bounds(regions: &[Region]) {
     let lo = regions.iter().map(|r| r.start).min().unwrap_or(0);
     let hi = regions.iter().map(|r| r.end).max().unwrap_or(0);
-    BOUNDS[0].store(lo, Ordering::Relaxed);
-    BOUNDS[1].store(hi, Ordering::Relaxed);
+    BOUNDS[0].store(lo, Ordering::SeqCst);
+    BOUNDS[1].store(hi, Ordering::SeqCst);
 }
 
 /// The title maps other pages at `[at, at + len)`: the regions over it are
 /// forgotten (what is placed in them is let go by the caller).
 pub(crate) fn forget(at: usize, len: usize) {
     let (at, end) = (at as u64, (at as u64).saturating_add(len as u64));
-    if BOUNDS[1].load(Ordering::Relaxed) <= at || BOUNDS[0].load(Ordering::Relaxed) >= end {
+    if !crate::inplace::in_progress()
+        && (BOUNDS[1].load(Ordering::SeqCst) <= at || BOUNDS[0].load(Ordering::SeqCst) >= end)
+    {
         return;
     }
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
@@ -277,7 +280,7 @@ pub(crate) fn forget(at: usize, len: usize) {
 
 /// Whether any region is ported at all (a quick look).
 pub(crate) fn holds_any() -> bool {
-    BOUNDS[1].load(Ordering::Relaxed) != 0
+    BOUNDS[1].load(Ordering::SeqCst) != 0
 }
 
 /// The runtime let go of `section`: the regions over it are forgotten, so no heap or view of

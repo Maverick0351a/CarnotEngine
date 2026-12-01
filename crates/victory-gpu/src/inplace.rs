@@ -163,6 +163,175 @@ pub(crate) fn openability(start: u64, len: u64) -> Openability {
 /// or not private memory committed whole, because the host refused,
 /// because of [`most`]; and what was let go because its memory changed.
 static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Bytes currently pinned or reserved in-flight against [`most`] (`VICTORY_INPLACE_MB`).
+static CAP_USED: AtomicU64 = AtomicU64::new(0);
+/// Unified count of in-progress placement builds PLUS live placed `Shadow`s so
+/// [`holds_any`] has a race-free handoff from construction through destruction.
+static ACTIVE_PLACES: AtomicU64 = AtomicU64::new(0);
+/// Count of live cached section-run heaps in [`REGIONS`].
+static REGIONS_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Count of threads currently opening/installing a placement (for `port::forget`).
+static IN_PROGRESS: AtomicU64 = AtomicU64::new(0);
+
+struct PlaceGate {
+    /// Active in-flight `(thread_id, lo, hi)` 64 KiB-aligned builder spans.
+    inflight: Vec<(std::thread::ThreadId, u64, u64)>,
+    /// Active `(thread_id, at, end)` spans inside [`title_memory_freeing`] so
+    /// new overlapping builders decline placement instead of opening a heap.
+    freeing: Vec<(std::thread::ThreadId, u64, u64)>,
+}
+
+static PLACE_GATE: (std::sync::Mutex<PlaceGate>, std::sync::Condvar) = (
+    std::sync::Mutex::new(PlaceGate {
+        inflight: Vec::new(),
+        freeing: Vec::new(),
+    }),
+    std::sync::Condvar::new(),
+);
+
+pub(crate) struct InProgressPlace {
+    tid: std::thread::ThreadId,
+    lo: u64,
+    hi: u64,
+}
+
+impl InProgressPlace {
+    /// Registers an in-flight `[lo, hi)` placement build and snapshots
+    /// [`crate::shadow::placed_epoch`] atomically under [`PLACE_GATE`], returning
+    /// `None` if an overlapping [`title_memory_freeing`] call is under way.
+    pub(crate) fn try_begin(lo: u64, hi: u64) -> Option<(Self, u64)> {
+        let tid = std::thread::current().id();
+        let mut gate = PLACE_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
+        if gate
+            .freeing
+            .iter()
+            .any(|&(f_tid, f_lo, f_hi)| f_tid != tid && lo < f_hi && hi > f_lo)
+        {
+            return None;
+        }
+        let epoch = crate::shadow::placed_epoch();
+        gate.inflight.push((tid, lo, hi));
+        ACTIVE_PLACES.fetch_add(1, Ordering::SeqCst);
+        IN_PROGRESS.fetch_add(1, Ordering::SeqCst);
+        Some((Self { tid, lo, hi }, epoch))
+    }
+}
+
+pub(crate) fn in_progress() -> bool {
+    IN_PROGRESS.load(Ordering::SeqCst) != 0
+}
+
+pub(crate) struct PlacedActive(());
+
+impl PlacedActive {
+    pub(crate) fn begin() -> Self {
+        ACTIVE_PLACES.fetch_add(1, Ordering::SeqCst);
+        Self(())
+    }
+}
+
+impl Drop for PlacedActive {
+    fn drop(&mut self) {
+        ACTIVE_PLACES.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct FreeingPlaceGuard {
+    tid: std::thread::ThreadId,
+    at: u64,
+    end: u64,
+}
+
+impl FreeingPlaceGuard {
+    fn begin_and_drain(at: u64, len: u64) -> Self {
+        let tid = std::thread::current().id();
+        let end = at.saturating_add(len);
+        let mut gate = PLACE_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
+        gate.freeing.push((tid, at, end));
+        // Lock hierarchy: `PLACE_GATE.0` -> `PLACED`. Every builder already in
+        // `gate.inflight` sampled an earlier `placed_epoch()`, while any later
+        // overlapping builder sees `gate.freeing` and declines placement.
+        crate::shadow::record_placed_free(at, len);
+        while gate
+            .inflight
+            .iter()
+            .any(|&(b_tid, lo, hi)| b_tid != tid && lo < end && hi > at)
+        {
+            gate = PLACE_GATE.1.wait(gate).unwrap_or_else(|e| e.into_inner());
+        }
+        Self { tid, at, end }
+    }
+}
+
+impl Drop for FreeingPlaceGuard {
+    fn drop(&mut self) {
+        let mut gate = PLACE_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = gate
+            .freeing
+            .iter()
+            .position(|&(tid, lo, hi)| tid == self.tid && lo == self.at && hi == self.end)
+        {
+            gate.freeing.swap_remove(pos);
+        }
+    }
+}
+
+pub(crate) fn may_place(start: u64, len: u64, window: bool) -> bool {
+    let min_level = if window { 1 } else { 2 };
+    level() >= min_level || view_on() >= min_level || crate::port::wanted(start, len)
+}
+
+impl Drop for InProgressPlace {
+    fn drop(&mut self) {
+        {
+            let mut gate = PLACE_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = gate
+                .inflight
+                .iter()
+                .position(|&(tid, lo, hi)| tid == self.tid && lo == self.lo && hi == self.hi)
+            {
+                gate.inflight.swap_remove(pos);
+            }
+            IN_PROGRESS.fetch_sub(1, Ordering::SeqCst);
+            ACTIVE_PLACES.fetch_sub(1, Ordering::SeqCst);
+        }
+        PLACE_GATE.1.notify_all();
+    }
+}
+
+pub(crate) struct CapGuard {
+    counter: &'static AtomicU64,
+    reserved: u64,
+}
+
+impl CapGuard {
+    pub(crate) fn try_reserve(charge: u64, limit: u64) -> Option<Self> {
+        Self::try_reserve_in(&CAP_USED, charge, limit)
+    }
+
+    pub(crate) fn try_reserve_in(counter: &'static AtomicU64, charge: u64, limit: u64) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Relaxed);
+        loop {
+            let next = cur.checked_add(charge).filter(|&n| n <= limit)?;
+            match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Some(Self { counter, reserved: charge }),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn into_raw(mut self) -> u64 {
+        std::mem::replace(&mut self.reserved, 0)
+    }
+}
+
+impl Drop for CapGuard {
+    fn drop(&mut self) {
+        if self.reserved != 0 {
+            self.counter.fetch_sub(self.reserved, Ordering::AcqRel);
+        }
+    }
+}
 
 /// A buffer placed over title memory, and its heap.
 pub(crate) struct Placed {
@@ -172,6 +341,9 @@ pub(crate) struct Placed {
     pub(crate) gpu: u64,
     /// Bytes from the buffer's first byte to the title memory's first.
     pub(crate) bias: u64,
+    /// Bytes charged directly to [`CAP_USED`] for this placement (`0` when a
+    /// shared [`SectionView`] owns the region's cap lease instead).
+    pub(crate) cap_bytes: u64,
     /// Our own view of the section when the heap was opened on one (not on private memory):
     /// held for as long as the placed buffer lives, and unmapped after it. The heap is the field
     /// above, so it is released before the view.
@@ -184,12 +356,22 @@ pub(crate) struct Placed {
 /// is unmapped when the last placed buffer that holds it is dropped, after that buffer's heap.
 pub(crate) struct SectionView {
     base: usize,
+    cap_bytes: u64,
 }
 
 impl SectionView {
     /// Maps `bytes` of `section` from `offset` at an address of ours. The pages must be
     /// committed (the caller checks it first); no heap is opened here.
     pub(crate) fn map(section: usize, offset: u64, bytes: usize) -> Option<std::sync::Arc<SectionView>> {
+        Self::map_with_cap(section, offset, bytes, None)
+    }
+
+    fn map_with_cap(
+        section: usize,
+        offset: u64,
+        bytes: usize,
+        cap: Option<CapGuard>,
+    ) -> Option<std::sync::Arc<SectionView>> {
         // SAFETY: the handle of a section the runtime made and still has a view of; a view of
         // our own of a committed range (`crate::port::open_region` asks `committed` first).
         let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, bytes) }.Value as usize;
@@ -197,7 +379,8 @@ impl SectionView {
             tracing::warn!(section = format_args!("{section:#x}"), offset, bytes, error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
             return None;
         }
-        Some(std::sync::Arc::new(SectionView { base }))
+        let cap_bytes = cap.map_or(0, CapGuard::into_raw);
+        Some(std::sync::Arc::new(SectionView { base, cap_bytes }))
     }
 
     pub(crate) fn base(&self) -> usize {
@@ -210,6 +393,9 @@ impl Drop for SectionView {
         // SAFETY: our own view; every heap opened on it was released before this (the field
         // order of `Placed` and `Shadow::place` keeps the heap first).
         unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: self.base as *mut c_void }) };
+        if self.cap_bytes != 0 {
+            CAP_USED.fetch_sub(self.cap_bytes, Ordering::AcqRel);
+        }
     }
 }
 
@@ -224,7 +410,13 @@ unsafe impl Sync for SectionView {}
 /// (nothing was asked of the host), with the host's error if it refused.
 pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Option<windows::core::Error>> {
     let at = start & !(K64 as u64 - 1);
-    let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
+    let Some(end) = start
+        .checked_add(len.max(1))
+        .and_then(|e| e.checked_next_multiple_of(K64 as u64))
+    else {
+        return Err(None);
+    };
+    let bytes = end - at;
     if !private_whole(at as usize, bytes as usize) {
         return Err(None);
     }
@@ -232,7 +424,7 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at, keep: None })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, cap_bytes: 0, keep: None })
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
@@ -282,11 +474,21 @@ fn place_private(start: u64, len: u64, window: bool) -> Option<Placed> {
             return None;
         }
     }
-    if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
-        STATS[6].fetch_add(1, Ordering::Relaxed);
-        crate::residency::direct_refused(len, crate::residency::NoDirect::Cap);
+    let at = start & !(K64 as u64 - 1);
+    let Some(end) = start
+        .checked_add(len.max(1))
+        .and_then(|e| e.checked_next_multiple_of(K64 as u64))
+    else {
+        STATS[4].fetch_add(1, Ordering::Relaxed);
+        crate::residency::direct_refused(len, crate::residency::NoDirect::NotOpenable);
         return None;
-    }
+    };
+    let pinned_bytes = end - at;
+    let Some(cap) = CapGuard::try_reserve(pinned_bytes, most()) else {
+        STATS[6].fetch_add(1, Ordering::Relaxed);
+        crate::residency::direct_refused(pinned_bytes, crate::residency::NoDirect::Cap);
+        return None;
+    };
     let Some(host) = crate::host::host() else {
         crate::residency::direct_refused(len, crate::residency::NoDirect::HostUnavailable);
         return None;
@@ -296,8 +498,9 @@ fn place_private(start: u64, len: u64, window: bool) -> Option<Placed> {
         return None;
     }
     match place_part(&host.device, start, len) {
-        Ok(placed) => {
-            counted(window, len);
+        Ok(mut placed) => {
+            placed.cap_bytes = cap.into_raw();
+            counted_logical(window, len);
             Some(placed)
         }
         Err(None) => {
@@ -348,7 +551,12 @@ pub(crate) fn region_count() -> usize {
 
 /// The heap and our view of the section run that holds `[at, end)` (64 KiB aligned), opened if
 /// none does, and the title address the run starts at.
-fn region_for(device: &ID3D12Device, at: u64, end: u64) -> Result<(ID3D12Heap, std::sync::Arc<SectionView>, u64), (crate::residency::NoDirect, String)> {
+fn region_for(
+    device: &ID3D12Device,
+    at: u64,
+    end: u64,
+    capped: bool,
+) -> Result<(ID3D12Heap, std::sync::Arc<SectionView>, u64), (crate::residency::NoDirect, String)> {
     use crate::residency::NoDirect;
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = regions.iter().find(|r| r.start <= at && end <= r.end) {
@@ -363,7 +571,8 @@ fn region_for(device: &ID3D12Device, at: u64, end: u64) -> Result<(ID3D12Heap, s
     };
     let (first, run_bytes, run_offset) = (stretch.first, stretch.bytes, stretch.offset);
     let run_section = stretch.section as usize;
-    let (area_start, area_bytes, section_offset) = if run_bytes as u64 <= REGION_MOST {
+    let whole_limit = if capped { REGION_MOST.min(most()) } else { REGION_MOST };
+    let (area_start, area_bytes, section_offset) = if run_bytes as u64 <= whole_limit {
         (first as u64, run_bytes as u64, run_offset)
     } else {
         let Cover::Run(section, offset) = cover(at as usize, (end - at) as usize) else {
@@ -372,8 +581,16 @@ fn region_for(device: &ID3D12Device, at: u64, end: u64) -> Result<(ID3D12Heap, s
         debug_assert_eq!(section, run_section);
         (at, end - at, offset)
     };
+    let cap = if capped {
+        let Some(cap) = CapGuard::try_reserve(area_bytes, most()) else {
+            return Err((NoDirect::Cap, area_bytes.to_string()));
+        };
+        Some(cap)
+    } else {
+        None
+    };
     let area_bytes = area_bytes as usize;
-    let Some(view) = SectionView::map(run_section, section_offset, area_bytes) else {
+    let Some(view) = SectionView::map_with_cap(run_section, section_offset, area_bytes, cap) else {
         return Err((NoDirect::HostRefused, "no view of the run".to_owned()));
     };
     if !committed(view.base(), area_bytes) {
@@ -384,6 +601,7 @@ fn region_for(device: &ID3D12Device, at: u64, end: u64) -> Result<(ID3D12Heap, s
         Err(e) => return Err((NoDirect::HostRefused, format!("refused by the host: {e}"))),
     };
     regions.push(Region { start: area_start, end: area_start + area_bytes as u64, heap: heap.clone(), view: view.clone() });
+    REGIONS_COUNT.store(regions.len() as u64, Ordering::SeqCst);
     Ok((heap, view, area_start))
 }
 
@@ -393,24 +611,40 @@ fn forget_regions(at: usize, len: usize) {
     let (at, end) = (at as u64, (at as u64).saturating_add(len as u64));
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     regions.retain(|r| r.end <= at || r.start >= end);
+    REGIONS_COUNT.store(regions.len() as u64, Ordering::SeqCst);
 }
 
 /// [`place_view_checked`]'s work: the shared heap of the section run that holds
 /// `[start, start + len)`, and one buffer placed in it over the aligned range. `Err` is the
 /// reason a copy must be made and what the registry said.
+#[cfg(test)]
 fn place_view_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (crate::residency::NoDirect, String)> {
+    place_view_part_inner(device, start, len, false)
+}
+
+fn place_view_part_inner(
+    device: &ID3D12Device,
+    start: u64,
+    len: u64,
+    capped: bool,
+) -> Result<Placed, (crate::residency::NoDirect, String)> {
     use crate::residency::NoDirect;
     let at = start & !(K64 as u64 - 1);
-    let end = (start + len.max(1)).next_multiple_of(K64 as u64);
+    let Some(end) = start
+        .checked_add(len.max(1))
+        .and_then(|e| e.checked_next_multiple_of(K64 as u64))
+    else {
+        return Err((NoDirect::NotOpenable, "address range overflow".to_owned()));
+    };
     let bytes = end - at;
-    let (heap, view, region_start) = region_for(device, at, end)?;
+    let (heap, view, region_start) = region_for(device, at, end, capped)?;
     let buffer = match place(device, &heap, at - region_start, bytes) {
         Ok(buffer) => buffer,
         Err(e) => return Err((NoDirect::HostRefused, format!("no buffer placed in the heap: {e}"))),
     };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at, keep: Some(view) })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, cap_bytes: 0, keep: Some(view) })
 }
 
 /// [`place_fallback`]'s view-memory path, without the switch: our own view
@@ -419,12 +653,15 @@ fn place_view_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed
 fn place_view_checked(start: u64, len: u64, window: bool) -> Option<Placed> {
     use crate::residency::NoDirect;
     let at = start & !(K64 as u64 - 1);
-    let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
-    if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + bytes > most() {
-        STATS[6].fetch_add(1, Ordering::Relaxed);
-        crate::residency::direct_refused(bytes, NoDirect::Cap);
+    let Some(end) = start
+        .checked_add(len.max(1))
+        .and_then(|e| e.checked_next_multiple_of(K64 as u64))
+    else {
+        STATS[4].fetch_add(1, Ordering::Relaxed);
+        crate::residency::direct_refused(len, NoDirect::NotOpenable);
         return None;
-    }
+    };
+    let bytes = end - at;
     let Some(host) = crate::host::host() else {
         crate::residency::direct_refused(bytes, NoDirect::HostUnavailable);
         return None;
@@ -433,10 +670,16 @@ fn place_view_checked(start: u64, len: u64, window: bool) -> Option<Placed> {
         crate::residency::direct_refused(bytes, NoDirect::HostUnavailable);
         return None;
     }
-    match place_view_part(&host.device, start, len) {
+    match place_view_part_inner(&host.device, start, len, true) {
         Ok(placed) => {
-            counted(window, len);
+            counted_logical(window, len);
             Some(placed)
+        }
+        Err((NoDirect::Cap, refused_bytes)) => {
+            let refused = refused_bytes.parse::<u64>().unwrap_or(bytes);
+            STATS[6].fetch_add(1, Ordering::Relaxed);
+            crate::residency::direct_refused(refused, NoDirect::Cap);
+            None
         }
         Err((why, message)) => {
             let stat = if matches!(why, NoDirect::HostRefused) { 5 } else { 4 };
@@ -479,23 +722,35 @@ pub(crate) fn place_fallback(start: u64, len: u64, window: bool) -> Option<Place
 
 /// Something placed elsewhere (`crate::port`) in the same form: counted as
 /// [`place_for`] counts, so that [`gone`] takes it off again.
-pub(crate) fn counted(window: bool, bytes: u64) {
+pub(crate) fn counted(window: bool, bytes: u64, cap_bytes: u64) {
+    if cap_bytes != 0 {
+        CAP_USED.fetch_add(cap_bytes, Ordering::AcqRel);
+    }
+    counted_logical(window, bytes);
+}
+
+fn counted_logical(window: bool, bytes: u64) {
     let at = if window { 0 } else { 2 };
     STATS[at].fetch_add(1, Ordering::Relaxed);
     STATS[at + 1].fetch_add(bytes, Ordering::Relaxed);
 }
 
 /// What [`place_for`] gave is gone.
-pub(crate) fn gone(window: bool, bytes: u64) {
+pub(crate) fn gone(window: bool, bytes: u64, cap_bytes: u64) {
     let at = if window { 0 } else { 2 };
     STATS[at].fetch_sub(1, Ordering::Relaxed);
     STATS[at + 1].fetch_sub(bytes, Ordering::Relaxed);
+    if cap_bytes != 0 {
+        CAP_USED.fetch_sub(cap_bytes, Ordering::AcqRel);
+    }
 }
 
-/// Whether anything is in place at all (a quick look, for callers that
-/// would have to ask the system for a range first).
+/// Whether anything is in place at all (a quick atomic look with no DXGI calls,
+/// safe inside `VirtualFree` hooks).
 pub(crate) fn holds_any() -> bool {
-    STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) != 0 || crate::port::holds_any()
+    ACTIVE_PLACES.load(Ordering::SeqCst) != 0
+        || REGIONS_COUNT.load(Ordering::SeqCst) != 0
+        || crate::port::holds_any()
 }
 
 /// Title memory `[at, at + len)` is about to show something else, or the
@@ -504,14 +759,13 @@ pub(crate) fn holds_any() -> bool {
 /// slot that hold it do). Called for memory the runtime maps anew, and
 /// before the title's own `VirtualFree` (`crate::watch::title_memory_freed`).
 pub fn title_memory_freeing(at: usize, len: usize) {
+    let (at_u64, len_u64) = (at as u64, len as u64);
+    let _freeing = FreeingPlaceGuard::begin_and_drain(at_u64, len_u64);
     // Our shared region heaps there: the title's addresses show other pages now.
     forget_regions(at, len);
     // Renderer port 1's regions there: no longer what the title shows.
     crate::port::forget(at, len);
-    if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    let gone = crate::shadow::in_place_let_go(at as u64, len as u64);
+    let gone = crate::shadow::evict_placed_overlapping(at_u64, len_u64);
     STATS[7].fetch_add(gone, Ordering::Relaxed);
 }
 

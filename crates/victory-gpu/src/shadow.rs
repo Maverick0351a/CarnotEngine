@@ -142,6 +142,11 @@ pub(crate) struct Shadow {
     /// With `place`: the view of ours the heap was opened on, held so the section's pages stay
     /// alive while a placed buffer does ([`crate::inplace::SectionView`]).
     place_keep: Option<std::sync::Arc<crate::inplace::SectionView>>,
+    /// Direct [`crate::inplace`] byte-cap charge held by this placed shadow.
+    place_cap: u64,
+    /// Dropped after `buffer`, `place`, and `place_keep` so [`crate::inplace::holds_any`]
+    /// stays true until the underlying heap and section view are released.
+    place_active: Option<crate::inplace::PlacedActive>,
     /// Bytes of this copy whose GPU-visible side is system memory because no device-local side
     /// was made, and why ([`crate::residency::Fallback`]); counted in [`crate::residency`] while
     /// the copy lives. 0 when the GPU-visible side is device-local (or the copy is placed).
@@ -242,7 +247,11 @@ fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted
             if let Some((cpu, data)) = CardCpu::allocate(size) {
                 return Some((gpu, data, Some(cpu)));
             }
-            counted.fetch_sub(size, Ordering::Relaxed);
+            if !std::ptr::eq(counted, &WINDOW_CARD_BYTES)
+                || crate::residency::class_of(&gpu) == crate::residency::HeapClass::DeviceLocal
+            {
+                counted.fetch_sub(size, Ordering::Relaxed);
+            }
             return None;
         }
         let (buffer, data) = host.shared_buffer(size)?;
@@ -1315,7 +1324,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
 pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize, (usize, u32, u32))) -> usize {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().map.values().filter_map(|e| e.shadow.clone()).collect();
-    all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
+    all.extend(LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().cloned());
     all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
@@ -5182,7 +5191,7 @@ impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`); counted as directly backed.
-            crate::inplace::gone(self.window, self.len);
+            crate::inplace::gone(self.window, self.len, self.place_cap);
             crate::residency::direct_freed(self.window, self.len);
             return;
         }
@@ -5208,7 +5217,7 @@ impl Drop for Shadow {
                 // Only a device-local side is charged to the windows' budget: a window whose
                 // second side is system memory is in the placement ledger instead.
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
-            } else {
+            } else if !window {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
             }
             if card.before.get_mut().is_some() {
@@ -5525,7 +5534,7 @@ static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_trim() -> [u64; 5] {
     let cut = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         trim(loose.iter().map(|(&(start, bytes), s)| {
             let asked = [s.asked[0].load(Ordering::Relaxed), s.asked[1].load(Ordering::Relaxed)];
             (start, bytes, asked, s.unsized_asks.load(Ordering::Relaxed) > 0)
@@ -5566,7 +5575,7 @@ fn trim(windows: impl Iterator<Item = (u64, u64, [u64; 2], bool)>) -> [u64; 3] {
 #[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn windows() -> [u64; 3] {
     let asked: u64 = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         loose
             .values()
             .map(|s| {
@@ -5590,7 +5599,7 @@ pub(crate) fn windows() -> [u64; 3] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     for s in loose.values() {
         let pages = s.copied.iter().filter(|at| at.load(Ordering::Relaxed) != 0).count() as u64;
         out[0] += (pages * PAGE as u64).min(s.len);
@@ -5685,7 +5694,7 @@ pub(crate) fn memory() -> [u64; 6] {
         same_bytes();
     }
     let (windows, window_bytes) = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         // Each copy once: a window may stand under several keys.
         let mut seen = std::collections::HashSet::new();
         let bytes: u64 = loose
@@ -5919,6 +5928,8 @@ impl Shadow {
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
         shadow.place_keep = placed.keep;
+        shadow.place_cap = placed.cap_bytes;
+        shadow.place_active = Some(crate::inplace::PlacedActive::begin());
         crate::residency::direct_add(window, len);
         shadow
     }
@@ -6027,6 +6038,8 @@ impl Shadow {
             mapped: false,
             place: None,
             place_keep: None,
+            place_cap: 0,
+            place_active: None,
             fallback: (0, crate::residency::Fallback::ViewCopy),
             before_me: Mutex::default(),
             taken_over: Default::default(),
@@ -8350,6 +8363,7 @@ mod land_tests {
         // SAFETY: the mapping, `len` bytes.
         unsafe { std::ptr::write_bytes(data, 0, len) };
         let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
+        super::CARD_BYTES[0].fetch_add(len as u64, Ordering::Relaxed);
         shadow.card = Some(Card {
             staging: super::CardCpu::Shared(buffer),
             before: std::sync::OnceLock::new(),
@@ -8524,16 +8538,26 @@ mod land_tests {
     }
 }
 
+const BUFFER_OPS_RING: usize = 1024;
+
 struct Entry {
     end: u64,
     shadow: Option<Arc<Shadow>>,
 }
+
+const _: () = assert!(std::mem::size_of::<Entry>() == 16);
 
 struct Buffers {
     map: BTreeMap<(u64, usize), Entry>,
     /// Live registration count per buffer size, keeping `max_size()` exact
     /// in O(log n) across inserts, in-place replacements, and removals.
     sizes: BTreeMap<u64, usize>,
+    /// Monotonic sequence and recent `(start, resource)` ring of removals,
+    /// in-place overwrites, and placed evictions so unlocked first-touch builds
+    /// detect same-key replacement in O(1) while keeping `Entry` at 16 bytes
+    /// and ignoring unrelated fresh buffer registrations.
+    op_seq: u64,
+    ops: [(u64, usize); BUFFER_OPS_RING],
 }
 
 impl Buffers {
@@ -8541,11 +8565,36 @@ impl Buffers {
         Self {
             map: BTreeMap::new(),
             sizes: BTreeMap::new(),
+            op_seq: 0,
+            ops: [(0, 0); BUFFER_OPS_RING],
         }
     }
 
     fn max_size(&self) -> u64 {
         self.sizes.keys().next_back().copied().unwrap_or(0)
+    }
+
+    fn record_op(&mut self, key: (u64, usize)) {
+        self.op_seq = self.op_seq.wrapping_add(1);
+        let slot = (self.op_seq as usize) & (BUFFER_OPS_RING - 1);
+        self.ops[slot] = key;
+    }
+
+    fn key_untouched_since(&self, key: (u64, usize), since: u64) -> bool {
+        let delta = self.op_seq.wrapping_sub(since);
+        if delta == 0 {
+            return true;
+        }
+        if delta > BUFFER_OPS_RING as u64 {
+            return false;
+        }
+        for step in 1..=delta {
+            let slot = (since.wrapping_add(step) as usize) & (BUFFER_OPS_RING - 1);
+            if self.ops[slot] == key {
+                return false;
+            }
+        }
+        true
     }
 
     fn insert(&mut self, resource: usize, start: u64, len: u64) {
@@ -8556,6 +8605,7 @@ impl Buffers {
                 shadow: None,
             },
         ) {
+            self.record_op((start, resource));
             let old_len = prev.end - start;
             if old_len == len {
                 return;
@@ -8567,6 +8617,7 @@ impl Buffers {
 
     fn remove(&mut self, resource: usize, start: u64) -> Option<Entry> {
         let removed = self.map.remove(&(start, resource))?;
+        self.record_op((start, resource));
         self.decrement_size(removed.end - start);
         Some(removed)
     }
@@ -8582,12 +8633,12 @@ impl Buffers {
     }
 }
 
-fn find_buffer(
+fn find_buffer_entry(
     map: &BTreeMap<(u64, usize), Entry>,
     max_size: u64,
     address: u64,
     end: u64,
-) -> Option<(u64, usize)> {
+) -> Option<((u64, usize), &Entry)> {
     let lowest = end.saturating_sub(max_size);
     if lowest > address {
         return None;
@@ -8595,7 +8646,66 @@ fn find_buffer(
     map.range((lowest, 0)..=(address, usize::MAX))
         .rev()
         .find(|(_, e)| e.end >= end)
-        .map(|(k, _)| *k)
+        .map(|(&k, e)| (k, e))
+}
+
+#[cfg(test)]
+fn find_buffer(
+    map: &BTreeMap<(u64, usize), Entry>,
+    max_size: u64,
+    address: u64,
+    end: u64,
+) -> Option<(u64, usize)> {
+    find_buffer_entry(map, max_size, address, end).map(|(k, _)| k)
+}
+
+enum BufferScan<'a> {
+    Hit((u64, usize), &'a Entry),
+    /// No buffer covers `[address, end)`. Contains `Some((gap_lo, gap_hi))`
+    /// when no buffer in `map` covers any `[q_addr, q_end)` with
+    /// `gap_lo <= q_addr < gap_hi` (for all `q_end > q_addr`).
+    Miss(Option<(u64, u64)>),
+}
+
+fn scan_buffer(
+    map: &BTreeMap<(u64, usize), Entry>,
+    max_size: u64,
+    address: u64,
+    end: u64,
+    want_gap: bool,
+) -> BufferScan<'_> {
+    if map.is_empty() {
+        return BufferScan::Miss(want_gap.then_some((0, u64::MAX)));
+    }
+    if end.saturating_sub(max_size) > address {
+        return BufferScan::Miss(None);
+    }
+    if !want_gap {
+        return match find_buffer_entry(map, max_size, address, end) {
+            Some((k, e)) => BufferScan::Hit(k, e),
+            None => BufferScan::Miss(None),
+        };
+    }
+    let page_lo = address & !0xFFFF;
+    let lowest = page_lo.saturating_sub(max_size);
+    let mut max_end = 0u64;
+    for (&k, e) in map.range((lowest, 0)..=(address, usize::MAX)).rev() {
+        if e.end >= end {
+            return BufferScan::Hit(k, e);
+        }
+        max_end = max_end.max(e.end);
+    }
+    if max_end <= address {
+        let gap_lo = max_end.max(page_lo);
+        let gap_hi = address
+            .checked_add(1)
+            .and_then(|next| map.range((next, 0)..).next().map(|(&(s, _), _)| s))
+            .unwrap_or(u64::MAX);
+        if gap_lo < gap_hi {
+            return BufferScan::Miss(Some((gap_lo, gap_hi)));
+        }
+    }
+    BufferScan::Miss(None)
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -8669,6 +8779,57 @@ fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
     });
 }
 
+const MISS_GAPS_MOST: usize = 16;
+
+/// `(gap_lo, gap_hi, changed)`: while `BUFFERS_CHANGED == changed`, no buffer
+/// in [`BUFFERS`] covers any `[q_addr, q_end)` with `gap_lo <= q_addr < gap_hi`.
+type MissGap = (u64, u64, u64);
+
+thread_local! {
+    // Recent buffer-free address spans observed on [`BUFFERS`] misses so
+    // repeated loose-window and unaligned scratch-CBV lookups do not contend on
+    // `BUFFERS.read()` or rescan `BTreeMap` nodes while `BUFFERS_CHANGED` stays.
+    static MISS_GAPS: std::cell::RefCell<([MissGap; MISS_GAPS_MOST], usize)> =
+        const { std::cell::RefCell::new(([(0, 0, 0); MISS_GAPS_MOST], 0)) };
+}
+
+fn found_miss(address: u64) -> bool {
+    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let hit = MISS_GAPS.with(|g| {
+        let (gaps, _) = &*g.borrow();
+        gaps.iter()
+            .any(|&(lo, hi, at)| at == changed && lo <= address && address < hi)
+    });
+    if !hit {
+        return false;
+    }
+    std::sync::atomic::fence(Ordering::SeqCst);
+    BUFFERS_CHANGED.load(Ordering::SeqCst) == changed
+}
+
+fn remember_miss_gap(lo: u64, hi: u64, changed: u64) {
+    MISS_GAPS.with(|g| {
+        let (gaps, next) = &mut *g.borrow_mut();
+        for slot in gaps.iter_mut() {
+            if slot.2 == changed {
+                if slot.0 <= lo && hi <= slot.1 {
+                    return;
+                }
+                if lo <= slot.0 && slot.1 <= hi {
+                    *slot = (lo, hi, changed);
+                    return;
+                }
+            }
+        }
+        if let Some(stale) = gaps.iter_mut().find(|slot| slot.2 != changed) {
+            *stale = (lo, hi, changed);
+            return;
+        }
+        gaps[*next % MISS_GAPS_MOST] = (lo, hi, changed);
+        *next = next.wrapping_add(1);
+    });
+}
+
 fn buffers_read() -> std::sync::RwLockReadGuard<'static, Buffers> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -8688,8 +8849,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
     let end = address.checked_add(1)?;
     let state = buffers_read();
-    let key = find_buffer(&state.map, state.max_size(), address, end)?;
-    let entry = state.map.get(&key)?;
+    let (key, entry) = find_buffer_entry(&state.map, state.max_size(), address, end)?;
     Some((key.0, entry.end - key.0))
 }
 
@@ -8702,36 +8862,129 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
 /// range, and the copies' own tables cannot be searched reliably for it: they are keyed by the
 /// ask that made the copy, a placed copy can start far below the range (a big title buffer), and
 /// any one scan is bounded. This list is short and exact: only placed copies are here.
-static PLACED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+const PLACED_EVENTS: usize = 256;
 
-/// Notes a placed copy for [`in_place_let_go`]; called where a `Shadow::placed` is made.
-fn remember_placed(shadow: &Arc<Shadow>) {
-    let mut placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
-    if placed.len() >= 64 {
-        placed.retain(|weak| weak.strong_count() > 0);
+struct PlacedRegistry {
+    epoch: u64,
+    events: [(u64, u64); PLACED_EVENTS],
+    entries: Vec<std::sync::Weak<Shadow>>,
+}
+
+impl PlacedRegistry {
+    const fn new() -> Self {
+        Self {
+            epoch: 0,
+            events: [(0, 0); PLACED_EVENTS],
+            entries: Vec::new(),
+        }
     }
-    placed.push(Arc::downgrade(shadow));
+
+    fn record_free(&mut self, at: u64, end: u64) -> u64 {
+        self.epoch = self.epoch.wrapping_add(1);
+        let slot = (self.epoch as usize) & (PLACED_EVENTS - 1);
+        self.events[slot] = (at, end);
+        self.epoch
+    }
+
+    fn accepts(&self, s_start: u64, s_end: u64, since: u64) -> bool {
+        let delta = self.epoch.wrapping_sub(since);
+        if delta > PLACED_EVENTS as u64 {
+            return false;
+        }
+        for step in 1..=delta {
+            let slot = (since.wrapping_add(step) as usize) & (PLACED_EVENTS - 1);
+            let (ev_at, ev_end) = self.events[slot];
+            if s_start < ev_end && s_end > ev_at {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+static PLACED: Mutex<PlacedRegistry> = Mutex::new(PlacedRegistry::new());
+/// Fast atomic mirror of [`PlacedRegistry::epoch`] read before shadow
+/// construction; range overlap and registration are verified atomically under
+/// [`PLACED`] before installation.
+static PLACED_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn placed_pinned_span(start: u64, len: u64) -> (u64, u64) {
+    const K64: u64 = 64 << 10;
+    let lo = start & !(K64 - 1);
+    let hi = start
+        .saturating_add(len.max(1))
+        .checked_next_multiple_of(K64)
+        .unwrap_or(u64::MAX);
+    (lo, hi)
+}
+
+pub(crate) fn placed_epoch() -> u64 {
+    PLACED_EPOCH.load(Ordering::SeqCst)
+}
+
+fn begin_place_guard(
+    start: u64,
+    len: u64,
+    window: bool,
+    allow_placed: bool,
+) -> (Option<crate::inplace::InProgressPlace>, u64, bool) {
+    if allow_placed && crate::inplace::may_place(start, len, window) {
+        let (lo, hi) = placed_pinned_span(start, len);
+        if let Some((guard, epoch)) = crate::inplace::InProgressPlace::try_begin(lo, hi) {
+            return (Some(guard), epoch, true);
+        }
+    }
+    (None, 0, false)
+}
+
+/// Notes a placed copy for [`evict_placed_overlapping`], atomically rejecting
+/// registration if any free/remap since `since` overlapped the 64 KiB pages
+/// pinned for `[shadow.start, shadow.start + shadow.len)` (or overflowed the ring).
+fn try_remember_placed(shadow: &Arc<Shadow>, since: u64) -> bool {
+    let mut placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
+    let (s_start, s_end) = placed_pinned_span(shadow.start, shadow.len);
+    if !placed.accepts(s_start, s_end, since) {
+        return false;
+    }
+    if placed.entries.len() >= 64 {
+        placed.entries.retain(|weak| weak.strong_count() > 0);
+    }
+    placed.entries.push(Arc::downgrade(shadow));
+    true
+}
+
+/// Records a free/remap of `[at, at + len)` in [`PLACED`] before draining
+/// overlapping in-flight placement builds.
+pub(crate) fn record_placed_free(at: u64, len: u64) {
+    let end = at.saturating_add(len);
+    let mut placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
+    let epoch = placed.record_free(at, end);
+    PLACED_EPOCH.store(epoch, Ordering::SeqCst);
 }
 
 /// Title memory `[at, at + len)` is about to show something else or be given up: what is in
 /// place there (`crate::inplace`) is taken out of the tables, so that the next ask makes a copy
 /// or opens the memory anew, and goes when no list and no slot holds it any more. Returns how
 /// many.
-pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
+pub(crate) fn evict_placed_overlapping(at: u64, len: u64) -> u64 {
     let end = at.saturating_add(len);
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
         let mut placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
         let mut i = 0;
-        while i < placed.len() {
-            match placed[i].upgrade() {
-                Some(shadow) if shadow.start < end && shadow.start.saturating_add(shadow.len) > at => {
-                    placed.swap_remove(i);
-                    gone.push(shadow);
+        while i < placed.entries.len() {
+            match placed.entries[i].upgrade() {
+                Some(shadow) => {
+                    let (p_start, p_end) = placed_pinned_span(shadow.start, shadow.len);
+                    if p_start < end && p_end > at {
+                        placed.entries.swap_remove(i);
+                        gone.push(shadow);
+                    } else {
+                        i += 1;
+                    }
                 }
-                Some(_) => i += 1,
                 None => {
-                    placed.swap_remove(i);
+                    placed.entries.swap_remove(i);
                 }
             }
         }
@@ -8754,19 +9007,17 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     }
     {
         let mut state = buffers();
+        let mut cleared: Vec<(u64, usize)> = Vec::new();
         for shadow in &gone {
-            let key = (shadow.start, shadow.len as usize);
-            if state.map.get(&key).is_some_and(|e| e.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, shadow))) {
-                if let Some(entry) = state.map.get_mut(&key) {
+            for (&k, entry) in state.map.iter_mut() {
+                if entry.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, shadow)) {
                     entry.shadow = None;
-                }
-            } else {
-                for entry in state.map.values_mut() {
-                    if entry.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, shadow)) {
-                        entry.shadow = None;
-                    }
+                    cleared.push(k);
                 }
             }
+        }
+        for k in cleared {
+            state.record_op(k);
         }
     }
     let n = gone.len() as u64;
@@ -8781,7 +9032,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
 /// bytes, true).
 pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     let mut spans: Vec<(u64, u64, bool)> = buffers_read().map.iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
     spans
 }
@@ -8833,8 +9084,7 @@ fn take_longer() -> bool {
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     let state = buffers_read();
-    let key = find_buffer(&state.map, state.max_size(), address, end)?;
-    state.map.get(&key)?.shadow.clone()
+    find_buffer_entry(&state.map, state.max_size(), address, end)?.1.shadow.clone()
 }
 
 /// All live host copies (title buffer shadows and loose windows) whose title
@@ -8989,6 +9239,134 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     }
 }
 
+const BUILD_STRIPES: usize = 64;
+static BUFFER_BUILD: [Mutex<()>; BUILD_STRIPES] = [const { Mutex::new(()) }; BUILD_STRIPES];
+static LOOSE_BUILD: [Mutex<()>; BUILD_STRIPES] = [const { Mutex::new(()) }; BUILD_STRIPES];
+
+fn build_stripe(start: u64, second: u64) -> usize {
+    let mut h = start.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ second.rotate_left(17);
+    h ^= h >> 33;
+    (h as usize) & (BUILD_STRIPES - 1)
+}
+
+#[cfg(test)]
+static TEST_WATCHED_SPAN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+#[cfg(test)]
+static FIRST_TOUCH_BUILDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+#[cfg(test)]
+static FIRST_TOUCH_INSTALL_BUMPS: AtomicU64 = AtomicU64::new(0);
+
+/// Allocates a title buffer's host copy `[start, start + len)` without holding
+/// `BUFFERS.write()`. Side-effect registration (`try_remember_placed`, `carded`,
+/// info logs) runs only on the thread that installs the copy into `BUFFERS`.
+fn make_buffer_shadow_deferred(start: u64, len: u64, allow_placed: bool) -> Option<Arc<Shadow>> {
+    #[cfg(test)]
+    {
+        let lo = TEST_WATCHED_SPAN[0].load(Ordering::Acquire);
+        let hi = TEST_WATCHED_SPAN[1].load(Ordering::Acquire);
+        if lo != 0 && start >= lo && start < hi {
+            FIRST_TOUCH_BUILDS[0].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    // Rounded up so that views ending in the buffer's last 256 bytes fit.
+    // Shaders write some buffers (unordered access), so not upload memory.
+    let size = len.next_multiple_of(1 << 16);
+    let big = cards() && (size >= card_limits().0 || card_all());
+    if allow_placed {
+        if let Some(placed) = crate::port::place_for(start, len, false) {
+            return Some(Arc::new(Shadow::placed(placed, start, len, false)));
+        }
+        if !big && let Some(placed) = crate::inplace::place_for(start, len, false) {
+            return Some(Arc::new(Shadow::placed(placed, start, len, false)));
+        }
+    }
+    if wc_bar(len)
+        && is_write_combined(start, len)
+        && let Some((buffer, data)) = wc_mapped_for(size)
+    {
+        crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x} mapped on the card"));
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+        shadow.mapped = true;
+        *shadow.wc.get_mut() = 2;
+        return Some(Arc::new(shadow));
+    }
+    let admission = card_admission(size);
+    if allow_placed
+        && admission.is_err()
+        && let Some(placed) = crate::inplace::place_fallback(start, len, false)
+    {
+        return Some(Arc::new(Shadow::placed(placed, start, len, false)));
+    }
+    let (buffer, data, cpu) = buffer_sides(size, card_for, &CARD_BYTES[0])?;
+    let card = cpu.map(|staging| {
+        crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x} on the card"));
+        if let Some(cpu) = staging.shared() {
+            crate::host::name(cpu, || format!("title buffer {start:#x}+{len:#x}"));
+        }
+        Card {
+            staging,
+            before: std::sync::OnceLock::new(),
+            before_lock: Mutex::new(()),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            me: std::sync::OnceLock::new(),
+            size,
+            arena: Arena::No,
+        }
+    });
+    if card.is_none() {
+        crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
+    }
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.card = card;
+    if crate::residency::class_of(&shadow.buffer) != crate::residency::HeapClass::DeviceLocal {
+        shadow.fallback = (size, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
+        crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);
+    }
+    Some(Arc::new(shadow))
+}
+
+fn try_finish_buffer_shadow(shadow: &Arc<Shadow>, placed_epoch: u64) -> bool {
+    if shadow.in_place() {
+        return try_remember_placed(shadow, placed_epoch);
+    }
+    if shadow.mapped {
+        tracing::info!(
+            start = format_args!("{:#x}", shadow.start),
+            len = shadow.len,
+            "a write-combined buffer's host copy is in card memory the CPU maps"
+        );
+        return true;
+    }
+    if shadow.card.is_some() {
+        tracing::info!(
+            start = format_args!("{:#x}", shadow.start),
+            len = shadow.len,
+            "a buffer's host copy is in the card's memory"
+        );
+        carded(shadow);
+    }
+    if shadow.len >= 16 << 20 {
+        tracing::info!(
+            start = format_args!("{:#x}", shadow.start),
+            len = shadow.len,
+            "large buffer copied to the host"
+        );
+    } else {
+        tracing::debug!(
+            start = format_args!("{:#x}", shadow.start),
+            len = shadow.len,
+            "buffer copied to the host"
+        );
+    }
+    true
+}
+
 fn lookup_buffer(address: u64, len: u64) -> BufferHit {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
@@ -8997,137 +9375,140 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
     let Some(end) = address.checked_add(len.max(1)) else {
         return BufferHit::Found(None);
     };
-    {
+    if quick && found_miss(address) {
+        return BufferHit::Miss;
+    }
+    let (key, entry_end, op_seq) = {
         let state = buffers_read();
-        match find_buffer(&state.map, state.max_size(), address, end).and_then(|k| state.map.get(&k)) {
+        match scan_buffer(&state.map, state.max_size(), address, end, quick) {
             // The copy is made already (nearly always).
-            Some(Entry { shadow: Some(shadow), .. }) => {
+            BufferScan::Hit(_, Entry { shadow: Some(shadow), .. }) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
                 }
                 return BufferHit::Found(Some(shadow.clone()));
             }
-            Some(_) => {}
-            None => {
+            BufferScan::Hit(k, entry) => (k, entry.end, state.op_seq),
+            BufferScan::Miss(gap) => {
+                if let Some((lo, hi)) = gap {
+                    remember_miss_gap(lo, hi, BUFFERS_CHANGED.load(Ordering::SeqCst));
+                }
                 return BufferHit::Miss;
             }
         }
+    };
+    // Serialize first-touch allocation per key stripe so concurrent `VICTORY_THIN=1`
+    // threads touching the same buffer do not duplicate D3D12 / mirror allocations
+    // or skew VRAM admission, while keeping `BUFFERS` unlocked across creation.
+    let mut table_changed = false;
+    let mut allow_placed_fallback = true;
+    {
+        let _build = BUFFER_BUILD[build_stripe(key.0, key.1 as u64)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        {
+            let state = buffers_read();
+            if let Some((found_k, entry)) = find_buffer_entry(&state.map, state.max_size(), address, end)
+                && found_k == key
+                && entry.end == entry_end
+                && state.key_untouched_since(key, op_seq)
+            {
+                if let Some(shadow) = &entry.shadow {
+                    if quick {
+                        remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                    }
+                    return BufferHit::Found(Some(shadow.clone()));
+                }
+            } else {
+                table_changed = true;
+            }
+        }
+        if !table_changed {
+            let span_len = entry_end - key.0;
+            for allow_placed in [true, false] {
+                let (in_progress, placed_epoch, can_place) = begin_place_guard(key.0, span_len, false, allow_placed);
+                let candidate = make_buffer_shadow_deferred(key.0, span_len, can_place);
+                let mut unused: Option<Arc<Shadow>> = None;
+                let mut retry_copy = false;
+                let installed = {
+                    let mut state = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+                    let untouched = state.key_untouched_since(key, op_seq);
+                    if untouched
+                        && find_buffer_entry(&state.map, state.max_size(), address, end).map(|(k, _)| k) == Some(key)
+                        && let Some(entry) = state.map.get_mut(&key)
+                        && entry.end == entry_end
+                    {
+                        if let Some(existing) = &entry.shadow {
+                            unused = candidate;
+                            if quick {
+                                remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), existing);
+                            }
+                            Some(BufferHit::Found(Some(existing.clone())))
+                        } else if let Some(shadow) = candidate {
+                            if try_finish_buffer_shadow(&shadow, placed_epoch) {
+                                if quick {
+                                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), &shadow);
+                                }
+                                entry.shadow = Some(shadow.clone());
+                                Some(BufferHit::Found(Some(shadow)))
+                            } else {
+                                allow_placed_fallback = false;
+                                retry_copy = can_place;
+                                unused = Some(shadow);
+                                None
+                            }
+                        } else {
+                            Some(BufferHit::Found(None))
+                        }
+                    } else {
+                        unused = candidate;
+                        None
+                    }
+                };
+                drop(unused);
+                drop(in_progress);
+                if let Some(hit) = installed {
+                    return hit;
+                }
+                if !retry_copy {
+                    break;
+                }
+            }
+        }
+    }
+    // Fallback if the buffer table changed concurrently.
+    #[cfg(test)]
+    {
+        let lo = TEST_WATCHED_SPAN[0].load(Ordering::Acquire);
+        let hi = TEST_WATCHED_SPAN[1].load(Ordering::Acquire);
+        if lo != 0 && address >= lo && address < hi {
+            FIRST_TOUCH_INSTALL_BUMPS.fetch_add(1, Ordering::Relaxed);
+        }
     }
     let mut state = buffers();
-    let Some(key) = find_buffer(&state.map, state.max_size(), address, end) else {
+    let Some((key, _)) = find_buffer_entry(&state.map, state.max_size(), address, end) else {
         return BufferHit::Miss;
     };
     let Some(entry) = state.map.get_mut(&key) else {
         return BufferHit::Found(None);
     };
     if entry.shadow.is_none() {
-        let len = entry.end - key.0;
-        // Rounded up so that views ending in the buffer's last 256 bytes fit.
-        // Shaders write some buffers (unordered access), so not upload memory.
-        let size = len.next_multiple_of(1 << 16);
-        // In place, if asked for and the memory can be opened
-        // (`crate::inplace::place_for`): the buffer is the title's own
-        // memory. Not the big ones `cards` puts in the card's memory: those
-        // are read too often to stay in the PC's.
-        let big = cards() && (size >= card_limits().0 || card_all());
-        // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
-        // title's 32-bit graphics heap in place, big or not.
-        if let Some(placed) = crate::port::place_for(key.0, len, false) {
-            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
-            remember_placed(&shadow);
-            entry.shadow = Some(shadow);
-            return BufferHit::Found(entry.shadow.clone());
-        }
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
-            remember_placed(&shadow);
-            entry.shadow = Some(shadow);
-            return BufferHit::Found(entry.shadow.clone());
-        }
-        // Write-combined memory with `VICTORY_WC_BAR`: one buffer in the card's
-        // memory that the CPU maps, no CPU's side, nothing sent, and what
-        // shaders write stays there ([`wc_bar`]).
-        if wc_bar(len)
-            && is_write_combined(key.0, len)
-            && let Some((buffer, data)) = wc_mapped_for(size)
-        {
-            crate::host::name(&buffer, || {
-                format!("title buffer {:#x}+{len:#x} mapped on the card", key.0)
-            });
-            tracing::info!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "a write-combined buffer's host copy is in card memory the CPU maps"
-            );
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
-            shadow.mapped = true;
-            *shadow.wc.get_mut() = 2;
-            entry.shadow = Some(Arc::new(shadow));
-            return BufferHit::Found(entry.shadow.clone());
-        }
-        let admission = card_admission(size);
-        // The copies the policy refuses a device-local side are the ones that would stay in
-        // system memory: place them over the title's own backing instead, when it can be opened
-        // (`crate::inplace::place_fallback`; off by default, the mirror as the fallback).
-        if admission.is_err()
-            && let Some(placed) = crate::inplace::place_fallback(key.0, len, false)
-        {
-            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
-            remember_placed(&shadow);
-            entry.shadow = Some(shadow);
-            return BufferHit::Found(entry.shadow.clone());
-        }
-        let Some((buffer, data, cpu)) = buffer_sides(size, card_for, &CARD_BYTES[0]) else {
-            return BufferHit::Found(None);
-        };
-        let card = cpu.map(|staging| {
-            crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
-            if let Some(cpu) = staging.shared() {
-                crate::host::name(cpu, || format!("title buffer {:#x}+{len:#x}", key.0));
+        let span_len = entry.end - key.0;
+        let (in_progress, placed_epoch, can_place) = begin_place_guard(key.0, span_len, false, allow_placed_fallback);
+        if let Some(shadow) = make_buffer_shadow_deferred(key.0, span_len, can_place) {
+            if try_finish_buffer_shadow(&shadow, placed_epoch) {
+                entry.shadow = Some(shadow);
+                drop(in_progress);
+            } else {
+                drop(shadow);
+                drop(in_progress);
+                if let Some(copy) = make_buffer_shadow_deferred(key.0, span_len, false) {
+                    let _ = try_finish_buffer_shadow(&copy, 0);
+                    entry.shadow = Some(copy);
+                }
             }
-            tracing::info!(start = format_args!("{:#x}", key.0), len, "a buffer's host copy is in the card's memory");
-            Card {
-                staging,
-                before: std::sync::OnceLock::new(),
-                before_lock: Mutex::new(()),
-                dirty: Mutex::default(),
-                sent: Mutex::default(),
-                touched: Default::default(),
-                me: std::sync::OnceLock::new(),
-                size,
-                arena: Arena::No,
-            }
-        });
-        if card.is_none() { crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0)); }
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        if len >= 16 << 20 {
-            tracing::info!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "large buffer copied to the host"
-            );
-        } else {
-            tracing::debug!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "buffer copied to the host"
-            );
         }
-        let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
-        shadow.card = card;
-        if crate::residency::class_of(&shadow.buffer) != crate::residency::HeapClass::DeviceLocal {
-            shadow.fallback = (size, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
-            crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);
-        }
-        let shadow = Arc::new(shadow);
-        if shadow.card.is_some() {
-            carded(&shadow);
-        }
-        entry.shadow = Some(shadow);
     }
     BufferHit::Found(entry.shadow.clone())
 }
@@ -9413,7 +9794,7 @@ pub(crate) fn taken_over_held() -> (u64, u64) {
 /// which is copied once for each.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_cover() -> u64 {
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     cover(loose.keys().copied())
 }
 
@@ -9447,8 +9828,7 @@ fn longest_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u6
 pub(crate) fn in_buffer(address: u64, len: u64) -> Option<(u64, u64)> {
     let end = address.checked_add(len)?;
     let state = buffers_read();
-    let key = find_buffer(&state.map, state.max_size(), address, end)?;
-    let entry = state.map.get(&key)?;
+    let (key, entry) = find_buffer_entry(&state.map, state.max_size(), address, end)?;
     Some((key.0, entry.end - key.0))
 }
 
@@ -9537,10 +9917,9 @@ pub(crate) fn heap_used(shadow: &Shadow) {
         return;
     }
     let now = crate::host::moment();
-    let was = shadow.used.load(Ordering::Relaxed);
-    if was != now {
-        shadow.used.store(now, Ordering::Relaxed);
-        if was >> 32 != now >> 32 {
+    if shadow.used.load(Ordering::Relaxed) < now {
+        let prev = shadow.used.fetch_max(now, Ordering::Relaxed);
+        if prev >> 32 < now >> 32 {
             shadow.frames.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -9553,10 +9932,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let note = |shadow: &Shadow| {
         // (Read first: the lines are shared by all recording threads.)
         let now = crate::host::moment();
-        let was = shadow.used.load(Ordering::Relaxed);
-        if was != now {
-            shadow.used.store(now, Ordering::Relaxed);
-            if was >> 32 != now >> 32 {
+        if shadow.used.load(Ordering::Relaxed) < now {
+            let prev = shadow.used.fetch_max(now, Ordering::Relaxed);
+            if prev >> 32 < now >> 32 {
                 shadow.frames.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -9573,55 +9951,135 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if grow() {
         return grown(address, end, unsized_ask, &note);
     }
-    // The window is there already (nearly always): readers share the lock.
-    if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
-        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&named) {
+    let fast_named = !(unsized_ask && tails()) && !(any && fine() && !unsized_ask);
+    let lookup_or_pick = |map: &BTreeMap<(u64, u64), Arc<Shadow>>| -> Result<Arc<Shadow>, (u64, u64)> {
+        if fast_named {
+            if let Some(shadow) = map.get(&named) {
+                note(shadow);
+                return Ok(shadow.clone());
+            }
+            if any && take_longer() && !unsized_ask {
+                let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+                if let Some(held) = holder(there, address, end)
+                    && let Some(shadow) = map.get(&held)
+                {
+                    if held != named {
+                        TAKEN[0].fetch_add(1, Ordering::Relaxed);
+                        TAKEN[1].fetch_add(named.1, Ordering::Relaxed);
+                    }
+                    note(shadow);
+                    return Ok(shadow.clone());
+                }
+            }
+            return Err(named);
+        }
+        let key = if unsized_ask && tails() {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            longest_tail(there, address, end, reach()).unwrap_or_else(|| tail_of(address, end, reach()))
+        } else {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            holder(there, address, end).unwrap_or(named)
+        };
+        if let Some(shadow) = map.get(&key) {
             note(shadow);
-            return Some(shadow.clone());
+            return Ok(shadow.clone());
+        }
+        Err(key)
+    };
+    // The window is there already (nearly always): readers share the lock.
+    let initial = {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        match lookup_or_pick(&map) {
+            Ok(shadow) => return Some(shadow),
+            Err(key) => key,
+        }
+    };
+    // Serialize first-touch window creation per key stripe so racing threads
+    // neither duplicate D3D12/mirror allocations nor hold `LOOSE.write()` across creation.
+    let mut allow_placed_fallback = true;
+    {
+        let _build = LOOSE_BUILD[build_stripe(initial.0, initial.1)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (start, len) = {
+            let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+            match lookup_or_pick(&map) {
+                Ok(shadow) => return Some(shadow),
+                Err(key) => key,
+            }
+        };
+        for allow_placed in [true, false] {
+            let (in_progress, placed_epoch, can_place) = begin_place_guard(start, len, true, allow_placed);
+            let candidate = made_window_deferred(start, len, can_place);
+            let mut unused: Option<Arc<Shadow>> = None;
+            let mut retry_copy = false;
+            let installed = {
+                let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+                match lookup_or_pick(&map) {
+                    Ok(existing) => {
+                        unused = candidate;
+                        Some(Some(existing))
+                    }
+                    Err(actual) if actual == (start, len) => {
+                        if let Some(shadow) = candidate {
+                            if try_finish_window(&shadow, placed_epoch) {
+                                note(&shadow);
+                                map.insert((start, len), shadow.clone());
+                                Some(Some(shadow))
+                            } else {
+                                allow_placed_fallback = false;
+                                retry_copy = can_place;
+                                unused = Some(shadow);
+                                None
+                            }
+                        } else {
+                            Some(None)
+                        }
+                    }
+                    Err(_) => {
+                        unused = candidate;
+                        None
+                    }
+                }
+            };
+            drop(unused);
+            drop(in_progress);
+            if let Some(result) = installed {
+                return result;
+            }
+            if !retry_copy {
+                break;
+            }
         }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = if unsized_ask && tails() {
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        longest_tail(there, address, end, reach()).unwrap_or_else(|| tail_of(address, end, reach()))
-    } else if any && (fine() || take_longer()) && !unsized_ask {
-        // The windows that begin in the ask's cell at or below the ask (one
-        // that begins in a cell below and reaches this far is passed over:
-        // the ask then makes its own).
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        let held = holder(there, address, end);
-        if !fine()
-            && let Some(held) = held
-            && held != named
-            && !map.contains_key(&named)
-        {
-            TAKEN[0].fetch_add(1, Ordering::Relaxed);
-            TAKEN[1].fetch_add(named.1, Ordering::Relaxed);
-        }
-        held.unwrap_or(named)
-    } else {
-        named
+    let (start, len) = match lookup_or_pick(&map) {
+        Ok(shadow) => return Some(shadow),
+        Err(key) => key,
     };
-    if let Some(shadow) = map.get(&(start, len)) {
-        note(shadow);
-        return Some(shadow.clone());
-    }
-    let shadow = made_window(start, len)?;
+    let shadow = made_window_with(start, len, allow_placed_fallback)?;
     note(&shadow);
     map.insert((start, len), shadow.clone());
     Some(shadow)
 }
 
 /// A new copy of the window `[start, start + len)` of title memory outside
-/// buffers (not yet in [`LOOSE`]).
-fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
+/// buffers (not yet in [`LOOSE`]), with registry insertion deferred.
+fn made_window_deferred(start: u64, len: u64, allow_placed: bool) -> Option<Arc<Shadow>> {
+    #[cfg(test)]
+    {
+        let lo = TEST_WATCHED_SPAN[0].load(Ordering::Acquire);
+        let hi = TEST_WATCHED_SPAN[1].load(Ordering::Acquire);
+        if lo != 0 && start >= lo && start < hi {
+            FIRST_TOUCH_BUILDS[1].fetch_add(1, Ordering::Relaxed);
+        }
+    }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
-        remember_placed(&shadow);
-        return Some(shadow);
+    if allow_placed
+        && let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true))
+    {
+        return Some(Arc::new(Shadow::placed(placed, start, len, true)));
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {
@@ -9639,12 +10097,11 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let admission = if card_late_blocked { None } else { Some(window_admission(len)) };
     // The windows the policy refuses a device-local side would stay in system memory: place them
     // over the title's own backing when it can be opened (`crate::inplace::place_fallback`).
-    if admission.as_ref().is_some_and(|a| a.is_err())
+    if allow_placed
+        && admission.as_ref().is_some_and(|a| a.is_err())
         && let Some(placed) = crate::inplace::place_fallback(start, len, true)
     {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
-        remember_placed(&shadow);
-        return Some(shadow);
+        return Some(Arc::new(Shadow::placed(placed, start, len, true)));
     }
     let card_side: fn(u64) -> Option<ID3D12Resource> =
         |len| if card_late() > 0 && !windows_own() { None } else { window_card_for(len) };
@@ -9669,11 +10126,6 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     if card.is_none() { crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}")); }
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    tracing::debug!(
-        start = format_args!("{start:#x}"),
-        len,
-        "loose memory copied to the host"
-    );
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
@@ -9683,11 +10135,44 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         shadow.fallback = (len, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
         crate::residency::fallback_add(shadow.fallback.0, shadow.fallback.1);
     }
-    let shadow = Arc::new(shadow);
-    if shadow.card.is_some() {
-        carded(&shadow);
+    Some(Arc::new(shadow))
+}
+
+fn try_finish_window(shadow: &Arc<Shadow>, placed_epoch: u64) -> bool {
+    if shadow.in_place() {
+        return try_remember_placed(shadow, placed_epoch);
     }
-    Some(shadow)
+    if shadow.mapped {
+        return true;
+    }
+    tracing::debug!(
+        start = format_args!("{:#x}", shadow.start),
+        len = shadow.len,
+        "loose memory copied to the host"
+    );
+    if shadow.card.is_some() {
+        carded(shadow);
+    }
+    true
+}
+
+/// A new copy of the window `[start, start + len)` of title memory outside
+/// buffers (not yet in [`LOOSE`]).
+fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    made_window_with(start, len, true)
+}
+
+fn made_window_with(start: u64, len: u64, allow_placed: bool) -> Option<Arc<Shadow>> {
+    let (in_progress, placed_epoch, can_place) = begin_place_guard(start, len, true, allow_placed);
+    let shadow = made_window_deferred(start, len, can_place)?;
+    if try_finish_window(&shadow, placed_epoch) {
+        return Some(shadow);
+    }
+    drop(shadow);
+    drop(in_progress);
+    let copy = made_window_deferred(start, len, false)?;
+    let _ = try_finish_window(&copy, 0);
+    Some(copy)
 }
 
 /// The window (start, end) that holds `[address, reach)` and the cell's
@@ -11602,5 +12087,384 @@ mod overlapping_tests {
         for_each_overlapping(u64::MAX - 1, 4096, |_| seen += 1);
         assert_eq!(seen, 0);
         assert!(peek_overlapping(u64::MAX - 1, 4096).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod unlocked_first_touch_tests {
+    use std::sync::{Arc, Barrier, Mutex, atomic::Ordering};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    struct TestCleanup {
+        base: usize,
+        buf_addr: u64,
+        loose_addr: u64,
+        resource_id: usize,
+    }
+
+    impl Drop for TestCleanup {
+        fn drop(&mut self) {
+            super::TEST_WATCHED_SPAN[0].store(0, Ordering::Release);
+            super::TEST_WATCHED_SPAN[1].store(0, Ordering::Release);
+            super::unregister(self.resource_id, self.buf_addr);
+            while let Some((ls, ll)) = super::loose_covering(self.loose_addr) {
+                super::remove_loose_for_test(ls, ll);
+            }
+            // SAFETY: paired with `VirtualAlloc(MEM_RESERVE)` after table removal.
+            unsafe { VirtualFree(self.base as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    #[test]
+    fn concurrent_first_touch_builds_once_per_key_without_bumping_changes() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(_host) = crate::host::host() else {
+            return;
+        };
+        // Reserve 12 MiB so `[cell0, cell0 + 8 MiB)` holds two dedicated 4 MiB
+        // cells isolated from any concurrent test's `LOOSE` windows.
+        let window = super::TEST_WINDOW as usize;
+        let reserve_len = 3 * window;
+        // SAFETY: isolated virtual address reservation freed by `TestCleanup`.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), reserve_len, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(base, 0);
+        let cell0 = (base + window - 1) & !(window - 1);
+        let cell1 = cell0 + window;
+        let buf_len = 2 << 20; // 2 MiB: reaches device-local `card_limits` when enabled.
+        // SAFETY: committing sub-ranges within our own reserved 12 MiB span.
+        unsafe {
+            assert!(!VirtualAlloc(cell0 as *const _, buf_len, MEM_COMMIT, PAGE_READWRITE).is_null());
+            assert!(!VirtualAlloc(cell1 as *const _, 65_536, MEM_COMMIT, PAGE_READWRITE).is_null());
+        }
+        let buf_addr = cell0 as u64;
+        let loose_addr = cell1 as u64;
+        let resource_id = cell0 ^ 0x55AA_55AA;
+        super::register(resource_id, buf_addr, buf_len as u64);
+        let _cleanup = TestCleanup {
+            base,
+            buf_addr,
+            loose_addr,
+            resource_id,
+        };
+
+        super::FIRST_TOUCH_BUILDS[0].store(0, Ordering::Relaxed);
+        super::FIRST_TOUCH_BUILDS[1].store(0, Ordering::Relaxed);
+        super::FIRST_TOUCH_INSTALL_BUMPS.store(0, Ordering::Relaxed);
+        super::TEST_WATCHED_SPAN[1].store((cell1 + window) as u64, Ordering::Release);
+        super::TEST_WATCHED_SPAN[0].store(cell0 as u64, Ordering::Release);
+
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let b = super::find(buf_addr, 256).expect("buffer shadow");
+                let l = super::find(loose_addr, 256).expect("loose shadow");
+                (b.id, l.id, b, l)
+            }));
+        }
+        let results: Vec<(u64, u64, Arc<super::Shadow>, Arc<super::Shadow>)> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let (first_b_id, first_l_id, ref first_b_arc, ref first_l_arc) = results[0];
+        let first_b = Arc::as_ptr(first_b_arc) as usize;
+        let first_l = Arc::as_ptr(first_l_arc) as usize;
+        for (b_id, l_id, b_arc, l_arc) in &results[1..] {
+            assert_eq!(*b_id, first_b_id, "all racing threads must observe the same buffer shadow id");
+            assert_eq!(*l_id, first_l_id, "all racing threads must observe the same loose shadow id");
+            assert!(Arc::ptr_eq(b_arc, first_b_arc));
+            assert!(Arc::ptr_eq(l_arc, first_l_arc));
+        }
+        assert_eq!(
+            super::FIRST_TOUCH_BUILDS[0].load(Ordering::Relaxed),
+            1,
+            "striped build lock must construct the buffer shadow once across 8 racing threads"
+        );
+        assert_eq!(
+            super::FIRST_TOUCH_BUILDS[1].load(Ordering::Relaxed),
+            1,
+            "striped build lock must construct the loose window shadow once across 8 racing threads"
+        );
+        assert_eq!(
+            super::FIRST_TOUCH_INSTALL_BUMPS.load(Ordering::Relaxed),
+            0,
+            "populating None -> Some must not fall back to buffers() or bump BUFFERS_CHANGED"
+        );
+
+        let (carded_b, carded_l) = {
+            let guard = super::CARDED.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cb = 0usize;
+            let mut cl = 0usize;
+            for s in guard.iter().filter_map(|w| w.upgrade()) {
+                let p = Arc::as_ptr(&s) as usize;
+                if p == first_b {
+                    cb += 1;
+                }
+                if p == first_l {
+                    cl += 1;
+                }
+            }
+            (cb, cl)
+        };
+        assert_eq!(carded_b, usize::from(first_b_arc.card.is_some()), "buffer shadow must appear once in CARDED iff card-backed");
+        assert_eq!(carded_l, usize::from(first_l_arc.card.is_some()), "loose shadow must appear once in CARDED iff card-backed");
+
+        // Keep `first_b_arc` alive so the allocator cannot recycle its address,
+        // and verify re-registration builds a distinct shadow with a higher id.
+        super::unregister(resource_id, buf_addr);
+        super::register(resource_id, buf_addr, buf_len as u64);
+        let replaced = super::find(buf_addr, 256).expect("replacement buffer shadow");
+        assert_ne!(replaced.id, first_b_id, "re-registered buffer must allocate a fresh shadow");
+        assert!(!Arc::ptr_eq(&replaced, first_b_arc));
+    }
+
+    #[test]
+    fn buffers_op_ring_tracks_per_key_overwrite_reinsert_wrap_and_overflow() {
+        let mut state = super::Buffers::new();
+        let addr = 0x7c00_0000_0000_u64;
+        state.insert(42, addr, 4096);
+        let s1 = state.op_seq;
+        assert!(state.key_untouched_since((addr, 42), s1));
+
+        // Unrelated buffer registrations and removals do NOT invalidate `(addr, 42)`.
+        state.insert(99, addr + 0x10_0000, 4096);
+        assert!(state.remove(99, addr + 0x10_0000).is_some());
+        assert!(state.key_untouched_since((addr, 42), s1));
+
+        // Same-size in-place overwrite invalidates `(addr, 42)`.
+        state.insert(42, addr, 4096);
+        assert!(!state.key_untouched_since((addr, 42), s1));
+        let s2 = state.op_seq;
+        assert!(state.key_untouched_since((addr, 42), s2));
+
+        // Remove + reinsert at identical `(addr, resource, len)` invalidates `(addr, 42)`.
+        assert!(state.remove(42, addr).is_some());
+        state.insert(42, addr, 4096);
+        assert!(!state.key_untouched_since((addr, 42), s2));
+
+        // `u64::MAX -> 0` wrap still tracks per-key removals/overwrites accurately.
+        state.insert(77, addr + 0x20_0000, 1024);
+        state.insert(88, addr + 0x30_0000, 1024);
+        state.op_seq = u64::MAX - 1;
+        let wrap_base = state.op_seq;
+        assert!(state.remove(77, addr + 0x20_0000).is_some()); // u64::MAX
+        state.insert(88, addr + 0x30_0000, 1024); // 0 (in-place overwrite)
+        assert_eq!(state.op_seq, 0);
+        assert!(state.key_untouched_since((addr, 42), wrap_base));
+        assert!(!state.key_untouched_since((addr + 0x20_0000, 77), wrap_base));
+        assert!(!state.key_untouched_since((addr + 0x30_0000, 88), wrap_base));
+
+        // Unbounded fresh registrations do not advance `op_seq` or overflow the ring.
+        let before_fresh = state.op_seq;
+        for i in 0..=(super::BUFFER_OPS_RING as u64 + 16) {
+            state.insert(1000 + i as usize, addr + 0x40_0000 + i * 0x1000, 512);
+        }
+        assert_eq!(state.op_seq, before_fresh);
+        assert!(state.key_untouched_since((addr, 42), before_fresh));
+
+        // Exceeding `BUFFER_OPS_RING` removals conservatively reports touched.
+        let before_burst = state.op_seq;
+        for i in 0..=(super::BUFFER_OPS_RING as u64) {
+            assert!(state.remove(1000 + i as usize, addr + 0x40_0000 + i * 0x1000).is_some());
+        }
+        assert!(!state.key_untouched_since((addr, 42), before_burst));
+    }
+
+    #[test]
+    fn miss_gaps_exclude_straddling_and_nearby_buffers_and_invalidate_on_register() {
+        let mut state = super::Buffers::new();
+        let base = 0x7b00_0000_0000_u64;
+
+        // Empty map yields full `[0, u64::MAX)` gap when `want_gap` is true.
+        match super::scan_buffer(&state.map, state.max_size(), base + 0x1234, base + 0x1235, true) {
+            super::BufferScan::Miss(Some((0, u64::MAX))) => {}
+            _ => panic!("expected full miss gap on empty buffer map"),
+        }
+
+        // Insert buffer A `[base + 0x1000, base + 0x1100)` and buffer B `[base + 0x8_0000, base + 0x8_2000)`.
+        state.insert(1, base + 0x1000, 0x100);
+        state.insert(2, base + 0x8_0000, 0x2000);
+
+        // A wider query straddling A (`[base + 0x1080, base + 0x1280)`) misses A
+        // because `0x1100 < 0x1280`, and MUST NOT record a miss gap at `base + 0x1080`
+        // because a 1-byte query at `base + 0x1080` hits A!
+        match super::scan_buffer(&state.map, state.max_size(), base + 0x1080, base + 0x1280, true) {
+            super::BufferScan::Miss(None) => {}
+            _ => panic!("straddling query must not emit a miss gap covering a smaller buffer"),
+        }
+        match super::scan_buffer(&state.map, state.max_size(), base + 0x1080, base + 0x1081, true) {
+            super::BufferScan::Hit((s, 1), _) => assert_eq!(s, base + 0x1000),
+            _ => panic!("1-byte query at straddled address must still hit buffer A"),
+        }
+
+        // A miss in the same 64 KiB page AFTER A (`base + 0x1200`) clamps `gap_lo`
+        // to `A.end == base + 0x1100` and `gap_hi` to `B.start == base + 0x8_0000`.
+        match super::scan_buffer(&state.map, state.max_size(), base + 0x1200, base + 0x1201, true) {
+            super::BufferScan::Miss(Some((lo, hi))) => {
+                assert_eq!(lo, base + 0x1100);
+                assert_eq!(hi, base + 0x8_0000);
+            }
+            _ => panic!("expected exact [A.end, B.start) miss gap"),
+        }
+
+        // A buffer crossing a 64 KiB boundary `[base + 0x2_F000, base + 0x3_1000)`
+        // (`len = 8 KiB`) is also excluded when queried from the upper 64 KiB page.
+        state.insert(3, base + 0x2_F000, 0x2000);
+        match super::scan_buffer(&state.map, state.max_size(), base + 0x3_0800, base + 0x3_2800, true) {
+            super::BufferScan::Miss(None) => {}
+            _ => panic!("straddling buffer across 64 KiB boundary must emit Miss(None)"),
+        }
+        match super::scan_buffer(&state.map, state.max_size(), base + 0x3_1200, base + 0x3_1201, true) {
+            super::BufferScan::Miss(Some((lo, hi))) => {
+                assert_eq!(lo, base + 0x3_1000);
+                assert_eq!(hi, base + 0x8_0000);
+            }
+            _ => panic!("expected [0x3_1000, 0x8_0000) miss gap after boundary-crossing buffer"),
+        }
+
+        // Global `lookup_buffer` caches miss gaps and invalidates them immediately on `register`.
+        // Guard against concurrent tests bumping `BUFFERS_CHANGED` between `lookup_buffer` and `found_miss`.
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let probe = 0x7a00_0004_0100_u64;
+        if super::quick_find() {
+            let mut observed_stable_epoch = false;
+            for _ in 0..256 {
+                let c0 = super::changes();
+                assert!(matches!(super::lookup_buffer(probe, 1), super::BufferHit::Miss));
+                let hit = super::found_miss(probe);
+                let c1 = super::changes();
+                if c0 == c1 {
+                    assert!(hit, "found_miss must hit when BUFFERS_CHANGED stayed equal");
+                    observed_stable_epoch = true;
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            assert!(observed_stable_epoch, "expected at least one uncontended lookup_buffer -> found_miss check");
+        }
+        super::remember_miss_gap(probe - 0x100, probe + 0x100, super::changes());
+        super::register(0x7a00_1111, probe - 0x100, 0x1000);
+        assert!(!super::found_miss(probe), "register must invalidate cached miss gap via BUFFERS_CHANGED");
+        assert_eq!(super::extent(probe), Some((probe - 0x100, 0x1000)));
+        super::unregister(0x7a00_1111, probe - 0x100);
+
+        // Overflow at `u64::MAX` still returns `BufferHit::Found(None)`, never `Miss`.
+        assert!(matches!(super::lookup_buffer(u64::MAX, 1), super::BufferHit::Found(None)));
+    }
+
+    #[test]
+    fn cap_guard_bounds_64k_aligned_spans_and_freeing_drains_overlapping_inflight() {
+        static TEST_CAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let k64 = 64 << 10;
+        let limit = 1 << 20;
+        let mut caps = Vec::new();
+        for i in 0..16u64 {
+            let (lo, hi) = super::placed_pinned_span(0x4000_0000 + i * k64 + 0x80, 256);
+            assert_eq!(hi - lo, k64);
+            caps.push(
+                crate::inplace::CapGuard::try_reserve_in(&TEST_CAP, hi - lo, limit)
+                    .expect("16 distinct 64 KiB pages must fit inside 1 MiB cap"),
+            );
+        }
+        let (lo17, hi17) = super::placed_pinned_span(0x4000_0000 + 16 * k64 + 0x80, 256);
+        assert!(
+            crate::inplace::CapGuard::try_reserve_in(&TEST_CAP, hi17 - lo17, limit).is_none(),
+            "17th 256-byte buffer on a distinct 64 KiB page must exceed 1 MiB cap"
+        );
+        drop(caps);
+        assert_eq!(TEST_CAP.load(Ordering::Acquire), 0);
+
+        // Handoff invariant: `PlacedActive` created while `InProgressPlace` is held keeps
+        // `inplace::holds_any()` continuously true across `InProgressPlace` drop.
+        let (in_prog, _) = crate::inplace::InProgressPlace::try_begin(0x5000_0000, 0x5001_0000)
+            .expect("uncontended span must enter InProgressPlace");
+        assert!(crate::inplace::holds_any());
+        let active = crate::inplace::PlacedActive::begin();
+        drop(in_prog);
+        assert!(crate::inplace::holds_any(), "holds_any must stay true after InProgressPlace drops while PlacedActive lives");
+        drop(active);
+
+        // `title_memory_freeing` returns immediately for adjacent non-overlapping spans,
+        // blocks until an overlapping in-flight builder drops its candidate + guard,
+        // and causes any NEW overlapping builder arriving during the drain to decline placement!
+        let ready = Arc::new(Barrier::new(2));
+        let proceed = Arc::new(Barrier::new(2));
+        let unpinned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let r2 = ready.clone();
+        let p2 = proceed.clone();
+        let u2 = unpinned.clone();
+        let builder = std::thread::spawn(move || {
+            let (guard, epoch_before) = crate::inplace::InProgressPlace::try_begin(0x6000_0000, 0x6001_0000)
+                .expect("initial builder must enter InProgressPlace");
+            r2.wait();
+            p2.wait();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            // Any new thread trying to start an overlapping placement while `title_memory_freeing`
+            // is draining `[0x6000_8000, 0x6000_9000)` must be declined (`None`).
+            let late_overlap = std::thread::spawn(|| {
+                crate::inplace::InProgressPlace::try_begin(0x6000_4000, 0x6000_c000).is_none()
+            })
+            .join()
+            .unwrap();
+            assert!(late_overlap, "overlapping builder arriving during active free must decline placement");
+            // And the initial builder's snapshotted `epoch_before` is now strictly rejected by `PLACED`.
+            assert!(
+                !super::PLACED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .accepts(0x6000_0000, 0x6001_0000, epoch_before),
+                "initial builder must see the overlapping free recorded before drain completes"
+            );
+            u2.store(true, Ordering::Release);
+            drop(guard);
+        });
+        ready.wait();
+        // Adjacent range `[0x6001_0000, 0x6002_0000)` does NOT block while builder holds `[0x6000_0000, 0x6001_0000)`.
+        crate::inplace::title_memory_freeing(0x6001_0000, 0x1_0000);
+        assert!(!unpinned.load(Ordering::Acquire));
+        proceed.wait();
+        // Overlapping range `[0x6000_8000, 0x6000_9000)` waits until `guard` drops.
+        crate::inplace::title_memory_freeing(0x6000_8000, 0x1000);
+        assert!(unpinned.load(Ordering::Acquire), "title_memory_freeing must wait for overlapping in-flight placement to drop");
+        builder.join().unwrap();
+    }
+
+    #[test]
+    fn placed_registry_handles_overlap_adjacency_wrap_and_overflow() {
+        let mut reg = super::PlacedRegistry::new();
+        let e0 = reg.epoch;
+        assert!(reg.accepts(0x1000, 0x2000, e0));
+
+        // Adjacent ranges before and after `[0x1000, 0x2000)` are accepted.
+        reg.record_free(0x0000, 0x1000);
+        reg.record_free(0x2000, 0x3000);
+        assert!(reg.accepts(0x1000, 0x2000, e0));
+
+        // Any overlap rejects.
+        reg.record_free(0x1800, 0x2800);
+        assert!(!reg.accepts(0x1000, 0x2000, e0));
+        assert!(reg.accepts(0x3000, 0x4000, e0));
+
+        // `u64::MAX -> 0` epoch wrap still detects overlapping frees accurately.
+        reg.epoch = u64::MAX - 1;
+        let wrap_base = reg.epoch;
+        reg.record_free(0x5000, 0x6000); // epoch == u64::MAX
+        reg.record_free(0x7000, 0x8000); // epoch == 0
+        assert_eq!(reg.epoch, 0);
+        assert!(!reg.accepts(0x5800, 0x5900, wrap_base));
+        assert!(!reg.accepts(0x7000, 0x7100, wrap_base));
+        assert!(reg.accepts(0x6000, 0x7000, wrap_base));
+
+        // Exceeding `PLACED_EVENTS` conservatively rejects.
+        let before_burst = reg.epoch;
+        for i in 0..=(super::PLACED_EVENTS as u64) {
+            reg.record_free(0x10_0000 + i * 0x1000, 0x10_0800 + i * 0x1000);
+        }
+        assert!(!reg.accepts(0x1000, 0x2000, before_burst));
     }
 }
