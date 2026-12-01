@@ -426,21 +426,78 @@ mod alias_layout_tests {
     /// has fewer levels.
     #[test]
     fn alias_layouts_are_made_again_for_other_textures() {
+        // R32_UINT <-> R9G9B9E5_SHAREDEXP copies straight across (`VICTORY_ALIAS_DIRECT` default on: buffered = false).
         let written = texture(DXGI_FORMAT_R32_UINT, 3);
         let read = texture(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 3);
+        let direct_on = super::direct(written.Format, read.Format);
+        let buffered = !direct_on;
         let parts = layouts(&written, &read);
-        assert!(through_fits(&parts, true, &written, &read));
-        // Another target at the view's memory, of the same size and width.
+        assert!(through_fits(&parts, buffered, &written, &read));
+        assert!(!through_fits(&parts, !buffered, &written, &read));
+        // Another target at the view's memory, of the same size and width (needs a buffer).
         let other = texture(DXGI_FORMAT_R16G16_FLOAT, 3);
-        assert!(!through_fits(&parts, true, &other, &read));
+        assert!(!through_fits(&parts, buffered, &other, &read));
+        let other_parts = layouts(&other, &read);
+        assert!(through_fits(&other_parts, true, &other, &read));
+        assert!(!through_fits(&other_parts, false, &other, &read));
         // The same format with another level count, either side.
         let fewer = texture(DXGI_FORMAT_R32_UINT, 2);
-        assert!(!through_fits(&parts, true, &fewer, &read));
+        assert!(!through_fits(&parts, buffered, &fewer, &read));
         let held = texture(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 1);
-        assert!(!through_fits(&parts, true, &written, &held));
-        // Without the buffer they were made with (`VICTORY_ALIAS_DIRECT` is off here).
-        assert!(!through_fits(&parts, false, &written, &read));
-        assert!(!through_fits(&[], true, &written, &read));
+        assert!(!through_fits(&parts, buffered, &written, &held));
+        assert!(!through_fits(&[], buffered, &written, &read));
+    }
+
+    /// Direct D3D12 `CopyTextureRegion` between `R32_UINT` and `R9G9B9E5_SHAREDEXP`
+    /// closes and executes cleanly across mip levels in both directions.
+    #[test]
+    fn direct_r32_uint_and_r9g9b9e5_sharedexp_copy_closes_cleanly() {
+        let Some(host) = crate::host::host() else { return };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let make = |format: DXGI_FORMAT| {
+            let desc = texture(format, 2);
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: valid default-heap texture creation on live host device.
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut out,
+                )
+            }
+            .expect("test texture created");
+            out.unwrap()
+        };
+        let r32 = make(DXGI_FORMAT_R32_UINT);
+        let shared = make(DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
+        let list = host.new_list().expect("command list");
+        let loc = |tex: &ID3D12Resource, sub: u32| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed resource pointer for duration of CopyTextureRegion.
+            pResource: unsafe { std::mem::transmute_copy(tex) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+        };
+        // SAFETY: open command list, live textures, D3D12 cast-compatible 32-bit formats.
+        unsafe {
+            for sub in 0..2 {
+                list.list.CopyTextureRegion(&loc(&shared, sub), 0, 0, 0, &loc(&r32, sub), None);
+            }
+            let barriers = [
+                crate::host::transition(&shared, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                crate::host::transition(&r32, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+            ];
+            list.list.ResourceBarrier(&barriers);
+            for sub in 0..2 {
+                list.list.CopyTextureRegion(&loc(&r32, sub), 0, 0, 0, &loc(&shared, sub), None);
+            }
+        }
+        list.close();
+        host.execute_sync_internal(&list);
+        // SAFETY: plain device health query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 }
 
@@ -458,7 +515,7 @@ unsafe impl Sync for Through {}
 
 /// Whether [`alias`] copies texture to texture, without the buffer, when
 /// the host may copy the written format into the read one as it is
-/// (`VICTORY_ALIAS_DIRECT=1`; off by default).
+/// (`VICTORY_ALIAS_DIRECT=0`: bounce through a buffer, as before; default on).
 ///
 /// D3D12 copies the bits of R32_UINT and R32_SINT into R9G9B9E5_SHAREDEXP
 /// and back, so those need no buffer. They are every alias copy of a
@@ -470,8 +527,7 @@ fn direct(
     read: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
 ) -> bool {
     use windows::Win32::Graphics::Dxgi::Common::*;
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_DIRECT").is_some_and(|v| v == "1"));
+    let on = crate::toggled!("VICTORY_ALIAS_DIRECT");
     let word = |f| f == DXGI_FORMAT_R32_UINT || f == DXGI_FORMAT_R32_SINT;
     let shared = |f| f == DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
     on && (word(written) && shared(read) || shared(written) && word(read))
