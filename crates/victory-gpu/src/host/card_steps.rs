@@ -1127,9 +1127,11 @@ pub(super) struct Taken {
     /// The fills' places, lengths and places in the buffer between
     /// ([`late`]).
     sent: Vec<(usize, usize, u64)>,
-    /// The fills of the submission done on the CPU: upload memory, place,
-    /// length ([`late`]).
-    cpu: Vec<(usize, usize, usize)>,
+    /// The fills of the submission done on the CPU (`late::landed_cpu`),
+    /// behind an uncontended mutex so [`Taken::snapshot_cpu_hashes`] can hash
+    /// cached title bytes right after `batch.fill()` while `runs` borrows
+    /// `&self.own.list`.
+    cpu: Mutex<Vec<late::CpuCheck>>,
     /// Those of them on learned pages, done when the card gets to the
     /// submission ([`put_off`]).
     put_off: Vec<(usize, usize, usize)>,
@@ -1318,21 +1320,149 @@ mod late {
         }
     }
 
+    /// How a CPU-filled constant buffer is verified at landing.
+    #[derive(Clone, Copy)]
+    pub(super) enum CpuCheck {
+        /// Upload memory lives in cached system RAM (`VICTORY_SCRATCH_CARD=0`):
+        /// compare title memory at landing directly against `dst`.
+        Direct { dst: usize, src: usize, len: usize },
+        /// Upload memory lives in CPU-mapped ReBAR card memory
+        /// (`VICTORY_SCRATCH_CARD=1`), where CPU reads run at ~0.09 GB/s:
+        /// compare title memory at landing against the 64-bit hash of the
+        /// cached title bytes snapshotted right after `batch.fill()`.
+        Hashed { hash: u64, src: usize, len: usize },
+    }
+
+    #[inline]
+    pub(super) fn hash_bytes(bytes: &[u8]) -> u64 {
+        const K1: u64 = 0x9E37_79B9_7F4A_7C15;
+        const K2: u64 = 0xBF58_476D_1CE4_E5B9;
+        const K3: u64 = 0x94D0_49BB_1331_11EB;
+        let mut acc = (bytes.len() as u64).wrapping_mul(K1) ^ K2;
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().unwrap());
+            let mixed = u128::from(acc ^ word).wrapping_mul(u128::from(K1));
+            acc = (mixed as u64) ^ ((mixed >> 64) as u64);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            let mixed = u128::from(acc ^ tail).wrapping_mul(u128::from(K2));
+            acc = (mixed as u64) ^ ((mixed >> 64) as u64);
+        }
+        acc ^= acc >> 30;
+        acc = acc.wrapping_mul(K2);
+        acc ^= acc >> 27;
+        acc = acc.wrapping_mul(K3);
+        acc ^ (acc >> 31)
+    }
+
+    /// Snapshots cached title memory for `cpu` into [`CpuCheck::Hashed`]
+    /// entries so [`landed_cpu`] never reads uncached ReBAR card memory
+    /// (`VICTORY_SCRATCH_CARD=1`).
+    pub(super) fn snapshot_hashes(cpu: &mut Vec<CpuCheck>) {
+        if cpu.is_empty() {
+            return;
+        }
+        const FEW: usize = 96;
+        const PART: usize = 64;
+        if cpu.len() < FEW {
+            let mut buf = Vec::new();
+            let mut out = Vec::with_capacity(cpu.len());
+            for &entry in cpu.iter() {
+                match entry {
+                    CpuCheck::Direct { src, len, .. } => {
+                        buf.clear();
+                        buf.resize(len, 0);
+                        if crate::host::read_into(src as *const u8, &mut buf) {
+                            out.push(CpuCheck::Hashed { hash: hash_bytes(&buf), src, len });
+                        }
+                    }
+                    hashed @ CpuCheck::Hashed { .. } => out.push(hashed),
+                }
+            }
+            *cpu = out;
+            return;
+        }
+        use std::sync::atomic::AtomicBool;
+        let n = cpu.len();
+        let hashes: Vec<AtomicU64> = (0..n).map(|_| AtomicU64::new(0)).collect();
+        let valid: Vec<AtomicBool> = (0..n).map(|_| AtomicBool::new(false)).collect();
+        let entries = cpu.as_slice();
+        crate::shadow::wide_each_scoped(n, PART, &|lo, hi| {
+            let mut buf = Vec::new();
+            for i in lo..hi {
+                match entries[i] {
+                    CpuCheck::Direct { src, len, .. } => {
+                        buf.clear();
+                        buf.resize(len, 0);
+                        if crate::host::read_into(src as *const u8, &mut buf) {
+                            hashes[i].store(hash_bytes(&buf), Ordering::Relaxed);
+                            valid[i].store(true, Ordering::Relaxed);
+                        }
+                    }
+                    CpuCheck::Hashed { hash, .. } => {
+                        hashes[i].store(hash, Ordering::Relaxed);
+                        valid[i].store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        });
+        let mut out = Vec::with_capacity(n);
+        for (i, entry) in cpu.iter().enumerate() {
+            if !valid[i].load(Ordering::Relaxed) {
+                continue;
+            }
+            let (src, len) = match *entry {
+                CpuCheck::Direct { src, len, .. } | CpuCheck::Hashed { src, len, .. } => (src, len),
+            };
+            out.push(CpuCheck::Hashed {
+                hash: hashes[i].load(Ordering::Relaxed),
+                src,
+                len,
+            });
+        }
+        *cpu = out;
+    }
+
+    /// Calls `f` with a predicate reporting whether every page of `[from, to)`
+    /// is already in `PAGES` (locking `PAGES` once for a whole submission).
+    pub(super) fn with_learned_filter<R>(f: impl FnOnce(&dyn Fn(usize, usize) -> bool) -> R) -> R {
+        let pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let check = |from: usize, to: usize| {
+            from < to && pages.as_ref().is_some_and(|p| (from / PAGE..to.div_ceil(PAGE)).all(|page| p.contains_key(&page)))
+        };
+        f(&check)
+    }
+
     /// The submission has landed: the fills of it the CPU did when it was
-    /// sent (upload memory, place, length) compared with title memory now.
-    pub(super) fn landed_cpu(cpu: &[(usize, usize, usize)]) {
+    /// sent compared with title memory now.
+    pub(super) fn landed_cpu(cpu: &[CpuCheck]) {
         let mut now = Vec::new();
-        for &(dst, src, len) in cpu {
+        for &entry in cpu {
+            let (src, len) = match entry {
+                CpuCheck::Direct { src, len, .. } | CpuCheck::Hashed { src, len, .. } => (src, len),
+            };
             now.clear();
             now.resize(len, 0);
             if !crate::host::read_into(src as *const u8, &mut now) {
                 continue;
             }
-            // SAFETY: the submission's upload memory, alive until its lists
-            // are reset, after this.
-            let read = unsafe { std::slice::from_raw_parts(dst as *const u8, len) };
             COUNTS[4].fetch_add(1, Ordering::Relaxed);
-            if now == read {
+            let same = match entry {
+                CpuCheck::Direct { dst, .. } => {
+                    // SAFETY: the submission's upload memory, alive until its
+                    // lists are reset, after this.
+                    let read = unsafe { std::slice::from_raw_parts(dst as *const u8, len) };
+                    now == read
+                }
+                CpuCheck::Hashed { hash, .. } => hash_bytes(&now) == hash,
+            };
+            if same {
                 continue;
             }
             COUNTS[5].fetch_add(1, Ordering::Relaxed);
@@ -1569,6 +1699,15 @@ impl Taken {
         self.put_off.clone()
     }
 
+    /// Snapshots CPU-fill hashes from cached title memory after `batch.fill()`
+    /// so [`Taken::landed`] never reads back uncached ReBAR card scratch
+    /// (`VICTORY_SCRATCH_CARD=1`).
+    pub(super) fn snapshot_cpu_hashes(&self) {
+        if late::on() {
+            late::snapshot_hashes(&mut self.cpu.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+    }
+
     fn copied(&self) -> impl Iterator<Item = Writer> {
         self.copied.iter().map(|(shadow, from, to)| Writer {
             shadow: Some(shadow.clone()),
@@ -1584,7 +1723,8 @@ impl Taken {
             if let Some(back) = &self.own.back {
                 late::landed(&self.sent, back);
             }
-            late::landed_cpu(&self.cpu);
+            let cpu = self.cpu.into_inner().unwrap_or_else(|e| e.into_inner());
+            late::landed_cpu(&cpu);
         }
         // The host copies its steps held go; its commands stay until the
         // next use resets it.
@@ -1959,19 +2099,22 @@ impl Host {
         let mut cpu = Vec::new();
         let mut later = Vec::new();
         if late::on() {
-            for list in runs {
-                let at = std::ptr::from_ref::<HostList>(list) as usize;
-                for (i, step) in list.deferred().copies.iter().enumerate() {
-                    if let &Step::Fill(dst, src, len, _) = step
-                        && !steps.contains(&(at, i))
-                    {
-                        cpu.push((dst, src, len));
-                        if put_off.contains(&(at, i)) {
-                            later.push((dst, src, len));
+            late::with_learned_filter(|all_learned| {
+                for list in runs {
+                    let at = std::ptr::from_ref::<HostList>(list) as usize;
+                    for (i, step) in list.deferred().copies.iter().enumerate() {
+                        if let &Step::Fill(dst, src, len, _) = step
+                            && !steps.contains(&(at, i))
+                        {
+                            if put_off.contains(&(at, i)) {
+                                later.push((dst, src, len));
+                            } else if !all_learned(src, src + len) {
+                                cpu.push(late::CpuCheck::Direct { dst, src, len });
+                            }
                         }
                     }
                 }
-            }
+            });
         }
         let mut steps = steps;
         steps.extend(put_off);
@@ -1981,7 +2124,7 @@ impl Host {
             copied,
             _forwards: forwards,
             sent,
-            cpu,
+            cpu: Mutex::new(cpu),
             put_off: later,
             slots,
         }))
@@ -2303,13 +2446,43 @@ mod tests {
         // The upload memory each was filled into: the bytes as they were.
         let upload = vec![0u8; 1024];
         let up = upload.as_ptr() as usize;
-        let cpu = [(up, kept, 32), (up + 512, changed, 0x220)];
+        let cpu = [
+            late::CpuCheck::Direct { dst: up, src: kept, len: 32 },
+            late::CpuCheck::Direct { dst: up + 512, src: changed, len: 0x220 },
+        ];
         // SAFETY: inside `memory`.
         unsafe { *(changed as *mut u8).add(0x100) = 7 };
         late::landed_cpu(&cpu);
         assert!(!late::written(kept, kept + 32));
         assert!(late::written(changed, changed + 0x220));
         drop((memory, upload));
+    }
+
+    /// With `VICTORY_SCRATCH_CARD=1`, `snapshot_hashes` hashes cached title
+    /// memory after `batch.fill()` and `landed_cpu` detects late title writes
+    /// without ever dereferencing upload/ReBAR memory (`dst == 0`), on both
+    /// the small inline path and the parallel `wide_each_scoped` path.
+    #[test]
+    fn hashed_cpu_fills_are_learned_without_reading_upload_memory() {
+        let _guard = learned_test_lock();
+        let memory = vec![0x3cu8; 4 * 4096];
+        let page = (memory.as_ptr() as usize).next_multiple_of(4096);
+        late::forget_pages(page, page + 2 * 4096);
+        let (kept, changed) = (page + 16, page + 4096 + 0xbd0);
+        // `dst = 0` would fault if `snapshot_hashes` or `landed_cpu` ever read it.
+        // Push 128 entries to also exercise the parallel `wide_each_scoped` path (`>= 96`).
+        let mut cpu: Vec<late::CpuCheck> = (0..127)
+            .map(|_| late::CpuCheck::Direct { dst: 0, src: kept, len: 32 })
+            .collect();
+        cpu.push(late::CpuCheck::Direct { dst: 0, src: changed, len: 0x220 });
+        late::snapshot_hashes(&mut cpu);
+        assert_eq!(cpu.len(), 128);
+        // SAFETY: inside `memory`.
+        unsafe { *(changed as *mut u8).add(0x100) ^= 0x55 };
+        late::landed_cpu(&cpu);
+        assert!(!late::written(kept, kept + 32));
+        assert!(late::written(changed, changed + 0x220));
+        drop(memory);
     }
 
     /// Only what is asked for is taken, all of it, and a step that stands

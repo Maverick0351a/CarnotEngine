@@ -10478,6 +10478,11 @@ impl Host {
             lists.push(list.list.cast().ok());
         }
         batch.fill();
+        if let Some(own) = own.as_ref()
+            && scratch_card(self)
+        {
+            own.snapshot_cpu_hashes();
+        }
         next("submit: the last refreshes");
         batch.flush();
         crate::watch::ask_once_end();
