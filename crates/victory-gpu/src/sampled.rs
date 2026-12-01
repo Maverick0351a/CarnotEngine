@@ -52,13 +52,14 @@ static MARKS: std::sync::OnceLock<Option<Marks>> = std::sync::OnceLock::new();
 /// (~0.5–1.5 s, well inside slot eviction's idle window of ~300 frames).
 const SWEEP_EVERY: u64 = 30;
 
-/// Faster readback cadence when texture slots are held back for VRAM room so
-/// newly visible missing textures wake and upload within a few frames instead
-/// of staying black for up to [`SWEEP_EVERY`] frames.
+/// Faster readback cadence while texture slots are held back for VRAM room
+/// or evicted indexed slots are waiting to wake, so newly visible missing
+/// textures wake and upload within a few frames instead of staying neutral
+/// for up to [`SWEEP_EVERY`] frames.
 const HELD_SWEEP_EVERY: u64 = 4;
 
-const fn sweep_cadence(any_held: bool) -> u64 {
-    if any_held { HELD_SWEEP_EVERY } else { SWEEP_EVERY }
+const fn sweep_cadence(any_held: bool, any_evicted: bool) -> u64 {
+    if any_held || any_evicted { HELD_SWEEP_EVERY } else { SWEEP_EVERY }
 }
 
 /// Last time the 5-second telemetry summary was logged (ms).
@@ -222,7 +223,7 @@ pub(crate) fn on_present(host: &crate::host::Host, list: &ID3D12GraphicsCommandL
         consume_readback(m, copy_frame);
         m.pending_fence.store(0, Release);
     }
-    let cadence = sweep_cadence(crate::descriptor::host::any_held_textures());
+    let cadence = sweep_cadence(crate::descriptor::host::any_held_textures(), EVICTED_ANY.load(Relaxed));
     let last = m.last_copy_frame.load(Relaxed);
     if frame < last.saturating_add(cadence) {
         return false;
@@ -464,10 +465,13 @@ mod tests {
     }
 
     #[test]
-    fn sweep_cadence_accelerates_while_slots_are_held() {
+    fn sweep_cadence_accelerates_while_slots_are_held_or_evicted() {
         use super::{HELD_SWEEP_EVERY, SWEEP_EVERY, sweep_cadence};
-        assert_eq!(sweep_cadence(false), SWEEP_EVERY);
-        assert_eq!(sweep_cadence(true), HELD_SWEEP_EVERY);
-        assert!(sweep_cadence(true) < sweep_cadence(false));
+        assert_eq!(sweep_cadence(false, false), SWEEP_EVERY);
+        assert_eq!(sweep_cadence(true, false), HELD_SWEEP_EVERY);
+        assert_eq!(sweep_cadence(false, true), HELD_SWEEP_EVERY);
+        assert_eq!(sweep_cadence(true, true), HELD_SWEEP_EVERY);
+        assert!(sweep_cadence(true, false) < sweep_cadence(false, false));
+        assert!(sweep_cadence(false, true) < sweep_cadence(false, false));
     }
 }

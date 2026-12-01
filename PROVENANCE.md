@@ -33,3 +33,11 @@ The following subsystem optimizations and root-cause fixes were authored here (a
 | **Texture-Pool Credit in `window_room_for`** | [PR #2940](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/2940) (`081f13b`) | Credits free pooled texture-heap capacity in `shadow::window_room_for` up to the real DXGI budget margin so 4–64 MB buffers stay in fast device-local (`DEFAULT`) VRAM. |
 | **Streamline DLSS FrameGen Re-Arming** | [PR #2938](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/2938) (`af2b7e9`) | Automatically rearms stuck DLSS Frame Generation state before advancing `SIMULATION_START`. |
 | **Port Constants Default Policy** | [PR #2923](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/2923) (`f0d8c17`) | Keeps `VICTORY_PORT_CONSTANTS` off by default across GPU generations to prevent ~20 ms/frame CPU memory-scanning overhead. |
+
+---
+
+## Community Contributions Integrated (GPL-3.0)
+
+| Subsystem | Source / Author | Technical Summary |
+| :--- | :--- | :--- |
+| **Fast Wake Readback While Indexed Slots Are Evicted** | [trustno1-coder/VIctory-NVIDIA#4432](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/4432) (`nidea1`, GPL-3.0) | Passes `EVICTED_ANY` into `sampled::sweep_cadence` so bindless texture wake-up readbacks stay at 4-frame cadence while evicted indexed slots are still null instead of dropping to 30 frames. |
