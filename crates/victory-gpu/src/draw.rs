@@ -193,6 +193,27 @@ const DEPTH_WRITE: u32 = 0x10;
 const DEPTH_READ: u32 = 0x20;
 const SHADER_RESOURCE: u32 = 0x40 | 0x80;
 
+/// Number of direct-mapped slots in [`SAME_ENTRIES`] (power of two).
+const SAME_ENTRIES_SLOTS: usize = 512;
+
+#[inline]
+fn same_entry_slot(key: &SameEntry) -> usize {
+    let kind_tag: u64 = match key.2 {
+        ResourceType::Srv => 1,
+        ResourceType::Cbv => 2,
+        ResourceType::Uav => 3,
+        ResourceType::Sampler => 4,
+        ResourceType::Other(v) => 5 + u64::from(v),
+    };
+    let h = key.0
+        ^ (key.1 as u64).rotate_left(17)
+        ^ key.3[0].rotate_left(7)
+        ^ key.3[1].rotate_left(29)
+        ^ kind_tag.rotate_left(43)
+        ^ (key.4 as u64).rotate_left(11);
+    ((h.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 55) as usize & (SAME_ENTRIES_SLOTS - 1)
+}
+
 thread_local! {
     /// While a draw is prepared (`State::bind`, then its targets' states):
     /// the depth target the draw only tests (0: none, or one it writes),
@@ -208,9 +229,10 @@ thread_local! {
     static PASS_BUDGET: std::cell::Cell<Option<(u64, u64, bool)>> = const { std::cell::Cell::new(None) };
     /// Entries of tables not made afresh that the list of this epoch
     /// ([`HostList::epoch`]) brought up to date, and whether that read the
-    /// tested depth target ([`table_same`]).
-    static SAME_ENTRIES: std::cell::RefCell<(u64, Vec<(SameEntry, bool)>)> =
-        const { std::cell::RefCell::new((0, Vec::new())) };
+    /// tested depth target ([`table_same`]). Direct-mapped and epoch-tagged so
+    /// lookup and insert are O(1) with no per-epoch clearing.
+    static SAME_ENTRIES: std::cell::RefCell<Vec<(u64, SameEntry, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// A table entry as [`SAME_ENTRIES`] knows it: its handle, the heap, read as
@@ -4249,17 +4271,21 @@ impl State {
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
         let pressured = crate::residency::pressured();
         let vram_budget = memory.map(|[budget, ..]| budget);
-        // With `VICTORY_DUE_INDEX=1` and `VICTORY_TEXSPK_PASS_MS` set, skip the
-        // queue prep and due snapshot when this frame's pass time ceiling is
-        // already spent (even under catch-up scaling), while still flipping
-        // views whose uploads finished.
-        if crate::descriptor::host::due_index()
-            && frame_pass
-            && let Some(cap) = texspk_pass_ms()
-            && PASS_FRAME.load(Ordering::Relaxed) == frame
-        {
-            let max_cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup && room && !pressured);
-            if PASS_FRAME_NANOS.load(Ordering::Relaxed) >= max_cap.saturating_mul(1_000_000) {
+        // Skip the queue prep and due snapshot when this frame's pass time
+        // ceiling or byte budget is already spent (even under catch-up
+        // scaling), while still flipping views whose uploads finished.
+        if frame_pass {
+            let time_spent = texspk_pass_ms().is_some_and(|cap| {
+                PASS_FRAME.load(Ordering::Relaxed) == frame && {
+                    let max_cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup && room && !pressured);
+                    PASS_FRAME_NANOS.load(Ordering::Relaxed) >= max_cap.saturating_mul(1_000_000)
+                }
+            });
+            let bytes_spent = PASS_BUDGET.get().is_none() && {
+                let max_bytes = if catchup && room && !pressured { per_frame.saturating_mul(3) } else { per_frame };
+                SPENT.load(Ordering::Relaxed) >= max_bytes
+            };
+            if time_spent || bytes_spent {
                 before(1, || {
                     host.texture_views_remade();
                     host.texture_slots_flip();
@@ -5947,12 +5973,11 @@ impl State {
         });
         if let Some(key) = &key {
             let epoch = list.epoch();
-            let known = SAME_ENTRIES.with_borrow_mut(|(at, seen)| {
-                if *at != epoch {
-                    *at = epoch;
-                    seen.clear();
-                }
-                seen.iter().find(|(k, _)| k == key).map(|&(_, depth)| depth)
+            let idx = same_entry_slot(key);
+            let known = SAME_ENTRIES.with(|cell| {
+                let seen = cell.borrow();
+                let &(at, ref k, depth) = seen.get(idx)?;
+                (at == epoch && k == key).then_some(depth)
             });
             if let Some(depth) = known {
                 if depth {
@@ -6006,14 +6031,15 @@ impl State {
                 // (The epoch as it is now: what this entry changed itself it
                 // need not do again.)
                 let epoch = list.epoch();
-                SAME_ENTRIES.with_borrow_mut(|(at, seen)| {
-                    if *at != epoch {
-                        *at = epoch;
-                        seen.clear();
+                let idx = same_entry_slot(&key);
+                SAME_ENTRIES.with_borrow_mut(|seen| {
+                    if seen.is_empty() {
+                        seen.resize(
+                            SAME_ENTRIES_SLOTS,
+                            (0, (0, 0, ResourceType::Srv, [0; 4], 0), false),
+                        );
                     }
-                    if seen.len() < 256 {
-                        seen.push((key, depth));
-                    }
+                    seen[idx] = (epoch, key, depth);
                 });
             }
         } else if key.is_some() {

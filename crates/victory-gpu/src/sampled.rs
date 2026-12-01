@@ -375,8 +375,52 @@ pub(crate) fn sampled_lately(index: u32, frames: u64) -> Option<bool> {
     MARKS.get()?.as_ref()?.history.marked_since(index, |last| last.saturating_sub(frames))
 }
 
+/// Snapshot of the latest completed sampled-marks window for fast repeated
+/// queries over many slots without re-reading `MARKS` or executing an `Acquire`
+/// barrier on every slot.
+pub(crate) struct HotLookup {
+    seen: &'static [AtomicU32],
+    completed_stamp: u32,
+    cutoff: u64,
+}
+
+impl HotLookup {
+    /// Returns whether `index` was sampled within the snapshot's lookback window.
+    #[inline]
+    pub(crate) fn is_hot(&self, index: u32) -> bool {
+        let Some(slot) = self.seen.get(index as usize) else {
+            return false;
+        };
+        let stamp = slot.load(Relaxed);
+        if stamp == 0 {
+            return false;
+        }
+        if (stamp.wrapping_sub(self.completed_stamp) as i32) > 0 {
+            return false;
+        }
+        seen_since(stamp, self.cutoff)
+    }
+}
+
+/// Captures a [`HotLookup`] snapshot for lookback `frames` if sampled marks
+/// are active and at least one GPU readback window has completed.
+pub(crate) fn hot_lookup(frames: u64) -> Option<HotLookup> {
+    let history = &MARKS.get()?.as_ref()?.history;
+    let completed = history.completed.load(Acquire);
+    let cutoff = completed.saturating_sub(frames);
+    if completed == 0 || cutoff > completed {
+        return None;
+    }
+    Some(HotLookup {
+        seen: &history.seen,
+        completed_stamp: (completed as u32).max(1),
+        cutoff,
+    })
+}
+
 /// Whether a `seen` stamp is of frame `cutoff` or later (both by their low
 /// 32 bits; 0: never marked).
+#[inline]
 fn seen_since(stamp: u32, cutoff: u64) -> bool {
     stamp != 0 && stamp.wrapping_sub(cutoff as u32) < 1 << 31
 }

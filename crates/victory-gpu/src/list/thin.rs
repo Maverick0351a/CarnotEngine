@@ -519,7 +519,11 @@ fn start() {
                 }
             }
         };
-        if let Err(e) = std::thread::Builder::new().name(format!("victory-list-{i}")).spawn(worker) {
+        if let Err(e) = std::thread::Builder::new()
+            .name(format!("victory-list-{i}"))
+            .stack_size(8 * 1024 * 1024)
+            .spawn(worker)
+        {
             tracing::warn!(error = %e, "a thread less to translate lists");
         }
     }
